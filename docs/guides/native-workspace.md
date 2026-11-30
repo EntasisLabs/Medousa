@@ -164,6 +164,21 @@ press Enter (or **Choose provider…**) to browse matching providers and models.
 Clear the filter to see the full catalog again. Escape or clicking outside
 closes the menu without changing the model or draft.
 
+## Set up a project from Chat
+
+Open **Project** next to the collaboration control below the composer. Pick a
+repository from the conversation’s workshop, or enter the path to an existing
+Git repository there. The path is on the workshop, not on your device. Choose
+an existing undertaking or create another with a title, brief, base ref and
+workspace mode. An isolated worktree is the default. Attaching to the checked-out
+branch is an explicit choice and uses that live checkout.
+
+The selected undertaking is saved on this conversation. Use **Project** again
+to switch or clear it. Clearing the selection does not delete the undertaking.
+Setting up project context does not change the chat mode, start an agent, or
+approve a change. A turn already in progress must finish before you can change
+its project context.
+
 ## Open note and code references
 
 Select a link in a chat message or a note's Read view to follow it. In the rich

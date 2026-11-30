@@ -7,6 +7,7 @@ mod collaboration_transport;
 mod tests;
 #[path = "thread_reply.rs"]
 pub(crate) mod thread_reply;
+use crate::composer_project_transport as project;
 use futures_util::StreamExt;
 use medousa_sdk::{HttpTransport, MedousaClient};
 use medousa_types::{
@@ -42,6 +43,11 @@ pub enum Command {
         session: String,
         authority: String,
         selected: Option<String>,
+    },
+    ComposerProject {
+        session: String,
+        nonce: u64,
+        action: project::Action,
     },
     ThreadReply {
         session: String,
@@ -92,6 +98,11 @@ pub enum Update {
         session: String,
         key: String,
         event: Result<TurnStreamEnvelopeV3, String>,
+    },
+    ComposerProject {
+        session: String,
+        nonce: u64,
+        result: Result<project::Reading, String>,
     },
     ThreadReply {
         session: String,
@@ -184,6 +195,7 @@ impl Sink {
             | Update::PeerCollaboration { session, .. }
             | Update::PeerStream { session, .. }
             | Update::ThreadReply { session, .. }
+            | Update::ComposerProject { session, .. }
             | Update::Renamed { session, .. }
             | Update::Deleted(session) => qualify(session),
             Update::Forked { source, session } => {
@@ -225,6 +237,7 @@ impl Command {
             Self::Rename { session, .. }
             | Self::Collaboration { session, .. }
             | Self::PeerCollaboration { session, .. }
+            | Self::ComposerProject { session, .. }
             | Self::ThreadReply { session, .. } => session,
             Self::Send(request) => &request.session_id,
             _ => return None,
@@ -242,6 +255,7 @@ impl Command {
             Self::Rename { session, .. }
             | Self::Collaboration { session, .. }
             | Self::PeerCollaboration { session, .. }
+            | Self::ComposerProject { session, .. }
             | Self::ThreadReply { session, .. } => Some(session),
             Self::Send(request) => Some(&mut request.session_id),
             _ => None,
@@ -935,6 +949,36 @@ pub(crate) async fn serve(
             }
             continue;
         }
+        if let Command::ComposerProject {
+            session,
+            nonce,
+            action,
+        } = command
+        {
+            let active = stream_tasks.contains_key(&session);
+            let client = client.clone();
+            let tx = tx.clone();
+            metadata_tasks.spawn(async move {
+                let result = if action.writes() && active {
+                    Err(
+                        "Wait for the active turn to finish before changing project context."
+                            .into(),
+                    )
+                } else {
+                    project::run(&client, &session, action).await
+                };
+                emit(
+                    &tx,
+                    generation,
+                    Update::ComposerProject {
+                        session,
+                        nonce,
+                        result,
+                    },
+                );
+            });
+            continue;
+        }
         if let Command::ThreadReply {
             session,
             work_id,
@@ -1041,7 +1085,8 @@ pub(crate) async fn serve(
             Command::Fork(session) => fork(&client, &session).await,
             Command::Collaboration { .. }
             | Command::PeerCollaboration { .. }
-            | Command::ThreadReply { .. } => {
+            | Command::ThreadReply { .. }
+            | Command::ComposerProject { .. } => {
                 unreachable!("handled independently above")
             }
             Command::Refresh(..) | Command::Attach(..) => {

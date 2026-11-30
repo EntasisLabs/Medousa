@@ -203,6 +203,7 @@ fn label(world: &mut World, parent: Entity, text: &str) -> Entity {
 /// Seat the earlier-collaborations chip in its row under the composer.
 pub(super) fn place_chip(world: &mut World, view: &View, parent: Entity) {
     set_parent(world, view.earlier, parent);
+    world.get_mut::<Layout>(view.earlier).unwrap().width = Size::Hug;
 }
 pub(crate) fn selected(world: &World) -> Option<&str> {
     world.resource::<Model>()?.collaboration.selected.as_deref()
@@ -257,7 +258,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
             label: earlier_button.label,
             extra: 4.,
             min: 48.,
-            max: 360.,
+            max: 170.,
         },
     );
     let earlier_rows = container(

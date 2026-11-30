@@ -34,6 +34,8 @@ pub(crate) mod chrome;
 pub(crate) mod collaboration;
 #[path = "command_palette.rs"]
 mod command_palette;
+#[path = "composer_project.rs"]
+mod composer_project;
 #[path = "conversations.rs"]
 pub(crate) mod conversations;
 #[path = "model_picker.rs"]
@@ -62,6 +64,7 @@ const UNPIN: u64 = 26;
 
 pub struct Model {
     collaboration: collaboration::State,
+    project: composer_project::State,
     pub chat: Chat,
     pub(crate) owner: String,
     pub commands: Option<tokio::sync::mpsc::UnboundedSender<Request>>,
@@ -113,6 +116,7 @@ impl Model {
     fn new(document: DocumentId) -> Self {
         Model {
             collaboration: collaboration::State::default(),
+            project: composer_project::State::default(),
             chat: Chat::connecting(),
             owner: String::new(),
             commands: None,
@@ -168,6 +172,7 @@ struct Ui {
     presence_tail: Entity,
     composer_parent: Entity,
     exchange: collaboration::View,
+    project: composer_project::View,
     composer: EditorSurfaceHandle,
     model: Entity,
     mode: Entity,
@@ -618,8 +623,25 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     let compose = Surface::Raised
         .mount(world, composer_shell, UiId(3))
         .unwrap();
-    // Earlier collaborations: a right-aligned chip under the card.
-    collaboration::place_chip(world, &exchange, composer_shell);
+    let work_controls = container(
+        world,
+        Some(composer_shell),
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 4.,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        work_controls,
+        Align {
+            items: Items::Center,
+            justify: Justify::End,
+        },
+    );
+    let project = composer_project::mount(world, work_controls);
+    collaboration::place_chip(world, &exchange, work_controls);
     *world.get_mut::<Layout>(compose.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Hug,
@@ -910,6 +932,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         timeline,
         empty_presence,
         exchange,
+        project,
         composer_parent,
         composer,
         model,
@@ -1364,7 +1387,10 @@ fn update(world: &mut World) {
     crate::terminal::tick(world);
     refresh_idle_chat(world);
     crate::surfaces::remember_focus(world);
-    let chat_active = matches!(crate::surfaces::effective(world), crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots);
+    let chat_active = matches!(
+        crate::surfaces::effective(world),
+        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots
+    );
     if chat_active {
         conversations::focus_from_input(world);
     }
@@ -1519,7 +1545,9 @@ fn update(world: &mut World) {
                 continue;
             }
             if let HostIntent::Command(id) = host {
-                if !conversations::action(world, id) {
+                if !composer_project::action(world, intent.entity, id)
+                    && !conversations::action(world, id)
+                {
                     action(world, id);
                 }
             }
@@ -1549,7 +1577,9 @@ fn update(world: &mut World) {
     // up on return instead of reconciling all chat controls on every Code keystroke.
     if matches!(
         crate::surfaces::active(world),
-        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots | crate::surfaces::SurfaceId::Workspace
+        crate::surfaces::SurfaceId::Chat
+            | crate::surfaces::SurfaceId::Bots
+            | crate::surfaces::SurfaceId::Workspace
     ) {
         conversations::sync_all(world);
     }
@@ -1665,7 +1695,9 @@ fn action(world: &mut World, id: u64) {
             conversations::navigate(world, id);
         }
         SEND => {
-            if world.has::<Hidden>(ui.exchange.main) {
+            if world.has::<Hidden>(ui.exchange.main)
+                || world.resource::<Model>().unwrap().project.saving()
+            {
                 return;
             }
             let session = world
@@ -1828,7 +1860,7 @@ fn create_initial_conversation(world: &mut World, runtime_picker: bool) {
 }
 fn send_native(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
-    if m.defaults_pending {
+    if m.defaults_pending || m.project.saving() {
         return;
     }
     if m.loading || m.chat.busy() || m.chat.uncertain {
@@ -2023,6 +2055,13 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             result,
         } => {
             collaboration::reply_received(world, &session, &work_id, nonce, result);
+        }
+        Update::ComposerProject {
+            session,
+            nonce,
+            result,
+        } => {
+            composer_project::receive(world, &session, nonce, result);
         }
         Update::Collaboration { session, result } => {
             collaboration::receive(world, &session, result);
@@ -2480,6 +2519,7 @@ fn sync(world: &mut World) {
         .get(m.document)
         .unwrap();
     let send_enabled = available
+        && !world.resource::<Model>().unwrap().project.saving()
         && !m.chat.uncertain
         && m.connected
         && (external || m.selected.is_some())
@@ -2651,6 +2691,7 @@ fn sync(world: &mut World) {
     );
     world.resource_mut::<Model>().unwrap().chat = m.chat;
     model_picker::sync(world, available);
+    composer_project::sync(world);
     if let Some(error) = workspace::error(world) {
         world.resource_mut::<Model>().unwrap().chat.status = error;
     }

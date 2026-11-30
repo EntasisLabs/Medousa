@@ -314,9 +314,13 @@ fn focus(world: &mut World, target: u64) {
     if target != current(world) && composing(world) {
         return;
     }
-    let previous_root = world.resource::<Ui>().unwrap().content;
+    let previous_ui = *world.resource::<Ui>().unwrap();
+    let previous_root = previous_ui.content;
     let previous = current(world);
     if swap(world, target) {
+        if previous != target {
+            close_popup(world, previous_ui.project.popup, false);
+        }
         if previous != target
             && world
                 .resource::<Focus>()
@@ -1019,6 +1023,8 @@ fn release(world: &mut World, route: u64) {
         stash.push((session, draft));
     }
     world.resource_mut::<Deck>().unwrap().stashed.extend(stash);
+    close_popup(world, ui.project.popup, false);
+    despawn(world, ui.project.popup);
     despawn(world, ui.content);
     let docs = world.resource_mut::<SourceDocuments>().unwrap();
     for d in documents {

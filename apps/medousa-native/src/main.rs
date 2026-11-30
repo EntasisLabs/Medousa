@@ -12,6 +12,7 @@ mod backend;
 mod calendar;
 mod chat;
 mod code;
+mod composer_project_transport;
 mod context;
 mod create;
 mod diff_presentation;

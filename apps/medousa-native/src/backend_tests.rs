@@ -1950,3 +1950,76 @@ async fn new_chat_mode_failure_never_publishes_sendable_history() {
     assert!(create_chat(&client, AgentModeId::Assistant).await.is_err());
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn composer_project_creates_and_persists_binding_without_dispatch() {
+    let repo = json!({"repo_id":"repo","path":"/workshop/project","display_name":"Project",
+        "current_branch":"main","suggested_base_ref":"main","has_commits":true,
+        "existing_projects":[],"state_explanation":"Ready"});
+    let mut start = json_wire(
+        "POST",
+        "/v1/forge/items/start",
+        json!({"id":"work-1","title":"Fix issue",
+        "state":"ready","workspace_mode":"isolated","workspace_present":true,
+        "allowed_actions":{"provision":{"allowed":false}}}),
+    );
+    start.check = Some(|body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["repo_path"], "/workshop/project");
+        assert_eq!(body["workspace_mode"], "isolated");
+        assert_eq!(body["request_key"], "create-1");
+    });
+    let mut put = json_wire(
+        "PUT",
+        "/v1/sessions/s/code-binding",
+        json!({"session_id":"s",
+        "work_id":"work-1","repo_id":"repo","execution_runtime_id":"runtime"}),
+    );
+    put.check = Some(|body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({"work_id":"work-1","repo_id":"repo","execution_runtime_id":"runtime"})
+        );
+    });
+    let (client, server) = fixture(vec![
+        active_wire(false),
+        json_wire(
+            "GET",
+            "/v1/execution-targets",
+            json!({"parent_runtime_id":"runtime"}),
+        ),
+        json_wire("POST", "/v1/forge/repositories/inspect", repo.clone()),
+        start,
+        put,
+    ]);
+    let result = project::run(
+        &client,
+        "s",
+        project::Action::Create {
+            repository: serde_json::from_value(repo).unwrap(),
+            input: project::Creation {
+                title: "Fix issue".into(),
+                brief: "Fix issue".into(),
+                repo_path: "/workshop/project".into(),
+                base_ref: "main".into(),
+                workspace_mode: project::WorkspaceMode::Isolated,
+                request_key: "create-1".into(),
+            },
+            acknowledge_existing: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, project::Reading::Binding(binding)
+        if binding.saved.work_id.as_deref() == Some("work-1")));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn composer_project_refuses_active_session_mutation() {
+    let (client, server) = fixture(vec![active_wire(true)]);
+    let result = project::run(&client, "s", project::Action::Clear).await;
+    assert!(matches!(result, Err(message) if message.contains("active turn")));
+    server.join().unwrap();
+}
