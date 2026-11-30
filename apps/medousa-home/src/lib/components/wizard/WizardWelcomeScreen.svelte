@@ -14,7 +14,6 @@
     probeProviders,
     startEngine,
     validateProviderKey,
-    waitForEngine,
     type ProvidersProbeResult,
   } from "$lib/utils/providersApi";
   import {
@@ -231,8 +230,7 @@
     try {
       // Core must be reachable to save the choice, but the model stays cold
       // until the first turn that actually targets Medousa Local.
-      await startEngine({ privateBrain: false });
-      const health = await waitForEngine(60);
+      const health = await startEngine({ privateBrain: false, timeoutSeconds: 60 });
       if (!health.ok) {
         statusMessage = health.message;
         return;

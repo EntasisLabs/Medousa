@@ -35,6 +35,10 @@ pub fn detect_tui_api_key_storage_backend() -> ApiKeyStorageBackend {
 }
 
 pub(crate) fn atomic_write(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_inner(path, bytes, true).map(|_| ())
+}
+
+fn atomic_write_inner(path: &PathBuf, bytes: &[u8], replace: bool) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -44,7 +48,17 @@ pub(crate) fn atomic_write(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> 
         .unwrap_or_default()
         .as_nanos();
     let temp_path = path.with_extension(format!("tmp-{ts}"));
-    std::fs::write(&temp_path, bytes)?;
+    use std::io::Write;
+    let mut temp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    if let Err(err) = temp.write_all(bytes) {
+        drop(temp);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    drop(temp);
 
     #[cfg(unix)]
     {
@@ -63,8 +77,22 @@ pub(crate) fn atomic_write(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> 
         }
     }
 
-    std::fs::rename(temp_path, path)?;
-    Ok(())
+    if replace {
+        if let Err(err) = std::fs::rename(&temp_path, path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        return Ok(true);
+    }
+    // Publish a complete file without replacing any existing directory entry,
+    // including a concurrent save or a link to the legacy file.
+    let result = std::fs::hard_link(&temp_path, path);
+    let _ = std::fs::remove_file(&temp_path);
+    match result {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn load_last_session_id() -> Option<String> {
@@ -118,16 +146,53 @@ pub fn save_tui_defaults(defaults: &TuiDefaults) {
     }
 }
 
-pub fn load_tui_defaults_value() -> serde_json::Value {
-    let path = tui_defaults_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+pub fn load_tui_defaults_value() -> Result<serde_json::Value, String> {
+    Ok(read_tui_defaults_value(&tui_defaults_path())?.unwrap_or_else(|| serde_json::json!({})))
 }
 
-/// Merge incoming JSON (may include client-only keys) with normalized `TuiDefaults` fields.
-pub fn save_tui_defaults_merged(incoming: serde_json::Value) -> Result<TuiDefaults, String> {
+fn read_tui_defaults_value(path: &std::path::Path) -> Result<Option<serde_json::Value>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink is not uninitialized defaults.
+            match std::fs::symlink_metadata(path) {
+                Err(metadata_err) if metadata_err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                _ => return Err(format!("Read defaults {}: {err}", path.display())),
+            }
+        }
+        Err(err) => return Err(format!("Read defaults {}: {err}", path.display())),
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("Invalid defaults {}: {err}", path.display()))?;
+    serde_json::from_value::<TuiDefaults>(value.clone())
+        .map_err(|err| format!("Invalid defaults {}: {err}", path.display()))?;
+    if !value.is_object() {
+        return Err(format!("Defaults {} must be a JSON object", path.display()));
+    }
+    Ok(Some(value))
+}
+
+pub(crate) fn import_tui_defaults_if_absent(value: serde_json::Value) -> Result<bool, String> {
+    import_tui_defaults_at(&tui_defaults_path(), value)
+}
+
+fn import_tui_defaults_at(path: &PathBuf, value: serde_json::Value) -> Result<bool, String> {
+    if read_tui_defaults_value(path)?.is_some() {
+        return Ok(false);
+    }
+    let (_, merged) = normalize_tui_defaults_value(value)?;
+    let bytes = serde_json::to_vec_pretty(&merged).map_err(|err| err.to_string())?;
+    atomic_write_inner(path, &bytes, false).map_err(|err| err.to_string())
+}
+
+fn normalize_tui_defaults_value(
+    incoming: serde_json::Value,
+) -> Result<(TuiDefaults, serde_json::Value), String> {
+    if !incoming.is_object() {
+        return Err("Defaults must be a JSON object".into());
+    }
     if let Some(preferences) = incoming
         .get("codingRuntime")
         .filter(|value| !value.is_null())
@@ -138,7 +203,8 @@ pub fn save_tui_defaults_merged(incoming: serde_json::Value) -> Result<TuiDefaul
         .map_err(|err| format!("invalid coding runtime preferences: {err}"))?
         .validate()?;
     }
-    let mut typed: TuiDefaults = serde_json::from_value(incoming.clone()).unwrap_or_default();
+    let mut typed: TuiDefaults = serde_json::from_value(incoming.clone())
+        .map_err(|err| format!("Invalid defaults: {err}"))?;
     crate::inference_profiles::normalize_tui_defaults(&mut typed);
     crate::inference_profiles::sync_top_level_from_main(&mut typed);
 
@@ -153,6 +219,12 @@ pub fn save_tui_defaults_merged(incoming: serde_json::Value) -> Result<TuiDefaul
         }
     }
 
+    Ok((typed, merged))
+}
+
+/// Preserve client-only keys while normalizing the typed engine settings.
+pub fn save_tui_defaults_merged(incoming: serde_json::Value) -> Result<TuiDefaults, String> {
+    let (typed, merged) = normalize_tui_defaults_value(incoming)?;
     let path = tui_defaults_path();
     let json = serde_json::to_string_pretty(&merged)
         .map_err(|err| format!("serialize defaults: {err}"))?;
@@ -165,10 +237,7 @@ pub fn load_tui_api_key() -> Option<String> {
 }
 
 pub fn tui_api_key_configured() -> bool {
-    crate::integration_connection::kind_secret_configured(
-        "openai",
-        IntegrationSecretSlot::ApiKey,
-    )
+    crate::integration_connection::kind_secret_configured("openai", IntegrationSecretSlot::ApiKey)
 }
 
 /// Per-provider API key (Phase 3). Falls back to legacy workshop key when provider matches main.
@@ -302,10 +371,7 @@ pub fn save_discord_bot_token(token: Option<&str>) {
 
 pub fn load_telegram_bot_token() -> Option<String> {
     telegram_bot_token_from_env().or_else(|| {
-        crate::integration_connection::load_kind_secret(
-            "telegram",
-            IntegrationSecretSlot::BotToken,
-        )
+        crate::integration_connection::load_kind_secret("telegram", IntegrationSecretSlot::BotToken)
     })
 }
 
@@ -346,10 +412,7 @@ pub fn load_slack_bot_token() -> Option<String> {
 }
 
 pub fn slack_bot_token_configured() -> bool {
-    crate::integration_connection::kind_secret_configured(
-        "slack",
-        IntegrationSecretSlot::BotToken,
-    )
+    crate::integration_connection::kind_secret_configured("slack", IntegrationSecretSlot::BotToken)
 }
 
 pub fn save_slack_bot_token(token: Option<&str>) {
@@ -365,10 +428,7 @@ pub fn load_slack_app_token() -> Option<String> {
 }
 
 pub fn slack_app_token_configured() -> bool {
-    crate::integration_connection::kind_secret_configured(
-        "slack",
-        IntegrationSecretSlot::AppToken,
-    )
+    crate::integration_connection::kind_secret_configured("slack", IntegrationSecretSlot::AppToken)
 }
 
 pub fn save_slack_app_token(token: Option<&str>) {
@@ -526,10 +586,7 @@ pub async fn try_append_turn_with_scratch(
 
 pub async fn try_append_turn_batch_with_scratch(
     session_id: &str,
-    turns: &[(
-        ConversationTurn,
-        Option<medousa_engine::TurnScratchpad>,
-    )],
+    turns: &[(ConversationTurn, Option<medousa_engine::TurnScratchpad>)],
 ) -> Result<crate::session_store::CommitReceipt, crate::session_store::StoreError> {
     let entries = turns
         .iter()
@@ -736,6 +793,45 @@ mod provider_authority_tests {
     use medousa_types::secrets::{ConnectionId, InstallationId, IntegrationSecretSlot};
 
     use super::*;
+
+    #[test]
+    fn tui_defaults_migration_preserves_live_and_initializes_distinct_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("tui_defaults.json");
+        let original = serde_json::json!({"shell_agent_tools_enabled":true,"provider":"ollama","model":"fixture"});
+        let original_bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&live, &original_bytes).unwrap();
+        let other = serde_json::json!({"model":"must-not-replace"});
+        assert!(!import_tui_defaults_at(&live, other.clone()).unwrap());
+        let alias = dir.path().join("alias.json");
+        std::fs::hard_link(&live, &alias).unwrap();
+        assert!(!import_tui_defaults_at(&alias, other.clone()).unwrap());
+        assert_eq!(std::fs::read(&live).unwrap(), original_bytes);
+        assert_eq!(
+            read_tui_defaults_value(&live).unwrap(),
+            Some(original.clone())
+        );
+        let redirected = dir.path().join("redirected/tui_defaults.json");
+        assert!(import_tui_defaults_at(&redirected, original).unwrap());
+        let saved = read_tui_defaults_value(&redirected).unwrap().unwrap();
+        assert_eq!(saved["model"], "fixture");
+        assert_eq!(saved["shell_agent_tools_enabled"], true);
+        assert!(!import_tui_defaults_at(&redirected, other).unwrap());
+    }
+
+    #[test]
+    fn tui_defaults_migration_distinguishes_missing_and_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tui_defaults.json");
+        assert!(read_tui_defaults_value(&path).unwrap().is_none());
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_tui_defaults_value(&path).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(read_tui_defaults_value(&path).is_err());
+        assert!(import_tui_defaults_at(&path, serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
 
     #[test]
     fn provider_secret_paths_are_opaque_and_reject_traversal() {

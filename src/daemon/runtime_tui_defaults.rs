@@ -7,7 +7,9 @@ use crate::daemon::route_policy::{
     BrowserPolicy, DeclaredRouter, RateLimitClass, RouteGroup, RoutePolicy,
 };
 use crate::daemon::state::AppState;
-use crate::session::{load_tui_defaults_value, save_tui_defaults_merged};
+use crate::session::{
+    import_tui_defaults_if_absent, load_tui_defaults_value, save_tui_defaults_merged,
+};
 
 pub fn surface() -> DeclaredRouter<AppState> {
     DeclaredRouter::default()
@@ -25,6 +27,14 @@ pub fn surface() -> DeclaredRouter<AppState> {
                 axum::routing::put(put_tui_defaults),
             ),
         ])
+        .methods([(
+            runtime_policy(
+                axum::http::Method::POST,
+                "/v1/runtime/tui-defaults/import",
+                1024 * 1024,
+            ),
+            axum::routing::post(import_tui_defaults),
+        )])
         .methods([
             (
                 runtime_policy(axum::http::Method::GET, "/v1/runtime/workers", 1024),
@@ -71,14 +81,23 @@ async fn put_runtime_workers(
     Ok(Json(config.runtime.workers))
 }
 
-async fn get_tui_defaults() -> Json<Value> {
-    Json(load_tui_defaults_value())
+async fn get_tui_defaults() -> Result<Json<Value>, (StatusCode, String)> {
+    load_tui_defaults_value()
+        .map(Json)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
 async fn put_tui_defaults(
     Json(incoming): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let saved = save_tui_defaults_merged(incoming).map_err(|err| (StatusCode::BAD_REQUEST, err))?;
-    let _ = saved;
-    Ok(Json(load_tui_defaults_value()))
+    save_tui_defaults_merged(incoming).map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+    get_tui_defaults().await
+}
+
+async fn import_tui_defaults(
+    Json(incoming): Json<Value>,
+) -> Result<Json<bool>, (StatusCode, String)> {
+    import_tui_defaults_if_absent(incoming)
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))
 }

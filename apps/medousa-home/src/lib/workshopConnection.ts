@@ -659,6 +659,7 @@ export function attachWorkshopForegroundResume(
 
 export async function reconnectWorkshop(
   onHealthChange: (health: DaemonHealth | null) => void,
+  options?: { allowSpawn?: boolean },
 ): Promise<DaemonHealth> {
   try {
     cancelScheduledStreamRecovery();
@@ -669,7 +670,7 @@ export async function reconnectWorkshop(
     ]);
     await ensureMobileDaemonUrl();
     await invalidateRouteCaches().catch(() => {});
-    const health = await ensureWorkshopEngineHealthy({ allowSpawn: true });
+    const health = await ensureWorkshopEngineHealthy({ allowSpawn: options?.allowSpawn ?? true });
     connection.setHealth(health);
     onHealthChange(health);
 

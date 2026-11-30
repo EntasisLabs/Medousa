@@ -406,6 +406,7 @@ export const OPERATIONS = {
   "runtime.inference_profiles.put": { id: "runtime.inference_profiles.put", method: "PUT", path: "/v1/runtime/inference-profiles", streaming: false },
   "runtime.stage_route.command.post": { id: "runtime.stage_route.command.post", method: "POST", path: "/v1/runtime/stage-route/command", streaming: false },
   "runtime.tui_defaults.get": { id: "runtime.tui_defaults.get", method: "GET", path: "/v1/runtime/tui-defaults", streaming: false },
+  "runtime.tui_defaults.import.post": { id: "runtime.tui_defaults.import.post", method: "POST", path: "/v1/runtime/tui-defaults/import", streaming: false },
   "runtime.tui_defaults.put": { id: "runtime.tui_defaults.put", method: "PUT", path: "/v1/runtime/tui-defaults", streaming: false },
   "runtime.workers.get": { id: "runtime.workers.get", method: "GET", path: "/v1/runtime/workers", streaming: false },
   "runtime.workers.put": { id: "runtime.workers.put", method: "PUT", path: "/v1/runtime/workers", streaming: false },

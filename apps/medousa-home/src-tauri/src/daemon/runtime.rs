@@ -70,8 +70,8 @@ impl From<RuntimeWorkerConfigDto> for RuntimeWorkerConfigWire {
     }
 }
 
-use super::window_request::WorkshopRequest;
 use super::sdk::{client_for_request as client, sdk_error};
+use super::window_request::WorkshopRequest;
 use super::workshop_http;
 
 #[tauri::command]
@@ -109,9 +109,7 @@ pub async fn runtime_get_execution_targets(
 }
 
 #[tauri::command]
-pub async fn runtime_list_workers(
-    _state: WorkshopRequest,
-) -> Result<serde_json::Value, String> {
+pub async fn runtime_list_workers(_state: WorkshopRequest) -> Result<serde_json::Value, String> {
     crate::workshop_transport::workshop_get_json(
         &crate::active_workshop::personal_transport_config()?,
         "/v1/workers",
@@ -179,9 +177,7 @@ pub async fn runtime_select_worker(
 }
 
 #[tauri::command]
-pub async fn runtime_get_tui_defaults(
-    state: WorkshopRequest,
-) -> Result<TuiDefaultsDto, String> {
+pub async fn runtime_get_tui_defaults(state: WorkshopRequest) -> Result<TuiDefaultsDto, String> {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     if matches!(
         state.target().await?,
@@ -226,31 +222,34 @@ pub async fn runtime_put_tui_defaults(
 }
 
 #[tauri::command]
-pub async fn migrate_global_tui_defaults_to_engine(
-    state: WorkshopRequest,
-) -> Result<bool, String> {
-    let co_located = match state.target().await? {
-        crate::active_workshop::ActiveWorkshopTarget::EmbeddedPersonal => true,
-        crate::active_workshop::ActiveWorkshopTarget::Transport { workshop, .. } => {
-            workshop.kind == "local"
-        }
+pub async fn migrate_global_tui_defaults_to_engine(state: WorkshopRequest) -> Result<bool, String> {
+    let crate::active_workshop::ActiveWorkshopTarget::Transport { workshop, .. } =
+        state.target().await?
+    else {
+        return Ok(false);
     };
-    if !co_located {
+    if workshop.kind != "local" {
         return Ok(false);
     }
     let legacy = crate::medousa_paths::global_host_tui_defaults_path();
-    if !legacy.is_file()
-        || crate::medousa_paths::global_host_tui_defaults_migrated_marker().is_file()
-    {
+    let marker = crate::medousa_paths::global_host_tui_defaults_migrated_marker();
+    if marker.is_file() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(&legacy).map_err(|err| err.to_string())?;
+    let raw = match std::fs::read_to_string(&legacy) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("Read legacy defaults: {err}")),
+    };
     let value: serde_json::Value =
         serde_json::from_str(&raw).map_err(|err| format!("legacy defaults invalid: {err}"))?;
-    let _: serde_json::Value =
-        workshop_http::put_json(&state, "/v1/runtime/tui-defaults", &value).await?;
-    crate::medousa_paths::migrate_global_tui_defaults_if_needed()?;
-    Ok(true)
+    // Ask the daemon that owns the actual data root. It atomically creates only
+    // missing defaults, so shared paths, aliases and redirected roots need no
+    // client-side path guess. Never move the legacy file (it may be live).
+    let imported: bool =
+        workshop_http::post_json(&state, "/v1/runtime/tui-defaults/import", &value).await?;
+    crate::medousa_paths::mark_host_tui_defaults_migration(&marker)?;
+    Ok(imported)
 }
 
 #[tauri::command]
@@ -331,7 +330,8 @@ pub async fn runtime_config_command(
         }
         return Ok(response);
     }
-    client(&state).await?
+    client(&state)
+        .await?
         .runtime()
         .config_command(&request)
         .await
@@ -343,7 +343,8 @@ pub async fn runtime_stage_route_command(
     state: WorkshopRequest,
     request: StageRouteCommandRequest,
 ) -> Result<StageRouteCommandResponse, String> {
-    client(&state).await?
+    client(&state)
+        .await?
         .runtime()
         .stage_route_command(&request)
         .await

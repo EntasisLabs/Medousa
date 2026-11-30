@@ -2788,6 +2788,13 @@ pub const RUNTIME_TUI_DEFAULTS_GET: Operation = Operation {
     streaming: false,
 };
 
+pub const RUNTIME_TUI_DEFAULTS_IMPORT_POST: Operation = Operation {
+    id: "runtime.tui_defaults.import.post",
+    method: "POST",
+    path: "/v1/runtime/tui-defaults/import",
+    streaming: false,
+};
+
 pub const RUNTIME_TUI_DEFAULTS_PUT: Operation = Operation {
     id: "runtime.tui_defaults.put",
     method: "PUT",
@@ -4061,6 +4068,7 @@ pub static ALL: &[Operation] = &[
     RUNTIME_INFERENCE_PROFILES_PUT,
     RUNTIME_STAGE_ROUTE_COMMAND_POST,
     RUNTIME_TUI_DEFAULTS_GET,
+    RUNTIME_TUI_DEFAULTS_IMPORT_POST,
     RUNTIME_TUI_DEFAULTS_PUT,
     RUNTIME_WORKERS_GET,
     RUNTIME_WORKERS_PUT,

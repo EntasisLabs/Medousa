@@ -42,6 +42,7 @@ export interface ProvidersListModelsResult {
 }
 
 export interface DaemonStartResult {
+  ok: boolean;
   started: boolean;
   alreadyRunning: boolean;
   pid?: number | null;
@@ -212,9 +213,10 @@ export async function listProviderModels(
   return invoke<ProvidersListModelsResult>("providers_list_models", { request });
 }
 
-export async function startEngine(options?: { privateBrain?: boolean }): Promise<DaemonStartResult> {
+export async function startEngine(options?: { privateBrain?: boolean; timeoutSeconds?: number }): Promise<DaemonStartResult> {
   if (!isTauri()) {
     return {
+      ok: false,
       started: false,
       alreadyRunning: false,
       logPath: "",
@@ -223,7 +225,7 @@ export async function startEngine(options?: { privateBrain?: boolean }): Promise
   }
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<DaemonStartResult>("daemon_start", {
-    request: { privateBrain: options?.privateBrain ?? false },
+    request: { privateBrain: options?.privateBrain ?? false, timeoutSeconds: options?.timeoutSeconds },
   });
 }
 
@@ -250,12 +252,11 @@ export async function requireEngineReady(options?: {
   privateBrain?: boolean;
   timeoutSeconds?: number;
 }): Promise<DaemonWaitHealthResult> {
-  await startEngine({ privateBrain: options?.privateBrain ?? false });
-  const health = await waitForEngine(options?.timeoutSeconds ?? 45);
-  if (!health.ok) {
-    throw new Error(health.message || "Medousa engine did not start");
+  const start = await startEngine(options);
+  if (!start.ok) {
+    throw new Error(start.message || "Medousa engine did not start");
   }
-  return health;
+  return { ok: true, message: start.message, attempts: 1 };
 }
 
 export async function restartEngine(options?: {
@@ -263,6 +264,7 @@ export async function restartEngine(options?: {
 }): Promise<DaemonStartResult> {
   if (!isTauri()) {
     return {
+      ok: false,
       started: false,
       alreadyRunning: false,
       logPath: "",

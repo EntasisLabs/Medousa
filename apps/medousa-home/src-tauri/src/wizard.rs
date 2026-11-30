@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::State;
 
-use crate::daemon_service::{daemon_start, daemon_wait_healthy, DaemonWaitHealthRequest};
+use crate::daemon_service::daemon_start;
 use crate::medousa_paths::{
     load_tui_defaults_summary, persist_tui_defaults, tui_defaults_path, TuiDefaultsDto,
 };
@@ -475,18 +475,14 @@ pub async fn wizard_apply_screen1(
 
     if request.start_core {
         let private_brain = request.path.eq_ignore_ascii_case("offline");
-        daemon_start(Some(crate::daemon_service::DaemonStartRequest {
+        let start = daemon_start(Some(crate::daemon_service::DaemonStartRequest {
             private_brain,
             public_bind: None,
+            timeout_seconds: Some(120),
         }))
         .await?;
-        let wait = daemon_wait_healthy(Some(DaemonWaitHealthRequest {
-            timeout_seconds: 120,
-            poll_ms: 2000,
-        }))
-        .await?;
-        core_ready = wait.ok;
-        core_message = wait.message;
+        core_ready = start.ok;
+        core_message = start.message;
     }
 
     let _path = request.path.trim();

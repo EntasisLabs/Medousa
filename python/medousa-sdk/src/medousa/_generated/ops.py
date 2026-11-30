@@ -409,6 +409,7 @@ OPERATIONS: dict[str, Operation] = {
     "runtime.inference_profiles.put": Operation("runtime.inference_profiles.put", "PUT", "/v1/runtime/inference-profiles", False),
     "runtime.stage_route.command.post": Operation("runtime.stage_route.command.post", "POST", "/v1/runtime/stage-route/command", False),
     "runtime.tui_defaults.get": Operation("runtime.tui_defaults.get", "GET", "/v1/runtime/tui-defaults", False),
+    "runtime.tui_defaults.import.post": Operation("runtime.tui_defaults.import.post", "POST", "/v1/runtime/tui-defaults/import", False),
     "runtime.tui_defaults.put": Operation("runtime.tui_defaults.put", "PUT", "/v1/runtime/tui-defaults", False),
     "runtime.workers.get": Operation("runtime.workers.get", "GET", "/v1/runtime/workers", False),
     "runtime.workers.put": Operation("runtime.workers.put", "PUT", "/v1/runtime/workers", False),

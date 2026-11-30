@@ -3,7 +3,7 @@ import {
   migrateGlobalTuiDefaultsToEngine,
   putEngineTuiDefaults,
 } from "$lib/daemon";
-import { messagingSecretStatus, messagingSaveSecret, messagingClearSecret } from "$lib/messaging";
+import { boundedMessagingSecretStatus, messagingSaveSecret, messagingClearSecret } from "$lib/messaging";
 import { workshopDefaultsSyncPort } from "$lib/runtime/workshopDefaultsPorts";
 import type { StageRoutingMatrix } from "$lib/types/runtime";
 import {
@@ -39,6 +39,9 @@ export class WorkshopDefaultsStore {
   /** Serialized snapshot after last load/save — for dirty detection. */
   private baseline = $state<string | null>(null);
   private loadEpoch = 0;
+  credentialStatus = $state<"idle" | "loading" | "ready" | "unavailable">("idle");
+  loadError = $state<string | null>(null);
+  private credentialEpoch = 0;
 
   selectedRouteRole = $state("orchestrator");
 
@@ -70,6 +73,9 @@ export class WorkshopDefaultsStore {
 
   resetForReconnect() {
     this.loadEpoch += 1;
+    this.credentialEpoch += 1;
+    this.credentialStatus = "idle";
+    this.loadError = null;
     this.draft = defaultWorkshopDefaults();
     this.allowedModulesText = "";
     this.apiKeySet = false;
@@ -91,9 +97,13 @@ export class WorkshopDefaultsStore {
       this.loaded = true;
       return;
     }
-    if (this.loaded && !force) return;
+    if ((this.loaded || this.loading) && !force) return;
     const loadEpoch = ++this.loadEpoch;
     this.loading = true;
+    this.loaded = false;
+    this.baseline = null;
+    this.loadError = null;
+    this.credentialStatus = "idle";
     this.message = null;
     try {
       await migrateGlobalTuiDefaultsToEngine().catch(() => false);
@@ -108,22 +118,19 @@ export class WorkshopDefaultsStore {
           this.draft.model ?? "qwen2.5:7b",
         );
       }
-      const apiKeySet = await messagingSecretStatus("api_key");
-      if (loadEpoch !== this.loadEpoch) return;
-      this.apiKeySet = apiKeySet;
+      this.apiKeySet = false;
+      this.sttApiKeySet = false;
       this.apiKeyDraft = "";
       this.clearApiKey = false;
-      const sttApiKeySet = await messagingSecretStatus("stt_api_key");
-      if (loadEpoch !== this.loadEpoch) return;
-      this.sttApiKeySet = sttApiKeySet;
       this.sttApiKeyDraft = "";
       this.clearSttApiKey = false;
       workshopDefaultsSyncPort().applyVoiceDraft(this.draft);
       this.loaded = true;
       this.markClean();
+      void this.refreshCredentialStatus(loadEpoch);
     } catch (err) {
       if (loadEpoch !== this.loadEpoch) return;
-      this.message = err instanceof Error ? err.message : String(err);
+      this.loadError = err instanceof Error ? err.message : String(err);
       this.loaded = false;
       this.baseline = null;
     } finally {
@@ -131,6 +138,19 @@ export class WorkshopDefaultsStore {
         this.loading = false;
       }
     }
+  }
+
+  private async refreshCredentialStatus(loadEpoch: number) {
+    const credentialEpoch = ++this.credentialEpoch;
+    this.credentialStatus = "loading";
+    const [apiKey, sttKey] = await Promise.all([
+      boundedMessagingSecretStatus("api_key"),
+      boundedMessagingSecretStatus("stt_api_key"),
+    ]);
+    if (loadEpoch !== this.loadEpoch || credentialEpoch !== this.credentialEpoch) return;
+    this.apiKeySet = apiKey === true;
+    this.sttApiKeySet = sttKey === true;
+    this.credentialStatus = apiKey === null || sttKey === null ? "unavailable" : "ready";
   }
 
   routeRoles(): string[] {
@@ -175,7 +195,7 @@ export class WorkshopDefaultsStore {
   }
 
   async toggleFavorite(provider: string, model: string) {
-    if (!isTauri()) return;
+    if (!isTauri() || !this.loaded || this.loading || this.saving) return;
     const next = toggleFavoriteModel(this.favoriteModels(), provider, model);
     this.draft = { ...this.draft, favoriteModels: next };
     await putEngineTuiDefaults(syncFlatFieldsFromProfiles(this.draft));
@@ -191,7 +211,7 @@ export class WorkshopDefaultsStore {
   }
 
   async saveInferenceProfiles() {
-    if (!isTauri()) return;
+    if (!isTauri() || !this.loaded || this.loading || this.saving) return;
     this.saving = true;
     try {
       const payload: TuiDefaults = syncFlatFieldsFromProfiles({
@@ -212,7 +232,7 @@ export class WorkshopDefaultsStore {
   }
 
   async save() {
-    if (!isTauri()) return;
+    if (!isTauri() || !this.loaded || this.loading || this.saving) return;
     this.saving = true;
     this.message = null;
     try {
@@ -233,6 +253,10 @@ export class WorkshopDefaultsStore {
 
       await putEngineTuiDefaults(payload);
 
+      if (this.clearApiKey || this.apiKeyDraft.trim() || this.clearSttApiKey || this.sttApiKeyDraft.trim()) {
+        this.credentialEpoch += 1;
+        if (this.credentialStatus === "loading") this.credentialStatus = "unavailable";
+      }
       if (this.clearApiKey) {
         await messagingClearSecret("api_key");
         this.apiKeySet = false;

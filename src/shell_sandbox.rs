@@ -350,30 +350,23 @@ pub struct ShellSandboxStatus {
 pub fn probe_shell_sandbox() -> ShellSandboxStatus {
     #[cfg(target_os = "linux")]
     {
-        if which_bin("bwrap").is_some() {
-            return ShellSandboxStatus {
-                os: "linux".to_string(),
-                backend: "bubblewrap".to_string(),
-                ready: true,
-                sandboxed: true,
-                detail: "bubblewrap available".to_string(),
-            };
-        }
-        if which_bin("systemd-run").is_some() {
-            return ShellSandboxStatus {
-                os: "linux".to_string(),
-                backend: "systemd-run".to_string(),
-                ready: true,
-                sandboxed: true,
-                detail: "systemd-run available (bubblewrap preferred when installed)".to_string(),
-            };
-        }
+        let profile = ShellPermissionProfile::default();
+        let cwd = Path::new("/");
+        let result = select_linux_backend(&profile, cwd);
+        let (backend, ready, detail) = match result {
+            Ok(backend) => (
+                backend.name(),
+                true,
+                format!("{} sandbox is usable", backend.name()),
+            ),
+            Err(detail) => ("unavailable", false, detail),
+        };
         ShellSandboxStatus {
             os: "linux".to_string(),
-            backend: "process".to_string(),
-            ready: true,
-            sandboxed: false,
-            detail: "no bwrap/systemd-run — commands run unsandboxed with timeout only".to_string(),
+            backend: backend.to_string(),
+            ready,
+            sandboxed: ready,
+            detail,
         }
     }
     #[cfg(target_os = "macos")]
@@ -459,18 +452,7 @@ pub(crate) fn prepare_shell_command(request: &ShellRunRequest) -> Result<ShellLa
 
     #[cfg(target_os = "linux")]
     {
-        if which_bin("bwrap").is_some() {
-            return prepare_bwrap(request, &cwd);
-        }
-        if which_bin("systemd-run").is_some() {
-            return prepare_systemd_run(request, &cwd);
-        }
-        prepare_unsandboxed(
-            request,
-            &cwd,
-            "process",
-            Some("bwrap/systemd-run not found; ran without OS jail".to_string()),
-        )
+        select_linux_backend(&request.profile, &cwd)?.prepare(request, &cwd)
     }
     #[cfg(target_os = "macos")]
     {
@@ -584,7 +566,7 @@ fn run_unsandboxed(
     wait_command(cmd, &request.profile, backend, false, warning)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn prepare_unsandboxed(
     request: &ShellRunRequest,
     cwd: &Path,
@@ -618,7 +600,121 @@ fn prepare_unsandboxed(
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_bwrap(request: &ShellRunRequest, cwd: &Path) -> Result<ShellLaunch, String> {
+enum LinuxBackend {
+    Bubblewrap(PathBuf),
+    Systemd(PathBuf),
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxBackend {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Bubblewrap(_) => "bubblewrap",
+            Self::Systemd(_) => "systemd-run",
+        }
+    }
+
+    fn prepare(&self, request: &ShellRunRequest, cwd: &Path) -> Result<ShellLaunch, String> {
+        match self {
+            Self::Bubblewrap(program) => prepare_bwrap(program, request, cwd),
+            Self::Systemd(program) => prepare_systemd_run(program, request, cwd),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_linux_backend(
+    profile: &ShellPermissionProfile,
+    cwd: &Path,
+) -> Result<LinuxBackend, String> {
+    let backend = if let Some(program) = which_bin("bwrap") {
+        LinuxBackend::Bubblewrap(program)
+    } else if let Some(program) = which_bin("systemd-run") {
+        if !profile.readonly_roots.is_empty() {
+            return Err(
+                "Installed systemd-run backend cannot enforce this shell profile's read-only roots"
+                    .into(),
+            );
+        }
+        LinuxBackend::Systemd(program)
+    } else {
+        return Err("No Linux shell sandbox installed (bwrap or systemd-run required)".into());
+    };
+    check_linux_backend(backend, profile, cwd)
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_backend(
+    backend: LinuxBackend,
+    profile: &ShellPermissionProfile,
+    cwd: &Path,
+) -> Result<LinuxBackend, String> {
+    // Do not retry a weaker backend when the preferred sandbox fails. Probe
+    // the same mounts, cwd and network policy, never the user's command.
+    let probe = ShellRunRequest {
+        argv: vec!["/bin/true".into()],
+        profile: profile.clone(),
+    };
+    let mut launch = backend.prepare(&probe, cwd)?;
+    if matches!(backend, LinuxBackend::Systemd(_)) {
+        // The transient service is not a descendant of systemd-run.
+        // Bound its lifetime independently if the client has to be killed.
+        let program = launch.command.get_program().to_owned();
+        let args: Vec<_> = launch
+            .command
+            .get_args()
+            .map(|arg| arg.to_owned())
+            .collect();
+        launch.command = Command::new(program);
+        launch
+            .command
+            .args(["-p", "RuntimeMaxSec=2s", "-p", "TimeoutStartSec=2s"])
+            .args(args);
+    }
+    probe_linux_command(launch.command).map_err(|err| {
+        format!(
+            "Installed {} shell sandbox is unusable: {err}",
+            backend.name()
+        )
+    })?;
+    Ok(backend)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_command(mut command: Command) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|err| err.to_string())?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("probe exited with {status}")),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                terminate_process_tree(&mut child);
+                let _ = child.wait();
+                return Err("probe timed out".into());
+            }
+            Err(err) => {
+                terminate_process_tree(&mut child);
+                let _ = child.wait();
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_bwrap(
+    program: &Path,
+    request: &ShellRunRequest,
+    cwd: &Path,
+) -> Result<ShellLaunch, String> {
     let mut args = vec![
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
@@ -652,7 +748,7 @@ fn prepare_bwrap(request: &ShellRunRequest, cwd: &Path) -> Result<ShellLaunch, S
     args.push("--".to_string());
     args.extend(request.argv.iter().cloned());
 
-    let mut cmd = Command::new("bwrap");
+    let mut cmd = Command::new(program);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -666,7 +762,11 @@ fn prepare_bwrap(request: &ShellRunRequest, cwd: &Path) -> Result<ShellLaunch, S
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_systemd_run(request: &ShellRunRequest, cwd: &Path) -> Result<ShellLaunch, String> {
+fn prepare_systemd_run(
+    program: &Path,
+    request: &ShellRunRequest,
+    cwd: &Path,
+) -> Result<ShellLaunch, String> {
     let mut args = vec![
         "--user".to_string(),
         "--wait".to_string(),
@@ -700,7 +800,7 @@ fn prepare_systemd_run(request: &ShellRunRequest, cwd: &Path) -> Result<ShellLau
     args.push("--".to_string());
     args.extend(request.argv.iter().cloned());
 
-    let mut cmd = Command::new("systemd-run");
+    let mut cmd = Command::new(program);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1089,6 +1189,7 @@ mod tests {
         assert!(err.contains("writable_roots"));
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn probe_reports_ready() {
         let status = probe_shell_sandbox();
@@ -1096,8 +1197,40 @@ mod tests {
         assert!(!status.backend.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_probe_rejects_unusable_backend() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("bwrap");
+        let profile = ShellPermissionProfile::default();
+        std::fs::write(
+            &launcher,
+            b"#!/bin/sh\nfor arg; do last=$arg; done\n[ \"$last\" = /bin/true ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            check_linux_backend(
+                LinuxBackend::Bubblewrap(launcher.clone()),
+                &profile,
+                Path::new("/")
+            )
+            .is_ok()
+        );
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 42\n").unwrap();
+        assert!(
+            matches!(check_linux_backend(LinuxBackend::Bubblewrap(launcher), &profile, Path::new("/")), Err(error) if error.contains("unusable") && error.contains("42"))
+        );
+    }
+
     #[test]
     fn echo_runs_under_default_backend() {
+        #[cfg(target_os = "linux")]
+        if !probe_shell_sandbox().ready {
+            return;
+        }
+
         let req = ShellRunRequest::from_args(&json!({
             "command": "echo medousa-shell-ok",
             "timeout_ms": 10_000,
@@ -1117,6 +1250,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn workflow_cancellation_stops_the_owned_shell_process_tree() {
+        #[cfg(target_os = "linux")]
+        if !probe_shell_sandbox().ready {
+            return;
+        }
+
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let cancellation = std::sync::Arc::new(AtomicBool::new(false));

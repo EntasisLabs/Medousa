@@ -1,14 +1,16 @@
 use crate::workshop_registry::{
-    PERSONAL_WORKSHOP_ID, WorkshopServer, active_workshop, ensure_migrated,
+    active_workshop, ensure_migrated, WorkshopServer, PERSONAL_WORKSHOP_ID,
 };
 use crate::workshop_runtime::{
-    ensure_local_engine, resolve_workshop_url, stop_local_engine, wait_engine_healthy,
+    ensure_local_engine, ensure_local_engine_with_budget, resolve_workshop_url, stop_local_engine,
+    wait_engine_healthy,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStartResult {
+    pub ok: bool,
     pub started: bool,
     pub already_running: bool,
     pub pid: Option<u32>,
@@ -48,6 +50,8 @@ pub struct DaemonStartRequest {
     pub private_brain: bool,
     #[serde(default)]
     pub public_bind: Option<bool>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
 fn resolve_public_bind(request: Option<&DaemonStartRequest>) -> bool {
@@ -61,6 +65,7 @@ async fn ensure_workshop_engine(
     workshop: &WorkshopServer,
     private_brain: bool,
     public_bind: bool,
+    timeout_seconds: Option<u64>,
 ) -> Result<DaemonStartResult, String> {
     let mut workshop = workshop.clone();
     if workshop.kind == "local" && workshop.id == PERSONAL_WORKSHOP_ID && public_bind {
@@ -68,8 +73,11 @@ async fn ensure_workshop_engine(
         workshop.url = resolve_workshop_url(&workshop);
     }
 
-    let result = ensure_local_engine(&workshop, private_brain).await?;
+    let result =
+        ensure_local_engine_with_budget(&workshop, private_brain, timeout_seconds.unwrap_or(45))
+            .await?;
     Ok(DaemonStartResult {
+        ok: workshop.kind == "local" && result.ok,
         started: result.started,
         already_running: result.already_running,
         pid: result.pid,
@@ -94,17 +102,20 @@ pub fn stop_daemon_process() {
 pub async fn daemon_start(
     request: Option<DaemonStartRequest>,
 ) -> Result<DaemonStartResult, String> {
-    let request = request.unwrap_or(DaemonStartRequest {
-        private_brain: false,
-        public_bind: None,
-    });
+    let request = request.unwrap_or_default();
     let private_brain = crate::workshop_runtime::should_load_private_brain(request.private_brain);
     let public_bind = resolve_public_bind(Some(&request));
     let registry = ensure_migrated()?;
     let workshop = active_workshop(&registry)
         .cloned()
         .ok_or_else(|| "No active workshop".to_string())?;
-    ensure_workshop_engine(&workshop, private_brain, public_bind).await
+    ensure_workshop_engine(
+        &workshop,
+        private_brain,
+        public_bind,
+        request.timeout_seconds,
+    )
+    .await
 }
 
 #[tauri::command]

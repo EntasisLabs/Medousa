@@ -6,7 +6,7 @@
 import { checkDaemonHealth, type DaemonHealth } from "$lib/daemon";
 import { isTauriMobilePlatform } from "$lib/platform";
 import { isTauri } from "$lib/window";
-import { startEngine, waitForEngine } from "$lib/utils/providersApi";
+import { startEngine } from "$lib/utils/providersApi";
 
 export type EnsureWorkshopEngineOptions = {
   /** Skip spawn (e.g. observer popouts that don't own the engine). */
@@ -15,14 +15,14 @@ export type EnsureWorkshopEngineOptions = {
 };
 
 /**
- * If health is already ok, return it. On Tauri desktop, try start + wait when down.
+ * If health is already ok, return it. On Tauri desktop, wait for the native start result when down.
  * Mobile / browser: probe only (paired remote or no sidecar).
  */
 export async function ensureWorkshopEngineHealthy(
   options?: EnsureWorkshopEngineOptions,
 ): Promise<DaemonHealth> {
   const allowSpawn = options?.allowSpawn ?? true;
-  let health = await checkDaemonHealth();
+  const health = await checkDaemonHealth();
   if (health.ok) return health;
 
   const canSpawn =
@@ -30,13 +30,8 @@ export async function ensureWorkshopEngineHealthy(
   if (!canSpawn) return health;
 
   try {
-    await startEngine({ privateBrain: false });
-    const wait = await waitForEngine(options?.timeoutSeconds ?? 45);
-    health = await checkDaemonHealth();
-    if (!health.ok && wait.message) {
-      return { ...health, message: wait.message || health.message };
-    }
-    return health;
+    const start = await startEngine({ privateBrain: false, timeoutSeconds: options?.timeoutSeconds });
+    return { ok: start.ok, message: start.message };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {

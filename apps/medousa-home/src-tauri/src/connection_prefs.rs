@@ -81,6 +81,7 @@ pub async fn connection_set_public_bind(
     crate::daemon_service::daemon_restart(Some(crate::daemon_service::DaemonStartRequest {
         private_brain: false,
         public_bind: Some(request.enabled),
+        timeout_seconds: None,
     }))
     .await
 }

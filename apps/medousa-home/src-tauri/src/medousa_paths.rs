@@ -377,24 +377,16 @@ pub fn global_host_tui_defaults_migrated_marker() -> PathBuf {
     crate::paths::default_medousa_data_dir().join("tui_defaults.json.host-migrated")
 }
 
-/// One-time import of legacy host-global `tui_defaults.json` into the active engine.
-pub fn migrate_global_tui_defaults_if_needed() -> Result<bool, String> {
-    let legacy = global_host_tui_defaults_path();
-    let marker = global_host_tui_defaults_migrated_marker();
-    if !legacy.is_file() || marker.is_file() {
-        return Ok(false);
+pub fn mark_host_tui_defaults_migration(marker: &std::path::Path) -> Result<(), String> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(format!("Mark legacy defaults migration complete: {err}")),
     }
-    let raw = std::fs::read_to_string(&legacy).map_err(|err| err.to_string())?;
-    if raw.trim().is_empty() {
-        return Ok(false);
-    }
-    let _: TuiDefaultsDto = {
-        let file: TuiDefaultsFile =
-            serde_json::from_str(&raw).map_err(|err| format!("legacy defaults invalid: {err}"))?;
-        file_to_dto(&file)
-    };
-    std::fs::rename(&legacy, &marker).map_err(|err| err.to_string())?;
-    Ok(true)
 }
 
 #[tauri::command]

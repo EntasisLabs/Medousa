@@ -40091,6 +40091,57 @@
         }
       }
     },
+    "/v1/runtime/tui-defaults/import": {
+      "post": {
+        "operationId": "runtime.tui_defaults.import.post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RUNTIME_TUI_DEFAULTS_IMPORT_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "runtime.tui_defaults.import.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "runtime.tui_defaults.import.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "runtime.tui_defaults.import.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1048576,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "administration"
+        }
+      }
+    },
     "/v1/runtime/workers": {
       "get": {
         "operationId": "runtime.workers.get",

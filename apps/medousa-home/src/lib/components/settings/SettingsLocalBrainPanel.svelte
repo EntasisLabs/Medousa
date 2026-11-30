@@ -16,7 +16,7 @@
     type LocalEngineStatus,
     type LocalHardwareResponse,
   } from "$lib/utils/localInferenceApi";
-  import { startEngine, waitForEngine } from "$lib/utils/providersApi";
+  import { startEngine } from "$lib/utils/providersApi";
   import { localBrainOnDeviceHint, onThisHostPhrase } from "$lib/platformCopy";
   import { isTauriIos } from "$lib/platform";
 
@@ -70,8 +70,7 @@
     try {
       if (!isTauriIos()) {
         // Desktop probes the sidecar. iOS talks directly to the in-process MLX runtime.
-        await startEngine({ privateBrain: false });
-        const health = await waitForEngine(20);
+        const health = await startEngine({ privateBrain: false, timeoutSeconds: 20 });
         if (!health.ok) {
           localMessage = health.message;
           return;

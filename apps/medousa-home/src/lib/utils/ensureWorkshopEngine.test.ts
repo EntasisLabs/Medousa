@@ -40,16 +40,24 @@ describe("ensureWorkshopEngineHealthy", () => {
   });
 
   it("starts the engine on desktop Tauri when unhealthy", async () => {
-    checkDaemonHealth
-      .mockResolvedValueOnce({ ok: false, message: "down" })
-      .mockResolvedValueOnce({ ok: true, message: "ready" });
-    startEngine.mockResolvedValue({ started: true });
-    waitForEngine.mockResolvedValue({ ok: true, message: "ready", attempts: 1 });
+    checkDaemonHealth.mockResolvedValue({ ok: false, message: "down" });
+    startEngine.mockResolvedValue({ ok: true, started: true, message: "ready" });
 
-    const health = await ensureWorkshopEngineHealthy();
+    const health = await ensureWorkshopEngineHealthy({ timeoutSeconds: 5 });
+    expect(startEngine).toHaveBeenCalledWith({ privateBrain: false, timeoutSeconds: 5 });
+    expect(waitForEngine).not.toHaveBeenCalled();
+    expect(checkDaemonHealth).toHaveBeenCalledOnce();
+    expect(health).toEqual({ ok: true, message: "ready" });
+  });
+
+  it("returns the native failure and log without a second readiness window", async () => {
+    checkDaemonHealth.mockResolvedValue({ ok: false, message: "down" });
+    const message = "Engine exited (23) — log: /fixture/daemon.log";
+    startEngine.mockResolvedValue({ ok: false, started: true, message });
+    expect(await ensureWorkshopEngineHealthy()).toEqual({ ok: false, message });
     expect(startEngine).toHaveBeenCalledOnce();
-    expect(waitForEngine).toHaveBeenCalledOnce();
-    expect(health.ok).toBe(true);
+    expect(waitForEngine).not.toHaveBeenCalled();
+    expect(checkDaemonHealth).toHaveBeenCalledOnce();
   });
 
   it("does not spawn on mobile or when allowSpawn is false", async () => {

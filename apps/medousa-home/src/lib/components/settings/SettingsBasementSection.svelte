@@ -14,7 +14,7 @@
     type ConnectionPrefsSummary,
   } from "$lib/connection";
   import { reconnectWorkshop } from "$lib/workshopConnection";
-  import { restartEngine, waitForEngine } from "$lib/utils/providersApi";
+  import { restartEngine } from "$lib/utils/providersApi";
   import { vault } from "$lib/stores/vault.svelte";
   import { settings } from "$lib/stores/settings.svelte";
   import { resetGarageOnboarding } from "$lib/utils/garageOnboarding";
@@ -158,14 +158,8 @@
     restartMessage = null;
     try {
       const result = await restartEngine();
-      restartMessage = result.message;
-      const wait = await waitForEngine(30);
-      if (!wait.ok) {
-        restartMessage = wait.message;
-      } else {
-        restartMessage = "Engine restarted.";
-      }
-      await reconnectWorkshop(onDaemonHealth);
+      restartMessage = result.ok ? "Engine restarted." : result.message;
+      if (result.ok) await reconnectWorkshop(onDaemonHealth, { allowSpawn: false });
     } catch (err) {
       restartMessage = err instanceof Error ? err.message : String(err);
     } finally {

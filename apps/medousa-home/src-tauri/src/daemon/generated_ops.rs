@@ -798,6 +798,8 @@ pub enum DaemonOperation {
     RuntimeStageRouteCommandPost,
     #[serde(rename = "runtime.tui_defaults.get")]
     RuntimeTuiDefaultsGet,
+    #[serde(rename = "runtime.tui_defaults.import.post")]
+    RuntimeTuiDefaultsImportPost,
     #[serde(rename = "runtime.tui_defaults.put")]
     RuntimeTuiDefaultsPut,
     #[serde(rename = "runtime.workers.get")]
@@ -1450,6 +1452,7 @@ impl DaemonOperation {
             Self::RuntimeInferenceProfilesPut => "runtime.inference_profiles.put",
             Self::RuntimeStageRouteCommandPost => "runtime.stage_route.command.post",
             Self::RuntimeTuiDefaultsGet => "runtime.tui_defaults.get",
+            Self::RuntimeTuiDefaultsImportPost => "runtime.tui_defaults.import.post",
             Self::RuntimeTuiDefaultsPut => "runtime.tui_defaults.put",
             Self::RuntimeWorkersGet => "runtime.workers.get",
             Self::RuntimeWorkersPut => "runtime.workers.put",

@@ -11,7 +11,7 @@
     openEngineLog,
     type EngineDiagnosis,
   } from "$lib/utils/engineDiagnosticsApi";
-  import { restartEngine, startEngine, waitForEngine } from "$lib/utils/providersApi";
+  import { restartEngine, startEngine } from "$lib/utils/providersApi";
   import { reconnectWorkshop } from "$lib/workshopConnection";
   import { workshops } from "$lib/stores/workshops.svelte";
 
@@ -61,17 +61,15 @@
       }
       actionMessage =
         mode === "restart" ? "Restarting Medousa…" : "Starting Medousa…";
-      if (mode === "restart") {
-        await restartEngine();
-      } else {
-        await startEngine();
+      const result = mode === "restart" ? await restartEngine() : await startEngine();
+      if (!result.ok) {
+        actionMessage = result.message;
+        await refreshDiagnosis();
+        return;
       }
-      const wait = await waitForEngine(45);
-      const health = await reconnectWorkshop((next) => connection.setHealth(next));
+      const health = await reconnectWorkshop((next) => connection.setHealth(next), { allowSpawn: false });
       await refreshDiagnosis();
-      actionMessage = health.ok
-        ? "Connected — you can send a message now."
-        : wait.message || health.message || diagnosis?.message || null;
+      actionMessage = health.ok ? "Connected — you can send a message now." : health.message;
     } catch (err) {
       actionMessage = err instanceof Error ? err.message : String(err);
       await refreshDiagnosis();

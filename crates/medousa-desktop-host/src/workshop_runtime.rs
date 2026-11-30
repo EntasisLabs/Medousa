@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -684,6 +684,16 @@ pub fn spawn_local_engine(
     data_dir: &Path,
     private_brain: bool,
 ) -> Result<(u32, PathBuf), String> {
+    spawn_local_engine_child(workshop_id, bind, data_dir, private_brain)
+        .map(|(child, log_path)| (child.id(), log_path))
+}
+
+fn spawn_local_engine_child(
+    workshop_id: &str,
+    bind: &str,
+    data_dir: &Path,
+    private_brain: bool,
+) -> Result<(Child, PathBuf), String> {
     fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
 
     let daemon = resolve_daemon_binary()?;
@@ -743,8 +753,9 @@ pub fn spawn_local_engine(
         Err(err) => {
             stop_laya(workshop_id);
             return Err(format!(
-                "Failed to spawn medousa_daemon ({}): {err}",
-                daemon.program
+                "Failed to spawn medousa_daemon ({}): {err} — log: {}",
+                daemon.program,
+                log_path.display()
             ));
         }
     };
@@ -753,9 +764,9 @@ pub fn spawn_local_engine(
         let _ = child.kill();
         let _ = child.wait();
         stop_laya(workshop_id);
-        return Err(err);
+        return Err(format!("{err} — log: {}", log_path.display()));
     }
-    Ok((pid, log_path))
+    Ok((child, log_path))
 }
 
 fn write_local_brain_pid(workshop_id: &str, pid: u32) -> Result<(), String> {
@@ -979,29 +990,121 @@ async fn daemon_http_healthy(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+// Anonymous /health only proves the listener is alive, not that its
+// workshop persistence and authenticated API are ready.
+#[cfg(any(
+    feature = "legacy-client-network",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+async fn local_daemon_ready(base_url: &str, data_dir: &Path) -> bool {
+    let Ok(origin) = crate::connection::local_url(base_url) else {
+        return false;
+    };
+    let Ok(secret) = medousa_local_credential::load_home_local_secret(data_dir) else {
+        return false;
+    };
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(response) = client
+        .get(
+            origin
+                .join("/v1/health")
+                .expect("constant relative health path"),
+        )
+        .bearer_auth(secret.token())
+        .send()
+        .await
+    else {
+        return false;
+    };
+    response.status().is_success()
+        && response
+            .json::<medousa_types::HealthResponse>()
+            .await
+            .is_ok()
+}
+
+#[cfg(all(
+    not(feature = "legacy-client-network"),
+    any(target_os = "ios", target_os = "android")
+))]
+async fn local_daemon_ready(base_url: &str, _data_dir: &Path) -> bool {
+    daemon_http_healthy(base_url).await
+}
+
 pub async fn wait_engine_healthy(
     base_url: &str,
     timeout_seconds: u64,
     poll_ms: u64,
 ) -> Result<(bool, u32), String> {
-    let timeout = Duration::from_secs(timeout_seconds.max(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds.clamp(1, 120));
     let poll = Duration::from_millis(poll_ms.clamp(250, 10_000));
-    let started = Instant::now();
-    let mut attempts = 0u32;
-
-    while started.elapsed() < timeout {
+    let mut attempts = 0;
+    let ready = wait_for_readiness(deadline, poll, None, || {
         attempts += 1;
-        if daemon_http_healthy(base_url).await {
-            return Ok((true, attempts));
+        daemon_http_healthy(base_url)
+    })
+    .await?;
+    Ok((ready, attempts))
+}
+
+async fn wait_for_readiness<F, Fut>(
+    deadline: tokio::time::Instant,
+    poll: Duration,
+    mut child: Option<&mut Child>,
+    mut health: F,
+) -> Result<bool, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let readiness = async {
+        loop {
+            if health().await {
+                return true;
+            }
+            tokio::time::sleep(poll).await;
         }
-        tokio::time::sleep(poll).await;
+    };
+    let child_exit = async {
+        let Some(child) = child.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return format!("Engine exited before becoming ready ({status})");
+                }
+                Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(err) => return format!("Could not monitor engine process: {err}"),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        error = child_exit => Err(error),
+        _ = tokio::time::sleep_until(deadline) => Ok(false),
+        ready = readiness => Ok(ready),
     }
-    Ok((false, attempts))
 }
 
 pub async fn ensure_local_engine(
     workshop: &WorkshopServer,
+    private_brain: bool,
+) -> Result<LocalEngineEnsureResult, String> {
+    ensure_local_engine_with_budget(workshop, private_brain, 45).await
+}
+
+pub async fn ensure_local_engine_with_budget(
+    workshop: &WorkshopServer,
     _private_brain: bool,
+    timeout_seconds: u64,
 ) -> Result<LocalEngineEnsureResult, String> {
     if workshop.kind != "local" {
         return Ok(LocalEngineEnsureResult {
@@ -1020,15 +1123,37 @@ pub async fn ensure_local_engine(
     let bind = resolve_workshop_bind(workshop);
     let url = url_from_bind(&bind);
     let data_dir = resolve_workshop_data_dir(workshop);
-    let log_path = daemon_log_path(&workshop.id);
+    let log_path =
+        if workshop.id == PERSONAL_WORKSHOP_ID && !engine_runtime_dir(&workshop.id).exists() {
+            legacy_daemon_log_path()
+        } else {
+            daemon_log_path(&workshop.id)
+        };
+    let timeout_seconds = timeout_seconds.clamp(1, 120);
+    let budget = Duration::from_secs(timeout_seconds);
+    let now = tokio::time::Instant::now();
 
     let mut effects = NativeEngineEffects {
         workshop_id: &workshop.id,
         bind: &bind,
         url: &url,
         data_dir: &data_dir,
+        deadline: now + budget,
+        reuse_deadline: now + budget / 2,
+        child: None,
+        spawned_log_path: None,
     };
-    let readiness = ensure_engine_ready_with(&mut effects).await?;
+    let readiness = ensure_engine_ready_with(&mut effects).await;
+    if !matches!(
+        &readiness,
+        Ok(EngineReadiness::Started { healthy: true, .. })
+    ) {
+        effects.cleanup_failed_child().await;
+    }
+    let readiness = readiness.map_err(|err| {
+        let path = effects.spawned_log_path.as_ref().unwrap_or(&log_path);
+        format!("{err} — log: {}", path.display())
+    })?;
     let (started, pid, actual_log, ok, message) = match readiness {
         EngineReadiness::Running { waited } => (
             false,
@@ -1049,7 +1174,10 @@ pub async fn ensure_local_engine(
             let message = if healthy {
                 format!("Started local engine (pid {pid})")
             } else {
-                format!("Engine did not become ready — check {}", log_path.display())
+                format!(
+                    "Engine did not become ready within {timeout_seconds}s — log: {}",
+                    log_path.display()
+                )
             };
             (true, Some(pid), log_path, healthy, message)
         }
@@ -1118,23 +1246,79 @@ struct NativeEngineEffects<'a> {
     bind: &'a str,
     url: &'a str,
     data_dir: &'a Path,
+    deadline: tokio::time::Instant,
+    reuse_deadline: tokio::time::Instant,
+    child: Option<Child>,
+    spawned_log_path: Option<PathBuf>,
 }
+
+impl NativeEngineEffects<'_> {
+    async fn cleanup_failed_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            if child.kill().is_ok() {
+                // Reap this exact child without adding a second readiness wait.
+                tokio::task::spawn_blocking(move || {
+                    let _ = child.wait();
+                });
+            }
+            if read_daemon_pid(self.workshop_id) == Some(pid) {
+                clear_daemon_pid(self.workshop_id);
+                stop_laya(self.workshop_id);
+            }
+        }
+    }
+}
+
 impl EngineEffects for NativeEngineEffects<'_> {
     async fn healthy(&mut self) -> bool {
-        daemon_http_healthy(self.url).await
+        tokio::time::timeout_at(self.deadline, local_daemon_ready(self.url, self.data_dir))
+            .await
+            .unwrap_or(false)
     }
     fn reachable(&mut self) -> bool {
-        is_bind_reachable(self.bind)
+        tokio::time::Instant::now() < self.deadline && is_bind_reachable(self.bind)
     }
     async fn wait_healthy(&mut self) -> Result<bool, String> {
-        Ok(wait_engine_healthy(self.url, 45, 500).await?.0)
+        let poll = Duration::from_millis(500);
+        let probe = || local_daemon_ready(self.url, self.data_dir);
+        if let Some(child) = self.child.as_mut() {
+            return wait_for_readiness(self.deadline, poll, Some(child), probe).await;
+        }
+        // Keep the branch's managed-engine recovery, but reserve time for a
+        // replacement inside the same budget. Never restart an unmanaged bind.
+        let managed = read_daemon_pid(self.workshop_id).is_some_and(host_proc::is_process_alive);
+        let deadline = if managed {
+            self.reuse_deadline
+        } else {
+            self.deadline
+        };
+        let ready = wait_for_readiness(deadline, poll, None, probe).await?;
+        if !ready && !managed {
+            return Err(format!(
+                "Endpoint {} is occupied but did not become ready before the startup deadline",
+                self.bind
+            ));
+        }
+        Ok(ready)
     }
     async fn stop_and_pause(&mut self) {
-        stop_local_engine(self.workshop_id);
-        tokio::time::sleep(Duration::from_millis(750)).await;
+        if tokio::time::Instant::now() < self.deadline {
+            stop_local_engine(self.workshop_id);
+            let pause = tokio::time::Instant::now() + Duration::from_millis(750);
+            tokio::time::sleep_until(pause.min(self.deadline)).await;
+        }
     }
     fn spawn(&mut self) -> Result<(u32, PathBuf), String> {
-        spawn_local_engine(self.workshop_id, self.bind, self.data_dir, false)
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err("Engine startup deadline expired".into());
+        }
+        let (child, log_path) =
+            spawn_local_engine_child(self.workshop_id, self.bind, self.data_dir, false)?;
+        let pid = child.id();
+        self.child = Some(child);
+        self.spawned_log_path = Some(log_path.clone());
+        Ok((pid, log_path))
     }
 }
 
@@ -1322,6 +1506,51 @@ pub fn clear_stale_engine_lock(workshop: &WorkshopServer) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_readiness_observes_child_exit_and_success() {
+        let poll = Duration::from_millis(5);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 23"])
+            .spawn()
+            .unwrap();
+        let error = wait_for_readiness(deadline, poll, Some(&mut child), std::future::pending)
+            .await
+            .unwrap_err();
+        assert!(error.contains("23"), "{error}");
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let mut attempts = 0;
+        let result = wait_for_readiness(deadline, poll, Some(&mut child), || {
+            attempts += 1;
+            std::future::ready(attempts == 2)
+        })
+        .await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(result.unwrap());
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn startup_readiness_does_not_restart_an_expired_budget() {
+        let mut attempts = 0;
+        let ready = wait_for_readiness(
+            tokio::time::Instant::now() - Duration::from_millis(1),
+            Duration::from_secs(1),
+            None,
+            || {
+                attempts += 1;
+                std::future::ready(false)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ready);
+        assert_eq!(attempts, 0);
+    }
 
     #[test]
     fn url_from_bind_formats_http() {

@@ -150,7 +150,18 @@
     {/if}
 
     <div class="mobile-you-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4">
-      {#if activeSection === "preferences"}
+      {#if workshopDefaults.loadError !== null}
+        <div role="alert" class="mb-3 rounded border border-surface-500/35 p-3 text-sm">
+          <p>Could not load workshop settings: {workshopDefaults.loadError}</p>
+          <button type="button" class="mt-2 underline" onclick={() => void workshopDefaults.load(true)}>Retry</button>
+        </div>
+      {/if}
+      {#if activeSection === "agent" && workshopDefaults.credentialStatus === "unavailable"}
+        <p class="mb-3 text-sm" role="status">API key status unavailable. Other settings can still be saved.</p>
+      {/if}
+      {#if !workshopDefaults.loaded && (activeSection === "agent" || activeSection === "runtime")}
+        {#if workshopDefaults.loadError === null}<p role="status">Loading settings…</p>{/if}
+      {:else if activeSection === "preferences"}
         <LazyFeatureView loader={loadSettingsPreferencesSection} />
       {:else if activeSection === "agent"}
         <LazyFeatureView

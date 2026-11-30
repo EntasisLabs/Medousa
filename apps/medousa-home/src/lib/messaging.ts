@@ -91,6 +91,19 @@ export async function messagingSecretStatus(secretId: string): Promise<boolean> 
   return invoke<boolean>("messaging_secret_status", { secretId });
 }
 
+/** Settings must not hold its editable defaults hostage to a credential lookup. */
+export async function boundedMessagingSecretStatus(secretId: string): Promise<boolean | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      messagingSecretStatus(secretId).catch(() => null),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function messagingSaveSecret(
   secretId: string,
   value: string | null,
