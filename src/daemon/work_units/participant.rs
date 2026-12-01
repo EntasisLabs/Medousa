@@ -154,7 +154,7 @@ async fn mutate(
                 .as_str()
                 .to_string();
             host(injected)?
-                .record_in_domain(domain, actor, command)
+                .record_in_domain(domain, actor, command, None, None)
                 .await
         }
         WorkParticipantMutation::Coordinate { input } => {

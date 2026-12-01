@@ -1326,11 +1326,22 @@ async fn spawn_continuation_agent_turn(
     };
     let session_id = crate::session_storage::SessionId::parse(&record.session_id)
         .map_err(|error| error.to_string())?;
+    let (principal, origin) = super::owner_turn::bind(
+        state,
+        crate::request_principal::RequestPrincipal::continuation(identity_user_id.clone()),
+        identity_user_id,
+        session_id.to_string(),
+        job_id.clone(),
+        Some(record.turn_correlation_id.clone()),
+        false,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let execution = crate::agent_runtime::execution_context::TurnExecutionContext::new(
         job_id.clone(),
         record.turn_correlation_id.clone(),
         session_id,
-        crate::request_principal::RequestPrincipal::continuation(identity_user_id),
+        principal,
         crate::agent_runtime::execution_context::ProviderRoute::new(
             record.provider.clone(),
             record.model.clone(),
@@ -1340,6 +1351,7 @@ async fn spawn_continuation_agent_turn(
         std::time::Instant::now() + std::time::Duration::from_secs(2 * 60 * 60),
         continuation_scope.clone(),
     )
+    .with_owner_request_turn(origin)
     .with_wake_source(medousa_types::wake::WakeSource::ProcessCompleted);
     let execution_lease = state
         .platform

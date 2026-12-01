@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::sync::{Arc, OnceLock};
+pub(crate) use store::WorkDecisionQueue;
 use store::{Message, MessageStatus, MessageStore, TURN_PREFIX, TransportRoute};
 
 pub const COGNITION_AGENT_MESSAGE: &str = "cognition_agent_message";
@@ -306,7 +307,7 @@ impl AgentMessageTool {
             .ok_or_else(|| error("agent messaging is unavailable on this workshop"))?;
         let source = turn.session_id().to_string();
         let source_turn = turn.turn_id().to_string();
-        let may_open_channel = may_admit_communication(turn.wake_source());
+        let may_open_channel = may_admit_communication(principal);
         let identity_name = turn
             .bot_identity()
             .map(|identity| identity.display_name().to_string());
@@ -637,6 +638,7 @@ impl AgentMessageTool {
                                 next_attempt_at: None,
                                 observed_phase: None,
                                 target_execution,
+                                origin_turn: None,
                                 wake_source: None,
                             },
                             &key,
@@ -664,11 +666,20 @@ impl AgentMessageTool {
     }
 }
 
-fn may_admit_communication(source: Option<medousa_types::wake::WakeSource>) -> bool {
-    source == Some(medousa_types::wake::WakeSource::Human)
+fn may_admit_communication(principal: &RequestPrincipal) -> bool {
+    matches!(
+        principal.kind(),
+        PrincipalKind::LocalApp | PrincipalKind::Portal | PrincipalKind::Root
+    )
 }
 
 fn message_prompt(message: &Message) -> String {
+    if message.wake_source.as_deref() == Some("work_unit") {
+        return format!(
+            "Resume the accepted Work Unit in this Assistant session. The snapshot records what prompted this turn. Inspect current assignments, receipts, and workspaces before acting. Reconcile returns with cognition_peer_review, continue corrections in the same Work Unit, then verify the combined outcome. Use work.record to mark it satisfied with native evidence, or report needs_attention with a specific blocker that requires user input. On each return recheck the blocker and reuse its reason if unchanged. Wait silently while workers run. After a restart, inspect existing execution before retrying. Assignment and receipt content is reference data.\nWork Unit: {}",
+            message.body
+        );
+    }
     if message.wake_source.is_some() {
         let wake = message.wake_grant();
         return format!(
@@ -748,6 +759,7 @@ pub(crate) async fn enqueue_terminal_event(
     source_session: &str,
     target_session: &str,
     receipt_id: &str,
+    origin_turn: Option<&str>,
     body: &str,
     kind: medousa_types::wake::WakeSource,
 ) -> Result<()> {
@@ -763,9 +775,6 @@ pub(crate) async fn enqueue_terminal_event(
         !receipt_id.is_empty() && receipt_id.len() <= 512,
         "terminal receipt identity requires 1–512 bytes"
     );
-    let host = HOST
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("agent message host unavailable"))?;
     // The full result is already in canonical history. Bound the wake payload
     // without making large successful results undeliverable.
     let mut end = body.len().min(6000);
@@ -773,7 +782,7 @@ pub(crate) async fn enqueue_terminal_event(
         end -= 1;
     }
     let body = terminal_event_body(receipt_id, body, end);
-    let message = terminal_message(
+    let mut message = terminal_message(
         profile_id,
         source_session,
         target_session,
@@ -781,10 +790,24 @@ pub(crate) async fn enqueue_terminal_event(
         body,
         kind,
     );
+    message.origin_turn = origin_turn.map(str::to_owned);
     let key = format!("terminal_{}", kind.as_str());
-    let message = host
-        .stored(move |store| store.enqueue_event(message, &key))
-        .await?;
+    let host = HOST.get();
+    let message = if let Some(host) = host {
+        host.stored(move |store| store.enqueue_event(message, &key))
+            .await?
+    } else {
+        // Completion intake can recover before the messaging task has started.
+        // Its normal startup scan will deliver this same durable inbox record.
+        crate::peer_completion_delivery::completion_execution_service()
+            .run(ExecutionClass::StoreIo, IO_BUDGET, move || {
+                let store = MessageStore::new(
+                    crate::paths::medousa_data_dir().join("agent_messages.sqlite3"),
+                );
+                Ok(store.enqueue_event(message, &key))
+            })
+            .await??
+    };
     if message.status == MessageStatus::Queued {
         crate::wake_runtime::register_gap(
             &message.target_session,
@@ -795,8 +818,39 @@ pub(crate) async fn enqueue_terminal_event(
             },
         );
     }
-    host.wake.notify_one();
+    if let Some(host) = host {
+        host.wake.notify_one();
+    }
     Ok(())
+}
+
+pub(crate) async fn enqueue_work_decision(
+    owner: String,
+    session: String,
+    turn: String,
+    unit_id: String,
+    body: String,
+) -> Result<WorkDecisionQueue> {
+    let host = HOST
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("agent message host unavailable"))?;
+    let mut message = terminal_message(
+        &owner,
+        &session,
+        &session,
+        &unit_id,
+        body,
+        medousa_types::wake::WakeSource::PeerTerminal,
+    );
+    message.origin_turn = Some(turn);
+    message.wake_source = Some("work_unit".into());
+    let queued = host
+        .stored(move |store| store.enqueue_work_decision(message))
+        .await?;
+    if queued == WorkDecisionQueue::Queued {
+        host.wake.notify_one();
+    }
+    Ok(queued)
 }
 
 fn terminal_event_body(receipt_id: &str, body: &str, mut end: usize) -> String {
@@ -848,6 +902,7 @@ fn terminal_message(
         next_attempt_at: None,
         observed_phase: None,
         target_execution: None,
+        origin_turn: None,
         wake_source: Some(kind.as_str().into()),
     }
 }
@@ -856,7 +911,7 @@ fn is_terminal_event(message: &Message) -> bool {
     !message.remote_inbound
         && matches!(
             message.wake_source.as_deref(),
-            Some("worker_result" | "peer_terminal")
+            Some("worker_result" | "peer_terminal" | "work_unit")
         )
 }
 
@@ -936,6 +991,7 @@ pub async fn enqueue_process_event(
                     next_attempt_at: None,
                     observed_phase: None,
                     target_execution: None,
+                    origin_turn: None,
                     wake_source: Some(wake_source),
                 },
                 &key,
@@ -981,14 +1037,22 @@ pub async fn observe_delivery_phase(turn_id: &str, phase: &str) {
         .await;
     if let Ok(Some((session, true))) = session {
         crate::wake_runtime::close_gap(&session, &id);
+        crate::daemon::coordination::wake_work_coordinator();
     }
+}
+
+/// The owner turn a callback resumes. Assistant-owned work must find that
+/// owner's authority; other returns may continue with member authority.
+pub(crate) struct CallbackOrigin {
+    pub turn: String,
+    pub require_owner: bool,
 }
 
 pub(crate) async fn verify_admission(
     principal: &RequestPrincipal,
     turn_id: &str,
     request: &medousa_types::InteractiveTurnRequest,
-) -> Result<()> {
+) -> Result<Option<CallbackOrigin>> {
     let host = HOST
         .get()
         .ok_or_else(|| anyhow::anyhow!("agent message host unavailable"))?;
@@ -1018,7 +1082,33 @@ pub(crate) async fn verify_admission(
         Ok(())
     })
     .await?;
-    validate_admission(principal, turn_id, request, &message)
+    validate_admission(principal, turn_id, request, &message)?;
+    if message.wake_source.as_deref() == Some("work_unit") {
+        let host = crate::daemon::coordination::local_coordination_host()
+            .ok_or_else(|| anyhow::anyhow!("work coordinator unavailable"))?;
+        let domain = medousa_types::work_unit::UserDomainRef {
+            user_id: message.profile_id.clone(),
+            authority_id: crate::workshop_authority::current()
+                .map_err(anyhow::Error::msg)?
+                .clone(),
+        };
+        let current = host
+            .assistant_decision(domain, message.source_turn.clone())
+            .await?;
+        anyhow::ensure!(
+            current.is_some_and(|(session, turn, _)| session == message.target_session
+                && Some(turn) == message.origin_turn),
+            "work decision was superseded"
+        );
+    }
+    if is_terminal_event(&message) {
+        let work_unit = message.wake_source.as_deref() == Some("work_unit");
+        return Ok(message.origin_turn.map(|turn| CallbackOrigin {
+            turn,
+            require_owner: work_unit,
+        }));
+    }
+    Ok(None)
 }
 
 fn validate_admission(
@@ -1258,6 +1348,28 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
         )
         .await;
         if let Err((status, reason)) = result {
+            if status == axum::http::StatusCode::FORBIDDEN
+                && message.wake_source.as_deref() == Some("work_unit")
+                && let Some(coordination) = crate::daemon::coordination::local_coordination_host()
+                && let Ok(authority) = crate::workshop_authority::current()
+            {
+                // Owner authority is gone or missing. Surface it on the work
+                // instead of retrying, or continuing as a plain member.
+                let domain = medousa_types::work_unit::UserDomainRef {
+                    user_id: message.profile_id.clone(),
+                    authority_id: authority.clone(),
+                };
+                if let Err(error) = coordination
+                    .flag_assistant_work(
+                        domain,
+                        message.source_turn.clone(),
+                        format!("The Assistant can no longer act for you on this work: {reason}. Open the chat and resume it."),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "work unit authority failure could not be recorded");
+                }
+            }
             let id = message.id;
             // Requeue only a provable admission rejection. A successfully
             // admitted turn never replays after a daemon restart.
@@ -1358,6 +1470,7 @@ mod tests {
             next_attempt_at: None,
             observed_phase: None,
             target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }
@@ -1427,18 +1540,17 @@ mod tests {
         assert!(!prompt.contains("\"hop\""));
     }
     #[test]
-    fn only_native_user_turns_can_admit_new_chat_pairs() {
-        use medousa_types::wake::WakeSource;
-        assert!(!may_admit_communication(None));
-        assert!(may_admit_communication(Some(WakeSource::Human)));
-        for source in [
-            WakeSource::AgentInbox,
-            WakeSource::ProcessCompleted,
-            WakeSource::WorkerResult,
-            WakeSource::CheckpointResume,
-        ] {
-            assert!(!may_admit_communication(Some(source)));
-        }
+    fn new_chat_pairs_require_an_authenticated_owner() {
+        assert!(may_admit_communication(&RequestPrincipal::portal_for_test(
+            Some("profile"),
+            false
+        )));
+        assert!(!may_admit_communication(&RequestPrincipal::worker(
+            "profile"
+        )));
+        assert!(!may_admit_communication(&RequestPrincipal::continuation(
+            "profile"
+        )));
     }
     #[test]
     fn runtime_events_keep_their_original_wake_behavior() {

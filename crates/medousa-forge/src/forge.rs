@@ -16,13 +16,6 @@ use crate::catalog::{CatalogPage, ForgeCatalog, SlugReservationJournal};
 use crate::compaction;
 use crate::error::{ForgeError, Result};
 
-fn coder_collaboration_allowed(item: &WorkItem, incoming: &ExecutorDescriptor) -> bool {
-    incoming.kind == "medousa-coder"
-        && item.active_attempt_ids().into_iter().all(|attempt_id| {
-            item.attempt(attempt_id)
-                .is_some_and(|attempt| attempt.executor.kind == "medousa-coder")
-        })
-}
 use crate::events::{EventPayload, OperationKind, SideEffect, TransitionEvent};
 use crate::execution::ForgeExecutionService;
 use crate::git::{CheckpointAuthor, GitEngine};
@@ -930,10 +923,22 @@ impl Forge {
             .map(|e| e.generation + 1)
             .unwrap_or(1);
         let slug = item_slug(item);
-        let worktree = self.worktree_path(&repo.repo_id, &slug, generation);
+        let worktree = self.new_worktree_path(
+            item,
+            target,
+            &repo.repo_id,
+            &crate::slug::staging_worktree_leaf(&slug, generation),
+        )?;
         let branch = crate::slug::staging_branch(&slug, generation);
-        self.git
-            .worktree_add(&target.repo_path, &worktree, &branch, &baseline_oid)?;
+        if let Err(error) =
+            self.git
+                .worktree_add(&target.repo_path, &worktree, &branch, &baseline_oid)
+        {
+            if worktree.parent() == target.repo_path.parent() {
+                let _ = std::fs::remove_dir(&worktree);
+            }
+            return Err(error);
+        }
         self.commit_event(
             &item.id,
             actor,
@@ -1435,45 +1440,68 @@ impl Forge {
         })
     }
 
-    /// Resolve a shell cwd outside the managed-worktree roots only for an open,
-    /// explicitly attached project. The sidecar must read current Forge state,
-    /// rather than retaining a global allowlist of formerly attached folders.
-    pub fn attached_checkout_cwd(&self, work_id: &WorkId, cwd: &Path) -> Result<PathBuf> {
-        let item = self.load(work_id)?;
-        if !item.uses_attached_checkout()
-            || !matches!(item.state, WorkState::Ready | WorkState::Executing)
+    /// Keep relative references out of the checkout (including paths several
+    /// levels up from a package) rooted in the original directory hierarchy.
+    fn new_worktree_path(
+        &self,
+        item: &WorkItem,
+        target: &GitWorkTarget,
+        repo_id: &RepoId,
+        leaf: &str,
+    ) -> Result<PathBuf> {
+        // A read-only parent can still contain a writable repository. Keep
+        // that supported at the traditional managed location.
+        let managed_path = || {
+            let digest = Digest::sha256_hex(repo_id.as_str().as_bytes());
+            self.store
+                .root()
+                .join("worktrees")
+                .join(&digest.as_str()[..12])
+                .join(leaf)
+        };
+        let Some(parent) = target.repo_path.parent() else {
+            return Ok(managed_path());
+        };
+        let name = format!(
+            "{}.{}",
+            Self::worktree_prefix(&item.id, &target.repo_path),
+            leaf
+        );
+        let path = parent.join(name);
+        // Git permits adding a worktree into an existing empty directory. A
+        // colocated directory belongs to the user unless we created it.
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
         {
-            return Err(ForgeError::EnvironmentDrift(
-                "shell cwd requires an open attached-checkout project".into(),
-            ));
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
         }
-        let environment = item.workspace_environment().ok_or_else(|| {
-            ForgeError::EnvironmentDrift("attached checkout is not provisioned".into())
-        })?;
-        self.verify_attached_checkout(&item, environment)?;
-        let root = environment.worktree.canonicalize()?;
-        let cwd = cwd.canonicalize()?;
-        if !cwd.is_dir() || !cwd.starts_with(&root) {
-            return Err(ForgeError::EnvironmentDrift(
-                "shell cwd escapes the attached checkout".into(),
-            ));
+        match directory.create(&path) {
+            Ok(()) => Ok(path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Ok(managed_path())
+            }
+            Err(error) => Err(ForgeError::Store(format!(
+                "could not create worktree {}: {error}",
+                path.display()
+            ))),
         }
-        Ok(cwd)
     }
 
-    fn worktree_path(
-        &self,
-        repo_id: &crate::model::RepoId,
-        slug: &str,
-        generation: u32,
-    ) -> PathBuf {
-        let digest = Digest::sha256_hex(repo_id.as_str().as_bytes());
-        let repo_short = &digest.as_str()[..12];
-        self.store
-            .root()
-            .join("worktrees")
-            .join(repo_short)
-            .join(crate::slug::staging_worktree_leaf(slug, generation))
+    pub(crate) fn worktree_prefix(id: &WorkId, repo: &Path) -> String {
+        // Exact-retry request IDs can recur in separate stores for two repos
+        // that share a parent directory.
+        let hash = Sha256::new()
+            .chain_update(repo.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(id.as_str().as_bytes())
+            .finalize();
+        format!(".medousa-worktree-{}", &format!("{hash:x}")[..24])
     }
 
     // ------------------------------------------------------------------
@@ -1608,10 +1636,13 @@ impl Forge {
             ));
         }
         if !isolated {
-            item = self.refresh_attached_checkout_after_commit_locked(&item, actor)?;
-            if item.has_active_attempts()
-                && !(allow_coder_collaboration && coder_collaboration_allowed(&item, &executor))
-            {
+            let shared_coder = allow_coder_collaboration && executor.kind == "medousa-coder";
+            match self.refresh_attached_checkout_after_commit_locked(&item, actor) {
+                Ok(refreshed) => item = refreshed,
+                Err(ForgeError::EnvironmentDrift(_)) if shared_coder => {}
+                Err(error) => return Err(error),
+            }
+            if item.has_active_attempts() && !shared_coder {
                 return Err(ForgeError::WorkspaceBusy(
                     "the undertaking workspace is held by an executor outside Coder shared-space coordination".into(),
                 ));
@@ -1619,7 +1650,11 @@ impl Forge {
             let environment = item.environment.as_ref().ok_or_else(|| {
                 ForgeError::EnvironmentDrift("undertaking workspace is not provisioned".into())
             })?;
-            self.verify_durable_workspace(&item, environment)?;
+            if shared_coder {
+                self.workspace_shell_context(work_id, Some(&environment.worktree))?;
+            } else {
+                self.verify_durable_workspace(&item, environment)?;
+            }
         }
         let attempt_id = crate::model::AttemptId::new();
         let attempt_seq = item.next_attempt_seq();
@@ -1743,26 +1778,29 @@ impl Forge {
             .environment
             .as_ref()
             .ok_or_else(|| ForgeError::EnvironmentDrift("no staging environment".into()))?;
-        let digest = Digest::sha256_hex(staging.repo.repo_id.as_str().as_bytes());
-        let repo_short = &digest.as_str()[..12];
         let slug = item_slug(item);
-        let worktree = self
-            .store
-            .root()
-            .join("worktrees")
-            .join(repo_short)
-            .join(crate::slug::attempt_worktree_leaf(&slug, attempt_seq));
+        let worktree = self.new_worktree_path(
+            item,
+            target,
+            &staging.repo.repo_id,
+            &crate::slug::attempt_worktree_leaf(&slug, attempt_seq),
+        )?;
         let branch = crate::slug::attempt_branch(&slug, attempt_seq);
         // Capture the inheritance boundary before Git starts cloning the
         // source state. Parent memory written during the fork must not leak
         // into the child's immutable snapshot.
         let forked_at = Utc::now();
-        self.git.worktree_add_from_worktree(
+        if let Err(error) = self.git.worktree_add_from_worktree(
             &target.repo_path,
             &staging.worktree,
             &worktree,
             &branch,
-        )?;
+        ) {
+            if worktree.parent() == target.repo_path.parent() {
+                let _ = std::fs::remove_dir(&worktree);
+            }
+            return Err(error);
+        }
         Ok(GovernedEnv {
             kind: crate::model::EnvironmentKind::GitWorktree,
             repo: staging.repo.clone(),
@@ -3545,18 +3583,20 @@ mod tests {
 
     fn fixture() -> Fixture {
         let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
         let forge_tmp = TempDir::new().unwrap();
         let git = crate::git::isolated_git();
-        git.run(repo_tmp.path(), &["init", "-b", "main", "--template="])
-            .or_else(|_| git.run(repo_tmp.path(), &["init", "-b", "main"]))
+        git.run(&repo, &["init", "-b", "main", "--template="])
+            .or_else(|_| git.run(&repo, &["init", "-b", "main"]))
             .unwrap();
-        fs::write(repo_tmp.path().join("app.txt"), "v1\n").unwrap();
-        git.run(repo_tmp.path(), &["add", "-A"]).unwrap();
+        fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        git.run(&repo, &["add", "-A"]).unwrap();
         let baseline = git
-            .commit_checkpoint(repo_tmp.path(), "initial", &CheckpointAuthor::default())
+            .commit_checkpoint(&repo, "initial", &CheckpointAuthor::default())
             .unwrap();
         Fixture {
-            repo: repo_tmp.path().to_path_buf(),
+            repo,
             forge_root: forge_tmp.path().to_path_buf(),
             git,
             baseline,
@@ -3605,6 +3645,82 @@ mod tests {
         assert_eq!(
             forge.repo_lock_key(&fx.repo).unwrap(),
             forge.repo_lock_key(&nested).unwrap()
+        );
+    }
+
+    #[test]
+    fn sibling_worktree_never_adopts_an_existing_directory() {
+        let fx = fixture();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("app build", "b", &fx.repo, "main", "user", &actor())
+            .unwrap();
+        let path = fx.repo.parent().unwrap().join(format!(
+            "{}.app-build",
+            Forge::worktree_prefix(&item.id, &fx.repo.canonicalize().unwrap())
+        ));
+        fs::create_dir(&path).unwrap();
+        assert!(forge.provision(&item.id, &actor()).is_err());
+        assert!(path.is_dir());
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        assert_eq!(fx.git.worktree_list(&fx.repo).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn workspace_and_candidate_keep_cross_repository_paths_after_reopen() {
+        // Same layout as Medousa/apps/medousa-native and its external RNDR crates.
+        let root = TempDir::new().unwrap();
+        let repo = root.path().join("projects/app");
+        let package = Path::new("apps/native");
+        let dependency = root.path().join("shared lib");
+        fs::create_dir_all(repo.join(package)).unwrap();
+        fs::create_dir(&dependency).unwrap();
+        let git = crate::git::isolated_git();
+        for checkout in [&repo, &dependency] {
+            git.run(checkout, &["init", "-b", "main"]).unwrap();
+        }
+        fs::write(dependency.join("version"), "local dependency").unwrap();
+        fs::write(
+            repo.join(package).join("reference"),
+            "../../../../shared lib/version",
+        )
+        .unwrap();
+        for checkout in [&repo, &dependency] {
+            git.run(checkout, &["add", "-A"]).unwrap();
+            git.commit_checkpoint(checkout, "base", &CheckpointAuthor::default())
+                .unwrap();
+        }
+        let store = root.path().join("data/forge");
+        let forge = Forge::open(&store).unwrap();
+        let item = forge
+            .register("change app", "b", &repo, "main", "user", &actor())
+            .unwrap();
+        let project = forge.provision(&item.id, &actor()).unwrap();
+        let primary = project.environment.unwrap().worktree;
+        let forge = Forge::open(&store).unwrap();
+        let (item, lease) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let candidate = &item
+            .environment_for_attempt(&lease.attempt_id)
+            .unwrap()
+            .worktree;
+        assert_ne!(candidate, &primary);
+        fs::write(dependency.join("version"), "uncommitted dependency edit").unwrap();
+        for checkout in [&primary, candidate] {
+            let cwd = checkout.join(package);
+            let reference = fs::read_to_string(cwd.join("reference")).unwrap();
+            assert_eq!(
+                fs::read_to_string(cwd.join(reference)).unwrap(),
+                "uncommitted dependency edit"
+            );
+        }
+        forge.discard(&item.id, &actor()).unwrap();
+        assert!(!primary.exists());
+        assert!(!candidate.exists());
+        assert_eq!(
+            fs::read_to_string(dependency.join("version")).unwrap(),
+            "uncommitted dependency edit"
         );
     }
 

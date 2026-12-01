@@ -202,6 +202,17 @@ impl CoordinationStore {
         request: &ExternalPeerAssignmentRequest,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        let grant = self.require_exact_grant(request)?;
+        if grant.expires_at <= now {
+            bail!("external peer assignment grant is expired");
+        }
+        Ok(())
+    }
+
+    pub fn require_exact_grant(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+    ) -> Result<ExternalPeerAssignmentGrant> {
         self.require_owner(&request.channel, &request.owner_principal_id)?;
         let path = object_path(&request.channel, "revocation", &request.execution_grant_id)?;
         match self.root.read_limited(&path, MAX_RECORD_BYTES) {
@@ -214,10 +225,10 @@ impl CoordinationStore {
             "grant",
             &request.execution_grant_id,
         )?)?;
-        if grant.request != *request || grant.expires_at <= now {
-            bail!("external peer assignment grant is expired or does not match the exact request");
+        if grant.request != *request {
+            bail!("external peer assignment grant does not match the exact request");
         }
-        Ok(())
+        Ok(grant)
     }
 
     pub fn claim_assignment(

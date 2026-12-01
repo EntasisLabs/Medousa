@@ -101,20 +101,20 @@ default, `stage`, or `propose`), and optional `handoff` policy. Discover the own
 and committed context first. Omitted runtime uses saved coding preferences.
 The source chat does not need a project binding.
 
-The sender chooses four independent aspects of the handoff:
+The assigning Assistant keeps responsibility until it reviews the result. The host
+records `responsibility: retain` and `completion: sender_review`. Older clients
+can still send `transfer` or `worker_result`. A worker receipt means the run
+ended. Only the originating Assistant can accept the assignment.
 
-- `responsibility`: `retain` (default) or `transfer`. Transfer occurs only after
-  native worker admission, not when a proposal, claim, or custody binding exists.
-- `completion`: `sender_review` (default) or `worker_result`. A completed worker
-  result cannot waive a saved sender review requirement.
+- Direct local handoffs accept or reuse the assigning Assistant's finite Work Unit before dispatch. The response includes `work_unit_id`. Later handoffs can supply that ID to continue the same outcome.
+- Work Unit recovery reads durable assignment states, reconciles interrupted native turns, and schedules the owner in its original session. The Assistant clears individual returns with `cognition_peer_review` and closes the Work Unit separately with evidence.
 - The dispatch result acknowledges acceptance. The runtime delivers each terminal receipt to the originating session, including failure and cancellation. The legacy wake flags remain readable on saved policies.
 - `contact` records the user's contact preference. It applies to user-facing delivery. The agent's return address is always the originating session.
 
 Human-turn admission requires operator execution capability and a committed user
 entry attributed to this exact human turn in the selected context. The host
 captures the sender session, Bot, source entry/digest, immutable assignment and
-24-hour expiry, then compiles the exact native grant. The original human turn
-retains this authority while waiting for results. Worker-initiated
+24-hour expiry, then compiles the exact native grant. On a worker return, the daemon checks the credential from the original owner turn again. The Assistant can review, revise, and delegate within that request in the same chat. Worker-initiated
 recommendations use the proposal path.
 `admission: "propose"` stores the same sender
 policy but waits for the existing native approval/start flow. The legacy
@@ -182,7 +182,8 @@ A handoff requiring review remains `awaiting_sender_review` until the originatin
 sender calls `cognition_peer_review` with the exact `channel`, `assignment_id`,
 `receipt_id`, `verdict` (`accept` or `changes_requested`) and bounded `reason`.
 The executor and other chats cannot supply the sender's verdict. Exact semantic
-retries retain the first review's turn attribution; conflicting verdicts fail.
+retries retain the original attribution. After requesting changes, the sender can
+accept once it has verified the revision. Acceptance is final.
 Neither completion nor handoff acceptance marks an encompassing work unit or
 project satisfied. Work-scoped execute/review controllers retain their existing
 revision checks and stage admission.
@@ -212,12 +213,10 @@ wins. Exact retries retain the original runtime even after preferences change.
 Medousa Coder uses a dedicated native turn and Forge lease through the same
 immutable assignment, approval, claim, and receipt contracts as external peers.
 Its turn correlation is persisted before admission. Native Coder tools recheck
-the exact grant, source visibility, project ownership, and registered work scope.
-When admitted Coder work takes over a workspace held by the project UI's human
-executor, the runtime interrupts that human lease in both isolated worktrees and
-attached checkouts. The same workspace and existing edits are preserved. Other
-Coder leases remain governed by shared-space coordination; active external
-executors retain exclusive custody and block takeover with an actionable error.
+the exact grant, source visibility and peer policy. Forge records who is working
+in the project. A native Coder can join a workspace already open in the editor
+or held by another executor. Each keeps its own attempt; a new Coder turn
+preserves existing edits in both checkout modes.
 Checkpointed and input-needed turns are interrupted receipts, not completion.
 Native peer assignments currently execute in their admitted Coder turn; child
 worker spawning is denied until those workers can inherit the exact grant.
@@ -488,9 +487,10 @@ the sending workshop for a paired assignment. The message is pinned to that
 execution. The explicit `inbox` action can also consume queued messages. The background dispatcher defers busy recipients and
 persists the `delivering` claim before turn admission. Native
 `agent_message_…` turns validate the exact journal record, prompt, recipient,
-profile, Assistant mode, and non-human attribution. They use a continuation
-principal with member capabilities. They never manufacture operator approval,
-persist a human request, or reuse a Forge execution grant. Bot binding is
+profile, Assistant mode, and non-human attribution. Ordinary inbox messages use a continuation
+principal with member capabilities. A verified assignment receipt revalidates
+the credential that started the work and resumes the assigning Assistant.
+Worker output supplies the result. The daemon supplies the original turn identity. Bot binding is
 resolved by normal interactive admission.
 
 Successful recipient turns become `delivered`; errors/cancellation become

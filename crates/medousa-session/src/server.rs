@@ -85,7 +85,9 @@ impl SessionHostState {
                     return Ok(cwd.canonicalize()?);
                 }
                 if let (Some(forge_root), Some(work_id)) = (&state.config.forge_root, work_id) {
-                    return Forge::open(forge_root)?.attached_checkout_cwd(&work_id.into(), &cwd);
+                    return Ok(Forge::open(forge_root)?
+                        .workspace_shell_context(&work_id.into(), Some(&cwd))?
+                        .cwd);
                 }
                 Err(medousa_forge::error::ForgeError::EnvironmentDrift(format!(
                     "cwd not allowed: {}",
@@ -1177,7 +1179,7 @@ mod tests {
                 .destroy(&crate::session::SessionId(response.session_id))
                 .await;
         }
-        // A changed checkout is rejected even though its path is unchanged.
+        // An ordinary commit leaves shell access to the same repository intact.
         std::fs::write(repo.path().join("change.txt"), "new HEAD\n").unwrap();
         git.commit_checkpoint(repo.path(), "changed HEAD", &CheckpointAuthor::default())
             .unwrap();
@@ -1185,7 +1187,7 @@ mod tests {
             state
                 .resolve_session_cwd(repo.path().to_owned(), wid.clone())
                 .await
-                .is_err()
+                .is_ok()
         );
         assert!(
             std::process::Command::new(git.binary())

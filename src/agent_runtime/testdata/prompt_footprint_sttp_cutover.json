@@ -77,8 +77,8 @@
     },
     {
       "id": "coder_work_host_policy",
-      "chars": 6458,
-      "tokens_estimate": 1615,
+      "chars": 6515,
+      "tokens_estimate": 1629,
       "constituents": [
         {
           "id": "sttp_envelope",
@@ -92,8 +92,8 @@
         },
         {
           "id": "p2_mode_coder_work",
-          "chars": 2049,
-          "tokens_estimate": 513
+          "chars": 2106,
+          "tokens_estimate": 527
         },
         {
           "id": "p3_actor_host",
@@ -156,8 +156,8 @@
     },
     {
       "id": "coder_worker_policy_hud",
-      "chars": 6641,
-      "tokens_estimate": 1661,
+      "chars": 6698,
+      "tokens_estimate": 1675,
       "constituents": [
         {
           "id": "sttp_envelope",
@@ -171,8 +171,8 @@
         },
         {
           "id": "p2_mode_coder_work",
-          "chars": 2049,
-          "tokens_estimate": 513
+          "chars": 2106,
+          "tokens_estimate": 527
         },
         {
           "id": "p3_actor_worker",

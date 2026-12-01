@@ -63,7 +63,7 @@ impl LocalPeerDispatcher {
     pub(crate) fn work_registry(&self) -> Arc<CoordinationStore> {
         self.store.clone()
     }
-    async fn work_io<T: Send + 'static>(
+    pub(super) async fn work_io<T: Send + 'static>(
         &self,
         f: impl FnOnce(&CoordinationStore, &WorkUnitHost, &medousa_forge::forge::Forge) -> Result<T>
         + Send
@@ -274,6 +274,37 @@ impl LocalPeerDispatcher {
         let Some(_lease) = lease else {
             return Ok(WorkCoordinationProgress::DeferredBusy);
         };
+        let saved = plan.clone();
+        let disposition = self
+            .work_io(move |native, work, _| {
+                let unit = work.unit_for_plan(&saved)?;
+                if unit.state.is_terminal()
+                    || unit.scope_revision != saved.input.expected_scope_revision
+                {
+                    // A superseded registration cannot launch stages or write into the new scope.
+                    if native.work_coordination_result(&saved)?.is_none() {
+                        native.record_work_coordination_result(
+                            &saved,
+                            &WorkCoordinationResult {
+                                coordination_id: saved.input.coordination_id.clone(),
+                                outcome: WorkCoordinationOutcome::RevisionChanged,
+                                receipt_id: None,
+                                decision: None,
+                            },
+                        )?;
+                    }
+                    native.record_work_projection(&saved)?;
+                    return Ok(Some(WorkCoordinationProgress::Closed));
+                }
+                Ok(
+                    matches!(unit.state, medousa_types::work_unit::WorkUnitState::Paused)
+                        .then_some(WorkCoordinationProgress::DeferredBusy),
+                )
+            })
+            .await?;
+        if let Some(disposition) = disposition {
+            return Ok(disposition);
+        }
         advance_work_coordination(self, &plan).await
     }
 
@@ -489,7 +520,6 @@ async fn advance_work_round(
     port: &dyn WorkCoordinationPort,
     plan: &WorkCoordinationPlan,
 ) -> Result<WorkCoordinationProgress> {
-    port.admit(plan).await?;
     let failure = |outcome, receipt_id| WorkCoordinationResult {
         coordination_id: plan.input.coordination_id.clone(),
         outcome,
@@ -504,6 +534,7 @@ async fn advance_work_round(
             )
             .await;
     }
+    port.admit(plan).await?;
     let Some(receipt) = port.receipt(plan, true).await? else {
         if !port.ready(plan, true).await? {
             return Ok(WorkCoordinationProgress::AwaitingApproval);
@@ -522,7 +553,18 @@ async fn advance_work_round(
             )
             .await;
     }
-    let input = port.pin(plan).await?;
+    let input = match port.pin(plan).await {
+        Ok(input) => input,
+        Err(error) if error.is::<crate::daemon::work_units::ReviewCheckoutChanged>() => {
+            return port
+                .close(
+                    plan,
+                    failure(WorkCoordinationOutcome::RevisionChanged, None),
+                )
+                .await;
+        }
+        Err(error) => return Err(error),
+    };
     if !port.revision_current(plan, &input).await? {
         return port
             .close(

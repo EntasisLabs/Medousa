@@ -12,8 +12,8 @@ fn git(repo: &Path, args: &[&str]) {
     );
 }
 
-fn empty_repo() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn empty_repo(parent: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in(parent).unwrap();
     git(dir.path(), &["init", "-b", "main"]);
     git(
         dir.path(),
@@ -58,7 +58,8 @@ fn register(forge: &Forge, repo: &Path, mode: WorkspaceMode, key: &str) -> Resul
 #[test]
 fn git_init_only_repo_can_prepare_both_workspace_modes_without_creating_an_executor() {
     for mode in [WorkspaceMode::Isolated, WorkspaceMode::AttachedCheckout] {
-        let repo = empty_repo();
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = empty_repo(workspace.path());
         let root = tempfile::tempdir().unwrap();
         let forge = Forge::open(root.path()).unwrap();
         let item = register(&forge, repo.path(), mode, "empty").unwrap();
@@ -84,7 +85,8 @@ fn git_init_only_repo_can_prepare_both_workspace_modes_without_creating_an_execu
 
 #[test]
 fn bootstrap_preserves_staged_unstaged_and_untracked_files_and_the_real_index() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Forge::open(root.path()).unwrap();
     let git = forge.git();
@@ -131,7 +133,8 @@ fn bootstrap_preserves_staged_unstaged_and_untracked_files_and_the_real_index() 
 
 #[test]
 fn creation_retry_survives_restart_and_head_movement_and_rejects_changed_intent() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Forge::open(root.path()).unwrap();
     let item = register(&forge, repo.path(), WorkspaceMode::Isolated, "retry").unwrap();
@@ -189,7 +192,8 @@ fn creation_retry_survives_restart_and_head_movement_and_rejects_changed_intent(
 
 #[test]
 fn concurrent_exact_creation_retries_prepare_one_item_and_one_workspace() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Arc::new(Forge::open(root.path()).unwrap());
     let mut threads = Vec::new();
@@ -213,7 +217,8 @@ fn concurrent_exact_creation_retries_prepare_one_item_and_one_workspace() {
 
 #[test]
 fn wrong_unborn_branch_and_missing_existing_branch_never_bootstrap() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Forge::open(root.path()).unwrap();
     let request = |base: &str| {
@@ -245,7 +250,8 @@ fn wrong_unborn_branch_and_missing_existing_branch_never_bootstrap() {
 
 #[test]
 fn a_closed_creation_key_cannot_silently_start_another_undertaking() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Forge::open(root.path()).unwrap();
     let item = register(&forge, repo.path(), WorkspaceMode::Isolated, "closed").unwrap();
@@ -256,7 +262,8 @@ fn a_closed_creation_key_cannot_silently_start_another_undertaking() {
 
 #[test]
 fn omitted_creation_base_remains_pinned_across_checkout_changes_and_owner_namespaces() {
-    let repo = empty_repo();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = empty_repo(workspace.path());
     let root = tempfile::tempdir().unwrap();
     let forge = Forge::open(root.path()).unwrap();
     let item = register(&forge, repo.path(), WorkspaceMode::Isolated, "pin").unwrap();

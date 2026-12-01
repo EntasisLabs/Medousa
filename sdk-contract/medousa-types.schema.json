@@ -21097,6 +21097,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentPendingProposal": {
         "type": "object",
         "required": [
@@ -21159,6 +21193,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -21820,6 +21864,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -21851,6 +21929,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -22425,6 +22513,16 @@
           "$ref": "#/definitions/LayoutPreset"
         }
       },
+      "nav": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/EnvironmentNavigation"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "profileId": {
         "type": "string"
       },
@@ -22560,6 +22658,40 @@
           "rail",
           "compact"
         ]
+      },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "EnvironmentTheme": {
         "type": "object",
@@ -23163,6 +23295,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -23194,6 +23360,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -23846,6 +24022,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -23877,6 +24087,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -25335,6 +25555,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -25366,6 +25620,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -26084,6 +26348,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -26115,6 +26413,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -33079,6 +33387,13 @@
         "type": "integer",
         "format": "uint64",
         "minimum": 0.0
+      },
+      "work_unit_id": {
+        "description": "Existing outcome to continue. Direct delegation creates one from the human request by default.",
+        "type": [
+          "string",
+          "null"
+        ]
       }
     },
     "additionalProperties": false,
@@ -33705,6 +34020,12 @@
             "type": "string",
             "format": "date-time"
           },
+          "origin_turn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "policy": {
             "$ref": "#/definitions/PeerHandoffPolicy"
           },
@@ -33733,6 +34054,13 @@
           },
           "source_digest": {
             "type": "string"
+          },
+          "work_unit_id": {
+            "description": "Existing outcome to continue. Direct delegation creates one from the human request by default.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": false
@@ -33752,6 +34080,13 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "reviewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "sender_session": {
             "$ref": "#/definitions/SessionRef"
@@ -34527,6 +34862,13 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "reviewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "sender_session": {
             "$ref": "#/definitions/SessionRef"
@@ -48372,6 +48714,23 @@
           }
         }
       },
+      "WorkAssignmentRef": {
+        "description": "A native handoff bound to the outcome accepted by the assigning Assistant.",
+        "type": "object",
+        "required": [
+          "assignment_id",
+          "channel"
+        ],
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "channel": {
+            "$ref": "#/definitions/CoordinationChannelRef"
+          }
+        },
+        "additionalProperties": false
+      },
       "WorkBudgetDisposition": {
         "oneOf": [
           {
@@ -48902,8 +49261,53 @@
                   }
                 ]
               },
+              "owner_turn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "scope": {
                 "$ref": "#/definitions/WorkScope"
+              },
+              "work_unit_id": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "description": "Native admission, committed before dispatch. All assignments for an outcome share the origin session even when they use different repositories.",
+            "type": "object",
+            "required": [
+              "assignment",
+              "operation",
+              "origin",
+              "owner_turn",
+              "work_unit_id"
+            ],
+            "properties": {
+              "assignment": {
+                "$ref": "#/definitions/WorkAssignmentRef"
+              },
+              "intent": {
+                "description": "Present for implicit creation from the admitted user request.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "bind_assignment"
+                ]
+              },
+              "origin": {
+                "$ref": "#/definitions/SessionRef"
+              },
+              "owner_turn": {
+                "type": "string"
               },
               "work_unit_id": {
                 "type": "string"

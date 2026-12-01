@@ -28,6 +28,8 @@ pub enum AssistantAssignmentKind {
 pub enum AssistantAssignmentStatus {
     Unknown,
     AwaitingApproval,
+    AwaitingReview,
+    ChangesRequested,
     Pending,
     Running,
     Blocked,

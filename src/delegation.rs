@@ -723,6 +723,7 @@ async fn enqueue_delegation_callback(
             source.session_id.as_str(),
             source.session_id.as_str(),
             entry_id.as_str(),
+            Some(source.execution_id.as_str()),
             text,
             medousa_types::wake::WakeSource::WorkerResult,
         )
@@ -2011,7 +2012,7 @@ impl DelegationService {
         let source_execution = medousa_types::ExecutionRef {
             authority_id: self.authority_id.clone(),
             session_id: execution.session_id().clone(),
-            execution_id: medousa_types::ExecutionId::parse(execution.turn_id())
+            execution_id: medousa_types::ExecutionId::parse(execution.owner_request_turn())
                 .map_err(|error| DelegatedTaskError::invalid(error.to_string()))?,
         };
         let request = crate::peer_coordination_mesh::RemotePeerProposalRequest {

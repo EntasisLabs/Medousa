@@ -19,6 +19,17 @@ pub(super) enum MessageStatus {
     Failed,
     Uncertain,
 }
+/// Consecutive delivered wakes on an unchanged work state before the loop stops.
+pub(super) const NO_PROGRESS_WAKES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkDecisionQueue {
+    Queued,
+    /// Already waiting, running, or backing off.
+    Pending,
+    /// The Assistant saw this exact state repeatedly without changing it.
+    Stalled,
+}
 impl Message {
     pub(super) fn session_event(
         &self,
@@ -48,7 +59,7 @@ impl Message {
             Some("process_completed") => medousa_types::wake::WakeSource::ProcessCompleted,
             Some("timed_out") => medousa_types::wake::WakeSource::ProcessTimedOut,
             Some("worker_result") => medousa_types::wake::WakeSource::WorkerResult,
-            Some("peer_terminal") => medousa_types::wake::WakeSource::PeerTerminal,
+            Some("work_unit" | "peer_terminal") => medousa_types::wake::WakeSource::PeerTerminal,
             Some("terminal_callback") => medousa_types::wake::WakeSource::TerminalCallback,
             Some("native_callback") => medousa_types::wake::WakeSource::NativeCallback,
             _ => medousa_types::wake::WakeSource::AgentInbox,
@@ -109,6 +120,9 @@ pub(super) struct Message {
     /// Wake to install on the recipient turn. Absent means normal agent communication.
     #[serde(default)]
     pub wake_source: Option<String>,
+    /// Execution recorded by the daemon when the work was dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_execution: Option<String>,
 }
@@ -191,6 +205,67 @@ impl MessageStore {
     ) -> Result<Message> {
         self.enqueue_inner(message, request_key, Some(may_open_channel))
     }
+    /// A lost ticket starts a fresh reconciliation against durable work state.
+    /// Never replay the prior model turn or claim another worker execution.
+    pub fn enqueue_work_decision(&self, message: Message) -> Result<WorkDecisionQueue> {
+        let connection = self.connection()?;
+        let mut rows = connection.prepare(
+            "SELECT payload FROM agent_messages WHERE profile_id=?1 AND source_turn=?2 AND target_session=?3 AND json_extract(payload,'$.wake_source')='work_unit' ORDER BY rowid DESC LIMIT 5",
+        )?;
+        let recent = rows
+            .query_map(
+                params![
+                    message.profile_id,
+                    message.source_turn,
+                    message.target_session
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|raw| decode(&raw?))
+            .collect::<Result<Vec<_>>>()?;
+        let previous = recent.first();
+        if let Some(last) = previous {
+            if last.status == MessageStatus::Queued && last.body != message.body {
+                // Refresh only an unclaimed decision. A running turn retains its admitted prompt.
+                connection.execute("UPDATE agent_messages SET payload=json_set(payload,'$.body',?2) WHERE id=?1 AND status='queued' AND length(CAST(json_set(payload,'$.body',?2) AS BLOB))<=65536", params![last.id, message.body])?;
+            }
+            if matches!(
+                last.status,
+                MessageStatus::Queued | MessageStatus::Delivering
+            ) {
+                return Ok(WorkDecisionQueue::Pending);
+            }
+            let unchanged: Vec<_> = recent
+                .iter()
+                .take_while(|prior| prior.body == message.body)
+                .collect();
+            // Assistant turns ran on this exact state and changed nothing.
+            if unchanged
+                .iter()
+                .filter(|prior| prior.status == MessageStatus::Delivered)
+                .count()
+                >= NO_PROGRESS_WAKES
+            {
+                return Ok(WorkDecisionQueue::Stalled);
+            }
+            if !unchanged.is_empty() {
+                let delay = chrono::Duration::seconds(30 << (unchanged.len() - 1));
+                if Utc::now() - last.created_at < delay {
+                    return Ok(WorkDecisionQueue::Pending);
+                }
+            }
+        }
+        let key = format!(
+            "work-decision:{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &message.body,
+                previous.as_ref().map(|p| &p.id)
+            ))?)
+        );
+        self.enqueue_event(message, &key)?;
+        Ok(WorkDecisionQueue::Queued)
+    }
+
     pub fn enqueue_event(&self, message: Message, request_key: &str) -> Result<Message> {
         if message.wake_source.is_none() {
             bail!("runtime event requires its wake source");
@@ -225,6 +300,7 @@ impl MessageStore {
         if let Some(existing) = Self::find(&transaction, &message.id)? {
             if existing.target_execution != message.target_execution
                 || existing.target_session != message.target_session
+                || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
                 || existing.in_reply_to != message.in_reply_to
                 || existing.source_workshop != message.source_workshop
@@ -331,6 +407,7 @@ impl MessageStore {
                 || existing.source_name != message.source_name
                 || existing.target_session != message.target_session
                 || existing.target_name != message.target_name
+                || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
                 || existing.root_id != message.root_id
                 || existing.in_reply_to != message.in_reply_to
@@ -426,7 +503,7 @@ impl MessageStore {
     }
     pub fn pending(&self) -> Result<Vec<PendingMessage>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT payload,(json_extract(payload,'$.target_workshop') IS NOT NULL AND NOT coalesce(json_extract(payload,'$.remote_inbound'),0)) FROM agent_messages WHERE status IN ('queued','delivering','uncertain') AND NOT (status='uncertain' AND coalesce(json_extract(payload,'$.remote_inbound'),0)=0 AND coalesce(json_extract(payload,'$.wake_source'),'') IN ('worker_result','peer_terminal')) ORDER BY rowid LIMIT 64")?;
+        let mut statement = connection.prepare("SELECT payload,(json_extract(payload,'$.target_workshop') IS NOT NULL AND NOT coalesce(json_extract(payload,'$.remote_inbound'),0)) FROM agent_messages WHERE status IN ('queued','delivering','uncertain') AND NOT (status='uncertain' AND coalesce(json_extract(payload,'$.remote_inbound'),0)=0 AND coalesce(json_extract(payload,'$.wake_source'),'') IN ('worker_result','peer_terminal','work_unit')) ORDER BY rowid LIMIT 64")?;
         statement
             .query_map([], |row| {
                 let payload: String = row.get(0)?;
@@ -588,7 +665,7 @@ impl MessageStore {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut messages: Vec<Message> = {
-            let mut statement = transaction.prepare("SELECT payload FROM agent_messages WHERE profile_id=?1 AND target_session=?2 AND status='queued' AND ((NOT ?4 AND json_extract(payload,'$.target_execution') IS NULL) OR json_extract(payload,'$.target_execution')=?3) AND (coalesce(json_extract(payload,'$.remote_inbound'),0)=1 OR json_extract(payload,'$.target_workshop') IS NULL) ORDER BY rowid LIMIT 64")?;
+            let mut statement = transaction.prepare("SELECT payload FROM agent_messages WHERE profile_id=?1 AND target_session=?2 AND status='queued' AND coalesce(json_extract(payload,'$.wake_source'),'') != 'work_unit' AND ((NOT ?4 AND json_extract(payload,'$.target_execution') IS NULL) OR json_extract(payload,'$.target_execution')=?3) AND (coalesce(json_extract(payload,'$.remote_inbound'),0)=1 OR json_extract(payload,'$.target_workshop') IS NULL) ORDER BY rowid LIMIT 64")?;
             statement
                 .query_map(params![profile, session, turn, pinned_only], |row| {
                     row.get::<_, String>(0)
@@ -644,9 +721,82 @@ mod tests {
             next_attempt_at: None,
             observed_phase: None,
             target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }
+    #[test]
+    fn work_decisions_wait_for_owner_admission_and_retry_changed_evidence_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        store.enqueue_work_decision(event.clone()).unwrap();
+        store.enqueue_work_decision(event.clone()).unwrap();
+        assert!(
+            store
+                .inbox("user:alice", "a", "ordinary-turn")
+                .unwrap()
+                .is_empty()
+        );
+        let pending = store.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        store
+            .outcome(
+                &pending[0].id,
+                MessageStatus::Failed,
+                Some("unavailable".into()),
+            )
+            .unwrap();
+        store.enqueue_work_decision(event.clone()).unwrap();
+        assert!(store.pending().unwrap().is_empty());
+        event.body.push_str("new receipt");
+        store.enqueue_work_decision(event).unwrap();
+        assert_eq!(store.pending().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unchanged_work_after_three_delivered_wakes_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        let mut ran = |store: &MessageStore| {
+            let pending = store.pending().unwrap();
+            assert_eq!(pending.len(), 1);
+            store
+                .outcome(&pending[0].id, MessageStatus::Delivered, None)
+                .unwrap();
+            // Skip the backoff window: age every prior wake.
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE agent_messages SET payload=json_set(payload,'$.created_at','2000-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        };
+        for _ in 0..NO_PROGRESS_WAKES {
+            assert_eq!(
+                store.enqueue_work_decision(event.clone()).unwrap(),
+                WorkDecisionQueue::Queued
+            );
+            ran(&store);
+        }
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Stalled
+        );
+        assert!(store.pending().unwrap().is_empty());
+        // Any change to the work state is progress and wakes again.
+        event.body.push_str(" new receipt");
+        assert_eq!(
+            store.enqueue_work_decision(event).unwrap(),
+            WorkDecisionQueue::Queued
+        );
+    }
+
     #[test]
     fn a_missing_recipient_turn_is_queued_again_instead_of_uncertain() {
         let dir = tempfile::tempdir().unwrap();

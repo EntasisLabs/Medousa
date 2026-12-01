@@ -23,6 +23,34 @@ impl WorkGraphStore {
             .cloned())
     }
 
+    pub fn provider_completion_review(
+        &self,
+        domain: &UserDomainRef,
+        id: &str,
+        evidence: &[ResourceRef],
+    ) -> Result<Option<medousa_types::work_coordination::WorkReviewInput>> {
+        self.load(domain)?.provider_completion_review(id, evidence)
+    }
+
+    pub fn provider_is_running(&self, domain: &UserDomainRef, id: &str) -> Result<bool> {
+        let snapshot = self.load(domain)?;
+        Ok(snapshot
+            .provider_dispatches
+            .values()
+            .any(|r| r.dispatch.input.work_unit_id == id && snapshot.dispatch_recoverable(r))
+            || snapshot.provider_requests.values().any(|r| {
+                r.request.input.work_unit_id == id
+                    && r.dispatch_claimed
+                    && !r.events.iter().any(|e| {
+                        matches!(
+                            e.kind,
+                            ExternalEventKind::Completed
+                                | ExternalEventKind::Failed
+                                | ExternalEventKind::Question
+                        )
+                    })
+            }))
+    }
     pub fn require_provider_idle(&self, domain: &UserDomainRef, work_unit_id: &str) -> Result<()> {
         let snapshot = self.load(domain)?;
         if snapshot.provider_dispatches.values().any(|record| {
@@ -73,8 +101,8 @@ impl WorkGraphStore {
             return Err(invalid("native command requires system provenance"));
         }
         for _ in 0..3 {
-            let snapshot = self.load(domain)?;
-            let command = if let Some(existing) = snapshot.commands.get(&command_id) {
+            let snapshot = self.read_state(domain, false)?;
+            let command = if let Some(existing) = snapshot.committed_command(&command_id)? {
                 if existing.command.mutation != mutation || existing.provenance != provenance {
                     return Err(invalid(
                         "native event identity describes different evidence",
@@ -388,26 +416,7 @@ impl Snapshot {
         {
             return Err(invalid("provider dispatch scope is no longer admitted"));
         }
-        let resources = unit
-            .scope
-            .resources
-            .iter()
-            .map(|reference| {
-                let record = self
-                    .resources
-                    .get(&reference_key(reference)?)
-                    .ok_or_else(|| invalid("provider scope resource missing"))?;
-                Ok((
-                    reference,
-                    record.revision,
-                    record.resolution,
-                    &record.native_revision,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if digest(&(unit.scope_revision, &unit.scope, resources))? != request.scope_digest {
-            return Err(invalid("provider scope resource versions changed"));
-        }
+        self.validate_scope(&unit.work_unit_id, &unit.scope, true)?;
         let mut visited = std::collections::BTreeSet::new();
         let mut pending = vec![unit.work_unit_id.clone()];
         while let Some(id) = pending.pop() {
@@ -460,5 +469,51 @@ impl Snapshot {
             }
         }
         Ok(())
+    }
+}
+
+impl Snapshot {
+    pub(super) fn provider_completion_review(
+        &self,
+        id: &str,
+        evidence: &[ResourceRef],
+    ) -> Result<Option<medousa_types::work_coordination::WorkReviewInput>> {
+        let mut controlled = self
+            .provider_dispatches
+            .values()
+            .any(|record| record.dispatch.input.work_unit_id == id);
+        for record in self
+            .provider_requests
+            .values()
+            .filter(|r| r.request.input.work_unit_id == id)
+        {
+            controlled = true;
+            let req = &record.request;
+            let reference = ResourceRef {
+                authority_id: self.domain.authority_id.clone(),
+                kind: ResourceKind::Assignment,
+                id: format!(
+                    "provider-request:{}",
+                    digest(&(&req.conversation_id, &req.request_id))?
+                ),
+            };
+            if req.input.expected_scope_revision == self.work_units[id].scope_revision
+                && evidence.contains(&reference)
+                && self.provider_stage_is_current(&req.conversation_id, &req.request_id)?
+                && record.events.iter().any(|e| {
+                    e.kind == ExternalEventKind::Completed
+                        && e.qualification == WorkProviderQualification::ReviewApproved
+                })
+                && let Some(pin) = &req.reviewed
+            {
+                return Ok(Some(pin.clone()));
+            }
+        }
+        if controlled {
+            return Err(invalid(
+                "satisfaction requires the current qualified provider review as evidence",
+            ));
+        }
+        Ok(None)
     }
 }

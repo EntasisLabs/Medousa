@@ -73,10 +73,6 @@ impl WorkUnitHost {
             && active
             && page.status != WorkSubscriptionStatus::Stopped
             && current.scope_revision == request.input.expected_scope_revision
-            && self
-                .store
-                .peer_coordination_scope_digest(&inbox.domain, &current.work_unit_id)?
-                == request.scope_digest
             && self.store.provider_stage_is_current(
                 &inbox.domain,
                 &inbox.conversation_id,
@@ -157,7 +153,7 @@ impl WorkUnitHost {
                                     pin,
                                 )?
                             {
-                                state = Some(WorkUnitState::Satisfied);
+                                state = Some(WorkUnitState::Waiting);
                                 reason = "Provider review approved the exact native executor receipt and current clean checkout".into();
                             } else {
                                 reason = "Provider review source visibility or checkout revision changed before publication".into();
@@ -168,6 +164,9 @@ impl WorkUnitHost {
                 _ => bail!("unsupported provider stage event"),
             }
         }
+        if state == Some(WorkUnitState::NeedsAttention) && current.owner_turn.is_some() {
+            state = Some(WorkUnitState::Active);
+        }
         self.store.apply_native_command_checked(&inbox.domain,
             format!("work-stage:{:x}", Sha256::digest(serde_json::to_vec(&(&inbox.subscription_id, event.receipt.revision))?)),
             WorkGraphMutation::AdvanceProviderStage { subscription_id: inbox.subscription_id.clone(), event_revision: event.receipt.revision, state, reason },
@@ -176,11 +175,10 @@ impl WorkUnitHost {
                 (|| -> Result<()> {
                     if state.is_some() {
                         self.store.admit_peer_coordination(&inbox.domain, &request.input.work_unit_id, request.input.expected_scope_revision)?;
-                        if self.store.peer_coordination_scope_digest(&inbox.domain, &current.work_unit_id)? != request.scope_digest
-                            || !self.store.provider_stage_is_current(&inbox.domain, &inbox.conversation_id, &inbox.request_id)? { bail!("provider stage scope or custody changed during publication"); }
+                        if !self.store.provider_stage_is_current(&inbox.domain, &inbox.conversation_id, &inbox.request_id)? { bail!("provider stage scope or custody changed during publication"); }
                         if native.is_some_and(|native| native.work_is_controlled(&inbox.domain, &current.work_unit_id).unwrap_or(true)) { bail!("provider stage cannot replace native controller custody"); }
                     }
-                    if state == Some(WorkUnitState::Satisfied) {
+                    if state == Some(WorkUnitState::Waiting) && provider.qualification == WorkProviderQualification::ReviewApproved {
                         let native = native.ok_or_else(|| anyhow::anyhow!("native provider review source unavailable"))?;
                         provider_events::source_request_with_visibility(native, &inbox.domain, request.input.review_of.as_ref().unwrap(), &visible)?;
                         if request.input.deadline <= chrono::Utc::now() || !provider_events::review_revision_held(&self.forge, &inbox.domain.user_id, request.reviewed.as_ref().unwrap())? { bail!("provider review expired or checkout revision changed during publication"); }

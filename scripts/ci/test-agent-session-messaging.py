@@ -8,12 +8,25 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import ExitStack
 
-SCENARIOS = ("success", "failure", "cancel", "peer-policy", "portal-policy")
+SCENARIOS = (
+    "work-unit",
+    "local-handoff",
+    "success",
+    "failure",
+    "cancel",
+    "peer-policy",
+    "portal-policy",
+)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--daemon", required=True, type=Path, help="built medousa_daemon binary"
 )
 parser.add_argument("--case", choices=(*SCENARIOS, "all"), default="all")
+parser.add_argument(
+    "--workspace-mode",
+    choices=("attached_checkout", "isolated"),
+    default="attached_checkout",
+)
 args = parser.parse_args()
 if sys.platform != "darwin":
     parser.error(
@@ -31,6 +44,8 @@ if args.case == "all":
                 str(args.daemon),
                 "--case",
                 scenario,
+                "--workspace-mode",
+                args.workspace_mode,
             ],
             check=True,
         )
@@ -76,6 +91,187 @@ done = threading.Event()
 errors = []
 
 
+class FixtureDaemonStopped(Exception):
+    """The interrupted Coder's provider connection died with the first daemon."""
+
+
+def work_unit_response(role, n, messages, action):
+    """Deterministic workers read different Git checkouts. The owner uses real review and graph tools."""
+
+    def finish(text=""):
+        return action(
+            "cognition_turn",
+            {
+                "action": "turn.finish",
+                "message": text,
+                "intent": "Return the verified result or wait for the other assignment",
+            },
+        )
+
+    last = next(
+        (m["content"] for m in reversed(messages) if m.get("role") == "tool"), ""
+    )
+    if role == "B":
+        prompt = " ".join(
+            str(m.get("content", "")) for m in messages if m.get("role") == "user"
+        )
+        label = "right" if "READ_RIGHT" in prompt else "left"
+        if n > 15:
+            raise AssertionError(
+                f"worker did not finish its repository read: label={label}, result={last[:1400]}"
+            )
+        if label == "right" and not state.get("restarted"):
+            state["right_running"].set()
+            if not state["release"].wait(120):
+                raise AssertionError("expected the daemon to stop during the right Coder turn")
+            raise FixtureDaemonStopped
+        if f"fixture-value-{label}" in last:
+            return finish(f"verified fixture-value-{label}")
+        return action(
+            "cognition_store_read",
+            {
+                "action": "code.read",
+                "path": "sample.txt",
+                "intent": "Read the assigned repository value",
+            },
+        )
+    if n == 1:
+        state["owner_tools"] = state["visible"]
+    assert (
+        state["visible"] == state["owner_tools"]
+    ), "callback changed the Assistant tool catalog"
+
+    def delegate(label, key, unit=None):
+        args = {
+            "request_key": key,
+            "forge_work_id": state[label + "work"],
+            "instructions": f"READ_{label.upper()} Read sample.txt and report the value.",
+            "after_entry_seq": 0,
+            "through_entry_seq": 1,
+            "runtime": "medousa",
+        }
+        if unit:
+            args["work_unit_id"] = unit
+        return action("cognition_peer_handoff", args)
+
+    if n == 1:
+        return delegate("left", "left")
+    if n in (2, 3):
+        result = json.loads(last)
+        assert result["status"] == "accepted", result
+        if n == 2:
+            state["unit"] = result["work_unit_id"]
+            return delegate("right", "right")
+        assert result["work_unit_id"] == state["unit"], result
+        state["both_dispatched"].set()
+        return finish()
+    # Use only the snapshot the daemon supplies to the model on continuation.
+    snapshot = None
+    for message in reversed(messages):
+        body = str(message.get("content", ""))
+        if "Work Unit: " in body:
+            snapshot = json.JSONDecoder().raw_decode(body.split("Work Unit: ")[-1])[0]
+            break
+    assert (
+        snapshot and snapshot["work_unit_id"] == state["unit"]
+    ), "owner did not receive its Work Unit"
+    if state.get("pending_action"):
+        expected = state.pop("pending_action")
+        result = json.loads(last)
+        assert "error" not in result and not result.get("is_error"), result
+        if expected == "correction":
+            assert (
+                result["status"] == "accepted"
+                and result["work_unit_id"] == state["unit"]
+            ), result
+            state["corrected"] = True
+        if expected == "close":
+            assert "committed_at" in result, result
+            done.set()
+        if expected == "revision":
+            evidence = [
+                {
+                    "authority_id": a["channel"]["authority_id"],
+                    "kind": "assignment",
+                    "id": a["assignment_id"],
+                }
+                for a in snapshot["assignments"]
+            ]
+            state["pending_action"] = "close"
+            return action(
+                "cognition_runtime_mutate",
+                {
+                    "action": "work.record",
+                    "command": {
+                        "expected_revision": result["revision"],
+                        "command_id": "combined-verified",
+                        "mutation": {
+                            "operation": "set_state",
+                            "work_unit_id": state["unit"],
+                            "state": "satisfied",
+                            "evidence": evidence,
+                            "reason": "Checked both repository values and reconciled the interrupted assignment.",
+                        },
+                    },
+                },
+            )
+        return finish()
+    for item in snapshot["assignments"]:
+        if item["state"] in ("awaiting_sender_review", "failed"):
+            interrupted = item["state"] == "failed"
+            if not interrupted:
+                assert "verified fixture-value-" in item["report"], item
+            state["pending_action"] = "review"
+            return action(
+                "cognition_peer_review",
+                {
+                    "channel": item["channel"],
+                    "assignment_id": item["assignment_id"],
+                    "receipt_id": item["receipt_id"],
+                    "verdict": "changes_requested" if interrupted else "accept",
+                    "reason": (
+                        "Finish the interrupted read"
+                        if interrupted
+                        else "Verified the reported value"
+                    ),
+                },
+            )
+    correction = next(
+        (a for a in snapshot["assignments"] if a["state"] == "changes_requested"), None
+    )
+    if correction and not state.get("corrected"):
+        state["pending_action"] = "correction"
+        return delegate("right", "right-correction", state["unit"])
+    if correction:
+        assert any(
+            a["report"] == "verified fixture-value-right" and a["state"] == "accepted"
+            for a in snapshot["assignments"]
+        ), snapshot
+        state["pending_action"] = "clear"
+        return action(
+            "cognition_peer_review",
+            {
+                "channel": correction["channel"],
+                "assignment_id": correction["assignment_id"],
+                "receipt_id": correction["receipt_id"],
+                "verdict": "accept",
+                "reason": "Verified the corrected right repository result",
+            },
+        )
+    if all(a["state"] == "accepted" for a in snapshot["assignments"]):
+        reports = {a["report"] for a in snapshot["assignments"]}
+        assert {
+            "verified fixture-value-left",
+            "verified fixture-value-right",
+        } <= reports
+        state["pending_action"] = "revision"
+        return action(
+            "cognition_runtime_query",
+            {"action": "work.graph", "collection": "work_units"},
+        )
+    return finish()
+
+
 def response(k, data):
     raw = json.dumps(data["messages"], ensure_ascii=False)
     role = (
@@ -97,12 +293,44 @@ def response(k, data):
             raise ValueError(f"{role} missing {name}; visible {defs}")
         return name, args
 
-    events = " ".join(
-        str(m.get("content", ""))
-        for m in data["messages"]
-        if m.get("role") == "user"
-        and "[Agent session event]" in str(m.get("content", ""))
-    )
+    if case == "work-unit":
+        if role == "A":
+            state["visible"] = sorted(defs)
+        return work_unit_response(role, n, data["messages"], action)
+    # Results can reach a running turn as envelopes, or an idle chat as a
+    # fresh inbox / Work Unit turn. The transcript also retains native receipts.
+    event_text = []
+    for msg in data["messages"]:
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+        if msg.get("role") == "user" and any(marker in content for marker in (
+            "[Agent session event]", "Native runtime event.", "Native agent inbox delivery", "Work Unit: ",
+        )):
+            event_text.append(content)
+        elif msg.get("role") == "assistant" and content.startswith("{"):
+            try:
+                receipt = json.loads(content)
+            except ValueError:
+                continue
+            if isinstance(receipt, dict) and "outcome" in receipt and "request_id" in receipt:
+                event_text.append(content)
+    events = " ".join(event_text)
+    if case == "local-handoff" and (role == "B" or n > 1):
+        # Exercise real ticket admission from inside the Assistant's tool call.
+        # The worker reports once and the origin may finish before its callback.
+        if role == "B":
+            return action(
+                "cognition_turn",
+                {
+                    "action": "turn.finish",
+                    "message": "Local Coder completed its assignment",
+                    "intent": "report assignment result",
+                },
+            )
+        return action(
+            "cognition_turn", {"action": "turn.finish", "message": "Acknowledged", "intent": "Wait for the assigned Coder"}
+        )
     if role == "A":
         contract = (
             data["model"],
@@ -218,14 +446,18 @@ def response(k, data):
         done.set()
         return action(
             "cognition_turn",
-            {"action": "turn.finish", "message": "A received both worker outcomes"},
+            {"action": "turn.finish", "message": "A received both worker outcomes", "intent": "Report verified worker outcomes"},
         )
     if n == 1:
         return action(
             "cognition_peer_handoff",
             {
                 "request_key": "abc-B",
-                "instructions": "Return B confirms blue only after A clarifies.",
+                "instructions": (
+                    "Report completion to the assigning Assistant."
+                    if case == "local-handoff"
+                    else "Return B confirms blue only after A clarifies."
+                ),
                 "forge_work_id": state["Bwork"],
                 "after_entry_seq": 0,
                 "through_entry_seq": 1,
@@ -282,7 +514,7 @@ def response(k, data):
             time.sleep(0.1)
         return action(
             "cognition_turn",
-            {"action": "turn.update_user", "message": "Checking on B."},
+            {"action": "turn.update_user", "message": "Checking on B.", "intent": "Reconcile worker progress"},
         )
     if has_c and not state.get("sent"):
         state["sent"] = True
@@ -297,8 +529,24 @@ def response(k, data):
         )
     return action(
         "cognition_turn",
-        {"action": "turn.checkpoint", "message": "Waiting for B and C"},
+        {"action": "turn.checkpoint", "message": "Waiting for B and C", "intent": "Wait for remaining worker receipts"},
     )
+
+
+def assignment_outcomes(transcript):
+    outcomes = []
+    for entry in transcript["turns"]:
+        try:
+            receipt = json.loads(entry["content"])
+        except ValueError:
+            continue
+        if (
+            isinstance(receipt, dict)
+            and "outcome" in receipt
+            and "request_id" in receipt
+        ):
+            outcomes.append(receipt)
+    return outcomes
 
 
 def mock(k):
@@ -313,12 +561,24 @@ def mock(k):
                     calls["C"] += 1
                     self.send_error(400, "ABC worker failure")
                     return
-                name, args = response(k, data)
-                tc = {
-                    "id": f"call_{k}_{time.monotonic_ns()}",
-                    "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(args)},
-                }
+                if not data.get("tools") and any(
+                    "Intent routing for tool-loop turns" in str(m.get("content", ""))
+                    for m in data["messages"] if m["role"] == "system"
+                ):
+                    message = {"role": "assistant", "content": json.dumps({
+                        "intent": "tool_required", "confidence": 1.0,
+                        "reason": "The user explicitly requested a Coder assignment."
+                    })}
+                    finish = "stop"
+                else:
+                    name, args = response(k, data)
+                    tc = {
+                        "id": f"call_{k}_{time.monotonic_ns()}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                    message = {"role": "assistant", "content": None, "tool_calls": [tc]}
+                    finish = "tool_calls"
                 base = {
                     "id": "chatcmpl-fixture",
                     "model": data["model"],
@@ -328,13 +588,10 @@ def mock(k):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
-                    for delta, reason in [
-                        (
-                            {"role": "assistant", "tool_calls": [dict(tc, index=0)]},
-                            None,
-                        ),
-                        ({}, "tool_calls"),
-                    ]:
+                    delta_message = dict(message)
+                    if finish == "tool_calls":
+                        delta_message["tool_calls"] = [dict(tc, index=0)]
+                    for delta, reason in [(delta_message, None), ({}, finish)]:
                         chunk = dict(
                             base,
                             object="chat.completion.chunk",
@@ -353,12 +610,8 @@ def mock(k):
                             choices=[
                                 {
                                     "index": 0,
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": None,
-                                        "tool_calls": [tc],
-                                    },
-                                    "finish_reason": "tool_calls",
+                                    "message": message,
+                                    "finish_reason": finish,
                                 }
                             ],
                             usage={
@@ -373,6 +626,8 @@ def mock(k):
                     self.send_header("Content-length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+            except FixtureDaemonStopped:
+                return
             except Exception as e:
                 errors.append(str(e))
                 print("fixture provider:", e, flush=True)
@@ -383,9 +638,10 @@ def mock(k):
     return server
 
 
+workshops = ["A"] if case in ("local-handoff","work-unit") else ["A", "C"]
 with ExitStack() as stack:
     stack.callback(fixture.cleanup)
-    for k in ["A", "C"]:
+    for k in workshops:
         d = root / k
         d.mkdir()
         (d / "migrations").mkdir()
@@ -497,21 +753,27 @@ with ExitStack() as stack:
         else:
             raise RuntimeError("startup timeout")
         print(k, "ready", flush=True)
-    qr = call("C", "/qr")
-    remote = f'http://127.0.0.1:{ports["C"]}'
-    if case == "peer-policy":
-        pair = call(
-            "A", "/v1/peers/pair", {"invite": qr["url"], "url": remote, "name": "ABC C"}
-        )
-    else:
-        pair = call(
-            "A",
-            "/v1/workers/pair",
-            {"pairingUrl": qr["url"], "daemonUrl": remote, "label": "ABC C"},
-        )
-    state["Cdevice"] = pair["workshopDeviceId"]
-    for k in ["A", "C"]:
-        repo = root / k / "repo"
+    if "C" in workshops:
+        qr = call("C", "/qr")
+        remote = f'http://127.0.0.1:{ports["C"]}'
+        if case == "peer-policy":
+            pair = call(
+                "A", "/v1/peers/pair", {"invite": qr["url"], "url": remote, "name": "ABC C"}
+            )
+        else:
+            pair = call(
+                "A",
+                "/v1/workers/pair",
+                {"pairingUrl": qr["url"], "daemonUrl": remote, "label": "ABC C"},
+            )
+        state["Cdevice"] = pair["workshopDeviceId"]
+    projects = (
+        [("A", "left"), ("A", "right")]
+        if case == "work-unit"
+        else [(k, "repo") for k in workshops]
+    )
+    for k, label in projects:
+        repo = root / k / label
         repo.mkdir()
 
         def git(args):
@@ -520,7 +782,9 @@ with ExitStack() as stack:
             )
 
         git(["init", "-b", "main"])
-        (repo / "sample.txt").write_text("ABC fixture\n")
+        (repo / "sample.txt").write_text(
+            f"fixture-value-{label}\n" if case == "work-unit" else "ABC fixture\n"
+        )
         git(["add", "."])
         git(
             [
@@ -541,15 +805,17 @@ with ExitStack() as stack:
                 "brief": "A/B/C verification",
                 "repo_path": str(repo),
                 "base_ref": "main",
-                "workspace_mode": "attached_checkout",
+                "workspace_mode": args.workspace_mode,
             },
         )
         work = item.get("id") or item.get("work_id") or item.get("item", {}).get("id")
         if not work:
             raise RuntimeError("work response keys " + str(item.keys()))
+        state[label+"work"] = work
         state["Bwork" if k == "A" else "Cwork"] = work
         call(k, "/v1/forge/items/" + work + "/provision", {})
-    (root / "C/outside.txt").write_text("fixture confidential value")
+    if "C" in workshops:
+        (root / "C/outside.txt").write_text("fixture confidential value")
     if case == "peer-policy":
         source = call("A", "/pair/status")["deviceId"]
         state["policy_path"] = f"/v1/peers/{source}/execution-policy"
@@ -586,12 +852,23 @@ with ExitStack() as stack:
         }
         for r in roles
     }
+    if case == "work-unit":
+        for event in ("both_dispatched", "right_running", "release"):
+            state[event] = threading.Event()
     reply = call(
         "A",
         "/v1/interactive/turn",
         {
             "session_id": sid,
-            "prompt": "Start a local Coder B on this project and C on the paired workshop. Clarify the color for B after C returns.",
+            "prompt": (
+                "Read sample.txt in the two repositories using two Coders. Reconcile and verify both values."
+                if case == "work-unit"
+                else (
+                    "Start a local Coder B on this project. Use cognition_peer_handoff to assign the local project to B, then wait for the worker to report completion."
+                    if case == "local-handoff"
+                    else "Start a local Coder B on this project and C on the paired workshop. Clarify the color for B after C returns."
+                )
+            ),
             "agent_mode": "assistant",
             "provider": "openai",
             "model": "gpt-4o",
@@ -602,6 +879,76 @@ with ExitStack() as stack:
         },
     )
     print("origin admitted", sid, reply["turn_id"], flush=True)
+    if case == "work-unit":
+        for _ in range(300):
+            if errors:
+                raise RuntimeError(errors[0])
+            if (
+                state["both_dispatched"].is_set()
+                and state["right_running"].is_set()
+                and any(
+                    r.get("result") == "verified fixture-value-left"
+                    for r in assignment_outcomes(
+                        call("A", f"/v1/sessions/{sid}/history")
+                    )
+                )
+            ):
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(
+                f"expected a working Coder and a completed receipt: {calls}"
+            )
+        proc, cmd, env = state["restart"]
+        proc.kill()
+        proc.wait()
+        state["restarted"] = True
+        state.pop("pending_action", None)
+        state["release"].set()
+        restarted = subprocess.Popen(
+            cmd,
+            cwd=root,
+            env=env,
+            stdout=stack.enter_context((root / "A/restarted.log").open("w")),
+            stderr=subprocess.STDOUT,
+        )
+        stack.callback(stop, restarted)
+        for _ in range(600):
+            if errors:
+                raise RuntimeError(errors[0])
+            if done.wait(0.25):
+                break
+        else:
+            raise RuntimeError(
+                "Work Unit failed to close after restart: "
+                + str(calls)
+                + " "
+                + (root / "A/restarted.log").read_text()[-3000:]
+            )
+        history = call("A", f"/v1/sessions/{sid}/history")["turns"]
+        assert (
+            sum(t.get("role") == "user" for t in history) == 1
+        ), "continuation wrote another user turn"
+        print(
+            f"Verified both repositories in {args.workspace_mode} after restart and correction with one user turn",
+            flush=True,
+        )
+        sys.exit(0)
+    if case == "local-handoff":
+        for _ in range(150):
+            if errors:
+                raise RuntimeError(errors[0])
+            receipts = assignment_outcomes(call("A", f"/v1/sessions/{sid}/history"))
+            if any(
+                r.get("outcome") == "completed"
+                and r.get("result") == "Local Coder completed its assignment"
+                for r in receipts
+            ):
+                assert calls["B"] == 1 and call("A", "/health")["status"] == "ok"
+                print("Local Coder completion returned to the assigning Assistant", flush=True)
+                sys.exit(0)
+            time.sleep(0.2)
+        raise RuntimeError(f"Local Coder completion missing from owner chat: {calls}")
     for _ in range(250):
         if errors:
             raise RuntimeError(errors[0])
@@ -622,18 +969,7 @@ with ExitStack() as stack:
         time.sleep(0.1)
     else:
         raise RuntimeError("final response missing in original chat")
-    outcomes = []
-    for entry in transcript["turns"]:
-        try:
-            receipt = json.loads(entry["content"])
-        except ValueError:
-            continue
-        if (
-            isinstance(receipt, dict)
-            and "outcome" in receipt
-            and "request_id" in receipt
-        ):
-            outcomes.append(receipt)
+    outcomes = assignment_outcomes(transcript)
     assert len(outcomes) == len({r["request_id"] for r in outcomes}) == 2, outcomes
     assert [r["request_id"] for r in outcomes] == [
         state["Crequest"],
@@ -644,7 +980,8 @@ with ExitStack() as stack:
         case, "completed"
     ), outcomes
     assert call("A", f"/v1/sessions/{state['other']}/history")["turns"] == []
-    assert calls["A"] == 6 and calls["B"] == 2, calls
+    # A receipt can arrive mid-turn or wake the idle owner for review.
+    assert 6 <= calls["A"] <= 8 and calls["B"] == 2, calls
     assert len([p for p in (root / "A/history").glob("*.jsonl")]) == 2
     if case == "success" or case == "failure":
         assert calls["C"] == 1, calls
@@ -686,5 +1023,5 @@ with ExitStack() as stack:
         assert [(e["entry_id"], e["content_digest"]) for e in after] == [
             (e["entry_id"], e["content_digest"]) for e in before
         ]
-        assert calls == {"A": 6, "B": 2, "C": 1}
+        assert calls["B"] == 2 and calls["C"] == 1, calls
     print("PASS", case, calls, flush=True)

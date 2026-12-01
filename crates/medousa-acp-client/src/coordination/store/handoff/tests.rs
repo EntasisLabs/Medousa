@@ -86,6 +86,8 @@ fn fixture_with_admission(
     proposal.proposal_id = super::super::proposals::proposal_identity(&proposal).unwrap();
     store.record_proposal(&proposal).unwrap();
     let record = PeerHandoffRecord {
+        work_unit_id: None,
+        origin_turn: None,
         session_title: None,
         request: request.clone(),
         policy,
@@ -345,11 +347,23 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
         .unwrap()
         .unwrap();
     assert_eq!(view.state, PeerHandoffState::AwaitingSenderReview);
+    let assignment_status = || {
+        store
+            .assistant_assignment(&binding.channel.authority_id, &binding.assignment_id)
+            .unwrap()
+            .assignment
+            .status
+    };
+    assert_eq!(
+        assignment_status(),
+        medousa_types::assistant_assignment::AssistantAssignmentStatus::AwaitingReview
+    );
     assert_eq!(view.responsible_session, record.request.owner_session);
     let OwnerEventPayload::AssignmentTerminal { receipt, .. } = event.payload else {
         unreachable!()
     };
     let decision = PeerHandoffReview {
+        reviewed_at: None,
         receipt_id: receipt.receipt_id,
         verdict: PeerHandoffVerdict::Accept,
         reason: "Checked the result".into(),
@@ -395,9 +409,13 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
             .state,
         PeerHandoffState::Accepted
     );
+    assert_eq!(
+        assignment_status(),
+        medousa_types::assistant_assignment::AssistantAssignmentStatus::Completed
+    );
 }
 #[test]
-fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_independent() {
+fn legacy_transfer_keeps_the_sender_responsible_before_and_after_worker_admission() {
     let root = tempfile::tempdir().unwrap();
     let policy = PeerHandoffPolicy {
         responsibility: HandoffResponsibility::Transfer,
@@ -425,7 +443,7 @@ fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_indepen
             .unwrap()
             .unwrap()
             .responsible_session,
-        binding.execution_session
+        record.request.owner_session
     );
     terminal(&store, &binding);
     assert_eq!(
@@ -434,7 +452,7 @@ fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_indepen
             .unwrap()
             .unwrap()
             .state,
-        PeerHandoffState::Accepted
+        PeerHandoffState::AwaitingSenderReview
     );
 }
 #[test]
@@ -594,6 +612,7 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
         panic!()
     };
     let mut review = PeerHandoffReview {
+        reviewed_at: None,
         receipt_id: receipt.receipt_id,
         verdict: PeerHandoffVerdict::ChangesRequested,
         reason: "Missing checks".into(),
@@ -622,6 +641,7 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
             .unwrap()
     );
     review.verdict = PeerHandoffVerdict::Accept;
+    review.reason = "Verified the revisions".into();
     assert!(
         store
             .review_handoff(
@@ -631,14 +651,41 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
                 "owner",
                 &review
             )
-            .is_err()
+            .unwrap()
     );
     let view = store
         .handoff_view(&binding.channel, &binding.assignment_id)
         .unwrap()
         .unwrap();
-    assert_eq!(view.state, PeerHandoffState::ChangesRequested);
-    assert_eq!(view.review.unwrap().turn_id, "first");
+    assert_eq!(view.state, PeerHandoffState::Accepted);
+    assert_eq!(view.review.unwrap().turn_id, "retry");
+    let events = store
+        .assistant_assignment_events(
+            &binding.channel.authority_id,
+            &binding.assignment_id,
+            10,
+            None,
+        )
+        .unwrap();
+    use medousa_types::assistant_assignment::AssistantAssignmentStatus as Status;
+    let returned = events
+        .iter()
+        .find(|event| event.native_sequence == 2)
+        .unwrap();
+    assert_eq!(returned.status, Status::AwaitingReview);
+    let reviewed: Vec<_> = events
+        .iter()
+        .filter(|event| event.native_sequence > 2)
+        .map(|event| (event.status, event.actor_id.as_str()))
+        .collect();
+    let sender = record.request.owner_session.session_id.as_str();
+    assert_eq!(
+        reviewed,
+        [
+            (Status::ChangesRequested, sender),
+            (Status::Completed, sender)
+        ]
+    );
 }
 
 #[test]

@@ -1857,6 +1857,7 @@ class PeerAssignmentOutcome(Enum):
 class PeerHandoffReview(MedousaModel):
     reason: str
     receipt_id: str
+    reviewed_at: AwareDatetime | None = None
     sender_session: SessionRef
     turn_id: str
     verdict: PeerHandoffVerdict
@@ -6182,6 +6183,7 @@ class PeerHandoffRecord(MedousaModel):
     )
     admission: PeerHandoffAdmission
     expires_at: AwareDatetime
+    origin_turn: str | None = None
     policy: PeerHandoffPolicy
     request: ExternalPeerAssignmentRequest
     sender_bot_id: BotId | None = None

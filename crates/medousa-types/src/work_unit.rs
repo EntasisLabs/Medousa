@@ -257,11 +257,32 @@ pub enum WorkContactPreference {
     },
 }
 
+/// A native handoff bound to the outcome accepted by the assigning Assistant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkAssignmentRef {
+    pub channel: crate::coordination::CoordinationChannelRef,
+    pub assignment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct WorkBlockerAudit {
+    pub attempts: u8,
+    pub last_turn: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WorkUnit {
     pub work_unit_id: String,
+    /// Human execution that established the owner return route. No tool grants are stored here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<WorkAssignmentRef>,
     pub intent: String,
     pub kind: WorkUnitKind,
     /// Saved selection; graph adjacency never expands this automatically.
@@ -275,6 +296,8 @@ pub struct WorkUnit {
     pub completion_condition: String,
     pub state: WorkUnitState,
     pub state_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_audit: Option<WorkBlockerAudit>,
     pub state_evidence: Vec<ResourceRef>,
     pub contact: WorkContactPreference,
     pub origin: Option<SessionRef>,
@@ -393,6 +416,8 @@ pub enum WorkGraphMutation {
         kind: ResourceRelationshipKind,
     },
     AcceptWork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_turn: Option<String>,
         work_unit_id: String,
         intent: String,
         kind: WorkUnitKind,
@@ -403,6 +428,16 @@ pub enum WorkGraphMutation {
         origin: Option<SessionRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget: Option<WorkBudgetLimits>,
+    },
+    /// Native admission, committed before dispatch. All assignments for an outcome
+    /// share the origin session even when they use different repositories.
+    BindAssignment {
+        work_unit_id: String,
+        origin: SessionRef,
+        owner_turn: String,
+        assignment: WorkAssignmentRef,
+        /// Present for implicit creation from the admitted user request.
+        intent: Option<String>,
     },
     SetScope {
         work_unit_id: String,

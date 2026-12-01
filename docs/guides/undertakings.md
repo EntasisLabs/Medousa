@@ -11,6 +11,17 @@ for, do, and track activity. Code is where software work stays available while
 you move through Medousa. On phones and narrow windows, **Menu → Code** opens
 the same projects with the project list and editor shown one level at a time.
 
+## Working across repositories
+
+Tell the Assistant the outcome you want and which repositories are involved.
+It tracks the Coders under one Work Unit, reviews their returns, and checks
+the combined result. Each Coder can use the current checkout or an isolated
+worktree for its part. If the workshop restarts, the Assistant can inspect the
+saved results and continue unfinished work in the existing projects. A decision
+that needs your input comes back to the assigning chat. If a review is saved
+and its Work Unit update is pending, the workshop retries that update from
+the saved review, including after a restart.
+
 ## Loop
 
 ```text
@@ -107,6 +118,22 @@ fail ordinary coding work with `forge queued-byte budget is exhausted`. Update
 the workshop daemon to a build with that shared-byte gate removed. Restarting
 the same old binary does not fix it.
 
+### Local dependencies in other repositories
+
+On a workshop with a writable checkout parent, new isolated projects and their
+candidate worktrees sit beside the selected checkout. Build and test commands
+can use the same relative paths to other repositories that they use from your
+checkout. For example, an app in `apps/native` can keep its
+`../../../../rndr` path dependency. This also works with spaces in folder names.
+
+Those references resolve to the dependency checkout on that workshop, including
+its local edits. Each project tracks changes in its own Git repository. Closing
+an isolated app project removes its worktree and preserves the dependency.
+Existing projects keep the working folder shown in **Reveal**. If the workshop
+cannot create a sibling directory, it uses its managed worktree folder. Choose
+**Current checkout** there to use the original relative dependency paths.
+
+
 ## Language assistance
 
 Syntax highlighting and typing remain available when a language service cannot
@@ -149,28 +176,21 @@ Medousa stops with that state instead of silently running on the Home device.
   existing uncommitted changes outside the project. **Current checkout** takes
   an immutable starting snapshot of those files, then shows and reviews only
   changes made after Coder attached. It requires the currently checked-out
-  local branch. Ordinary same-branch fast-forward commits—including commits
-  created while another Coder turn is winding down—advance the custody boundary
-  and keep the project attached. Branch switches, detached `HEAD`, conflicts,
-  rebases, resets, amended commits, and other rewritten history remain blocked
-  instead of silently changing scope.
+  local branch when the project is created. If you omit the branch, Medousa
+  uses the branch checked out in that folder.
 - If existing checkout changes include excluded, oversized, or secret-like
   content, Medousa refuses to attach before making the snapshot. Clean those
   paths or use **Isolated copy**.
-- The checked-out branch, `HEAD`, and real Git index stay principal-owned.
-  Within an attached undertaking, Coder can stage scoped files and make ordinary
-  commits on that branch when you request it; a separate isolated checkout is
-  not required. Coder must inspect the diff and index, preserve unrelated edits
-  and existing staging, and never sweep unrelated files into a commit. Staging
-  and same-branch commits are reconciled during the active turn without changing
-  the original review baseline. Amending commits, switching branches, destructive
-  Git operations, and history rewrites remain blocked. Fetch remains available;
-  generic Pull, Push, and Sync stay disabled. The explicit
-  **Commit** and **Create PR** actions in chat, and ordinary external commits on
-  the attached branch, advance the custody boundary while preserving the
-  original review baseline. Coder turns bound to the same project coordinate in
-  that workspace across conversations, so a follow-up does not fail merely
-  because the previous turn is still releasing its executor lease.
+- The assigning Assistant can choose **Current checkout** or **Isolated copy**.
+  Coder gets the same native tools in either folder. It can use Git to merge
+  the target branch into its working branch, resolve conflicts and run tests.
+  It inspects the index first and preserves unrelated staged and unstaged edits.
+  Forge records the repository, working directory and changes for review.
+  Tracked saves and publishing actions have their own checks for stale revisions.
+- A Coder report returns to the assigning Assistant. The Assistant checks the
+  result, requests further work if needed, and accepts the assignment when the
+  request is satisfied. The return uses the original chat credential while it
+  remains valid.
 - If active Medousa work already targets the repository, choose **Continue**
   that project or explicitly **Start another change**.
 - Manual path entry remains under the advanced disclosure for unusual mounts.
@@ -638,10 +658,7 @@ with **Retry opening terminal** and **Details** for the workshop response.
 
 If an attached checkout changed branches externally, an information line names
 the current branch and the branch used by the previous tracked work. The shell
-remains available. Opening it does not adopt a new Forge baseline: stale agent
-operations and tracked saves remain fenced. Continuing tracked work currently
-requires returning to its branch or preserving drafts and releasing/attaching
-the checkout again; in-place reconciliation is still pending. Switching the
+remains available. Opening it does not adopt a new Forge baseline: tracked saves still verify their baseline. Switching the
 source checkout's branch does not affect an isolated project's working copy.
 Language support package management opens **Settings → Packages**; editor repair
 never installs optional tools silently.

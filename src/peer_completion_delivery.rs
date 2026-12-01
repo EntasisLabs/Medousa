@@ -87,6 +87,7 @@ pub async fn apply_remote_peer_completion(
             origin.request.owner_session_id.as_str(),
             origin.request.owner_session_id.as_str(),
             &result.receipt.receipt_id,
+            Some(origin.request.source_execution.execution_id.as_str()),
             &result.committed_decision.content,
             medousa_types::wake::WakeSource::PeerTerminal,
         )

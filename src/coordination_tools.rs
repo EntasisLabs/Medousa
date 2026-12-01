@@ -130,7 +130,7 @@ struct PeerHandoffTool;
 struct PeerReviewTool;
 #[medousa_tool(id = PEER_HANDOFF_ID)]
 impl PeerHandoffTool {
-    /// Delegate user-requested work in an owned Forge project. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.
+    /// Delegate user-requested work in an owned Forge project. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.
     async fn invoke_typed(
         &self,
         input: medousa_types::work_handoff::PeerHandoffIntent,

@@ -8367,6 +8367,7 @@ dependencies = [
  "fs2",
  "medousa-store",
  "medousa-types",
+ "redb",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -12132,6 +12133,15 @@ name = "recvmsg"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
+
+[[package]]
+name = "redb"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae323eb086579a3769daa2c753bb96deb95993c534711e0dbe881b5192906a06"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "redox_syscall"

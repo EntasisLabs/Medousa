@@ -748,6 +748,7 @@ export interface PeerHandoffIntent {
   runtime?: ExternalPeerRuntime | null;
   session_title?: string | null;
   through_entry_seq: number;
+  work_unit_id?: string | null;
 }
 
 export interface CoordinationChannelRef {
@@ -844,17 +845,20 @@ export interface TranscriptEntryRef {
 export interface PeerHandoffRecord {
   admission: PeerHandoffAdmission;
   expires_at: string;
+  origin_turn?: string | null;
   policy: PeerHandoffPolicy;
   request: ExternalPeerAssignmentRequest;
   sender_bot_id?: BotId | null;
   session_title?: string | null;
   source: TranscriptEntryRef;
   source_digest: string;
+  work_unit_id?: string | null;
 }
 
 export interface PeerHandoffReview {
   reason: string;
   receipt_id: string;
+  reviewed_at?: string | null;
   sender_session: SessionRef;
   turn_id: string;
   verdict: PeerHandoffVerdict;
@@ -925,6 +929,11 @@ export interface WorkCoordinationInput {
 export type ResourceRelationshipKind = "supports" | "informs" | "produces" | "tracks" | "related_to";
 
 export type ResourceResolution = "unresolved" | "available" | "unavailable" | "tombstoned";
+
+export interface WorkAssignmentRef {
+  assignment_id: string;
+  channel: CoordinationChannelRef;
+}
 
 export type WorkBudgetDisposition = "completed" | "not_started";
 
@@ -1096,7 +1105,7 @@ export type WorkUnitKind = "finite" | "maintenance";
 
 export type WorkUnitState = "accepted" | "active" | "waiting" | "needs_attention" | "paused" | "satisfied" | "failed" | "cancelled";
 
-export type WorkGraphMutation = { input: WorkSubscriptionInput; operation: "subscribe" } | { decision: string; event_revision: number; operation: "acknowledge_event"; subscription_id: string } | { event_revision: number; operation: "advance_provider_stage"; reason: string; state?: WorkUnitState | null; subscription_id: string } | { operation: "stop_subscription"; subscription_id: string } | { locator?: string | null; native_revision?: string | null; operation: "record_resource"; reference: ResourceRef; resolution: ResourceResolution } | { from: ResourceRef; kind: ResourceRelationshipKind; operation: "put_relationship"; relationship_id: string; to: ResourceRef } | { budget?: WorkBudgetLimits | null; completion_condition: string; contact?: WorkContactPreference; intent: string; kind: WorkUnitKind; operation: "accept_work"; origin?: SessionRef | null; scope: WorkScope; work_unit_id: string } | { operation: "set_scope"; scope: WorkScope; work_unit_id: string } | { evidence: ResourceRef[]; operation: "set_state"; reason: string; state: WorkUnitState; work_unit_id: string } | { contact: WorkContactPreference; operation: "set_contact"; work_unit_id: string } | { operation: "attach_conversation"; session: SessionRef; work_unit_id: string } | { condition: string; evidence: WorkRevisionEvidence[]; expected_scope_revision: number; operation: "record_readiness"; valid_for_seconds: number; work_unit_id: string } | { limits: WorkBudgetLimits; operation: "set_budget"; work_unit_id: string } | { execution: ResourceRef; operation: "reserve_budget"; reservation_id: string; reserved_cost_microusd: number; work_unit_id: string } | { actual_cost_microusd: number; disposition: WorkBudgetDisposition; operation: "settle_budget"; reservation_id: string } | { operation: "register_provider_request"; request: WorkProviderRequest } | { dispatch: WorkProviderDispatch; operation: "register_provider_dispatch" } | { operation: "register_coordinator_wake"; wake: WorkCoordinatorWake } | { attempt: WorkCoordinatorAttempt; conversation_id: string; operation: "claim_coordinator_wake"; request_id: string } | { conversation_id: string; decision: WorkCoordinatorDecision; operation: "complete_coordinator_wake"; request_id: string } | { conversation_id: string; operation: "block_coordinator_wake"; reason: string; request_id: string } | { conversation_id: string; operation: "close_provider_dispatch"; reason: string; request_id: string } | { conversation_id: string; operation: "claim_provider_request"; request_id: string } | { event: WorkProviderEvent; operation: "record_provider_event" };
+export type WorkGraphMutation = { input: WorkSubscriptionInput; operation: "subscribe" } | { decision: string; event_revision: number; operation: "acknowledge_event"; subscription_id: string } | { event_revision: number; operation: "advance_provider_stage"; reason: string; state?: WorkUnitState | null; subscription_id: string } | { operation: "stop_subscription"; subscription_id: string } | { locator?: string | null; native_revision?: string | null; operation: "record_resource"; reference: ResourceRef; resolution: ResourceResolution } | { from: ResourceRef; kind: ResourceRelationshipKind; operation: "put_relationship"; relationship_id: string; to: ResourceRef } | { budget?: WorkBudgetLimits | null; completion_condition: string; contact?: WorkContactPreference; intent: string; kind: WorkUnitKind; operation: "accept_work"; origin?: SessionRef | null; owner_turn?: string | null; scope: WorkScope; work_unit_id: string } | { assignment: WorkAssignmentRef; intent?: string | null; operation: "bind_assignment"; origin: SessionRef; owner_turn: string; work_unit_id: string } | { operation: "set_scope"; scope: WorkScope; work_unit_id: string } | { evidence: ResourceRef[]; operation: "set_state"; reason: string; state: WorkUnitState; work_unit_id: string } | { contact: WorkContactPreference; operation: "set_contact"; work_unit_id: string } | { operation: "attach_conversation"; session: SessionRef; work_unit_id: string } | { condition: string; evidence: WorkRevisionEvidence[]; expected_scope_revision: number; operation: "record_readiness"; valid_for_seconds: number; work_unit_id: string } | { limits: WorkBudgetLimits; operation: "set_budget"; work_unit_id: string } | { execution: ResourceRef; operation: "reserve_budget"; reservation_id: string; reserved_cost_microusd: number; work_unit_id: string } | { actual_cost_microusd: number; disposition: WorkBudgetDisposition; operation: "settle_budget"; reservation_id: string } | { operation: "register_provider_request"; request: WorkProviderRequest } | { dispatch: WorkProviderDispatch; operation: "register_provider_dispatch" } | { operation: "register_coordinator_wake"; wake: WorkCoordinatorWake } | { attempt: WorkCoordinatorAttempt; conversation_id: string; operation: "claim_coordinator_wake"; request_id: string } | { conversation_id: string; decision: WorkCoordinatorDecision; operation: "complete_coordinator_wake"; request_id: string } | { conversation_id: string; operation: "block_coordinator_wake"; reason: string; request_id: string } | { conversation_id: string; operation: "close_provider_dispatch"; reason: string; request_id: string } | { conversation_id: string; operation: "claim_provider_request"; request_id: string } | { event: WorkProviderEvent; operation: "record_provider_event" };
 
 export interface WorkGraphCommand {
   command_id: string;

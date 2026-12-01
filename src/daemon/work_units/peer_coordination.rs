@@ -17,6 +17,15 @@ fn item(forge: &Forge, plan: &WorkCoordinationPlan) -> Result<WorkItem> {
     Ok(item)
 }
 
+#[derive(Debug)]
+pub(crate) struct ReviewCheckoutChanged;
+impl std::fmt::Display for ReviewCheckoutChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the review checkout changed; inspect the current workspace before reviewing")
+    }
+}
+impl std::error::Error for ReviewCheckoutChanged {}
+
 fn checkout(
     forge: &Forge,
     plan: &WorkCoordinationPlan,
@@ -31,7 +40,7 @@ fn checkout(
         || forge.git().current_branch(&env.worktree)?.as_deref() != Some(env.branch.as_str())
         || !forge.git().is_clean(&env.worktree)?
     {
-        bail!("review requires a clean checkout on its governed branch");
+        return Err(ReviewCheckoutChanged.into());
     }
     Ok(WorkReviewInput {
         coordination_id: plan.input.coordination_id.clone(),
@@ -64,6 +73,12 @@ fn revision_matches(
 }
 
 impl WorkUnitHost {
+    pub(crate) fn unit_for_plan(&self, plan: &WorkCoordinationPlan) -> Result<WorkUnit> {
+        Ok(self
+            .store
+            .work_unit(&plan.domain, &plan.input.work_unit_id)?)
+    }
+
     pub(crate) fn peer_read_access(
         &self,
         forge: &Forge,
@@ -99,7 +114,7 @@ impl WorkUnitHost {
             .work_unit(&plan.domain, &plan.input.work_unit_id)?;
         Ok(
             serde_json::json!({"state":unit.state,"state_reason":unit.state_reason,
-            "scope_current":unit.scope_revision == plan.input.expected_scope_revision && self.store.peer_coordination_scope_digest(&plan.domain, &plan.input.work_unit_id)? == plan.scope_digest}),
+            "scope_current":unit.scope_revision == plan.input.expected_scope_revision, "resource_versions_changed": self.store.peer_coordination_scope_digest(&plan.domain, &plan.input.work_unit_id)? != plan.scope_digest}),
         )
     }
     pub(crate) fn peer_scope_digest(
@@ -151,9 +166,6 @@ impl WorkUnitHost {
             bail!("work coordination belongs to another workshop");
         }
         item(forge, plan)?;
-        if self.peer_scope_digest(&plan.domain, &plan.input)? != plan.scope_digest {
-            bail!("work scope resource revisions changed");
-        }
         Ok(self.store.admit_peer_coordination(
             &plan.domain,
             &plan.input.work_unit_id,
@@ -317,8 +329,10 @@ impl WorkUnitHost {
                 id: id.clone(),
             })
             .collect();
-        if current.state == WorkUnitState::NeedsAttention
-            && current.state_evidence == evidence
+        if matches!(
+            current.state,
+            WorkUnitState::Waiting | WorkUnitState::NeedsAttention
+        ) && current.state_evidence == evidence
             && current.provenance.source == RecordSource::SystemEvent
         {
             native.record_work_projection(plan)?;
@@ -350,7 +364,9 @@ impl WorkUnitHost {
                 .query(&plan.domain, WorkGraphQuery::default())?
                 .revision;
             let state = if approved {
-                WorkUnitState::Satisfied
+                WorkUnitState::Waiting
+            } else if current.owner_turn.is_some() {
+                WorkUnitState::Active
             } else {
                 WorkUnitState::NeedsAttention
             };
@@ -390,19 +406,7 @@ impl WorkUnitHost {
                             &plan.input.work_unit_id,
                             plan.input.expected_scope_revision,
                         )
-                        .and_then(|_| {
-                            if self.store.peer_coordination_scope_digest(
-                                &plan.domain,
-                                &plan.input.work_unit_id,
-                            )? != plan.scope_digest
-                            {
-                                return Err(medousa_store::PersistenceError::new(
-                                    medousa_store::PersistenceErrorKind::Conflict,
-                                    "work resource revisions changed before result publication",
-                                ));
-                            }
-                            Ok(())
-                        })
+                        .map(|_| ())
                 }) {
                 Ok(_) => {
                     native.record_work_projection(plan)?;

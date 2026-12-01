@@ -47,6 +47,7 @@ pub struct LocalPeerDispatcher {
     local_runtime_id: String,
     store: Arc<CoordinationStore>,
     wake: Arc<tokio::sync::Notify>,
+    native_executions: Arc<std::sync::Mutex<std::collections::HashMap<String, std::fs::File>>>,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,11 @@ impl PeerReceiptSink {
                 Ok(store.observe_receipt_once(&saved))
             })
             .await??;
+        self.host
+            .native_executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.binding.agent_session_id);
         if created {
             self.host.wake.notify_one();
         }
@@ -149,6 +155,7 @@ impl LocalPeerDispatcher {
             local_runtime_id,
             store,
             wake: Arc::new(tokio::sync::Notify::new()),
+            native_executions: Default::default(),
         })
     }
 
@@ -314,6 +321,7 @@ impl LocalPeerDispatcher {
         let authority = request.target.authority_id.clone();
         let request = request.clone();
         let store = self.store.clone();
+        let host = self.clone();
         let forge = self.state.forge.clone();
         self.state
             .forge_execution
@@ -321,7 +329,7 @@ impl LocalPeerDispatcher {
                 Ok((|| -> Result<String> {
                     store.require_owner(&request.channel, &profile)?;
                     if require_grant {
-                        store.require_assignment_grant(&request, Utc::now())?;
+                        host.verify_assignment_authority(&request)?;
                     }
                     let channel = store.channel(&request.channel)?;
                     if !channel.attached_sessions.contains(&request.owner_session)

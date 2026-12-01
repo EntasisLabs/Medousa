@@ -4,9 +4,9 @@
     {
       "id": "general",
       "tool_count": 93,
-      "total_chars": 75453,
-      "tokens_estimate": 18864,
-      "tools_over_1000_chars": 21,
+      "total_chars": 75873,
+      "tokens_estimate": 18969,
+      "tools_over_1000_chars": 22,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
@@ -16,8 +16,8 @@
         },
         {
           "name": "cognition_peer_handoff",
-          "chars": 3716,
-          "tokens_estimate": 929
+          "chars": 4043,
+          "tokens_estimate": 1011
         },
         {
           "name": "cognition_assistant_placement",
@@ -54,15 +54,15 @@
     {
       "id": "host_bus_home",
       "tool_count": 52,
-      "total_chars": 48321,
-      "tokens_estimate": 12081,
-      "tools_over_1000_chars": 14,
+      "total_chars": 48741,
+      "tokens_estimate": 12186,
+      "tools_over_1000_chars": 15,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 3716,
-          "tokens_estimate": 929
+          "chars": 4043,
+          "tokens_estimate": 1011
         },
         {
           "name": "cognition_assistant_placement",
@@ -104,15 +104,15 @@
     {
       "id": "host_bus_thin",
       "tool_count": 49,
-      "total_chars": 44392,
-      "tokens_estimate": 11098,
-      "tools_over_1000_chars": 13,
+      "total_chars": 44812,
+      "tokens_estimate": 11203,
+      "tools_over_1000_chars": 14,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 3716,
-          "tokens_estimate": 929
+          "chars": 4043,
+          "tokens_estimate": 1011
         },
         {
           "name": "cognition_assistant_placement",
@@ -384,15 +384,15 @@
     {
       "id": "coder_work",
       "tool_count": 58,
-      "total_chars": 50121,
-      "tokens_estimate": 12531,
+      "total_chars": 50541,
+      "tokens_estimate": 12636,
       "tools_over_1000_chars": 14,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 3812,
-          "tokens_estimate": 953
+          "chars": 4139,
+          "tokens_estimate": 1035
         },
         {
           "name": "cognition_browser_act",

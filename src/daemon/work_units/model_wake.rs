@@ -150,10 +150,6 @@ impl WorkUnitHost {
         if wake.input.deadline <= chrono::Utc::now()
             || unit.state == WorkUnitState::Cancelled
             || unit.scope_revision != wake.input.expected_scope_revision
-            || self
-                .store
-                .peer_coordination_scope_digest(domain, &unit.work_unit_id)?
-                != wake.scope_digest
         {
             self.block_model_wake(
                 domain,
@@ -348,8 +344,6 @@ pub(crate) async fn verify_admission(
                 if unit.state == WorkUnitState::Paused
                     || unit.state == WorkUnitState::Cancelled
                     || unit.scope_revision != record.wake.input.expected_scope_revision
-                    || store.peer_coordination_scope_digest(&domain, &unit.work_unit_id)?
-                        != record.wake.scope_digest
                     || record.wake.input.deadline <= chrono::Utc::now()
                     || !store.provider_stage_is_current(
                         &domain,
@@ -782,6 +776,7 @@ mod tests {
         apply(
             "accept",
             WorkGraphMutation::AcceptWork {
+                owner_turn: None,
                 work_unit_id: "unit".into(),
                 intent: "Read the result".into(),
                 kind: WorkUnitKind::Finite,

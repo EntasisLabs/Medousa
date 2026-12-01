@@ -17,7 +17,7 @@ impl WorkGraphStore {
             .filter(|subscription| subscription.recipient_actor_id == actor)
             .ok_or_else(|| invalid("subscription is not owned by this actor"))?;
         let limit = query.limit.unwrap_or(16).clamp(1, 32);
-        let mut pending = snapshot.pending_events(subscription);
+        let mut pending = snapshot.pending_events(subscription, limit + 1)?;
         let has_more = pending.len() > limit;
         pending.truncate(limit);
         Ok(WorkEventsPage {
@@ -58,21 +58,15 @@ impl Snapshot {
     pub(super) fn pending_events(
         &self,
         subscription: &WorkEventSubscription,
-    ) -> Vec<&CommittedCommand> {
-        let mut events: Vec<_> = self
-            .commands
-            .values()
-            .filter(|command| {
-                command.receipt.revision > subscription.acknowledged_revision
-                    && subscription
-                        .stopped_at_revision
-                        .is_none_or(|stop| command.receipt.revision < stop)
-                    && command.receipt.committed_at < subscription.input.expires_at
-                    && self.matches_subscription(subscription, command)
-            })
-            .collect();
-        events.sort_by_key(|command| command.receipt.revision);
-        events
+        limit: usize,
+    ) -> Result<Vec<CommittedCommand>> {
+        self.select_events(subscription.acknowledged_revision, limit, |command| {
+            subscription
+                .stopped_at_revision
+                .is_none_or(|stop| command.receipt.revision < stop)
+                && command.receipt.committed_at < subscription.input.expires_at
+                && self.matches_subscription(subscription, command)
+        })
     }
 
     fn matches_subscription(
@@ -223,7 +217,7 @@ impl Snapshot {
         // Only the next matched event can advance custody. Unrelated journal
         // entries are skipped, never another pending completion or observation.
         if self
-            .pending_events(subscription)
+            .pending_events(subscription, 1)?
             .first()
             .map(|command| command.receipt.revision)
             != Some(event_revision)

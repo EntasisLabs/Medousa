@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use medousa_forge::forge::Forge;
-use medousa_forge::model::WorkState;
+use medousa_forge::model::{EnvironmentKind, WorkState};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::state::AppState;
@@ -128,6 +128,16 @@ struct TreeUsage {
     newest_modified_unix_seconds: u64,
 }
 
+impl TreeUsage {
+    fn add(&mut self, child: TreeUsage) {
+        self.physical_bytes = self.physical_bytes.saturating_add(child.physical_bytes);
+        self.file_count = self.file_count.saturating_add(child.file_count);
+        self.newest_modified_unix_seconds = self
+            .newest_modified_unix_seconds
+            .max(child.newest_modified_unix_seconds);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CacheCandidate {
     usage: ForgeCacheUsage,
@@ -175,7 +185,8 @@ pub fn storage_usage_report(
     validate_settings(&settings)?;
     let forge_root = forge.store().root();
     let worktrees_root = forge_root.join("worktrees");
-    let protections = repository_protections(forge)?;
+    let items = forge.list().map_err(|err| err.to_string())?;
+    let protections = repository_protections(&items, &worktrees_root);
     let mut warnings = Vec::new();
     let candidates = scan_cache_candidates(&worktrees_root, &protections, &mut warnings);
     let cache_paths = candidates
@@ -185,7 +196,22 @@ pub fn storage_usage_report(
 
     let forge_metadata_exclusions = HashSet::from([worktrees_root.clone()]);
     let forge_metadata = scan_tree_excluding(forge_root, &forge_metadata_exclusions, &mut warnings);
-    let forge_worktrees = scan_tree_excluding(&worktrees_root, &cache_paths, &mut warnings);
+    let mut forge_worktrees = scan_tree_excluding(&worktrees_root, &cache_paths, &mut warnings);
+    let mut measured = HashSet::new();
+    for item in &items {
+        for environment in item.environment.iter().chain(
+            item.attempts
+                .iter()
+                .filter_map(|attempt| attempt.environment.as_ref()),
+        ) {
+            if environment.kind == EnvironmentKind::GitWorktree
+                && !environment.worktree.starts_with(&worktrees_root)
+                && measured.insert(&environment.worktree)
+            {
+                forge_worktrees.add(scan_tree(&environment.worktree, &mut warnings));
+            }
+        }
+    }
     let build_caches = candidates
         .iter()
         .fold(TreeUsage::default(), |mut total, candidate| {
@@ -313,7 +339,9 @@ pub fn maintain_storage(
         };
         let mut status = "planned".to_string();
         if !dry_run {
-            let protections = repository_protections(forge)?;
+            let items = forge.list().map_err(|err| err.to_string())?;
+            let protections =
+                repository_protections(&items, &forge.store().root().join("worktrees"));
             if protections.contains_key(&cache.repository_key) {
                 status = "skipped_became_protected".to_string();
             } else if let Some(path) = candidate_paths.get(&cache.repository_key) {
@@ -384,15 +412,21 @@ fn selected_bytes(caches: &[ForgeCacheUsage], selected: &HashMap<String, String>
         })
 }
 
-fn repository_protections(forge: &Forge) -> Result<HashMap<String, String>, String> {
+fn repository_protections(
+    items: &[medousa_forge::model::WorkItem],
+    worktrees_root: &Path,
+) -> HashMap<String, String> {
     let mut protections = HashMap::new();
-    for item in forge.list().map_err(|err| err.to_string())? {
+    for item in items {
         if item.state.is_terminal() {
             continue;
         }
         let Some(environment) = item.environment.as_ref() else {
             continue;
         };
+        if !environment.worktree.starts_with(worktrees_root) {
+            continue;
+        }
         let Some(group) = environment
             .worktree
             .parent()
@@ -408,7 +442,7 @@ fn repository_protections(forge: &Forge) -> Result<HashMap<String, String>, Stri
         };
         protections.insert(group, reason);
     }
-    Ok(protections)
+    protections
 }
 
 fn scan_cache_candidates(
@@ -508,11 +542,7 @@ fn scan_tree_excluding(
         match entry {
             Ok(entry) => {
                 let child = scan_tree_excluding(&entry.path(), excluded, warnings);
-                usage.physical_bytes = usage.physical_bytes.saturating_add(child.physical_bytes);
-                usage.file_count = usage.file_count.saturating_add(child.file_count);
-                usage.newest_modified_unix_seconds = usage
-                    .newest_modified_unix_seconds
-                    .max(child.newest_modified_unix_seconds);
+                usage.add(child);
             }
             Err(err) => warnings.push(format!("cannot enumerate {}: {err}", path.display())),
         }
@@ -757,8 +787,21 @@ mod tests {
             .register("active", "protect cache", &repo, "main", "user", &actor())
             .unwrap();
         let item = forge.provision(&item.id, &actor()).unwrap();
-        let environment = item.environment.expect("environment");
-        let group = environment.worktree.parent().unwrap();
+        let mut environment = item.environment.expect("environment");
+        let shared_cache = environment.worktree.parent().unwrap().join(".cache/shared");
+        write_sized(&shared_cache, 16_384);
+        let group = data.join("forge/worktrees/legacy-group");
+        environment.worktree = group.join("legacy-project");
+        forge
+            .store()
+            .append(
+                &item.id,
+                &actor(),
+                medousa_forge::events::EventPayload::EnvironmentProvisioned {
+                    env: Box::new(environment),
+                },
+            )
+            .unwrap();
         let cache_file = group.join(".cache/cargo-target/object.o");
         write_sized(&cache_file, 16_384);
         let settings = StorageGovernorSettings {
@@ -772,6 +815,7 @@ mod tests {
         let report = maintain_storage(data, &forge, settings, false).expect("maintenance");
         assert!(cache_file.exists());
         assert!(report.actions.is_empty());
+        assert!(shared_cache.is_file());
         assert!(report.before.forge_caches[0].protected);
         assert!(
             report.before.forge_caches[0]

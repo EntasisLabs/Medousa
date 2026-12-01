@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::{MAX_COMMAND_BYTES, WorkGraphStore};
+use crate::{MAX_COMMAND_BYTES, WorkGraphStore, same_blocker};
 use medousa_store::{
     PersistenceError, PersistenceErrorKind, TransactionFaultPoint, TransactionFaults,
 };
@@ -60,6 +60,7 @@ fn record(
 
 fn accept(id: &str, scope: WorkScope) -> WorkGraphMutation {
     WorkGraphMutation::AcceptWork {
+        owner_turn: None,
         work_unit_id: id.into(),
         intent: "Keep the launch ready".into(),
         kind: WorkUnitKind::Finite,
@@ -331,7 +332,7 @@ fn provider_results_are_exact_and_feed_durable_hooks_without_claiming_work_satis
             )
             .unwrap_err()
             .to_string()
-            .contains("provider work requires native outcome qualification")
+            .contains("satisfaction requires the current qualified provider review")
     );
 }
 
@@ -1217,7 +1218,6 @@ fn cancellation_does_not_refund_custody_and_only_native_not_started_settlement_r
 #[test]
 fn exact_conversations_join_existing_work_and_legacy_commands_still_replay() {
     let dir = tempdir();
-    let store = WorkGraphStore::open(dir.path()).unwrap();
     let origin = medousa_types::SessionRef {
         authority_id: domain("user:a").authority_id,
         session_id: medousa_types::SessionId::parse("origin-session").unwrap(),
@@ -1227,18 +1227,33 @@ fn exact_conversations_join_existing_work_and_legacy_commands_still_replay() {
         *field = Some(origin.clone());
     }
     let request = command("legacy-accept", 0, mutation);
-    store
-        .apply(&domain("user:a"), request.clone(), provenance())
+    // Build a v1 snapshot with pre-scope metadata and its original receipt.
+    let mut legacy = super::Snapshot::empty(&domain("user:a"));
+    legacy.revision = 1;
+    legacy
+        .mutate(request.mutation.clone(), provenance(), None)
         .unwrap();
-    // Model an on-disk foundation snapshot; adding fields must not invalidate
-    // its immutable command digest or change its accepted identity.
+    legacy.commands.insert(
+        request.command_id.clone(),
+        super::CommittedCommand {
+            command: request.clone(),
+            provenance: provenance(),
+            admitted_revision: None,
+            digest: super::digest(&(&request, provenance())).unwrap(),
+            receipt: WorkGraphReceipt {
+                command_id: request.command_id.clone(),
+                revision: 1,
+                committed_at: chrono::Utc::now(),
+                replayed: false,
+            },
+        },
+    );
     let path = dir.path().join(
-        super::WorkGraphStore::path(&domain("user:a"), "json")
+        WorkGraphStore::path(&domain("user:a"), "json")
             .unwrap()
             .to_string(),
     );
-    let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut snapshot = serde_json::to_value(&legacy).unwrap();
     let unit = snapshot["work_units"]["work"].as_object_mut().unwrap();
     for field in ["scope_revision", "readiness", "conversations", "budget"] {
         unit.remove(field);
@@ -2297,64 +2312,96 @@ fn native_facts_cannot_be_downgraded_by_model_claims() {
 }
 
 #[test]
-fn full_registry_keeps_history_and_replay_receipts_without_evicting_work() {
+fn long_project_crosses_both_legacy_limits_and_closes_after_restart() {
     let dir = tempdir();
+    let owner = domain("user:a");
+    let proof = resource(ResourceKind::Assignment, "accepted");
+    let first = command("first", 0, accept("long-project", WorkScope::default()));
     let store = WorkGraphStore::open(dir.path()).unwrap();
-    let first = command("first", 0, accept("first", WorkScope::default()));
-    store
-        .apply(&domain("user:a"), first.clone(), provenance())
-        .unwrap();
-    let mut revision = 1;
-    loop {
-        let mut mutation = accept(&format!("large-{revision}"), WorkScope::default());
-        if let WorkGraphMutation::AcceptWork {
-            intent,
-            completion_condition,
-            ..
-        } = &mut mutation
-        {
-            *intent = "i".repeat(8192);
-            *completion_condition = "c".repeat(4096);
-        }
-        let result = store.apply(
-            &domain("user:a"),
-            command(&format!("large-{revision}"), revision, mutation),
-            provenance(),
-        );
-        match result {
-            Ok(_) => revision += 1,
-            Err(error) => {
-                assert_eq!(error.kind, PersistenceErrorKind::Overloaded);
-                break;
-            }
-        }
-        assert!(
-            revision < 100,
-            "snapshot byte limit must bound accepted work"
-        );
-    }
-    assert!(
+    let receipt = store.apply(&owner, first.clone(), provenance()).unwrap();
+    // Hold a concurrent read snapshot while publishing new revisions.
+    let reader = store.read_state(&owner, false).unwrap();
+    for rev in 1..=4097 {
         store
-            .apply(&domain("user:a"), first, provenance())
-            .unwrap()
-            .replayed
-    );
-    assert_eq!(
-        store.work_unit(&domain("user:a"), "first").unwrap().state,
-        WorkUnitState::Accepted
-    );
-    let events = store
+            .apply(
+                &owner,
+                command(
+                    &format!("observation-{rev}"),
+                    rev,
+                    record(
+                        proof.clone(),
+                        &format!("native evidence {rev}"),
+                        ResourceResolution::Available,
+                    ),
+                ),
+                provenance(),
+            )
+            .unwrap();
+    }
+    assert_eq!(reader.select_events(0, 2, |_| true).unwrap().len(), 1);
+    drop(reader);
+    drop(store);
+    let reopened = WorkGraphStore::open(dir.path()).unwrap();
+    let replay = reopened.apply(&owner, first, provenance()).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.committed_at, receipt.committed_at);
+    let page = reopened
         .query(
-            &domain("user:a"),
+            &owner,
             WorkGraphQuery {
                 collection: WorkGraphCollection::Events,
-                limit: Some(100),
+                limit: Some(2),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(events.revision, revision);
-    assert_eq!(events.items.len() as u64, revision);
+    assert_eq!(page.revision, 4098);
+    assert_eq!(page.items.len(), 2);
+    assert!(page.next_cursor.is_some());
+    apply(
+        &reopened,
+        page.revision,
+        WorkGraphMutation::SetState {
+            work_unit_id: "long-project".into(),
+            state: WorkUnitState::Satisfied,
+            reason: "Verified returned work".into(),
+            evidence: vec![proof],
+        },
+    );
+    assert_eq!(
+        reopened.work_unit(&owner, "long-project").unwrap().state,
+        WorkUnitState::Satisfied
+    );
+}
+
+#[test]
+fn missing_domain_header_never_resets_committed_rows() {
+    let dir = tempdir();
+    let owner = domain("user:a");
+    let store = WorkGraphStore::open(dir.path()).unwrap();
+    apply(&store, 0, accept("existing", WorkScope::default()));
+    let header = dir
+        .path()
+        .join(WorkGraphStore::path(&owner, "json").unwrap().to_string());
+    std::fs::remove_file(header).unwrap();
+    assert_eq!(
+        store
+            .query(&owner, WorkGraphQuery::default())
+            .unwrap_err()
+            .kind,
+        PersistenceErrorKind::Corruption
+    );
+    assert_eq!(
+        store
+            .apply(
+                &owner,
+                command("reset", 0, accept("new", WorkScope::default())),
+                provenance()
+            )
+            .unwrap_err()
+            .kind,
+        PersistenceErrorKind::Corruption
+    );
 }
 
 #[cfg(unix)]
@@ -2516,6 +2563,11 @@ fn native_peer_scope_pin_tracks_resource_versions_without_coupling_contact_or_gr
             .peer_coordination_scope_digest(&owner, "work")
             .unwrap(),
         pin
+    );
+    assert!(
+        store
+            .peer_coordination_custody(&owner, "work", accepted.revision, &pin)
+            .is_ok()
     );
     assert_eq!(
         store.work_unit(&owner, "work").unwrap().scope_revision,
@@ -4310,4 +4362,87 @@ fn whole_provider_plan_rejects_overflow_and_reused_identity_and_can_close_future
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn same_blocker_requires_three_distinct_owner_turns_and_survives_restart() {
+    let dir = tempdir();
+    let owner = domain("user:a");
+    let mut mutation = accept("work", WorkScope::default());
+    if let WorkGraphMutation::AcceptWork {
+        owner_turn, origin, ..
+    } = &mut mutation
+    {
+        *owner_turn = Some("human".into());
+        *origin = Some(medousa_types::SessionRef {
+            authority_id: owner.authority_id.clone(),
+            session_id: medousa_types::SessionId::parse("ses_owner").unwrap(),
+        });
+    }
+    apply(&WorkGraphStore::open(dir.path()).unwrap(), 0, mutation);
+    // Activity on another unit can race an Assistant that already read its own unit.
+    apply(
+        &WorkGraphStore::open(dir.path()).unwrap(),
+        1,
+        accept("other", WorkScope::default()),
+    );
+    for (i, (turn, reason, count)) in [
+        ("one", "unavailable", 1),
+        ("one", "unavailable", 1),
+        ("two", "GitHub token missing for push to origin", 1),
+        // Reworded and with an identifier: still the same blocker.
+        ("three", "Still cannot push to origin: GitHub token is missing (attempt 2)", 2),
+        ("four", "push to origin blocked, github token missing", 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = WorkGraphStore::open(dir.path()).unwrap();
+        let command = command(
+            &format!("audit-{i}"),
+            if i == 0 { 1 } else { (i + 2) as u64 },
+            WorkGraphMutation::SetState {
+                work_unit_id: "work".into(),
+                state: WorkUnitState::NeedsAttention,
+                reason: reason.into(),
+                evidence: vec![],
+            },
+        );
+        store
+            .apply_checked_from_turn(
+                &owner,
+                command,
+                RecordProvenance {
+                    source: RecordSource::ModelInferred,
+                    ..provenance()
+                },
+                Some(turn),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let saved = store.work_unit(&owner, "work").unwrap();
+        assert_eq!(saved.blocker_audit.unwrap().attempts, count);
+        assert_eq!(
+            saved.state,
+            if count == 3 {
+                WorkUnitState::NeedsAttention
+            } else {
+                WorkUnitState::Active
+            }
+        );
+    }
+}
+
+#[test]
+fn blocker_audit_treats_rewording_as_the_same_blocker() {
+    assert!(same_blocker(
+        "GitHub token missing for push to origin",
+        "Still cannot push to origin: GitHub token is missing (attempt 2)"
+    ));
+    assert!(same_blocker("Tests fail", "Tests fail in auth module after merge"));
+    assert!(!same_blocker(
+        "GitHub token missing for push to origin",
+        "Integration tests fail in the auth module"
+    ));
+    assert!(!same_blocker("unavailable", "GitHub token missing"));
 }

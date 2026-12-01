@@ -156,6 +156,7 @@ pub struct SurfaceCapabilities {
 pub struct TurnExecutionContext {
     pub(crate) session_waits: crate::delegation::session_results::SessionWaits,
     handle: TurnHandle,
+    owner_request_turn: Option<String>,
     turn_id: Arc<str>,
     correlation_id: Arc<str>,
     session_id: SessionId,
@@ -192,6 +193,7 @@ impl TurnExecutionContext {
         Self {
             session_waits: Default::default(),
             handle: TurnHandle::new(),
+            owner_request_turn: None,
             turn_id: turn_id.into(),
             correlation_id: correlation_id.into(),
             session_id,
@@ -294,6 +296,15 @@ impl TurnExecutionContext {
 
     /// Native admission captures origin once; later session wakes cannot
     /// change the authority of an already running tool call.
+    pub fn owner_request_turn(&self) -> &str {
+        self.owner_request_turn.as_deref().unwrap_or(self.turn_id())
+    }
+
+    pub fn with_owner_request_turn(mut self, origin: Option<String>) -> Self {
+        self.owner_request_turn = origin;
+        self
+    }
+
     pub fn with_wake_source(mut self, source: medousa_types::wake::WakeSource) -> Self {
         self.wake_source = Some(source);
         self

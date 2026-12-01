@@ -131,11 +131,25 @@ pub async fn spawn_turn_ticket(
     if turn_id.starts_with(crate::creative_jobs::TURN_PREFIX) {
         crate::creative_jobs::verify_admission(&principal, &turn_id, &interactive_request).await?;
     }
-    if turn_id.starts_with("agent_message_") {
+    let callback_origin = if turn_id.starts_with("agent_message_") {
         crate::agent_messaging::verify_admission(&principal, &turn_id, &interactive_request)
             .await
-            .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
-    }
+            .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?
+    } else if principal.kind() == crate::request_principal::PrincipalKind::Continuation
+        && let Some(handle) = turn_id.strip_prefix("process_")
+    {
+        crate::process_supervisor::owner_turn_for_result(
+            handle,
+            session_id.as_str(),
+            &principal_profile_id,
+        )
+        .map(|turn| crate::agent_messaging::CallbackOrigin {
+            turn,
+            require_owner: false,
+        })
+    } else {
+        None
+    };
     if turn_id.starts_with("handoff_wake_") || session_id.as_str().starts_with("ses_handoff_") {
         return Err((
             StatusCode::CONFLICT,
@@ -283,6 +297,29 @@ pub async fn spawn_turn_ticket(
             .as_ref()
             .and_then(|surface| surface.channel_surface.clone()),
     };
+    let (principal, owner_request_turn) = if callback_origin.is_some()
+        || (interactive_request.persist_user_turn && principal.credential_id().is_some())
+    {
+        let owner = continuation_scope
+            .identity_user_id
+            .clone()
+            .unwrap_or_default();
+        super::owner_turn::bind(
+            state,
+            principal,
+            owner,
+            session_id.to_string(),
+            turn_id.clone(),
+            callback_origin.as_ref().map(|origin| origin.turn.clone()),
+            callback_origin
+                .as_ref()
+                .is_some_and(|origin| origin.require_owner),
+        )
+        .await
+        .map_err(|error| (StatusCode::FORBIDDEN, error.to_string()))?
+    } else {
+        (principal, None)
+    };
     let mut execution_context = crate::agent_runtime::execution_context::TurnExecutionContext::new(
         turn_id.clone(),
         turn_id.clone(),
@@ -303,6 +340,7 @@ pub async fn spawn_turn_ticket(
             .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30 * 60)),
         continuation_scope.clone(),
     )
+    .with_owner_request_turn(owner_request_turn)
     .with_wake_source(
         interactive_request
             .wake
@@ -468,7 +506,7 @@ pub async fn spawn_turn_ticket(
     tokio::spawn(async move {
         let _execution_lease = execution_lease;
         let _handle = run_turn(lifecycle_ports, envelope, || async {
-            crate::agent_runtime::run_daemon_interactive_turn(
+            Box::pin(crate::agent_runtime::run_daemon_interactive_turn(
                 &turn_id_for_task,
                 interactive_request,
                 &backend,
@@ -479,7 +517,7 @@ pub async fn spawn_turn_ticket(
                 Some(continuation_scope),
                 execution_context,
                 Some(session_hooks),
-            )
+            ))
             .await;
 
             if let Some(job_id) = ask_job_id_for_notify.as_deref() {

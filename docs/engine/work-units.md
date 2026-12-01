@@ -10,7 +10,32 @@ overlay observations, repository identities, Forge lifecycle metadata, and exact
 artifact/component/feed observations. A bounded native executor → reviewer
 controller can now be registered separately with `work.coordinate`. Provider
 federation, automatic fix loops, and contact delivery remain subsequent steps.
-Recording a responsibility alone does not launch an executor or register a schedule.
+An Assistant that accepts finite work owns its return route in the originating chat.
+Direct local Coder handoffs from one human request share a Work Unit, including
+handoffs to different Git projects. An explicit `work_unit_id` continues an
+existing unit owned by that chat. The host binds each assignment before dispatch.
+A sender review has a durable native receipt. A linked handoff review response
+includes `work_unit_projection` with value `recorded` or `pending`. The daemon
+retries pending publication using the saved verdict, including after restart
+and for units that have stopped waking. Reconciliation only publishes evidence.
+
+Each Assistant turn receives a bounded summary of the active units owned by its chat.
+Automatic local Coder dispatch and owner reconciliation support unbudgeted finite
+work. Explicit execution budgets require an adapter that can meter the work.
+Paired-workshop delegates use signed remote completion delivery.
+Other participants may still record passive responsibilities.
+
+The daemon checks assigned work after receipt delivery and on restart. While Coders
+run, the Assistant waits. When a review or integration decision is due, its turn
+receives the original objective, completion condition, and current assignment
+reports. A stopped native Coder leaves an interrupted receipt and its workspace
+for inspection. The assigning Assistant reviews the return, requests corrections
+when needed, and records `set_state: satisfied` with evidence of the combined
+outcome. For a blocker that requires user input, the Assistant records `needs_attention`
+with its reason. The unit stays active for two checks. Reporting the same reason
+on a third distinct turn sets `needs_attention`. A change of reason starts a new
+count. An owner state decision can commit across unrelated graph updates when
+the unit and the evidence it cites still match the observed revision. Session authentication and live runtime policy govern tool access.
 
 ## Access and identity
 
@@ -622,12 +647,19 @@ admission and settlement adapters are connected.
 
 ## Persistence and recovery
 
-One capability-confined JSON snapshot per domain contains current records and
-immutable command history. Domain filenames are domain-separated SHA-256 keys,
-not raw owner IDs. Cross-process writers use a nonblocking advisory lock and
-compare the expected domain revision. Each atomic snapshot publishes intent,
-effects, and the replay receipt together, with file and parent sync fences
-subject to the platform guarantees of `medousa-store`.
+Each domain has a small JSON header and a transactional redb database under
+`work_units/`. The database stores current records by identity and immutable
+commands by revision, with an index for command replay. Each commit saves
+the changed records, original command, receipt and domain revision together.
+Domain filenames derive from the authority and owner. Writers still take the
+cross-process domain lock and check the expected revision.
+
+The first new mutation imports an existing v1 JSON registry, preserving its
+revisions, evidence, and original replay receipts. Migration syncs the database
+before atomically replacing the legacy JSON with a v2 header. Older daemons
+reject the new header. To preserve a rollback point, stop the daemon and back
+up the whole directory before upgrading. Restoring that backup restores the
+state as of the backup.
 
 Retry the exact command after an uncertain write outcome. Its original receipt
 is returned with `replayed: true`, even after later commits. Changing command
@@ -635,11 +667,10 @@ content or provenance under the same ID is a conflict. A new mutation requires
 a new command ID and the current revision. No title or session-name matching
 merges responsibilities.
 
-The foundation bounds commands to 32 KiB, snapshots to 1 MiB, each record
-collection to 4,096 entries, and each scope to 128 explicit members. Full stores
-reject new writes without evicting intent or replay history; journal growth and
-compaction remain a subsequent storage milestone. Corrupt, mismatched-domain,
-or unsupported-version snapshots fail without resetting the domain. Native
+A command can contain up to 32 KiB and a scope can name 128 explicit members.
+Event pages read from the revision index. Total registry bytes and the number of
+committed commands can grow with the project. Retained history remains available
+for replay. Actual storage errors propagate to the caller. Native
 tombstones preserve relationships and prevent identity reuse after deletion.
 
 All daemon file operations enter through `ForgeExecutionService`; no graph
@@ -682,8 +713,7 @@ verdict do not approve work.
 
 Registration freezes the scope generation and recorded resource versions.
 Native dispatch checks them before claiming, before startup, and after provider
-handshake. It checks current owner/source visibility and grants too. Scope or
-resource-version changes, pause, cancellation, supersession, unknown execution
+handshake. It checks current owner/source visibility and grants too. Changes to the selected scope, pause, cancellation, supersession, unknown execution
 custody, or loss of native work ownership block new stage admission. Executor completion
 is observed from the native terminal receipt, then the runtime pins a clean
 checkout on its governed branch before admitting review. Dirty or unavailable
@@ -719,11 +749,10 @@ current Forge ownership and source-context visibility; `work.get` retains the
 owner's saved intent metadata independently. `work.get`
 shows published work state and evidence. An explicit approval for the current
 revision publishes both native Assignment references using their actual ledger
-IDs and can satisfy the work. Changes
-requested, failed/interrupted execution, invalid review, changed revision, and
-elapsed deadline publish `needs_attention`. Model state claims cannot satisfy
-registered execute/review work, even after
-rescoping; satisfaction writes require an available native control registry.
+IDs and leaves the unit waiting for Assistant acceptance. Changes requested,
+interruptions and stale review evidence return to the owner for reconciliation.
+Closure requires the assigning session, the current scope generation and an
+approved review of the exact current revision.
 Native results survive a crash before work publication and replay without repeating either provider effect. A deadline
 blocks new stages; it does not invent cancellation or settlement of existing custody.
 
@@ -823,10 +852,10 @@ expired deadlines remain explicit qualifications with no approving decision.
 
 These records are attributable provider outcomes and qualified review evidence.
 For newly associated requests, the admitted runtime stage controller consumes
-callbacks and can publish verified work satisfaction as described below. It does
+callbacks and publishes qualified review evidence for Assistant acceptance. It does
 not reopen terminal work or send contact. A separately admitted internal model
 wake can analyze the terminal result as described below. Model mutations cannot
-manufacture these records or satisfy a provider-associated unit. Ordinary
+manufacture these records. Assistant closure requires a current qualified provider review. Ordinary
 WhatsApp/Slack messages, reactions and transport acceptance remain conversation
 observations. Live provider transport acceptance
 remains a qualification gate. Native executor completion can trigger one saved
@@ -848,7 +877,7 @@ slots, and corrupt snapshots are retained rather than reset.
 The runtime consumes one callback at a time. Progress is an observation;
 questions and failures require attention. A bare execution completion moves work
 to waiting for review. An exact native executor source named by `review_of` pins
-the review stage; only a qualified review approval can satisfy the unit. Changes
+the review stage; a qualified review approval leaves the unit waiting for the Assistant to verify the outcome. Changes
 requested, malformed verdicts, expired results or changed checkout revisions
 require attention. Stage publication rechecks source visibility, native custody,
 current scope/resources, the deadline and a clean checkout while holding Forge
@@ -913,7 +942,7 @@ deadline, derived internal session and frozen model route. Only that request's
 authenticated completed/failed terminal can trigger analysis. Progress and ordinary
 chat replies do not. The runtime saves a stable attempt identity and prompt digest
 before admitting the canonical turn ticket. Ticket admission rechecks current work,
-resource versions, source visibility, stage custody, deadline and parent budgets.
+selected scope, source visibility, stage custody, deadline and parent budgets.
 Paused work retains an unstarted wake; cancelled, rescoped, expired or superseded
 work cannot start one. A qualified satisfied unit may retain this read-only
 analysis without reopening work.

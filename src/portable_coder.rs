@@ -467,7 +467,6 @@ mod daemon_runner {
                 PortableCoderToolRegistry::new(
                     Arc::clone(&self.agent.tool_registry),
                     Arc::clone(&self.agent.tool_catalog),
-                    task.work_policy.clone(),
                     task.effective_tool_names(),
                     guard,
                 )

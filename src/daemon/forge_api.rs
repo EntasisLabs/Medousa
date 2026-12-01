@@ -1713,6 +1713,28 @@ async fn start_item(
     .await
 }
 
+fn assignment_starting_branch(
+    forge: &Forge,
+    repo: &FsPath,
+    mode: medousa_forge::model::WorkspaceMode,
+) -> ApiResult<String> {
+    if mode == medousa_forge::model::WorkspaceMode::Isolated
+        && let Some(branch) = forge.git().suggested_base_ref(repo).map_err(map_err)?
+    {
+        return Ok(branch);
+    }
+    forge
+        .git()
+        .current_branch(repo)
+        .map_err(map_err)?
+        .ok_or_else(|| {
+            request_error(
+                StatusCode::BAD_REQUEST,
+                "repository has no checked-out local branch",
+            )
+        })
+}
+
 pub(crate) async fn create_owned_undertaking(
     state: &AppState,
     owner: String,
@@ -1736,22 +1758,11 @@ pub(crate) async fn create_owned_undertaking(
                             .map_err(map_err)?
                         {
                             Some(reference) => reference,
-                            None => context
-                                .forge
-                                .git()
-                                .suggested_base_ref(&repo_path)
-                                .map_err(map_err)?
-                                .or(context
-                                    .forge
-                                    .git()
-                                    .current_branch(&repo_path)
-                                    .map_err(map_err)?)
-                                .ok_or_else(|| {
-                                    request_error(
-                                        StatusCode::BAD_REQUEST,
-                                        "repository has no usable starting branch",
-                                    )
-                                })?,
+                            None => assignment_starting_branch(
+                                &context.forge,
+                                &repo_path,
+                                input.workspace_mode,
+                            )?,
                         },
                     };
                     start_item_from_setup_context(
@@ -12120,6 +12131,42 @@ mod source_tests {
             "/workspace/project"
         );
         assert_eq!(command.base_ref.as_str(), "main");
+    }
+
+    #[test]
+    fn current_assignment_selects_the_checked_out_topic_branch() {
+        use medousa_forge::model::WorkspaceMode;
+        let repo = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let forge = Forge::open(store.path()).unwrap();
+        for args in [
+            &["init", "-b", "main", "--template="][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+            &["switch", "-c", "topic"],
+        ] {
+            assert!(
+                std::process::Command::new(forge.git().binary())
+                    .current_dir(repo.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_eq!(
+            assignment_starting_branch(&forge, repo.path(), WorkspaceMode::AttachedCheckout)
+                .unwrap(),
+            "topic"
+        );
     }
 
     #[test]

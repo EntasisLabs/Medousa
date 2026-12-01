@@ -307,31 +307,6 @@ async fn prepare_worker_coder(
             "destination Coder project has no Forge execution admission".into(),
         )
     })?;
-    admission
-        .run(
-            medousa_forge::execution::ExecutionClass::StoreIo,
-            64 * 1024,
-            {
-                let forge = forge.clone();
-                let work_id = work_id.clone();
-                let session_id = record.session_id.clone();
-                let turn_id = record.work_id.clone();
-                move || {
-                    super::super::daemon_interactive_turn::prepare_native_coder_handoff(
-                        &forge,
-                        &work_id,
-                        &session_id,
-                        &turn_id,
-                    )
-                }
-            },
-        )
-        .await
-        .map_err(|error| {
-            stasis::prelude::StasisError::PortFailure(format!(
-                "cannot hand the destination workspace to Coder: {error}"
-            ))
-        })?;
     let executor = medousa_forge::model::ExecutorDescriptor {
         kind: "medousa-coder".to_string(),
         detail: json!({
@@ -343,13 +318,24 @@ async fn prepare_worker_coder(
             "remote": record.disposition == TurnWorkDisposition::Delegated,
         }),
     };
-    let (item, lease) = forge
-        .begin_collaborative_workspace_attempt(
-            &work_id,
-            executor,
-            Some(std::process::id()),
-            &medousa_forge::forge::Forge::system_actor(),
+    let (_, lease) = admission
+        .run(
+            medousa_forge::execution::ExecutionClass::RepositoryMetadata,
+            65536,
+            {
+                let forge = forge.clone();
+                let work_id = work_id.clone();
+                move || {
+                    forge.begin_collaborative_workspace_attempt(
+                        &work_id,
+                        executor,
+                        Some(std::process::id()),
+                        &medousa_forge::forge::Forge::system_actor(),
+                    )
+                }
+            },
         )
+        .await
         .map_err(|error| {
             stasis::prelude::StasisError::PortFailure(format!(
                 "cannot acquire destination Coder authority: {error}"
@@ -425,7 +411,6 @@ async fn prepare_worker_coder(
             agent.tool_catalog.clone(),
             &authority,
             entry.clone(),
-            item.policy,
         ),
     );
     let shared_space = registry.initial_prompt_appendix().await?;
@@ -2283,7 +2268,6 @@ mod tests {
             Arc::new(InMemoryToolRegistry::default()),
             &authority,
             entry,
-            item.policy.clone(),
         ));
         let worker = PreparedWorkerCoder {
             _authority: authority,

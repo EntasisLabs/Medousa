@@ -27,6 +27,7 @@ pub struct CoordinatorInboxPage {
         UserDomainRef,
         medousa_types::work_coordinator::WorkCoordinatorWakeRecord,
     )>,
+    pub assistant_units: Vec<(UserDomainRef, String)>,
     pub next_cursor: Option<String>,
 }
 
@@ -80,6 +81,7 @@ impl WorkGraphStore {
         let mut inboxes = vec![];
         let mut dispatches = vec![];
         let mut wakes = vec![];
+        let mut assistant_units = vec![];
         let mut cursor = None;
         let mut scanned = 0;
         for entry in entries {
@@ -92,6 +94,7 @@ impl WorkGraphStore {
                     inboxes,
                     dispatches,
                     wakes,
+                    assistant_units,
                     next_cursor: cursor,
                 });
             }
@@ -104,7 +107,7 @@ impl WorkGraphStore {
                 let bytes = self
                     .transaction
                     .root()
-                    .read_limited(&StorePath::parse(&entry.name)?, MAX_SNAPSHOT_BYTES as u64)?;
+                    .read_limited(&StorePath::parse(&entry.name)?, LEGACY_SNAPSHOT_BYTES)?;
                 let header: Header =
                     serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
                 if Self::path(&header.domain, "json")?.to_string() != entry.name {
@@ -137,7 +140,7 @@ impl WorkGraphStore {
                         continue;
                     };
                     if subscription.recipient_actor_id != COORDINATOR_ACTOR
-                        || snapshot.pending_events(subscription).is_empty()
+                        || snapshot.pending_events(subscription, 1)?.is_empty()
                     {
                         continue;
                     }
@@ -148,11 +151,14 @@ impl WorkGraphStore {
                         request_id: record.request.request_id.clone(),
                     });
                     cursor = Some(position);
-                    if inboxes.len() + dispatches.len() + wakes.len() == limit {
+                    if inboxes.len() + dispatches.len() + wakes.len() + assistant_units.len()
+                        == limit
+                    {
                         return Ok(CoordinatorInboxPage {
                             inboxes,
                             dispatches,
                             wakes,
+                            assistant_units,
                             next_cursor: cursor,
                         });
                     }
@@ -166,11 +172,14 @@ impl WorkGraphStore {
                     }
                     dispatches.push((snapshot.domain.clone(), record.dispatch.clone()));
                     cursor = Some(position);
-                    if inboxes.len() + dispatches.len() + wakes.len() == limit {
+                    if inboxes.len() + dispatches.len() + wakes.len() + assistant_units.len()
+                        == limit
+                    {
                         return Ok(CoordinatorInboxPage {
                             inboxes,
                             dispatches,
                             wakes,
+                            assistant_units,
                             next_cursor: cursor,
                         });
                     }
@@ -184,11 +193,41 @@ impl WorkGraphStore {
                     }
                     wakes.push((snapshot.domain.clone(), record.clone()));
                     cursor = Some(position);
-                    if inboxes.len() + dispatches.len() + wakes.len() == limit {
+                    if inboxes.len() + dispatches.len() + wakes.len() + assistant_units.len()
+                        == limit
+                    {
                         return Ok(CoordinatorInboxPage {
                             inboxes,
                             dispatches,
                             wakes,
+                            assistant_units,
+                            next_cursor: cursor,
+                        });
+                    }
+                }
+                for (id, unit) in &snapshot.work_units {
+                    let position = format!("{}&{id}", entry.name);
+                    if after.is_some_and(|a| position.as_str() <= a)
+                        || unit.owner_turn.is_none()
+                        || !matches!(
+                            unit.state,
+                            WorkUnitState::Accepted
+                                | WorkUnitState::Active
+                                | WorkUnitState::Waiting
+                        )
+                    {
+                        continue;
+                    }
+                    assistant_units.push((snapshot.domain.clone(), id.clone()));
+                    cursor = Some(position);
+                    if inboxes.len() + dispatches.len() + wakes.len() + assistant_units.len()
+                        == limit
+                    {
+                        return Ok(CoordinatorInboxPage {
+                            inboxes,
+                            dispatches,
+                            wakes,
+                            assistant_units,
                             next_cursor: cursor,
                         });
                     }
@@ -200,6 +239,7 @@ impl WorkGraphStore {
             inboxes,
             dispatches,
             wakes,
+            assistant_units,
             next_cursor: None,
         })
     }
@@ -233,26 +273,20 @@ impl Snapshot {
                     && record.request.request_id == request
             })
             .ok_or_else(|| invalid("unknown provider stage"))?;
-        let latest =
-            self.commands
-                .values()
-                .filter_map(|command| {
-                    let WorkGraphMutation::ClaimProviderRequest {
-                        conversation_id,
-                        request_id,
-                    } = &command.command.mutation
-                    else {
-                        return None;
-                    };
-                    let stage = self.provider_requests.values().find(|stage| {
-                        stage.request.conversation_id == *conversation_id
-                            && stage.request.request_id == *request_id
-                    })?;
-                    (stage.request.input.work_unit_id == record.request.input.work_unit_id)
-                        .then_some((command.receipt.revision, conversation_id, request_id))
-                })
-                .max_by_key(|(revision, _, _)| *revision);
-        Ok(latest.is_some_and(|(_, c, r)| c == conversation && r == request))
+        let mut latest = None;
+        for stage in self.provider_requests.values().filter(|stage| {
+            stage.dispatch_claimed
+                && stage.request.input.work_unit_id == record.request.input.work_unit_id
+        }) {
+            let rev =
+                self.claim_revision(&stage.request.conversation_id, &stage.request.request_id)?;
+            if latest.is_none_or(|(previous, _)| rev > previous) {
+                latest = Some((rev, &stage.request));
+            }
+        }
+        Ok(latest.is_some_and(|(_, stage)| {
+            stage.conversation_id == conversation && stage.request_id == request
+        }))
     }
 
     pub(super) fn advance_provider_stage(
@@ -276,7 +310,7 @@ impl Snapshot {
             .get(id)
             .filter(|s| s.recipient_actor_id == COORDINATOR_ACTOR)
             .ok_or_else(|| invalid("runtime provider inbox missing"))?;
-        let pending = self.pending_events(subscription);
+        let pending = self.pending_events(subscription, 1)?;
         let command = pending
             .first()
             .filter(|c| c.receipt.revision == revision)
@@ -319,17 +353,15 @@ impl Snapshot {
                 ));
             }
             let allowed = match state {
-                WorkUnitState::Satisfied => {
-                    event.kind == ExternalEventKind::Completed
-                        && event.qualification == WorkProviderQualification::ReviewApproved
-                        && request.input.deadline > Utc::now()
-                }
                 WorkUnitState::Waiting => {
                     event.kind == ExternalEventKind::Completed
-                        && event.qualification == WorkProviderQualification::OutcomeOnly
-                        && request.reviewed.is_none()
+                        && ((event.qualification == WorkProviderQualification::OutcomeOnly
+                            && request.reviewed.is_none())
+                            || (event.qualification == WorkProviderQualification::ReviewApproved
+                                && request.reviewed.is_some()
+                                && request.input.deadline > Utc::now()))
                 }
-                WorkUnitState::NeedsAttention => matches!(
+                WorkUnitState::NeedsAttention | WorkUnitState::Active => matches!(
                     event.kind,
                     ExternalEventKind::Question
                         | ExternalEventKind::Failed
@@ -353,7 +385,7 @@ impl Snapshot {
             self.mutate(WorkGraphMutation::RecordResource {
                 reference: reference.clone(), native_revision: Some(digest(&(&request, &event))?), resolution: ResourceResolution::Available,
                 locator: Some(serde_json::json!({"source":"provider_work_stage", "conversation_id":request.conversation_id, "request_id":request.request_id, "provider":request.provider, "event_id":event.event_id, "kind":event.kind, "qualification":event.qualification, "reviewed":request.reviewed}).to_string()),
-            }, provenance.clone())?;
+            }, provenance.clone(), None)?;
             let mut proof = provenance.clone();
             proof.evidence = vec![reference.clone()];
             self.mutate(
@@ -364,6 +396,7 @@ impl Snapshot {
                     evidence: vec![reference],
                 },
                 proof,
+                None,
             )?;
         }
         self.acknowledge_event(id, revision, reason, provenance)

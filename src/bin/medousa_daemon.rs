@@ -654,6 +654,7 @@ async fn start_daemon() -> Result<()> {
         .map(|adapter| Arc::clone(adapter) as Arc<dyn medousa_runtime::WorkEnvironmentPort>);
 
     let state = AppState {
+        local_credentials: local_credentials.clone(),
         platform: platform.clone(),
         daemon_workers,
         daemon_base_url: medousa::daemon_api::resolve_daemon_public_base_url(bind),

@@ -190,6 +190,7 @@ impl WireMessage {
             next_attempt_at: None,
             observed_phase: None,
             target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }
@@ -1016,6 +1017,7 @@ mod tests {
             next_attempt_at: None,
             observed_phase: None,
             target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }

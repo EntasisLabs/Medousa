@@ -121,6 +121,7 @@ async fn return_worker_result(runtime: &RuntimeComposition, record: &TurnWorkRec
         &record.session_id,
         &record.session_id,
         &record.work_id,
+        record.parent_turn_correlation_id.as_deref(),
         &payload.to_string(),
         medousa_types::wake::WakeSource::WorkerResult,
     )

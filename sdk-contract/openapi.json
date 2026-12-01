@@ -14059,6 +14059,23 @@
         ],
         "type": "string"
       },
+      "WorkAssignmentRef": {
+        "additionalProperties": false,
+        "description": "A native handoff bound to the outcome accepted by the assigning Assistant.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/CoordinationChannelRef"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "channel"
+        ],
+        "type": "object"
+      },
       "WorkBoardColumn": {
         "enum": [
           "backlog",
@@ -14713,6 +14730,12 @@
                   }
                 ]
               },
+              "owner_turn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "scope": {
                 "$ref": "#/components/schemas/WorkScope"
               },
@@ -14726,6 +14749,45 @@
               "kind",
               "operation",
               "scope",
+              "work_unit_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Native admission, committed before dispatch. All assignments for an outcome share the origin session even when they use different repositories.",
+            "properties": {
+              "assignment": {
+                "$ref": "#/components/schemas/WorkAssignmentRef"
+              },
+              "intent": {
+                "description": "Present for implicit creation from the admitted user request.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation": {
+                "enum": [
+                  "bind_assignment"
+                ],
+                "type": "string"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/SessionRef"
+              },
+              "owner_turn": {
+                "type": "string"
+              },
+              "work_unit_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "assignment",
+              "operation",
+              "origin",
+              "owner_turn",
               "work_unit_id"
             ],
             "type": "object"

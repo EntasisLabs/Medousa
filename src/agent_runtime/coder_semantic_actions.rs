@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use genai::chat::Tool;
 use medousa_forge::forge::Forge;
-use medousa_forge::model::{ChangeStatus, ChangedFile, ExecutionLease, WorkPolicy};
+use medousa_forge::model::ExecutionLease;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -345,7 +345,6 @@ pub async fn invoke_symbol_refactor(
     store: &std::sync::Mutex<CoderChangeSetStore>,
     entry: &CoderEntryContext,
     lease: &ExecutionLease,
-    policy: &WorkPolicy,
     input: &Value,
 ) -> Result<Value> {
     let action = required_string(input, "action")?;
@@ -395,7 +394,6 @@ pub async fn invoke_symbol_refactor(
     let plan = build_workspace_edit_plan(
         entry,
         lease,
-        policy,
         &head_oid,
         &path,
         line,
@@ -516,13 +514,13 @@ pub async fn affected_tests(
         paths = forge
             .load(&lease.work_id)
             .and_then(|item| {
-                let environment = item
-                    .environment_for_attempt(&lease.attempt_id)
-                    .ok_or_else(|| {
-                        medousa_forge::ForgeError::EnvironmentDrift(
-                            "Coder attempt has no governed workspace".into(),
-                        )
-                    })?;
+                let environment =
+                    item.environment_for_attempt(&lease.attempt_id)
+                        .ok_or_else(|| {
+                            medousa_forge::ForgeError::EnvironmentDrift(
+                                "Coder attempt has no governed workspace".into(),
+                            )
+                        })?;
                 forge.workspace_changed_files(&item, environment)
             })
             .map_err(|error| input_error(format!("cannot inspect changed paths: {error}")))?
@@ -895,7 +893,6 @@ impl<'a> WorkspaceEditBuilder<'a> {
 fn build_workspace_edit_plan(
     entry: &CoderEntryContext,
     lease: &ExecutionLease,
-    policy: &WorkPolicy,
     head_oid: &str,
     source_path: &str,
     source_line: u32,
@@ -948,7 +945,6 @@ fn build_workspace_edit_plan(
         }
     }
     let (preconditions, operations, files) = builder.finish()?;
-    validate_change_set_policy(policy, &files, &operations)?;
     let annotations = annotation_labels(edit);
     let id = stable_id(
         "changeset",
@@ -978,55 +974,6 @@ fn build_workspace_edit_plan(
         files,
         annotation_labels: annotations,
     })
-}
-
-fn validate_change_set_policy(
-    policy: &WorkPolicy,
-    files: &[ChangeSetFile],
-    operations: &[WorkspaceOperation],
-) -> Result<()> {
-    let mut changed = files
-        .iter()
-        .map(|file| ChangedFile {
-            path: file.path.clone(),
-            status: match file.status.as_str() {
-                "created" => ChangeStatus::Added,
-                "deleted" => ChangeStatus::Deleted,
-                "renamed" => ChangeStatus::Renamed,
-                _ => ChangeStatus::Modified,
-            },
-            old_path: file.old_path.clone(),
-            is_binary: false,
-            byte_size: Some(file.after_bytes as u64),
-        })
-        .collect::<Vec<_>>();
-    let projected_paths = changed
-        .iter()
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.old_path.as_deref()))
-        .map(str::to_string)
-        .collect::<HashSet<_>>();
-    for operation in operations {
-        for path in operation.paths() {
-            if !projected_paths.contains(path) {
-                changed.push(ChangedFile {
-                    path: path.to_string(),
-                    status: ChangeStatus::Modified,
-                    old_path: None,
-                    is_binary: false,
-                    byte_size: None,
-                });
-            }
-        }
-    }
-    let violations = medousa_forge::policy::evaluate_paths(policy, &changed)
-        .map_err(|error| input_error(format!("invalid Forge path policy: {error}")))?;
-    if let Some(violation) = violations.first() {
-        return Err(input_error(format!(
-            "semantic change set denied by Forge policy: {} ({})",
-            violation.path, violation.rule
-        )));
-    }
-    Ok(())
 }
 
 fn preview_files(
@@ -1790,30 +1737,12 @@ mod tests {
                 }]
             }
         });
-        let first = build_workspace_edit_plan(
-            &entry,
-            &lease(),
-            &WorkPolicy::default(),
-            "head-1",
-            "src/a.rs",
-            0,
-            4,
-            "fresh",
-            &edit,
-        )
-        .expect("plan");
-        let second = build_workspace_edit_plan(
-            &entry,
-            &lease(),
-            &WorkPolicy::default(),
-            "head-1",
-            "src/a.rs",
-            0,
-            4,
-            "fresh",
-            &edit,
-        )
-        .expect("second plan");
+        let first =
+            build_workspace_edit_plan(&entry, &lease(), "head-1", "src/a.rs", 0, 4, "fresh", &edit)
+                .expect("plan");
+        let second =
+            build_workspace_edit_plan(&entry, &lease(), "head-1", "src/a.rs", 0, 4, "fresh", &edit)
+                .expect("second plan");
         assert_eq!(first.id, second.id);
         assert_eq!(first.preconditions.len(), 2);
         assert_eq!(first.operations.len(), 2);
@@ -1834,7 +1763,6 @@ mod tests {
         let plan = build_workspace_edit_plan(
             &entry,
             &lease(),
-            &WorkPolicy::default(),
             "head-1",
             "a.rs",
             0,
@@ -1872,7 +1800,6 @@ mod tests {
         let plan = build_workspace_edit_plan(
             &entry,
             &lease(),
-            &WorkPolicy::default(),
             "head-1",
             "src/lib.rs",
             0,

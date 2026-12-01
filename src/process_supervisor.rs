@@ -44,6 +44,8 @@ impl ProcessStatus {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_turn: Option<String>,
     pub handle: String,
     pub session_id: String,
     pub profile_id: String,
@@ -200,7 +202,11 @@ fn supervise(request: LaunchRequest, mut child: Child, log_path: PathBuf) -> Res
             .ok()
             .map(|deadline| now + deadline)
     });
+    let origin_turn = crate::agent_runtime::execution_context::active_turn_execution_context()
+        .filter(|turn| turn.session_id().as_str() == request.session_id)
+        .map(|turn| turn.owner_request_turn().to_owned());
     let record = ProcessRecord {
+        origin_turn,
         handle: handle.clone(),
         session_id: request.session_id.clone(),
         profile_id: request.profile_id.clone(),
@@ -514,6 +520,20 @@ async fn dispatch_daemon_wake(state: crate::daemon::state::AppState, wake: Proce
     {
         tracing::info!(%status, message, handle = %wake.handle, "process wake deferred until the session can take it");
     }
+}
+
+pub(crate) fn owner_turn_for_result(handle: &str, session: &str, owner: &str) -> Option<String> {
+    let guard = store().lock().unwrap_or_else(|err| err.into_inner());
+    guard
+        .records
+        .iter()
+        .find(|record| {
+            record.handle == handle
+                && record.session_id == session
+                && record.profile_id == owner
+                && record.status != ProcessStatus::Running
+        })
+        .and_then(|record| record.origin_turn.clone())
 }
 
 pub fn check(handle: &str) -> Result<Value, String> {
@@ -914,6 +934,7 @@ mod tests {
         dir: &tempfile::TempDir,
     ) -> ProcessRecord {
         ProcessRecord {
+            origin_turn: None,
             handle: handle.to_string(),
             session_id: session_id.to_string(),
             profile_id: "user:alice".into(),

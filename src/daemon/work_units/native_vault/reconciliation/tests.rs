@@ -31,6 +31,7 @@ fn readiness(store: &WorkGraphStore, domain: &UserDomainRef, resource: &Resource
         store,
         domain,
         WorkGraphMutation::AcceptWork {
+            owner_turn: None,
             work_unit_id: "maintenance".into(),
             intent: "Keep note current".into(),
             kind: WorkUnitKind::Maintenance,

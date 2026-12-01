@@ -7,6 +7,33 @@ use super::{
 use anyhow::{Result, bail};
 use medousa_types::{SessionRef, coordination::*, work_handoff::*};
 use sha2::{Digest, Sha256};
+use medousa_store::StorePath;
+use medousa_types::work_unit::WorkAssignmentRef;
+
+const PENDING_REVIEWS: &str = "pending-review-projections";
+
+fn projection_path(channel: &CoordinationChannelRef, id: &str) -> Result<StorePath> {
+    Ok(StorePath::parse(PENDING_REVIEWS)?.join(&object_path(channel, "review-projection", id)?)?)
+}
+
+fn review_state(
+    receipt: Option<&ExternalPeerAssignmentReceipt>,
+    review: Option<&PeerHandoffReview>,
+    accepted: bool,
+) -> PeerHandoffState {
+    match (receipt, review) {
+        (_, Some(r)) => match r.verdict {
+            PeerHandoffVerdict::Accept => PeerHandoffState::Accepted,
+            PeerHandoffVerdict::ChangesRequested => PeerHandoffState::ChangesRequested,
+        },
+        (Some(r), None) if r.outcome != PeerAssignmentOutcome::Completed => {
+            PeerHandoffState::Failed
+        }
+        (Some(_), None) => PeerHandoffState::AwaitingSenderReview,
+        (None, _) if accepted => PeerHandoffState::Working,
+        _ => PeerHandoffState::AwaitingAcceptance,
+    }
+}
 
 impl CoordinationStore {
     pub fn handoff(
@@ -29,6 +56,27 @@ impl CoordinationStore {
         }
     }
     pub fn record_handoff(&self, record: &PeerHandoffRecord) -> Result<bool> {
+        self.record_handoff_snapshot(record, false)
+    }
+
+    /// The daemon has verified the original human entry in the same chat.
+    /// A revision can send a later context window to its worker.
+    pub fn record_continued_handoff(&self, record: &PeerHandoffRecord) -> Result<bool> {
+        if record
+            .origin_turn
+            .as_ref()
+            .is_none_or(|origin| origin.is_empty())
+        {
+            bail!("continued handoff requires its original turn");
+        }
+        self.record_handoff_snapshot(record, true)
+    }
+
+    fn record_handoff_snapshot(
+        &self,
+        record: &PeerHandoffRecord,
+        continuing: bool,
+    ) -> Result<bool> {
         let r = &record.request;
         self.require_owner(&r.channel, &r.owner_principal_id)?;
         let proposal = self
@@ -41,8 +89,9 @@ impl CoordinationStore {
             || record.source_digest.trim().is_empty()
             || !r.context.sources.iter().any(|s| {
                 s.selection.session == record.source.session
-                    && record.source.entry_seq > s.selection.after_entry_seq.unwrap_or(0)
-                    && record.source.entry_seq <= s.selection.through_entry_seq
+                    && (continuing
+                        || (record.source.entry_seq > s.selection.after_entry_seq.unwrap_or(0)
+                            && record.source.entry_seq <= s.selection.through_entry_seq))
             })
         {
             bail!("handoff source or assignment differs from the native snapshot");
@@ -66,34 +115,9 @@ impl CoordinationStore {
             || receipt
                 .as_ref()
                 .is_some_and(|r| r.outcome == PeerAssignmentOutcome::Completed);
-        let path = object_path(channel, "handoff-review", id)?;
-        let review: Option<PeerHandoffReview> = match self.root.metadata(&path) {
-            Ok(_) => Some(self.read(&path)?),
-            Err(e) if e.is_not_found() => None,
-            Err(e) => return Err(e.into()),
-        };
-        let state = match (&receipt, &review) {
-            (Some(r), _) if r.outcome != PeerAssignmentOutcome::Completed => {
-                PeerHandoffState::Failed
-            }
-            (_, Some(r)) => match r.verdict {
-                PeerHandoffVerdict::Accept => PeerHandoffState::Accepted,
-                PeerHandoffVerdict::ChangesRequested => PeerHandoffState::ChangesRequested,
-            },
-            (Some(_), None) if handoff.policy.completion == HandoffCompletion::SenderReview => {
-                PeerHandoffState::AwaitingSenderReview
-            }
-            (Some(_), None) => PeerHandoffState::Accepted,
-            (None, _) if accepted => PeerHandoffState::Working,
-            _ => PeerHandoffState::AwaitingAcceptance,
-        };
-        // A dispatch attempt alone is never an ownership transfer.
-        let responsible_session =
-            if accepted && handoff.policy.responsibility == HandoffResponsibility::Transfer {
-                handoff.request.execution_session.clone()
-            } else {
-                handoff.request.owner_session.clone()
-            };
+        let review = self.assignment_reviews(channel, id)?.pop();
+        let state = review_state(receipt.as_ref(), review.as_ref(), accepted);
+        let responsible_session = handoff.request.owner_session.clone();
         Ok(Some(PeerHandoffView {
             handoff,
             state,
@@ -108,8 +132,122 @@ impl CoordinationStore {
         channel: &CoordinationChannelRef,
         id: &str,
     ) -> Result<Option<PeerHandoffSummary>> {
-        Ok(self.handoff_view(channel, id)?.map(Into::into))
+        if let Some(view) = self.handoff_view(channel, id)? {
+            return Ok(Some(view.into()));
+        }
+        let Some(receipt) = self.receipt_if_recorded(channel, id)? else {
+            return Ok(None);
+        };
+        let Some(proposal) = self.proposal_for_assignment(channel, id)? else {
+            return Ok(None);
+        };
+        let review = self.assignment_reviews(channel, id)?.pop();
+        Ok(Some(PeerHandoffSummary {
+            policy: PeerHandoffPolicy::default(),
+            admission: PeerHandoffAdmission::Propose,
+            responsible_session: proposal.request.owner_session,
+            state: review_state(Some(&receipt), review.as_ref(), true),
+            review,
+        }))
     }
+    pub(super) fn assignment_reviews(
+        &self,
+        channel: &CoordinationChannelRef,
+        id: &str,
+    ) -> Result<Vec<PeerHandoffReview>> {
+        let mut reviews = Vec::new();
+        for kind in ["handoff-review", "handoff-clear"] {
+            let path = object_path(channel, kind, id)?;
+            match self.root.metadata(&path) {
+                Ok(_) => reviews.push(self.read(&path)?),
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(reviews)
+    }
+
+    fn review_projection_lock(
+        &self,
+        channel: &CoordinationChannelRef,
+        id: &str,
+    ) -> Result<std::fs::File> {
+        let lock =
+            self.root
+                .open_lock_file(&object_path(channel, "review-projection-lock", id)?)?;
+        // Only review publication takes this fence. It cannot contend with a
+        // Coder's execution, a Forge lease, or acceptance of another return.
+        fs2::FileExt::lock_exclusive(&lock)?;
+        Ok(lock)
+    }
+
+    /// A cursor visits every pending assignment even if an earlier projection
+    /// keeps failing. Only persisted native reviews can be published.
+    pub fn pending_review_projections(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, WorkAssignmentRef)>> {
+        let dir = StorePath::parse(PENDING_REVIEWS)?;
+        let pending = match self.root.open_subroot(&dir) {
+            Ok(root) => root,
+            Err(e) if e.is_not_found() => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut names = pending.list_root_utf8()?;
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut page = Vec::new();
+        for entry in names.into_iter().filter(|e| {
+            e.name.starts_with("c1-")
+                && e.name.ends_with(".json")
+                && after.is_none_or(|cursor| e.name.as_str() > cursor)
+        }) {
+            let path = dir.join(&StorePath::parse(&entry.name)?)?;
+            let assignment: WorkAssignmentRef = match self.read(&path) {
+                Ok(a) => a,
+                Err(e)
+                    if e.downcast_ref::<medousa_store::StoreRootError>()
+                        .is_some_and(|e| e.is_not_found()) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            anyhow::ensure!(
+                path == projection_path(&assignment.channel, &assignment.assignment_id)?,
+                "review projection identity mismatch"
+            );
+            page.push((entry.name, assignment));
+            if page.len() == limit {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
+    /// Reading the effective verdict, publishing it and removing its retry
+    /// marker share a fence with corrections to the native review.
+    pub fn project_handoff_review(
+        &self,
+        channel: &CoordinationChannelRef,
+        id: &str,
+        publish: impl FnOnce(&PeerHandoffRecord, &PeerHandoffReview) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = self.review_projection_lock(channel, id)?;
+        let record = self
+            .handoff(channel, id)?
+            .ok_or_else(|| anyhow::anyhow!("reviewed assignment missing"))?;
+        if let Some(review) = self.assignment_reviews(channel, id)?.pop() {
+            publish(&record, &review)?;
+        }
+        let path = projection_path(channel, id)?;
+        if self.root.is_file(&path)? {
+            self.root.remove_file(&path)?;
+            self.root.sync_parent_of(&path)?;
+        }
+        Ok(())
+    }
+
     pub fn review_handoff(
         &self,
         channel: &CoordinationChannelRef,
@@ -118,9 +256,10 @@ impl CoordinationStore {
         owner: &str,
         decision: &PeerHandoffReview,
     ) -> Result<bool> {
+        self.require_owner(channel, owner)?;
         let record = self
-            .handoff(channel, id)?
-            .ok_or_else(|| anyhow::anyhow!("handoff unavailable. Allowed path: use cognition_peer_propose, or wait until the handoff is admitted."))?;
+            .proposal_for_assignment(channel, id)?
+            .ok_or_else(|| anyhow::anyhow!("assignment has no originating proposal"))?;
         let receipt = self.receipt(channel, id)?;
         if record.request.owner_principal_id != owner
             || record.request.owner_session != *sender
@@ -128,11 +267,35 @@ impl CoordinationStore {
             || decision.reason.trim().is_empty()
             || decision.reason.len() > 4096
             || decision.turn_id.trim().is_empty()
-            || record.policy.completion != HandoffCompletion::SenderReview
             || receipt.receipt_id != decision.receipt_id
-            || receipt.outcome != PeerAssignmentOutcome::Completed
+            || (receipt.outcome != PeerAssignmentOutcome::Completed
+                && self
+                    .handoff(channel, id)?
+                    .is_none_or(|r| r.work_unit_id.is_none()))
         {
             bail!("only the sender may review the exact completed handoff requiring review");
+        }
+        let linked = self
+            .handoff(channel, id)?
+            .is_some_and(|r| r.work_unit_id.is_some());
+        let _lock = linked
+            .then(|| self.review_projection_lock(channel, id))
+            .transpose()?;
+        if linked {
+            // Persist the retry *before* the review. A crash in between leaves
+            // a harmless marker which recovery checks against native custody.
+            let dir = StorePath::parse(PENDING_REVIEWS)?;
+            self.root.create_dir_all(&dir)?;
+            self.root.sync_parent_of(&dir)?;
+            let path = projection_path(channel, id)?;
+            self.create(
+                &path,
+                &WorkAssignmentRef {
+                    channel: channel.clone(),
+                    assignment_id: id.into(),
+                },
+            )?;
+            self.root.sync_parent_of(&path)?;
         }
         let path = object_path(channel, "handoff-review", id)?;
         match self.create(&path, decision) {
@@ -145,6 +308,24 @@ impl CoordinationStore {
                     && saved.sender_session == decision.sender_session
                 {
                     Ok(false) // Preserve the first decision's attributed turn on an exact semantic retry.
+                } else if saved.verdict == PeerHandoffVerdict::ChangesRequested
+                    && decision.verdict == PeerHandoffVerdict::Accept
+                {
+                    let cleared = object_path(channel, "handoff-clear", id)?;
+                    match self.create(&cleared, decision) {
+                        Ok(created) => Ok(created),
+                        Err(conflict) => {
+                            let accepted: PeerHandoffReview = self.read(&cleared)?;
+                            if accepted.reason == decision.reason
+                                && accepted.receipt_id == decision.receipt_id
+                                && accepted.sender_session == *sender
+                            {
+                                Ok(false)
+                            } else {
+                                Err(conflict)
+                            }
+                        }
+                    }
                 } else {
                     Err(error)
                 }

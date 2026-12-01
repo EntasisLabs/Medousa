@@ -681,17 +681,22 @@ impl Forge {
     /// Forge worktrees on disk that no live item owns. Reported, never
     /// auto-deleted.
     fn scan_orphaned_worktrees(&self) -> Result<Vec<PathBuf>> {
+        use std::collections::{HashMap, HashSet};
         let mut orphaned = Vec::new();
-        let root = self.store.root().join("worktrees");
-        if !root.exists() {
-            return Ok(orphaned);
-        }
-        let live: std::collections::HashSet<String> = self
-            .store
-            .list_item_ids()?
-            .iter()
-            .filter_map(|id| self.load(id).ok())
-            .flat_map(|item| {
+        let mut live = HashSet::new();
+        let mut adjacent: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for id in self.store.list_item_ids()? {
+            let item = self.load(&id)?;
+            let crate::model::WorkTarget::Git(target) = &item.target;
+            if item.workspace_mode == crate::model::WorkspaceMode::Isolated
+                && let Some(parent) = target.repo_path.parent()
+            {
+                adjacent
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(Self::worktree_prefix(&id, &target.repo_path));
+            }
+            live.extend(
                 item.environment
                     .into_iter()
                     .chain(
@@ -699,10 +704,30 @@ impl Forge {
                             .into_iter()
                             .filter_map(|attempt| attempt.environment),
                     )
-                    .map(|env| env.worktree.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+                    .map(|env| env.worktree),
+            );
+        }
+        // A crash can leave a reserved sibling before Git or the event journal
+        // records it. Inspect names only in parents that contain our projects.
+        for (parent, prefixes) in adjacent {
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some((prefix, _)) = name.to_str().and_then(|name| name.rsplit_once('.')) else {
+                    continue;
+                };
+                if prefixes.contains(prefix) && !live.contains(&entry.path()) {
+                    orphaned.push(entry.path());
+                }
+            }
+        }
+        let root = self.store.root().join("worktrees");
+        if !root.exists() {
+            return Ok(orphaned);
+        }
         for repo_dir in std::fs::read_dir(&root)? {
             let repo_dir = repo_dir?;
             if !repo_dir.file_type()?.is_dir() {
@@ -711,7 +736,7 @@ impl Forge {
             for wt in std::fs::read_dir(repo_dir.path())? {
                 let wt = wt?;
                 let path = wt.path();
-                if !live.contains(&path.to_string_lossy().into_owned()) {
+                if !live.contains(&path) {
                     orphaned.push(path);
                 }
             }
@@ -798,16 +823,18 @@ mod tests {
 
     fn fixture() -> Fx {
         let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
         let forge_tmp = TempDir::new().unwrap();
         let git = crate::git::isolated_git();
-        git.run(repo_tmp.path(), &["init", "-b", "main"]).unwrap();
-        fs::write(repo_tmp.path().join("a.txt"), "a\n").unwrap();
-        git.run(repo_tmp.path(), &["add", "-A"]).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git.run(&repo, &["add", "-A"]).unwrap();
         let baseline = git
-            .commit_checkpoint(repo_tmp.path(), "init", &CheckpointAuthor::default())
+            .commit_checkpoint(&repo, "init", &CheckpointAuthor::default())
             .unwrap();
         Fx {
-            repo: repo_tmp.path().to_path_buf(),
+            repo,
             forge_root: forge_tmp.path().to_path_buf(),
             git,
             baseline,
@@ -1165,6 +1192,20 @@ mod tests {
         let report = forge.reconcile_on_boot(&probe()).unwrap();
         assert_eq!(report.orphaned_worktrees, vec![ghost.clone()]);
         assert!(!report.orphaned_worktrees.contains(&env.worktree));
+        // Sibling worktrees are identified by a prefix for this exact item,
+        // including directories reserved just before a crash.
+        let parent = env.worktree.parent().unwrap();
+        let reserved = parent.join(format!(
+            "{}.unfinished",
+            Forge::worktree_prefix(&item.id, &fx.repo.canonicalize().unwrap())
+        ));
+        let unrelated = parent.join(".medousa-worktree-other.unrelated");
+        fs::create_dir(&reserved).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        let report = forge.reconcile_on_boot(&probe()).unwrap();
+        assert!(report.orphaned_worktrees.contains(&reserved));
+        assert!(!report.orphaned_worktrees.contains(&unrelated));
+        assert!(reserved.is_dir());
         // Reported, not deleted.
         assert!(ghost.exists());
         assert!(env.worktree.exists());

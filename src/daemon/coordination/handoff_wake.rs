@@ -129,17 +129,21 @@ impl LocalPeerDispatcher {
         let entry = self.commit_session_result(&record.request, receipt).await?;
         // Queue before acknowledging durable intake. Recovery retries use the
         // same receipt identity, even if transcript projection already exists.
-        if record.policy.wake_on_terminal {
+        if record.work_unit_id.is_some() {
+            self.wake.notify_one();
+        } else {
             crate::agent_messaging::enqueue_terminal_event(
                 &record.request.owner_principal_id,
                 record.request.execution_session.session_id.as_str(),
                 record.request.owner_session.session_id.as_str(),
                 &receipt.receipt_id,
+                record.origin_turn.as_deref(),
                 &entry.turn.content,
                 medousa_types::wake::WakeSource::PeerTerminal,
             )
             .await?;
         }
+
         self.stored(move |store| {
             store.acknowledge_handoff_event(
                 &OwnerEventIntakeAcknowledgment {
@@ -160,3 +164,65 @@ impl LocalPeerDispatcher {
         .await
     }
 }
+
+impl LocalPeerDispatcher {
+    pub(crate) async fn assistant_decision(
+        &self,
+        domain: medousa_types::work_unit::UserDomainRef,
+        id: String,
+    ) -> Result<Option<(String, String, String)>> {
+        self.work_io(move |native, work, _| work.assistant_decision(native, &domain, &id))
+            .await
+    }
+
+    pub(super) async fn resume_assistant_work(
+        &self,
+        domain: medousa_types::work_unit::UserDomainRef,
+        id: String,
+    ) -> Result<()> {
+        let owner = domain.user_id.clone();
+        let recovery_domain = domain.clone();
+        let recovery_id = id.clone();
+        self.work_io(move |native, work, _| {
+            work.recover_native_returns(native, &recovery_domain, &recovery_id)
+        })
+        .await?;
+        if let Some((session, turn, body)) =
+            self.assistant_decision(domain.clone(), id.clone()).await?
+        {
+            if crate::turn_ticket::get_active_interactive_turn(&self.state.turn_tickets, &session)
+                .await
+                .turn
+                .is_none()
+                && crate::agent_messaging::enqueue_work_decision(
+                    owner,
+                    session,
+                    turn,
+                    id.clone(),
+                    body,
+                )
+                .await?
+                    == crate::agent_messaging::WorkDecisionQueue::Stalled
+            {
+                // Stop waking instead of spending turns on a state nobody changes.
+                self.flag_assistant_work(domain, id, NO_PROGRESS_REASON.into())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move an Assistant-owned unit to NeedsAttention so the loop stops and the
+    /// owner sees why. Closed or paused units are left as they are.
+    pub(crate) async fn flag_assistant_work(
+        &self,
+        domain: medousa_types::work_unit::UserDomainRef,
+        id: String,
+        reason: String,
+    ) -> Result<()> {
+        self.work_io(move |_, work, _| work.flag_needs_attention(&domain, &id, &reason))
+            .await
+    }
+}
+
+pub(crate) const NO_PROGRESS_REASON: &str = "No progress: the Assistant was woken three times on this work without changing its state. Check the latest report and tell the Assistant how to continue.";

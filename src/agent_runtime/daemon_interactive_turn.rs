@@ -1556,43 +1556,6 @@ pub async fn run_agent_turn(
     }
 }
 
-/// Transfer the UI's human lease when admitted Coder work takes over the
-/// undertaking workspace. Placement does not change execution custody.
-pub(crate) fn prepare_native_coder_handoff(
-    forge: &medousa_forge::forge::Forge,
-    work_id: &medousa_forge::model::WorkId,
-    session_id: &str,
-    turn_id: &str,
-) -> Result<(), medousa_forge::error::ForgeError> {
-    let item = forge.load(work_id)?;
-    let active_human = item
-        .active_attempt_ids()
-        .into_iter()
-        .filter_map(|attempt_id| item.attempt(attempt_id))
-        .find(|attempt| attempt.executor.kind == "human")
-        .and_then(|attempt| attempt.lease.clone());
-    let Some(lease) = active_human else {
-        return Ok(());
-    };
-    forge.append_command_log(
-        &lease,
-        &serde_json::json!({
-            "kind": "executor_handoff",
-            "from": "human",
-            "to": "medousa-coder",
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "at": chrono::Utc::now(),
-        }),
-    )?;
-    forge.interrupt_attempt(
-        &lease,
-        medousa_forge::model::RecoveryDisposition::RestartAllowed,
-        &medousa_forge::forge::Forge::system_actor(),
-    )?;
-    Ok(())
-}
-
 async fn run_agent_turn_inner(
     turn_id: &str,
     request: InteractiveTurnRequest,
@@ -1750,32 +1713,6 @@ async fn run_agent_turn_inner(
                     return;
                 }
             }
-            let handoff_result = project_state
-                .as_ref()
-                .expect("Coder Forge authority checked above")
-                .forge_execution
-                .run(
-                    medousa_forge::execution::ExecutionClass::StoreIo,
-                    64 * 1024,
-                    {
-                        let forge = forge.clone();
-                        let work_id = work_id.clone();
-                        let session_id = session_id.clone();
-                        let turn_id = turn_id.to_string();
-                        move || {
-                            prepare_native_coder_handoff(&forge, &work_id, &session_id, &turn_id)
-                        }
-                    },
-                )
-                .await;
-            if let Err(err) = handoff_result {
-                sink.agent_error(
-                    1,
-                    format!("cannot hand the undertaking workspace to Coder: {err}"),
-                )
-                .await;
-                return;
-            }
             let executor = medousa_forge::model::ExecutorDescriptor {
                 kind: "medousa-coder".into(),
                 detail: serde_json::json!({
@@ -1876,7 +1813,7 @@ async fn run_agent_turn_inner(
                     &medousa_forge::forge::Forge::system_actor(),
                 )
             };
-            let (item, lease) = match begin_result {
+            let (_, lease) = match begin_result {
                 Ok(value) => value,
                 Err(err) => {
                     sink.agent_error(1, format!("cannot acquire Coder authority: {err}"))
@@ -1944,7 +1881,6 @@ async fn run_agent_turn_inner(
                     agent_rt.tool_catalog.clone(),
                     &authority,
                     entry.clone(),
-                    item.policy,
                 ),
             );
             if let Some(checkpoint) = recovery_plan.exact_checkpoint()
@@ -2444,6 +2380,23 @@ async fn run_agent_turn_inner(
             text,
         })
         .collect::<Vec<_>>();
+    #[cfg(feature = "full-daemon")]
+    if agent_mode.id == crate::daemon_api::AgentModeId::Assistant
+        && let (Some(host), Some(turn)) = (
+            crate::daemon::work_units::local_work_unit_host(),
+            active_execution.as_deref(),
+        )
+    {
+        match host.assistant_turn_context(turn).await {
+            Ok(Some(text)) => context_appendices.push(ContextAppendix {
+                source: "assistant_work_units",
+                owner: ContextOwner::UnitOfWork,
+                text,
+            }),
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "active Work Unit context unavailable"),
+        }
+    }
     if let Some(context) = host_context.as_ref() {
         context_appendices.push(ContextAppendix {
             source: "host_evidence",
@@ -3074,16 +3027,14 @@ mod coder_admission_tests {
 
 #[cfg(test)]
 mod coder_handoff_tests {
-    use super::*;
     use medousa_forge::{
-        error::ForgeError,
         forge::Forge,
         git::{CheckpointAuthor, GitEngine},
         model::{ExecutorDescriptor, WorkspaceMode},
     };
 
     #[test]
-    fn coder_handoff_releases_human_custody_in_each_workspace_mode() {
+    fn coder_shares_the_existing_folder_and_preserves_human_custody_in_each_workspace_mode() {
         for mode in [WorkspaceMode::Isolated, WorkspaceMode::AttachedCheckout] {
             let repo = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -3138,15 +3089,9 @@ mod coder_handoff_tests {
                 kind: "medousa-coder".into(),
                 detail: serde_json::json!({}),
             };
-            assert!(matches!(
-                forge.begin_collaborative_workspace_attempt(&item.id, coder.clone(), None, &actor,),
-                Err(ForgeError::WorkspaceBusy(_))
-            ));
-
-            prepare_native_coder_handoff(&forge, &item.id, "coder-session", "coder-turn").unwrap();
             let (current, lease) = forge
                 .begin_collaborative_workspace_attempt(&item.id, coder, None, &actor)
-                .expect("admitted Coder must take over the human workspace");
+                .expect("admitted Coder can work alongside the human editor");
             assert_eq!(
                 current.environment.as_ref().unwrap(),
                 item.environment.as_ref().unwrap()
@@ -3155,16 +3100,15 @@ mod coder_handoff_tests {
                 std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
                 "human edits\n"
             );
-            assert!(!current.active_attempt_ids().contains(&&human.attempt_id));
+            assert!(current.active_attempt_ids().contains(&&human.attempt_id));
             assert!(current.active_attempt_ids().contains(&&lease.attempt_id));
-            prepare_native_coder_handoff(&forge, &item.id, "other-session", "other-turn").unwrap();
-            assert!(
-                forge
-                    .load(&item.id)
-                    .unwrap()
-                    .active_attempt_ids()
-                    .contains(&&lease.attempt_id)
-            );
+            forge
+                .interrupt_attempt(
+                    &human,
+                    medousa_forge::model::RecoveryDisposition::RestartAllowed,
+                    &actor,
+                )
+                .unwrap();
             forge
                 .interrupt_attempt(
                     &lease,
@@ -3183,19 +3127,24 @@ mod coder_handoff_tests {
                     &actor,
                 )
                 .unwrap();
-            prepare_native_coder_handoff(&forge, &item.id, "coder-session", "coder-turn").unwrap();
-            assert!(matches!(
-                forge.begin_collaborative_workspace_attempt(
+            let (_, coder_lease) = forge
+                .begin_collaborative_workspace_attempt(
                     &item.id,
                     ExecutorDescriptor {
                         kind: "medousa-coder".into(),
-                        detail: serde_json::json!({})
+                        detail: serde_json::json!({}),
                     },
                     None,
                     &actor,
-                ),
-                Err(ForgeError::WorkspaceBusy(_))
-            ));
+                )
+                .unwrap();
+            forge
+                .interrupt_attempt(
+                    &coder_lease,
+                    medousa_forge::model::RecoveryDisposition::RestartAllowed,
+                    &actor,
+                )
+                .unwrap();
             assert!(
                 forge
                     .load(&item.id)
