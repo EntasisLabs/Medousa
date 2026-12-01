@@ -232,16 +232,7 @@ fn tile(w: &mut World, p: Entity, s: &mut State, swatch: &crate::theme::Swatch, 
 
 /// A quiet hairline card around a disclosure, as medousa-home's.
 fn card(w: &mut World, root: Entity) {
-    let line = visual::color(w, Token::SubtleStroke);
-    w.insert(
-        root,
-        Border {
-            color: line,
-            width: 1.,
-        },
-    );
-    w.insert(root, visual::SemanticBorder(Token::SubtleStroke));
-    w.insert(root, Radius(10.));
+    visual::surface(w, root, visual::Surface::Card);
 }
 
 /// Fills every inner layer of a control so its hover and selected wash

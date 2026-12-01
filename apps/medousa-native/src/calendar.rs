@@ -324,7 +324,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::column()
     },));
     set_parent(w, main, root);
-    crate::native_style::flat(w, main, crate::native_style::canvas());
+    crate::native_style::surface(w, main, crate::native_style::Surface::Content);
     w.insert_resource(State {
         root,
         mode: Mode::Month,

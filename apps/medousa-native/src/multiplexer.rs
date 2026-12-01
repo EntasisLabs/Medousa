@@ -250,7 +250,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.insert(catalog, Scroll::default());
     let body = column(w, parent);
     // Panes are inset cards on the chrome plane, so gutters read as frame.
-    crate::native_style::flat(w, body, crate::native_style::navigation());
+    crate::native_style::surface(w, body, crate::native_style::Surface::Navigation);
     w.insert(body, ResolvedColor);
     // Pane headers sit in the titlebar row, as Rex's do.
     w.insert(body, crate::ui::chrome::RisesIntoTitlebar);
@@ -1585,17 +1585,13 @@ const GUTTER: f32 = 8.;
 const HEADER: f32 = 36.;
 /// Below this pane width the workshop caption yields to the tab title.
 const NARROW: f32 = 440.;
-const CARD_RADIUS: f32 = 10.;
-/// Inset content plane, as Rex's panes: rounded, one quiet hairline. Focus
-/// shows through the header's controls and selected tab, not the outline.
+/// Inset content plane, as Rex's panes: a card lifted off the gutters,
+/// clipped to its corners. Focus shows through the header's controls and
+/// selected tab, not the outline.
 fn pane_card(w: &mut World, card: Entity) {
-    crate::native_style::plane(w, card, crate::native_style::canvas());
-    w.insert(card, Radius(CARD_RADIUS));
-    w.insert(card, ClipRounded::radius(CARD_RADIUS));
-    let token = Token::SubtleStroke;
-    let color = crate::native_style::color(w, token);
-    w.insert(card, Border { color, width: 1. });
-    w.insert(card, crate::native_style::SemanticBorder(token));
+    crate::native_style::surface(w, card, crate::native_style::Surface::Card);
+    let radius = w.get::<Radius>(card).map_or(0., |r| r.0);
+    w.insert(card, ClipRounded::radius(radius));
 }
 fn kind_icon(r: &Resource) -> Icon {
     match r {

@@ -1,5 +1,10 @@
 //! App-owned presentation tokens. RNDR still owns controls, focus and interaction.
-//! Opaque surfaces deliberately work without platform blur or window materials.
+//!
+//! Surfaces take a [`Surface`] role instead of a hand-set fill, radius and
+//! border: reading and navigation planes stay opaque and flat, cards and side
+//! panels sit a few points above them in the scene light, and chrome that
+//! floats over content sits highest. Motion uses the [`anim`] presets, which
+//! RNDR shortens to a jump under reduced motion.
 use rndr_core::*;
 use rndr_ui::{Token, TypeMetrics, TypeRamp, Typography, UiColor, UiStyle, UiTheme};
 
@@ -341,6 +346,102 @@ pub fn borders(world: &mut World) {
 /// Interaction-scale ease, matching medousa-home's 120–160ms transitions.
 pub const EASE_SECONDS: f32 = 0.15;
 
+/// Shared motion. Reach for these instead of a fresh curve so the app moves
+/// as one thing; RNDR's motion policy jumps them under reduced motion.
+pub mod anim {
+    use rndr_core::motion::{Curve, Easing};
+
+    /// Hover, press and fades: medousa-home's 120–160ms.
+    pub const QUICK: Curve = Curve::tween(super::EASE_SECONDS, Easing::EaseOut);
+    /// Things that travel: a pane sliding in, a selection marker, a section
+    /// opening. Settles without overshoot.
+    pub const MOVE: Curve = Curve::spring(0.32, 0.);
+}
+
+/// Where a surface sits, which decides its fill, corners, height above the
+/// window and material. Corners come from the active theme's radius scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// Reading and editing planes: opaque, square, on the window.
+    Content,
+    /// The rail and sidebars: the opaque navigation plane, on the window.
+    Navigation,
+    /// A card resting on a plane: content fill, card corners, a hairline,
+    /// lifted a little so the scene light gives it a contact shadow.
+    Card,
+    /// A panel docked beside content (tool activity, details): the
+    /// navigation fill, overlay corners, a hairline, lifted further.
+    Panel,
+    /// Chrome floating over content: the overlay fill, overlay corners, a
+    /// hairline, lifted highest.
+    ///
+    /// Opaque for now: RNDR's quiet buttons rest on the canvas fill, which
+    /// shows as dark capsules on frosted glass. Glass returns here once quiet
+    /// controls rest clear.
+    Floating,
+}
+
+impl Surface {
+    /// Height above the window in points, which the scene light casts from.
+    pub fn height(self) -> f32 {
+        match self {
+            Surface::Content | Surface::Navigation => 0.,
+            Surface::Card => 2.,
+            Surface::Panel => 6.,
+            Surface::Floating => 12.,
+        }
+    }
+
+    /// The fill a surface takes unless given another.
+    pub fn fill(self) -> Token {
+        match self {
+            Surface::Content | Surface::Card => canvas(),
+            Surface::Navigation | Surface::Panel => navigation(),
+            Surface::Floating => Token::Overlay,
+        }
+    }
+}
+
+/// Gives `entity` the look of `role`. Calling it again with another role
+/// replaces the look, height included.
+pub fn surface(world: &mut World, entity: Entity, role: Surface) {
+    surface_filled(world, entity, role, role.fill());
+}
+
+/// [`surface`] with another fill, for a card that should read as raised
+/// rather than as the plane it rests on.
+pub fn surface_filled(world: &mut World, entity: Entity, role: Surface, fill: Token) {
+    let radii = world
+        .resource::<rndr_ui::RadiusScale>()
+        .copied()
+        .unwrap_or_default();
+    let radius = match role {
+        Surface::Content | Surface::Navigation => 0.,
+        Surface::Card => radii.of(rndr_ui::RadiusRole::Card),
+        Surface::Panel | Surface::Floating => radii.of(rndr_ui::RadiusRole::Overlay),
+    };
+    plane(world, entity, fill);
+    world.insert(entity, Radius(radius));
+    if matches!(role, Surface::Content | Surface::Navigation) {
+        // Only a hairline a role gave it: a control's own border stays.
+        if world.remove::<SemanticBorder>(entity).is_some() {
+            world.remove::<Border>(entity);
+        }
+        world.remove::<light::Elevation>(entity);
+    } else {
+        let line = color(world, stroke());
+        world.insert(
+            entity,
+            Border {
+                color: line,
+                width: 1.,
+            },
+        );
+        world.insert(entity, SemanticBorder(stroke()));
+        world.insert(entity, light::Elevation(role.height()));
+    }
+}
+
 /// Presented value of `prop` before the motion runtime owns it.
 fn resting(world: &World, entity: Entity, prop: motion::Prop) -> f32 {
     if let Some(target) = motion::target(world, entity, prop) {
@@ -363,8 +464,7 @@ pub fn ease(world: &mut World, entity: Entity, prop: motion::Prop, target: f32) 
         return;
     }
     if world.resource::<Time>().is_some_and(|t| !t.delta.is_zero()) {
-        let curve = motion::Curve::tween(EASE_SECONDS, motion::Easing::EaseOut);
-        motion::animate(world, entity, prop, target, curve);
+        motion::animate(world, entity, prop, target, anim::QUICK);
         return;
     }
     if motion::target(world, entity, prop).is_some() {
@@ -569,11 +669,6 @@ pub fn plane(world: &mut World, entity: Entity, color: Token) {
         },
     );
 }
-/// Passive frames only. Never flatten an operating control's focus/hover layers.
-pub fn flat(world: &mut World, entity: Entity, color: Token) {
-    plane(world, entity, color);
-    world.insert(entity, Radius(0.));
-}
 
 pub struct DocumentSidebar;
 /// A navigation sidebar that is not a document sidebar (chat, peers): its
@@ -626,7 +721,7 @@ pub fn document_layouts(world: &mut World) {
 
 /// Document navigation matches chat's quiet sidebar without nested cards.
 pub fn navigation_frame(world: &mut World, entity: Entity) {
-    flat(world, entity, navigation());
+    surface(world, entity, Surface::Navigation);
     world.insert(entity, DocumentSidebar);
     world.insert(entity, ResolvedColor);
     world.get_mut::<Layout>(entity).unwrap().padding = 8.;
@@ -1217,4 +1312,91 @@ pub fn relative_day_str(when: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(when)
         .map(|t| relative_day(t.with_timezone(&chrono::Utc)))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    fn world() -> (World, Entity) {
+        let mut world = World::new();
+        world.insert_resource(rndr_ui::RadiusScale {
+            control: 6.,
+            input: 6.,
+            overlay: 12.,
+            card: 10.,
+            chip: 4.,
+        });
+        let e = world.spawn((Layout::column(),));
+        (world, e)
+    }
+
+    fn fill(world: &World, e: Entity) -> Option<Token> {
+        match world.get::<UiStyle>(e)?.background? {
+            UiColor::Token(token) => Some(token),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn roles_set_fill_corners_hairline_and_height() {
+        for (role, token, radius, height) in [
+            (Surface::Card, canvas(), 10., 2.),
+            (Surface::Panel, navigation(), 12., 6.),
+            (Surface::Floating, Token::Overlay, 12., 12.),
+        ] {
+            let (mut world, e) = world();
+            surface(&mut world, e, role);
+            assert_eq!(fill(&world, e), Some(token), "{role:?}");
+            assert_eq!(
+                world.get::<Radius>(e).map(|r| r.0),
+                Some(radius),
+                "{role:?}"
+            );
+            assert_eq!(
+                world.get::<Border>(e).map(|b| b.width),
+                Some(1.),
+                "{role:?}"
+            );
+            assert_eq!(
+                world.get::<light::Elevation>(e).map(|h| h.0),
+                Some(height),
+                "{role:?}"
+            );
+            assert!(role.height() > 0.);
+        }
+    }
+
+    #[test]
+    fn planes_stay_flat_and_a_new_role_replaces_the_old_look() {
+        let (mut world, e) = world();
+        surface(&mut world, e, Surface::Panel);
+        surface(&mut world, e, Surface::Content);
+        assert_eq!(fill(&world, e), Some(canvas()));
+        assert_eq!(world.get::<Radius>(e).map(|r| r.0), Some(0.));
+        assert!(world.get::<Border>(e).is_none());
+        assert!(world.get::<SemanticBorder>(e).is_none());
+        assert!(world.get::<light::Elevation>(e).is_none(), "on the window");
+        surface(&mut world, e, Surface::Navigation);
+        assert_eq!(fill(&world, e), Some(navigation()));
+    }
+
+    #[test]
+    fn a_card_can_read_raised() {
+        let (mut world, e) = world();
+        surface_filled(&mut world, e, Surface::Card, raised());
+        assert_eq!(fill(&world, e), Some(raised()));
+        assert_eq!(world.get::<light::Elevation>(e).map(|h| h.0), Some(2.));
+    }
+
+    #[test]
+    fn corners_follow_the_theme_scale() {
+        let (mut world, e) = world();
+        world.insert_resource(rndr_ui::RadiusScale {
+            card: 14.,
+            ..rndr_ui::RadiusScale::default()
+        });
+        surface(&mut world, e, Surface::Card);
+        assert_eq!(world.get::<Radius>(e).map(|r| r.0), Some(14.));
+    }
 }

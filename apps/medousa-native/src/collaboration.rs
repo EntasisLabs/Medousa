@@ -285,16 +285,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
         },
     );
     world.insert(earlier_rows, PopupPlacement::Below);
-    visual::plane(world, earlier_rows, visual::raised());
-    world.insert(earlier_rows, Radius(visual::CONTROL_RADIUS));
-    world.insert(
-        earlier_rows,
-        Border {
-            color: visual::color(world, visual::stroke()),
-            width: 1.,
-        },
-    );
-    world.insert(earlier_rows, visual::SemanticBorder(visual::stroke()));
+    visual::surface(world, earlier_rows, visual::Surface::Floating);
     world.insert(
         earlier_rows,
         Semantics {

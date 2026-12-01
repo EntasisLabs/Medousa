@@ -563,7 +563,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::row()
         },
     );
-    visual::flat(w, root, visual::canvas());
+    visual::surface(w, root, visual::Surface::Content);
     let sidebar = panel(
         w,
         root,

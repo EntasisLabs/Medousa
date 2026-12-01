@@ -346,7 +346,7 @@ pub fn mount(world: &mut World, parent: Entity) {
     let library = column(world, sidebar, Size::Fill, Size::Fill);
     let rows = column(world, sidebar, Size::Fill, Size::Hug);
     let content = column(world, root, Size::Fill, Size::Fill);
-    visual::flat(world, content, visual::canvas());
+    visual::surface(world, content, visual::Surface::Content);
     world.insert(content, ResolvedColor);
     let tabs = column(world, content, Size::Fill, Size::Px(34.));
     *world.get_mut::<Layout>(tabs).unwrap() = Layout {
@@ -1977,7 +1977,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                         );
                         world.insert(handle.editor, ResolvedColor);
                         // UiStyle owns the background across appearance changes.
-                        visual::flat(world, handle.root, visual::canvas());
+                        visual::surface(world, handle.root, visual::Surface::Content);
                         let preview = markdown_view(
                             world,
                             document_body(&n.core.get(&path).unwrap().content),

@@ -125,7 +125,8 @@ fn panel(w: &mut World, parent: Entity, layout: Layout) -> Entity {
     e
 }
 
-/// A raised floating group: overlay plane, hairline, soft shadow.
+/// A floating group over the canvas: glass with a hairline, lifted so the
+/// scene light casts its shadow; `radius` keeps each group's own corners.
 fn floating(w: &mut World, parent: Entity, axis: Axis2, at: Absolute, radius: f32) -> Entity {
     let e = panel(
         w,
@@ -142,22 +143,8 @@ fn floating(w: &mut World, parent: Entity, axis: Axis2, at: Absolute, radius: f3
         },
     );
     w.insert(e, at);
-    visual::plane(w, e, Token::Overlay);
+    visual::surface(w, e, visual::Surface::Floating);
     w.insert(e, Radius(radius));
-    let line = visual::color(w, Token::SubtleStroke);
-    w.insert(
-        e,
-        Border {
-            color: line,
-            width: 1.,
-        },
-    );
-    // Follows appearance changes; a mount-time color would not.
-    w.insert(e, visual::SemanticBorder(Token::SubtleStroke));
-    w.insert(
-        e,
-        Shadows(vec![Shadow::drop(3., 12., Color::rgba(0., 0., 0., 0.12))]),
-    );
     w.insert(
         e,
         Align {

@@ -520,7 +520,7 @@ fn row(w: &mut World, p: Entity) -> Entity {
     e
 }
 fn style_editor(w: &mut World, handle: EditorSurfaceHandle) {
-    visual::flat(w, handle.root, visual::canvas());
+    visual::surface(w, handle.root, visual::Surface::Content);
     // No parallel text projection: core retains composition, selection and undo.
     w.insert(
         handle.editor,
@@ -622,7 +622,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.get_mut::<Layout>(rows).unwrap().padding = 4.;
     w.insert(rows, Scroll::default());
     let content = column(w, root, Size::Fill, Size::Fill);
-    visual::flat(w, content, visual::canvas());
+    visual::surface(w, content, visual::Surface::Content);
     let tabs = column(w, content, Size::Fill, Size::Hug);
     let toolbar = column(w, content, Size::Fill, Size::Hug);
     let panel = column(w, content, Size::Fill, Size::Px(240.));

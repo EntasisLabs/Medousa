@@ -366,7 +366,7 @@ fn place_document_tabs(world: &mut World, strip: TabStripHandle, index: usize) {
         ..Layout::row()
     };
     world.insert(bar, WindowDrag);
-    visual::flat(world, bar, visual::canvas());
+    visual::surface(world, bar, visual::Surface::Content);
     world.get_mut::<Layout>(strip.scroll).unwrap().height = Size::Px(32.);
     world.insert(strip.scroll, Color::rgba(0., 0., 0., 0.));
     world.insert(strip.scroll, ResolvedColor);

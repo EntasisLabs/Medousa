@@ -597,7 +597,7 @@ pub fn chrome(world: &mut World) {
         .resource::<Input>()
         .and_then(|input| hit_test(world, input.pointer.position[0], input.pointer.position[1]));
     let theme = world.resource::<UiTheme>().cloned().unwrap_or_default();
-    let curve = motion::Curve::tween(0.12, motion::Easing::EaseOut);
+    let curve = crate::native_style::anim::QUICK;
     crate::native_style::plane(world, rail, crate::native_style::rail());
     for i in 0..SURFACE_COUNT {
         let pressed = interaction_pressed(world, buttons[i].root);

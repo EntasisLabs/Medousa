@@ -745,9 +745,8 @@ fn open(world: &mut World, state: &mut Inspector) {
             ..Layout::column()
         },
     );
-    // Opaque, as the sidebars: it also floats over the conversation.
-    visual::plane(world, root, visual::navigation());
-    world.insert(root, Radius(12.));
+    // Opaque, as the sidebars, and lifted beside the conversation.
+    visual::surface(world, root, visual::Surface::Panel);
     world.insert(
         root,
         Semantics {

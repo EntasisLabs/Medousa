@@ -92,7 +92,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::row()
         },
     );
-    visual::flat(w, root, visual::canvas());
+    visual::surface(w, root, visual::Surface::Content);
     crate::peer_management::mount(w, root);
     let sidebar = panel(
         w,

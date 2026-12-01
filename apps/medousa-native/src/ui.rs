@@ -213,6 +213,9 @@ pub fn app() -> App {
         density: Density::Compact,
         ramp: visual::ramp(),
         palette: medousa.palette,
+        // Menus, popovers, dialogs and toasts cast shadows from the same
+        // scene light as the app's own cards and panels.
+        lighting: rndr_ui::SurfaceLighting::Scene,
         ..Default::default()
     };
     rndr_ui::apply_theme_bridge(app.world_mut(), theme);
@@ -378,7 +381,7 @@ fn setup(world: &mut World) {
         gap: 4.,
         ..Layout::column()
     };
-    visual::flat(world, sidebar.root, visual::navigation());
+    visual::surface(world, sidebar.root, visual::Surface::Navigation);
     world.insert(sidebar.root, visual::SidebarPane);
     // One inset, the content's: the header lines up with the titlebar row
     // and the other sidebars instead of stacking the surface's padding too.
@@ -530,7 +533,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         gap: 4.,
         ..Layout::column()
     };
-    visual::flat(world, content.root, visual::canvas());
+    visual::surface(world, content.root, visual::Surface::Content);
     // Both lanes retain their entities and source documents across thread toggles.
     world.get_mut::<Layout>(content.content).unwrap().axis = Axis::Row;
     // A round's tool panel docks here, beside the conversation and composer.

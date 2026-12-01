@@ -245,7 +245,7 @@ pub(crate) fn reveal(world: &mut World, e: Entity, visible: bool, from_x: f32) {
                 world,
                 content,
                 motion::Transition::slide(from_x, 0.)
-                    .with_anim(motion::Curve::tween(0.18, motion::Easing::EaseOut).into()),
+                    .with_anim(crate::native_style::anim::MOVE.into()),
             );
         }
     }

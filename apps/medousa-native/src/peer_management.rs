@@ -197,7 +197,7 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Layout::column()
         },
     );
-    visual::flat(w, root, visual::canvas());
+    visual::surface(w, root, visual::Surface::Content);
     w.insert(root, Hidden);
     label(w, root, "Peer connections", Typography::Title);
     let controls = row(w, root);
