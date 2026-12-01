@@ -15,6 +15,7 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub struct Session {
     listener: TcpListener,
     redirect_uri: String,
+    callback_path: &'static str,
 }
 
 /// The redirect as it arrived, with the browser still waiting on a page.
@@ -25,7 +26,21 @@ pub struct Callback {
 
 impl Session {
     pub async fn bind() -> Result<Self, String> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        Self::bind_at(0, CALLBACK_PATH).await
+    }
+
+    /// Codex accepts only these registered loopback addresses.
+    pub async fn bind_codex() -> Result<Self, String> {
+        for port in [1455, 1457] {
+            if let Ok(session) = Self::bind_at(port, "/auth/callback").await {
+                return Ok(session);
+            }
+        }
+        Err("ChatGPT sign-in needs local port 1455 or 1457. Finish any other Codex sign-in and try again.".into())
+    }
+
+    async fn bind_at(port: u16, callback_path: &'static str) -> Result<Self, String> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| format!("start OAuth callback listener: {error}"))?;
         let port = listener
@@ -34,7 +49,8 @@ impl Session {
             .port();
         Ok(Self {
             listener,
-            redirect_uri: format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
+            redirect_uri: format!("http://127.0.0.1:{port}{callback_path}"),
+            callback_path,
         })
     }
 
@@ -52,9 +68,9 @@ impl Session {
                     .accept()
                     .await
                     .map_err(|error| format!("accept OAuth callback: {error}"))?;
-                match read_request(&mut stream).await? {
+                match read_request(&mut stream, self.callback_path).await? {
                     Some(target) => {
-                        let suffix = target.strip_prefix(CALLBACK_PATH).unwrap_or_default();
+                        let suffix = target.strip_prefix(self.callback_path).unwrap_or_default();
                         return Ok(Callback {
                             stream,
                             url: format!("{redirect_uri}{suffix}"),
@@ -81,7 +97,10 @@ impl Callback {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Option<String>, String> {
+async fn read_request(
+    stream: &mut TcpStream,
+    callback_path: &str,
+) -> Result<Option<String>, String> {
     let mut request = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     loop {
@@ -100,16 +119,16 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<String>, String> 
             return Err("OAuth callback request was too large".to_string());
         }
     }
-    Ok(target(&request))
+    Ok(target(&request, callback_path))
 }
 
 /// The request target of a GET to the callback path.
-fn target(request: &[u8]) -> Option<String> {
+fn target(request: &[u8], callback_path: &str) -> Option<String> {
     let request = std::str::from_utf8(request).ok()?;
     let mut parts = request.lines().next()?.split_whitespace();
     let (method, target) = (parts.next()?, parts.next()?);
     (method == "GET"
-        && (target == CALLBACK_PATH || target.starts_with(&format!("{CALLBACK_PATH}?"))))
+        && (target == callback_path || target.starts_with(&format!("{callback_path}?"))))
     .then(|| target.to_string())
 }
 
@@ -145,11 +164,15 @@ mod tests {
     #[test]
     fn only_a_get_to_the_callback_path_counts() {
         assert_eq!(
-            target(b"GET /oauth/callback?code=x&state=y HTTP/1.1\r\n\r\n").as_deref(),
+            target(
+                b"GET /oauth/callback?code=x&state=y HTTP/1.1\r\n\r\n",
+                CALLBACK_PATH
+            )
+            .as_deref(),
             Some("/oauth/callback?code=x&state=y")
         );
-        assert!(target(b"GET /favicon.ico HTTP/1.1\r\n\r\n").is_none());
-        assert!(target(b"POST /oauth/callback HTTP/1.1\r\n\r\n").is_none());
-        assert!(target(b"GET /oauth/callbackevil HTTP/1.1\r\n\r\n").is_none());
+        assert!(target(b"GET /favicon.ico HTTP/1.1\r\n\r\n", CALLBACK_PATH).is_none());
+        assert!(target(b"POST /oauth/callback HTTP/1.1\r\n\r\n", CALLBACK_PATH).is_none());
+        assert!(target(b"GET /oauth/callbackevil HTTP/1.1\r\n\r\n", CALLBACK_PATH).is_none());
     }
 }

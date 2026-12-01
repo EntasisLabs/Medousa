@@ -72,6 +72,7 @@ pub struct Model {
     selected: Option<usize>,
     defaults: Option<medousa_types::TuiDefaults>,
     model_chosen: bool,
+    chatgpt_catalog_known: bool,
     depth_chosen: bool,
     defaults_pending: bool,
     pending_first_send: Option<(DocumentId, rndr_core::editing::Revision)>,
@@ -123,6 +124,7 @@ impl Model {
             selected: None,
             defaults: None,
             model_chosen: false,
+            chatgpt_catalog_known: false,
             depth_chosen: false,
             defaults_pending: false,
             pending_first_send: None,
@@ -1903,6 +1905,7 @@ pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
     let commands = crate::workshops::commands(world, owner);
     let (models, modes) = crate::workshops::catalog(world, owner);
     let defaults_pending = crate::workshops::chat_defaults(world, owner).is_none();
+    let chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, owner);
     let model = world.resource_mut::<Model>().unwrap();
     if model.owner.is_empty() && model.chat.session().is_none() {
         model.owner = owner.into();
@@ -1911,12 +1914,14 @@ pub(crate) fn workshop_ready(world: &mut World, owner: &str) {
         model.modes = modes;
         model.loading = false;
         model.defaults_pending = defaults_pending;
+        model.chatgpt_catalog_known = chatgpt_catalog_known;
         model.chat.status = "Connected".into();
     }
     if let Some(defaults) = crate::workshops::chat_defaults(world, owner) {
         conversations::defaults(world, owner, defaults);
     }
 }
+pub(crate) use conversations::workshop_models;
 pub(crate) fn workshop_defaults(
     world: &mut World,
     owner: &str,
@@ -2258,12 +2263,13 @@ fn apply_defaults(m: &mut Model, defaults: medousa_types::TuiDefaults) {
         .map(|(p, n)| (p.trim().to_owned(), n.trim().to_owned()))
         .filter(|(p, n)| !p.is_empty() && !n.is_empty());
     if let Some(pair) = preferred {
-        let i = m.models.iter().position(|v| *v == pair).unwrap_or_else(|| {
+        let mut index = m.models.iter().position(|v| *v == pair);
+        if index.is_none() && !(pair.0 == "openai-codex" && m.chatgpt_catalog_known) {
+            index = Some(m.models.len());
             m.models.push(pair);
-            m.models.len() - 1
-        });
+        }
         if !m.model_chosen {
-            m.selected = Some(i);
+            m.selected = index;
         }
     }
     if !m.depth_chosen {
@@ -2298,6 +2304,10 @@ fn restore_history_model(m: &mut Model) {
         .models
         .iter()
         .position(|(p, n)| Some(p) == item.response_provider.as_ref() && n == model);
+    if m.chatgpt_catalog_known && item.response_provider.as_deref() == Some("openai-codex") {
+        m.selected = exact;
+        return;
+    }
     let mut same_model = m.models.iter().enumerate().filter(|(_, (_, n))| n == model);
     let unique = same_model.next().and_then(|(i, _)| {
         if same_model.next().is_none() {

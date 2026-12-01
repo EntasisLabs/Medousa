@@ -836,7 +836,7 @@ fn agent_section(w: &mut World, s: &mut State, body: Entity) {
         None,
         idle,
     ) {
-        let models = crate::ui::models(w);
+        let models = crate::workshops::settings_models(w);
         if models.is_empty() {
             quiet(
                 w,
@@ -971,7 +971,7 @@ fn agent_extras(
                 w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
                 w.remove::<visual::FitLabel>(h.root);
             }
-            for (provider, model) in crate::ui::models(w) {
+            for (provider, model) in crate::workshops::settings_models(w) {
                 let h = button(
                     w,
                     body,
@@ -1388,6 +1388,10 @@ fn stepper(
     );
 }
 
+#[path = "settings_accounts_view.rs"]
+mod accounts_view;
+use accounts_view::{chatgpt_account, review_account};
+
 /// Each provider with its key and base URL; one opens at a time.
 fn provider_keys(w: &mut World, s: &mut State, body: Entity) {
     let Some(read) = s.providers.clone() else {
@@ -1571,7 +1575,7 @@ fn provider_form(
 }
 
 fn accounts(w: &mut World, s: &mut State, body: Entity) {
-    quiet(w, body, "Connect the services you use with this workshop.");
+    chatgpt_account(w, s, body);
     let Some(accounts) = s.accounts.clone() else {
         quiet(
             w,
@@ -1591,157 +1595,8 @@ fn accounts(w: &mut World, s: &mut State, body: Entity) {
             "Install a review provider in Packages to connect an account.",
         );
     }
-    let idle = s.account_busy.is_none() && s.sign_in.is_none();
     for provider in &accounts.providers {
-        heading(w, body, &provider.label);
-        let top = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 8.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            top,
-            Align {
-                items: Items::Center,
-                justify: Justify::Start,
-            },
-        );
-        let lead = text(
-            w,
-            top,
-            "Browse and share reviews in Medousa.",
-            Typography::Secondary,
-        )
-        .unwrap();
-        w.get_mut::<Layout>(lead).unwrap().width = Size::Fill;
-        let host = provider.hosts.first().cloned().unwrap_or_default();
-        let starting = s
-            .account_busy
-            .as_ref()
-            .is_some_and(|(_, who)| *who == provider.id)
-            && s.sign_in.is_none();
-        let verb = if starting {
-            "Waiting for browser…".to_string()
-        } else {
-            format!("Sign in with {}", provider.label)
-        };
-        button(
-            w,
-            top,
-            s,
-            &verb,
-            Action::SignIn(provider.id.clone(), host),
-            idle,
-        );
-        for account in accounts
-            .connections
-            .iter()
-            .filter(|a| a.kind == provider.id)
-        {
-            let line = panel(
-                w,
-                body,
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Hug,
-                    padding: 6.,
-                    gap: 12.,
-                    ..Layout::row()
-                },
-            );
-            w.insert(
-                line,
-                Align {
-                    items: Items::Center,
-                    justify: Justify::Start,
-                },
-            );
-            let col = panel(
-                w,
-                line,
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Hug,
-                    gap: 2.,
-                    ..Layout::column()
-                },
-            );
-            let name = account
-                .label
-                .clone()
-                .unwrap_or_else(|| provider.label.clone());
-            label(w, col, &name, Typography::Emphasis);
-            if let Some(url) = &account.base_url {
-                quiet(w, col, url.trim_start_matches("https://"));
-            }
-            let id = account.connection_id.to_string();
-            let h = button(
-                w,
-                line,
-                s,
-                "Disconnect",
-                Action::Disconnect(id),
-                s.account_busy.is_none(),
-            );
-            if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-                sem.name = Some(format!("Disconnect {name}"));
-            }
-        }
-        if let Some(flow) = s.sign_in.clone().filter(|f| f.provider == provider.id) {
-            quiet(
-                w,
-                body,
-                &format!(
-                    "Enter this code on {} to connect your account.",
-                    provider.label
-                ),
-            );
-            let code = text(w, body, &flow.code, Typography::Title).unwrap();
-            w.insert(
-                code,
-                TextStyle {
-                    family: "monospace".into(),
-                    size: 22.,
-                    letter_spacing: 2.5,
-                    ..Default::default()
-                },
-            );
-            let row = panel(
-                w,
-                body,
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Hug,
-                    gap: 6.,
-                    ..Layout::row()
-                },
-            );
-            w.insert(row, Wrap { line_gap: 6. });
-            button(
-                w,
-                row,
-                s,
-                if flow.copied { "Copied" } else { "Copy code" },
-                Action::CopyCode,
-                true,
-            );
-            button(w, row, s, "Open sign-in page", Action::OpenSignIn, true);
-            button(w, row, s, "Cancel", Action::CancelSignIn, true);
-            if flow.paused {
-                button(w, row, s, "Retry connection", Action::RetrySignIn, true);
-            } else {
-                quiet(
-                    w,
-                    body,
-                    "Waiting for approval… This page updates automatically.",
-                );
-            }
-        }
+        review_account(w, s, body, provider, &accounts.connections);
     }
     if !s.notice.is_empty() {
         let n = s.notice.clone();

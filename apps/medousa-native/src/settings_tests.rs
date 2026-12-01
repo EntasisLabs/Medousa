@@ -466,6 +466,7 @@ fn settings_visual_acceptance() {
                 }))
                 .unwrap()],
                 });
+            s.review_account_open = Some("github".into());
             s.sign_in = Some(SignIn {
                 provider: "github".into(),
                 flow: "flow-1".into(),
@@ -1030,7 +1031,7 @@ fn accounts_open() -> App {
             serde_json::from_value(serde_json::json!({
                 "connection_id": format!("conn_{}", "a".repeat(32)),
                 "kind": "github",
-                "label": "octocat",
+                "label": "octocat", "secrets":{"oauth_bundle":true},
                 "base_url": "https://github.com",
                 "created_at": "2026-11-01T00:00:00Z",
                 "updated_at": "2026-11-01T00:00:00Z"
@@ -1046,6 +1047,7 @@ fn accounts_open() -> App {
         },
     );
     app.update();
+    click(&mut app, "GitHub");
     app
 }
 
@@ -1055,10 +1057,11 @@ fn accounts_sign_in_with_a_device_code_and_reread_when_approved() {
     let mut app = accounts_open();
     let t = texts(app.world());
     assert!(
-        t.iter().any(|x| x == "octocat") && t.iter().any(|x| x == "github.com"),
+        t.iter()
+            .any(|x| x.contains("octocat") && x.contains("github.com")),
         "{t:?}"
     );
-    click(&mut app, "Sign in with GitHub");
+    click(&mut app, "Add GitHub account");
     let (serial, who) = state(app.world())
         .unwrap()
         .account_busy
@@ -2715,4 +2718,178 @@ fn accepted_defaults_save_updates_new_chat_and_defeats_late_startup_read() {
             .as_deref(),
         Some("saved")
     );
+}
+
+#[test]
+fn chatgpt_provider_is_available_from_settings_before_a_model_is_configured() {
+    let mut app = app();
+    let dir = tempfile::tempdir().unwrap();
+    crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("remote", "Studio")],
+    );
+    assert!(crate::workshops::navigate_binding(
+        app.world_mut(),
+        crate::surfaces::SurfaceId::Settings,
+        "remote"
+    ));
+    click(&mut app, "Medousa Agent");
+    assert!(named(app.world(), "ChatGPT account").is_none());
+    click(&mut app, "Accounts");
+    click(&mut app, "ChatGPT account");
+    let command = take_commands(app.world_mut())
+        .into_iter()
+        .find(|c| matches!(c.kind, Kind::ChatGpt(chatgpt::Operation::Read)))
+        .unwrap();
+    apply(app.world_mut(), Update { serial: command.serial, result: Ok(Reply::ChatGpt(Box::new(chatgpt::AccountUpdate {
+        status: serde_json::from_value(serde_json::json!({"status":"signed_out","connected":false,"plan_usage_enabled":false,"profiles":[]})).unwrap(),
+        models: vec![], note: String::new()
+    }))) });
+    click(&mut app, "Sign in with ChatGPT (preview)");
+    click(&mut app, "Continue with ChatGPT");
+    let command = take_commands(app.world_mut()).pop().unwrap();
+    let Kind::ChatGpt(chatgpt::Operation::Login {
+        method,
+        mut cancelled,
+        ..
+    }) = command.kind
+    else {
+        panic!("expected login")
+    };
+    assert_eq!(method, medousa_types::ChatGptAuthMethod::Registered);
+    click(&mut app, "Cancel sign-in");
+    assert!(cancelled.try_recv().is_ok());
+}
+
+#[test]
+fn accounts_routes_the_model_shortcut_and_starts_a_first_github_login() {
+    let mut app = accounts_open();
+    state_mut(app.world_mut())
+        .unwrap()
+        .accounts
+        .as_mut()
+        .unwrap()
+        .connections
+        .clear();
+    state_mut(app.world_mut()).unwrap().redraw = true;
+    click(&mut app, "Sign in with GitHub");
+    assert!(
+        state(app.world())
+            .unwrap()
+            .account_busy
+            .as_ref()
+            .is_some_and(|(_, id)| id == "github")
+    );
+    click(&mut app, "Medousa Agent");
+    show_chatgpt(app.world_mut());
+    let s = state(app.world()).unwrap();
+    assert_eq!(s.section, Section::Accounts);
+    assert!(s.open.contains("chatgpt") && s.chatgpt.pending.is_some());
+}
+#[test]
+#[ignore = "renders the ChatGPT provider card in dark and light appearances"]
+fn chatgpt_account_visual_acceptance() {
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let output = std::env::var_os("MEDOUSA_PREVIEW_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "verification".into());
+    std::fs::create_dir_all(&output).unwrap();
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut app = accounts_open();
+        let world = app.world_mut();
+        let parley: std::sync::Arc<dyn TextEngine> =
+            std::sync::Arc::new(rndr_render::ParleyText::new());
+        world.insert_resource(parley);
+        world.insert_resource(rndr_ui::InteractionMotion::snap());
+        publish_system_appearance(
+            world,
+            SystemAppearance {
+                dark: Some(dark),
+                ..Default::default()
+            },
+        );
+        let profiles: Vec<_> = (1..=4)
+            .map(|id| {
+                serde_json::json!({
+                    "client_id":format!("sample-{id}"), "email":"alex@example.com",
+                    "auth_method": if id == 1 {"codex_legacy"} else {"registered"},
+                    "connected":true,"plan_usage_enabled":true
+                })
+            })
+            .collect();
+        let s = state_mut(world).unwrap();
+        s.section = Section::Accounts;
+        s.open.insert("chatgpt");
+        s.chatgpt.status = Some(serde_json::from_value(serde_json::json!({
+            "status":"connected","connected":true,"email":"alex@example.com","client_id":"sample-1",
+            "auth_method":"codex_legacy","plan_usage_enabled":true,"profiles":profiles
+        })).unwrap());
+        s.redraw = true;
+        for (stage, toggle) in [
+            ("connected", None),
+            ("switch", Some("Accounts (4)")),
+            ("add", Some("Add account")),
+            ("device", Some("ChatGPT account")),
+        ] {
+            if let Some(toggle) = toggle {
+                click(&mut app, toggle);
+            }
+            if stage == "device" {
+                let s = state_mut(app.world_mut()).unwrap();
+                s.sign_in = Some(SignIn {
+                    provider: "github".into(),
+                    flow: "fixture".into(),
+                    code: "ABCD-1234".into(),
+                    url: "https://github.com/login/device".into(),
+                    interval: 600,
+                    paused: false,
+                    copied: false,
+                    next: std::time::Instant::now() + std::time::Duration::from_secs(600),
+                });
+                s.redraw = true;
+            }
+            for _ in 0..4 {
+                rndr_paint::frame(&mut app);
+            }
+            assert_eq!(
+                named(app.world(), "Use account").is_some(),
+                stage == "switch"
+            );
+            assert_eq!(
+                named(app.world(), "Continue with ChatGPT").is_some(),
+                stage == "add"
+            );
+            let (_, img) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+                exporter
+                    .render_frame(Some(world), frame, 1200, 850, 1.)
+                    .unwrap()
+            });
+            let world = app.world();
+            let shell = world
+                .get::<Parent>(named(world, "ChatGPT account").unwrap())
+                .unwrap()
+                .entity;
+            let rect = world.get::<Rect>(shell).unwrap();
+            let gh = world
+                .get::<Parent>(named(world, "GitHub").unwrap())
+                .unwrap()
+                .entity;
+            let github = world.get::<Rect>(gh).unwrap();
+            assert!(github.y >= rect.y + rect.h);
+            let buffer = image::RgbaImage::from_raw(img.width, img.height, img.rgba).unwrap();
+            let x = (rect.x - 8.).max(0.) as u32;
+            let y = (rect.y - 8.).max(0.) as u32;
+            image::imageops::crop_imm(
+                &buffer,
+                x,
+                y,
+                (rect.w as u32 + 16).min(img.width - x),
+                ((github.y + github.h + 8.).ceil() as u32 - y).min(img.height - y),
+            )
+            .to_image()
+            .save(output.join(format!("accounts-{theme}-{stage}.png")))
+            .unwrap();
+        }
+    }
 }

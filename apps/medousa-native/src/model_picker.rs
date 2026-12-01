@@ -9,6 +9,7 @@ const BACK: u64 = u64::MAX;
 const PREVIOUS: u64 = BACK - 1;
 const NEXT: u64 = BACK - 2;
 const SEARCH_MODELS: u64 = BACK - 3;
+const CHATGPT_ACCOUNT: u64 = BACK - 4;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -135,6 +136,12 @@ fn show(world: &mut World) {
         )
         .into(),
     );
+    let settings_owner = crate::workshops::binding(world, crate::surfaces::SurfaceId::Settings);
+    if (provider.is_none() || provider.as_deref() == Some("openai-codex"))
+        && settings_owner.is_none_or(|b| b.authority == m.owner)
+    {
+        entries.push(MenuItem::new(CHATGPT_ACCOUNT, "ChatGPT account…").into());
+    }
     entries.push(MenuEntry::Separator);
     for (i, choice) in choices
         .iter()
@@ -224,6 +231,19 @@ pub(super) fn update(world: &mut World) {
                 };
                 show(world);
             }
+            CHATGPT_ACCOUNT => {
+                world.resource_mut::<State>().unwrap().menu = None;
+                let owner = world.resource::<Model>().unwrap().owner.clone();
+                if world.resource::<crate::workshops::Workshops>().is_none()
+                    || crate::workshops::navigate_binding(
+                        world,
+                        crate::surfaces::SurfaceId::Settings,
+                        &owner,
+                    )
+                {
+                    crate::settings::show_chatgpt(world);
+                }
+            }
             SEARCH_MODELS => {
                 let ui = *world.resource::<Ui>().unwrap();
                 world.resource_mut::<Model>().unwrap().model_search_open = true;
@@ -309,6 +329,68 @@ mod tests {
             ("openrouter".into(), "shared-name".into()),
             ("openrouter".into(), "other".into()),
         ]
+    }
+    #[test]
+    fn chatgpt_provider_opens_settings_from_an_empty_model_picker() {
+        let mut app = fixture(vec![]);
+        open(app.world_mut());
+        pick(&mut app, CHATGPT_ACCOUNT);
+        assert_eq!(
+            crate::surfaces::active(app.world()),
+            crate::surfaces::SurfaceId::Settings
+        );
+    }
+
+    #[test]
+    fn chatgpt_provider_catalog_removal_keeps_billing_routes_separate() {
+        let mut app = fixture(two_providers());
+        let w = app.world_mut();
+        let dir = tempfile::tempdir().unwrap();
+        crate::workshops::install_fixture(
+            w,
+            dir.path().join("sources"),
+            &[("studio", "Studio"), ("other", "Other")],
+        );
+        assert!(crate::workshops::navigate_binding(
+            w,
+            crate::surfaces::SurfaceId::Settings,
+            "studio"
+        ));
+        let rows = two_providers();
+        for generation in [u64::MAX, u64::MAX - 1] {
+            crate::workshops::receive(
+                w,
+                &Reply {
+                    generation,
+                    update: Update::Models(rows.clone()),
+                },
+            );
+        }
+        let m = w.resource_mut::<Model>().unwrap();
+        m.owner = "studio".into();
+        m.selected = Some(0);
+        crate::workshops::chatgpt_models(w, vec![]);
+        assert!(w.resource::<Model>().unwrap().selected.is_none());
+        // A slow startup response must not restore the signed-out account.
+        crate::workshops::receive(
+            w,
+            &Reply {
+                generation: u64::MAX,
+                update: Update::Models(rows.clone()),
+            },
+        );
+        assert!(w.resource::<Model>().unwrap().selected.is_none());
+        assert!(
+            crate::workshops::catalog(w, "studio")
+                .0
+                .iter()
+                .all(|(p, _)| p != "openai-codex")
+        );
+        assert_eq!(crate::workshops::catalog(w, "other").0, rows);
+        crate::workshops::chatgpt_models(w, vec!["new-account-model".into()]);
+        assert!(
+            crate::ui::models(w).contains(&("openai-codex".into(), "new-account-model".into()))
+        );
     }
     #[test]
     fn provider_navigation_is_nonmutating_and_models_are_scoped() {

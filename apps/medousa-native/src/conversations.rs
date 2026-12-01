@@ -543,6 +543,7 @@ pub(super) fn open(world: &mut World, session: Option<String>) {
         next.commands = crate::workshops::commands(world, &owner);
         (next.models, next.modes) = crate::workshops::catalog(world, &owner);
         next.selected = (!next.models.is_empty()).then_some(0);
+        next.chatgpt_catalog_known = crate::workshops::chatgpt_catalog_known(world, &owner);
         next.defaults_pending = crate::workshops::chat_defaults(world, &owner).is_none();
         if let Some(defaults) = crate::workshops::chat_defaults(world, &owner) {
             apply_defaults(&mut next, defaults);
@@ -593,6 +594,34 @@ pub(super) fn defaults(world: &mut World, owner: &str, defaults: medousa_types::
         }
     }
 }
+fn apply_models(m: &mut Model, models: &[(String, String)]) {
+    let selected = m.selected.and_then(|i| m.models.get(i));
+    let index = selected.and_then(|pair| models.iter().position(|v| v == pair));
+    // A removed subscription model requires a new choice before sending.
+    if m.chatgpt_catalog_known
+        && index.is_none()
+        && selected.is_some_and(|(p, _)| p == "openai-codex")
+    {
+        m.model_chosen = true;
+    }
+    let needs_choice = m.chatgpt_catalog_known && m.model_chosen;
+    m.selected = index.or_else(|| (!needs_choice && !models.is_empty()).then_some(0));
+    m.models = models.into();
+    restore_history_model(m);
+}
+pub(crate) fn workshop_models(world: &mut World, owner: &str, models: &[(String, String)]) {
+    let m = world.resource_mut::<Model>().unwrap();
+    if m.owner == owner {
+        m.chatgpt_catalog_known = true;
+        apply_models(m, models);
+    }
+    for p in world.resource_mut::<Deck>().unwrap().parked.values_mut() {
+        if p.model.owner == owner {
+            p.model.chatgpt_catalog_known = true;
+            apply_models(&mut p.model, models);
+        }
+    }
+}
 pub(super) fn catalog(
     world: &mut World,
     owner: &str,
@@ -613,13 +642,8 @@ pub(super) fn catalog(
         m.session_cursor = cursor.clone();
         m.sidebar_key.clear();
         if m.owner == owner {
-            let selected = m.selected.and_then(|i| m.models.get(i)).cloned();
-            m.selected = selected
-                .and_then(|s| models.iter().position(|v| *v == s))
-                .or_else(|| (!models.is_empty()).then_some(0));
-            m.models = models.into();
+            apply_models(m, models);
             m.modes = modes.into();
-            restore_history_model(m);
         }
     }
     update(

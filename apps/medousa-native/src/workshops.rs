@@ -42,6 +42,7 @@ const START: u64 = 0x5753_2000;
 struct Catalog {
     defaults: Option<medousa_types::TuiDefaults>,
     defaults_saved: bool,
+    chatgpt_models: Option<Vec<String>>,
     rows: Vec<(String, String)>,
     summaries: Vec<medousa_types::SessionHistorySummary>,
     cursor: Option<String>,
@@ -564,6 +565,41 @@ pub(crate) fn catalog(
         .map(|c| (c.models.clone(), c.modes.clone()))
         .unwrap_or_default()
 }
+/// Provider settings can be bound to a different workshop than the open chat.
+pub(crate) fn settings_models(w: &World) -> Vec<(String, String)> {
+    if let Some(b) = binding(w, SurfaceId::Settings) {
+        catalog(w, &b.authority).0
+    } else {
+        crate::ui::models(w)
+    }
+}
+
+pub(crate) fn chatgpt_catalog_known(w: &World, owner: &str) -> bool {
+    w.resource::<Workshops>()
+        .and_then(|s| s.catalogs.get(owner))
+        .is_some_and(|c| c.chatgpt_models.is_some())
+}
+
+fn replace_chatgpt(rows: &mut Vec<(String, String)>, models: &[String]) {
+    rows.retain(|(provider, _)| provider != "openai-codex");
+    rows.extend(models.iter().map(|id| ("openai-codex".into(), id.clone())));
+}
+
+pub(crate) fn chatgpt_models(w: &mut World, models: Vec<String>) {
+    let Some(owner) = binding(w, SurfaceId::Settings).map(|b| b.authority) else {
+        return;
+    };
+    let c = w
+        .resource_mut::<Workshops>()
+        .unwrap()
+        .catalogs
+        .entry(owner.clone())
+        .or_default();
+    replace_chatgpt(&mut c.models, &models);
+    c.chatgpt_models = Some(models);
+    let rows = c.models.clone();
+    crate::ui::workshop_models(w, &owner, &rows);
+}
 pub(crate) fn saved_chat_defaults(w: &mut World, value: &serde_json::Value) {
     // auxiliary::tick has already checked the response's captured binding/epoch.
     let Some(owner) = binding(w, SurfaceId::Settings).map(|b| b.authority) else {
@@ -766,7 +802,12 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
                 c.defaults = Some(defaults.as_ref().clone());
             }
         }
-        Update::Models(rows) => c.models = rows.clone(),
+        Update::Models(rows) => {
+            c.models = rows.clone();
+            if let Some(account) = &c.chatgpt_models {
+                replace_chatgpt(&mut c.models, account);
+            }
+        }
         Update::Modes(rows) => c.modes = rows.clone(),
         Update::Notice(message) | Update::Unavailable(message) | Update::Failure(message) => {
             for e in &mut s.entries {

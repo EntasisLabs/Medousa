@@ -57,6 +57,7 @@ tracing = { version = "0.1", default-features = false, features = ["release_max_
 rndr_browser = { path = "../../../../rndr/crates/rndr_browser", default-features = false, optional = true }
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tempfile = "3"
 
 # Interactive builds must optimize the renderer/text stack too. Debug assertions

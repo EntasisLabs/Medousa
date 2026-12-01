@@ -104,7 +104,11 @@ as ready only when the workshop daemon has a connected native account. Medousa
 never silently moves credentials between these routes.
 
 To connect the native route, open **Settings → Medousa Agent → Providers** and
-select **ChatGPT account**. **Sign-in method** offers two connections:
+select **ChatGPT account**. In Medousa-Native, open **Settings → Accounts → ChatGPT account**, or choose **ChatGPT account…** from the
+chat model picker. The Native card shows the active account and its sign-in
+method. Open **Accounts** to switch between saved connections or **Add account**
+to start another sign-in. With one saved connection, **Manage account** opens
+its controls. Both apps offer these sign-in methods.
 
 - **Codex (legacy, recommended)** is the temporary default. It uses the earlier
   Codex-compatible subscription connection.
@@ -113,8 +117,9 @@ select **ChatGPT account**. **Sign-in method** offers two connections:
   permission was declined, choose **Enable ChatGPT plan usage** to request it again.
 
 Choose **Continue with ChatGPT**, finish sign-in in your system browser, and
-return to Medousa. When Medousa confirms **You're using your ChatGPT plan**, choose
-**Got it**. Both methods keep Medousa's agent loop and use your subscription's
+return to Medousa. If the app shows **You're using your ChatGPT plan**, choose
+**Got it**. Select an account model from the chat model picker. Both methods
+keep Medousa's agent loop and use your subscription's
 account access and usage limits.
 
 Legacy is recommended while the subscription-sharing errors reported in

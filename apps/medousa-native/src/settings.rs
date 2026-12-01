@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) mod agent;
 #[path = "settings_channels.rs"]
 pub(crate) mod channels;
+#[path = "settings_chatgpt.rs"]
+mod chatgpt;
 #[path = "settings_external.rs"]
 pub(crate) mod external;
 #[path = "settings_providers.rs"]
@@ -172,6 +174,15 @@ enum Action {
     OpenGuide(&'static str),
     /// Opens or closes a provider's key form.
     Provider(String),
+    ChatGptMethod(medousa_types::ChatGptAuthMethod),
+    ChatGptLogin {
+        add: bool,
+    },
+    ChatGptCancel,
+    ChatGptSelect(String),
+    ReviewAccount(String),
+    ChatGptDisconnect,
+    ChatGptRefresh,
     SaveProvider,
     /// First press asks; a second clears the open provider's key.
     ClearProviderKey,
@@ -277,6 +288,8 @@ enum Kind {
     Artifacts,
     SetArtifacts(serde_json::Value),
     /// Provider keys; whether the custom provider's id can be read here.
+    ChatGpt(chatgpt::Operation),
+    ChatGptStatus,
     Providers(bool),
     SaveProvider(Box<providers::Plan>, bool),
     ClearProviderKey(String, bool),
@@ -308,6 +321,8 @@ enum Reply {
     Qr(Box<sharing::Qr>),
     Lan(serde_json::Value),
     Channels(Box<medousa_desktop_host::channels::Summary>),
+    ChatGpt(Box<chatgpt::AccountUpdate>),
+    ChatGptStatus(Box<medousa_types::ChatGptOAuthStatusResponse>),
     Providers(Box<providers::Read>),
     ModePolicy(medousa_types::AgentModeTransitionPolicy),
     Artifacts(Box<medousa_types::ArtifactRetentionStatusResponse>),
@@ -433,6 +448,8 @@ pub(crate) struct State {
     mcp_signin: Option<(u64, String)>,
     accounts: Option<Accounts>,
     accounts_reading: Option<u64>,
+    review_account_open: Option<String>,
+    chatgpt_summary_reading: Option<u64>,
     /// A begin, check, cancel or disconnect in flight, and for whom.
     account_busy: Option<(u64, String)>,
     sign_in: Option<SignIn>,
@@ -476,6 +493,7 @@ pub(crate) struct State {
     forget: HashSet<&'static str>,
     /// Fields drawn this time, and the one that had focus with its caret.
     fields: Vec<(&'static str, Entity)>,
+    chatgpt: chatgpt::Account,
     /// Provider keys: what the engine keeps, its read, a change in flight
     /// with what to say when it lands, the open form, its note, and a
     /// Clear key waiting to be confirmed.
@@ -625,6 +643,14 @@ impl State {
         }
         self.redraw = true;
     }
+    fn chatgpt_request(&mut self, operation: chatgpt::Operation) {
+        if self.chatgpt.pending.is_none() {
+            self.chatgpt_summary_reading = None;
+            self.chatgpt.note.clear();
+            self.chatgpt.pending = Some(self.enqueue(Kind::ChatGpt(operation)));
+        }
+    }
+
     fn read_providers(&mut self) {
         if self.providers_reading.is_none() {
             self.providers_reading = Some(self.enqueue(Kind::Providers(self.local())));
@@ -735,6 +761,8 @@ pub fn mount(w: &mut World, parent: Entity) {
         mcp_signin: None,
         accounts: None,
         accounts_reading: None,
+        review_account_open: None,
+        chatgpt_summary_reading: None,
         account_busy: None,
         sign_in: None,
         notice: String::new(),
@@ -763,6 +791,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         heartbeat: HashMap::new(),
         forget: HashSet::new(),
         fields: Vec::new(),
+        chatgpt: chatgpt::Account::default(),
         providers: None,
         providers_reading: None,
         provider_busy: None,
@@ -835,6 +864,12 @@ pub(crate) fn show_packages(w: &mut World) {
 pub(crate) fn show_connection(w: &mut World) {
     show(w, Section::Connection);
 }
+pub(crate) fn show_chatgpt(w: &mut World) {
+    if let Some(s) = state_mut(w) {
+        s.open.insert("chatgpt");
+    }
+    show(w, Section::Accounts);
+}
 fn show(w: &mut World, section: Section) {
     crate::surfaces::select(w, crate::surfaces::SurfaceId::Settings);
     let id = next();
@@ -884,8 +919,16 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 if section == Section::Packages && s.packages.is_none() && s.listing.is_none() {
                     s.list_packages();
                 }
-                if section == Section::Accounts && s.accounts_reading.is_none() {
-                    s.accounts_reading = Some(s.enqueue(Kind::Accounts));
+                if section == Section::Accounts {
+                    if s.accounts_reading.is_none() {
+                        s.accounts_reading = Some(s.enqueue(Kind::Accounts));
+                    }
+                    if s.open.contains("chatgpt") {
+                        s.chatgpt_request(chatgpt::Operation::Read);
+                    } else if s.chatgpt_summary_reading.is_none() && s.chatgpt.pending.is_none() {
+                        // A collapsed card needs only the workshop's saved status.
+                        s.chatgpt_summary_reading = Some(s.enqueue(Kind::ChatGptStatus));
+                    }
                 }
                 if section == Section::Mcp && s.mcp_reading.is_none() {
                     s.mcp_reading = Some(s.enqueue(Kind::McpStatus));
@@ -1107,6 +1150,9 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     s.mcp_busy = Some((s.enqueue(Kind::McpRestart), true));
                 }
             }
+            Action::ReviewAccount(id) => {
+                s.review_account_open = (s.review_account_open.as_ref() != Some(&id)).then_some(id);
+            }
             Action::SignIn(provider, host) => {
                 if s.account_busy.is_none() && s.sign_in.is_none() {
                     s.message.clear();
@@ -1265,7 +1311,19 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                         s.env_note.clear();
                     }
                 } else {
+                    match key {
+                        "chatgpt.accounts" => {
+                            s.open.remove("chatgpt.add");
+                        }
+                        "chatgpt.add" => {
+                            s.open.remove("chatgpt.accounts");
+                        }
+                        _ => {}
+                    }
                     s.open.insert(key);
+                    if key == "chatgpt" {
+                        s.chatgpt_request(chatgpt::Operation::Read);
+                    }
                 }
             }
             Action::Channel(id) => {
@@ -1309,6 +1367,25 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             Action::OpenGuide(url) => {
                 s.enqueue(Kind::OpenUrl(url.into()));
             }
+            Action::ChatGptMethod(method) => {
+                if s.chatgpt.pending.is_none() {
+                    s.chatgpt.method = method;
+                }
+            }
+            Action::ChatGptLogin { add } => {
+                if s.chatgpt.pending.is_none() {
+                    let operation = s.chatgpt.login(add);
+                    s.chatgpt_request(operation);
+                }
+            }
+            Action::ChatGptCancel => {
+                if let Some(cancel) = s.chatgpt.cancel.take() {
+                    let _ = cancel.send(());
+                }
+            }
+            Action::ChatGptSelect(id) => s.chatgpt_request(chatgpt::Operation::Select(id)),
+            Action::ChatGptDisconnect => s.chatgpt_request(chatgpt::Operation::Disconnect),
+            Action::ChatGptRefresh => s.chatgpt_request(chatgpt::Operation::Read),
             Action::Provider(id) => {
                 s.forget_fields(&providers::KEYS);
                 s.provider_note.clear();
@@ -1708,8 +1785,8 @@ fn open_url(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1799,6 +1876,12 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
                 .and_then(|r| r.map(|()| Reply::Saved))
         }
         Kind::Defaults => agent::read(client).await.map(Reply::Defaults),
+        Kind::ChatGptStatus => client
+            .http()
+            .get(medousa_sdk::generated::ops::AUTH_CHATGPT_GET.path)
+            .await
+            .map(|status| Reply::ChatGptStatus(Box::new(status)))
+            .map_err(|e| e.to_string()),
         Kind::Accounts => {
             let providers = client
                 .reviews()
@@ -2044,6 +2127,9 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
             .map(|s| Reply::Channels(Box::new(s)))
             .map_err(|e| e.to_string()),
         Kind::SaveChannel(plan) => save_channel(client, *plan).await,
+        Kind::ChatGpt(op) => chatgpt::execute(client, op, open_url)
+            .await
+            .map(|read| Reply::ChatGpt(Box::new(read))),
         Kind::Providers(local) => read_providers(client, local).await,
         Kind::SaveProvider(plan, local) => match save_provider(client, *plan).await {
             Ok(()) => read_providers(client, local).await,
@@ -2643,6 +2729,41 @@ pub fn apply(w: &mut World, u: Update) {
                 return;
             }
         }
+        if s.chatgpt_summary_reading == Some(u.serial) {
+            s.chatgpt_summary_reading = None;
+            if let Ok(Reply::ChatGptStatus(status)) = u.result {
+                s.chatgpt.status = Some(*status);
+            }
+            s.redraw = true;
+            return;
+        }
+        if s.chatgpt.pending == Some(u.serial) {
+            let signing_in = s.chatgpt.cancel.is_some();
+            s.chatgpt.pending = None;
+            s.chatgpt.cancel = None;
+            match u.result {
+                Ok(Reply::ChatGpt(read)) => {
+                    if signing_in
+                        || s.chatgpt.status.as_ref().and_then(|v| v.client_id.as_ref())
+                            != read.status.client_id.as_ref()
+                    {
+                        s.open.remove("chatgpt.add");
+                        s.open.remove("chatgpt.accounts");
+                    }
+                    crate::workshops::chatgpt_models(w, read.models);
+                    s.chatgpt.method = read
+                        .status
+                        .auth_method
+                        .unwrap_or(medousa_types::ChatGptAuthMethod::CodexLegacy);
+                    s.chatgpt.status = Some(read.status);
+                    s.chatgpt.note = read.note;
+                }
+                Err(e) => s.chatgpt.note = e,
+                _ => {}
+            }
+            s.redraw = true;
+            return;
+        }
         if s.providers_reading == Some(u.serial) {
             s.providers_reading = None;
             match u.result {
@@ -3124,6 +3245,8 @@ pub fn apply(w: &mut World, u: Update) {
                 | Reply::Qr(_)
                 | Reply::Lan(_)
                 | Reply::Channels(_)
+                | Reply::ChatGptStatus(_)
+                | Reply::ChatGpt(_)
                 | Reply::Providers(_)
                 | Reply::ModePolicy(_)
                 | Reply::Artifacts(_)
