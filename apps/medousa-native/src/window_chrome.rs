@@ -241,7 +241,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
     );
     visual::plane(world, backdrop, visual::navigation());
     world.insert(backdrop, IgnorePointer);
-    world.insert(backdrop, Padding::all(FRAME_MARGIN));
+    crate::shell_appearance::art(world, backdrop, false);
     let main = container(
         world,
         Some(backdrop),
@@ -252,6 +252,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         },
     );
     style_frame(world, main);
+    world.insert(main, Absolute::fill(FRAME_MARGIN));
     let navigation = container(
         world,
         Some(main),
@@ -432,7 +433,7 @@ fn place_document_tabs(world: &mut World, strip: TabStripHandle, index: usize) {
         ..Layout::row()
     };
     world.insert(bar, WindowDrag);
-    visual::surface(world, bar, visual::Surface::Content);
+    visual::transparent_plane(world, bar);
     world.get_mut::<Layout>(strip.scroll).unwrap().height = Size::Px(32.);
     world.insert(strip.scroll, Color::rgba(0., 0., 0., 0.));
     world.insert(strip.scroll, ResolvedColor);
@@ -468,10 +469,11 @@ impl Component for FrameSlot {}
 /// Wrap the destination at mount time. Its body can be a scroller, split,
 /// or retained route. The outer slot stays in the same position in its row.
 pub(crate) fn frame_body(world: &mut World, body: Entity) {
-    visual::surface(world, body, visual::Surface::Content);
     if world.resource::<Chrome>().is_none() {
+        visual::surface(world, body, visual::Surface::Content);
         return;
     }
+    visual::transparent_plane(world, body);
     let parent = world.get::<Parent>(body).unwrap().entity;
     let index = children_of(world, parent)
         .iter()
@@ -540,6 +542,7 @@ pub(crate) fn mount_frame_panel(world: &mut World, body: Entity, width: f32) -> 
         },
     );
     style_frame(world, panel);
+    world.insert(panel, crate::shell_appearance::ContentPanel);
     world.insert(panel, Hidden);
     panel
 }
@@ -627,11 +630,11 @@ pub fn polish(world: &mut World) {
         && !frame.draws_controls;
     let content_left =
         layout_frames(world, rising).unwrap_or(crate::surfaces::RAIL_WIDTH + 3. * FRAME_MARGIN);
-    let navigation = world.resource::<Chrome>().unwrap().navigation;
+    let chrome = world.resource::<Chrome>().unwrap();
+    let (main, navigation) = (chrome.main, chrome.navigation);
     let width = Size::Px((content_left - 3. * FRAME_MARGIN).max(crate::surfaces::RAIL_WIDTH));
     if let Some(colors) = world.resource::<crate::theme::NavigationColors>().copied() {
-        world.get_mut::<UiStyle>(navigation).unwrap().background =
-            Some(UiColor::Explicit(colors.panel));
+        crate::shell_appearance::paint(world, main, navigation, colors.panel);
     }
     let layout = world.get_mut::<Layout>(navigation).unwrap();
     if layout.width != width {

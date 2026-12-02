@@ -276,7 +276,11 @@ pub(super) fn layout(w: &mut World, s: &State) {
         w.remove::<Absolute>(s.root);
         w.remove::<Layer>(s.root);
         w.get_mut::<Layout>(s.root).unwrap().width = Size::Fill;
-        visual::plane(w, s.root, visual::canvas());
+        if width < 960. {
+            visual::plane(w, s.root, visual::canvas());
+        } else {
+            visual::transparent_plane(w, s.root);
+        }
     } else {
         set_parent(w, s.root, s.overlay_host);
         w.insert(

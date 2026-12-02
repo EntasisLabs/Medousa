@@ -492,7 +492,7 @@ fn look(w: &mut World, s: &mut State, body: Entity) {
     quiet(
         w,
         body,
-        "Applies at once and is saved for this workshop, so Medousa opens in it everywhere. Light and dark follow your system.",
+        "Light and dark follow your system. Wallpaper and shell materials are saved on this device.",
     );
     let dark = w
         .resource::<rndr_ui::UiTheme>()
@@ -523,6 +523,7 @@ fn look(w: &mut World, s: &mut State, body: Entity) {
             tile(w, grid, s, swatch, dark);
         }
     }
+    shell_look(w, s, body);
     if more(
         w,
         body,
@@ -537,6 +538,122 @@ fn look(w: &mut World, s: &mut State, body: Entity) {
             "Code, task activity, proofreading and everyday options are coming to this app soon. Until then, change them in the original Medousa app.",
         );
     }
+}
+
+fn shell_look(w: &mut World, s: &mut State, body: Entity) {
+    use crate::shell_appearance::{self as shell, Adjustment, Edit, Effect, Finish};
+    let Some(state) = w.resource::<shell::Appearance>() else {
+        return;
+    };
+    let prefs = state.prefs.clone();
+    let busy = state.loading();
+    let notice = state.notice.clone();
+    let file = prefs
+        .wallpaper
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    if !summary(
+        w,
+        body,
+        s,
+        "shell-appearance",
+        "Wallpaper & material",
+        file.unwrap_or("Theme background"),
+        prefs.finish.label(),
+        None,
+        true,
+    ) {
+        return;
+    }
+    if w.resource::<rndr_ui::UiTheme>()
+        .is_some_and(|t| t.contrast == rndr_ui::Contrast::High)
+    {
+        quiet(
+            w,
+            body,
+            "High contrast is using the theme background and solid panels.",
+        );
+    }
+    if file.is_some() {
+        shell::art(w, body, true);
+    }
+    let row = appearance_row(w, body);
+    button(
+        w,
+        row,
+        s,
+        if busy {
+            "Loading image…"
+        } else {
+            "Choose image…"
+        },
+        Action::Appearance(Edit::Choose),
+        !busy,
+    );
+    if prefs.wallpaper.is_some() {
+        button(
+            w,
+            row,
+            s,
+            "Remove wallpaper",
+            Action::Appearance(Edit::Remove),
+            true,
+        );
+    }
+    if !notice.is_empty() {
+        quiet(w, body, &notice);
+    }
+    if prefs.wallpaper.is_some() {
+        label(w, body, "Image effect", Typography::Emphasis);
+        let row = appearance_row(w, body);
+        for effect in Effect::ALL {
+            let h = button(
+                w,
+                row,
+                s,
+                effect.label(),
+                Action::Appearance(Edit::Effect(effect)),
+                true,
+            );
+            if effect == prefs.effect {
+                mark(w, h.root);
+            }
+        }
+        shell::slider(w, body, Adjustment::Fade);
+    }
+    label(w, body, "Panel material", Typography::Emphasis);
+    let row = appearance_row(w, body);
+    for finish in [Finish::Solid, Finish::Frosted, Finish::Glass] {
+        let h = button(
+            w,
+            row,
+            s,
+            finish.label(),
+            Action::Appearance(Edit::Finish(finish)),
+            true,
+        );
+        if finish == prefs.finish {
+            mark(w, h.root);
+        }
+    }
+    if prefs.finish != Finish::Solid {
+        shell::slider(w, body, Adjustment::Strength);
+    }
+}
+fn appearance_row(w: &mut World, body: Entity) -> Entity {
+    let row = panel(
+        w,
+        body,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 6.,
+            ..Layout::row()
+        },
+    );
+    w.insert(row, Wrap { line_gap: 6. });
+    row
 }
 
 /// One fact: a quiet name and its value on the same line.

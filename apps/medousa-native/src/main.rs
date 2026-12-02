@@ -34,6 +34,7 @@ mod sidebars;
 mod source_preferences;
 mod surfaces;
 mod terminal;
+mod shell_appearance;
 mod theme;
 mod timeline;
 mod ui;
@@ -56,6 +57,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| std::io::Error::other(format!("Invalid embedded app icon: {error:?}")))?;
     medousa_desktop_host::paths::load_env_overlay();
     let mut app = ui::app();
+    shell_appearance::install(
+        app.world_mut(),
+        &medousa_desktop_host::paths::medousa_config_dir(),
+    );
     // Device chrome is local; it must not follow a daemon or legacy selection.
     app.world_mut().insert_resource(workspace::Workspace::local(
         medousa_desktop_host::paths::medousa_config_dir().join("native-workspace.json"),

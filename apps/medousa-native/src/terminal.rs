@@ -1245,7 +1245,7 @@ fn render(w: &mut World, d: &mut View) {
             w,
             d.tabs,
             UiId(STRIP),
-            TabStripProps::new("Workshop terminals"),
+            TabStripProps::new("Workshop terminals").translucent(true),
             &specs,
             TabId(selected),
         )

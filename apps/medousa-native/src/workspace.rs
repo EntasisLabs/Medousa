@@ -1,7 +1,7 @@
 //! Window-local layout. Never stored in the workshop daemon or chat state.
 use rndr_core::*;
 use rndr_ui::{
-    Surface, UiId,
+    UiId,
     split::{PaneFill, SplitSash, SplitSashChange, SplitSashHandle, SplitSashProps},
 };
 use std::{
@@ -231,7 +231,8 @@ fn details_props(visible: bool, width: f32) -> SplitSashProps {
     props.step = 0.025;
     props.default_ratio = 0.68;
     props.enabled = visible;
-    props.trailing_fill = PaneFill::Theme(Surface::Navigation);
+    props.leading_fill = PaneFill::Transparent;
+    props.trailing_fill = PaneFill::Transparent;
     props
 }
 fn show(world: &mut World, e: Entity, visible: bool) {

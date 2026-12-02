@@ -46,6 +46,21 @@ Switching to Notes, Code, or Reviews keeps chat tabs, split panes, unsent drafts
 background streams in this window. Returning restores the chat workspace. Chat
 send shortcuts do not send a message while another workspace is active.
 
+## Wallpaper and panel material
+
+Open **Settings → Preferences → Wallpaper & material**. Choose a PNG, JPEG, WebP,
+or GIF on this device. Medousa remembers the file location, so keep the file
+there or choose it again after moving it. The image fills the window behind a shared
+content panel. Workspace uses the same panel as Chat, including when panes
+are empty or split. **Remove wallpaper** restores the theme background.
+
+Preview **Theme duotone**, **CRT**, **Dither**, **Halftone**, **Pixelate**, or
+**Grayscale**, and adjust **Wallpaper fade** to reveal more of the theme color.
+**Panel material** applies to navigation and to content panels over the wallpaper.
+**Frosted** softens the image behind a panel. **Glass** bends it at the edge.
+Adjust the material strength or choose **Solid** for an opaque reading surface.
+High contrast uses solid panels and the theme background.
+
 ## Customize navigation and pin bots
 
 On shorter windows, scroll the navigation icons to reach more destinations or pinned bots. The **+** and **Settings** buttons stay at the bottom.

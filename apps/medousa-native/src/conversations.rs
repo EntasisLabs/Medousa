@@ -5,7 +5,7 @@ use super::*;
 use medousa_app_core::shell::SplitEdge;
 use medousa_app_core::{ShellCommand, ShellCore, ShellTab};
 use rndr_ui::{
-    split::{SplitSash, SplitSashHandle, SplitSashProps},
+    split::{PaneFill, SplitSash, SplitSashHandle, SplitSashProps},
     tabs::{
         TabId, TabSpec, TabStrip, TabStripEvent, TabStripEventKind, TabStripHandle, TabStripProps,
     },
@@ -78,6 +78,8 @@ fn shared(ui: Ui) -> Shared {
 }
 pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
     let mut props = SplitSashProps::new("Conversation panes");
+    props.leading_fill = PaneFill::Transparent;
+    props.trailing_fill = PaneFill::Transparent;
     props.min_leading = 0.;
     props.min_trailing = 0.;
     props.enabled = false;
@@ -1155,6 +1157,8 @@ pub(super) fn sync_all(world: &mut World) {
     }
     if reconfigure {
         let mut props = SplitSashProps::new("Conversation panes");
+        props.leading_fill = PaneFill::Transparent;
+        props.trailing_fill = PaneFill::Transparent;
         props.min_leading = if two { 340. } else { 0. };
         props.min_trailing = props.min_leading;
         props.enabled = two;
@@ -1237,6 +1241,9 @@ pub(super) fn sync_all(world: &mut World) {
                         selected,
                     )
                     .unwrap();
+                    // Keep the existing tab geometry while the shell supplies its backdrop.
+                    visual::transparent_plane(world, handle.root);
+                    visual::transparent_plane(world, handle.body);
                     quiet_tab_underline(world, handle.list);
                     world.resource_mut::<Deck>().unwrap().strip_cache[i] =
                         Some((specs.clone(), selected, active, handle));

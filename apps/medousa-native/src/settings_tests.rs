@@ -124,6 +124,41 @@ fn picking_a_theme_applies_it_now_and_saves_it_for_medousa_home() {
 }
 
 #[test]
+fn navigation_material_controls_work_without_a_workshop() {
+    use crate::shell_appearance::{Appearance, Finish};
+    let mut app = app();
+    click(&mut app, "Wallpaper & material: Theme background");
+    click(&mut app, "Frosted");
+    assert_eq!(
+        app.world().resource::<Appearance>().unwrap().prefs.finish,
+        Finish::Frosted
+    );
+    let blur = named(app.world(), "Blur").unwrap();
+    rndr_core::send(
+        app.world_mut(),
+        rndr_ui::inputs::SliderChange {
+            control: blur,
+            value: 80.,
+        },
+    );
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(
+        app.world().resource::<Appearance>().unwrap().prefs.strength,
+        80
+    );
+    click(&mut app, "Glass");
+    assert_eq!(
+        app.world().resource::<Appearance>().unwrap().prefs.finish,
+        Finish::Glass
+    );
+    assert!(named(app.world(), "Glass strength").is_some());
+    click(&mut app, "Solid");
+    assert!(named(app.world(), "Glass strength").is_none());
+}
+
+#[test]
 fn connection_shows_the_workshop_and_the_engine() {
     let mut app = app();
     click(&mut app, "Connection");

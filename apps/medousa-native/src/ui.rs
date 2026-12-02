@@ -189,6 +189,8 @@ pub fn app() -> App {
     let mut app = App::new();
     app.add_plugin(UiPlugin);
     app.world_mut()
+        .insert_resource(crate::shell_appearance::Appearance::default());
+    app.world_mut()
         .insert_resource(model_picker::State::default());
     app.add_plugin(MarkdownPlugin);
     app.add_plugin(SelectablePlugin);
@@ -463,7 +465,7 @@ fn setup(world: &mut World) {
         },
     );
     world.insert(details, Scroll::default());
-    plane(world, details, visual::navigation());
+    visual::transparent_plane(world, details);
     let dock_header = container(
         world,
         Some(details),
@@ -522,7 +524,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
             ..Layout::column()
         },
     );
-    let content = Surface::Content.mount(world, parent, UiId(2)).unwrap();
+    let content = Surface::Transparent.mount(world, parent, UiId(2)).unwrap();
     *world.get_mut::<Layout>(content.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Fill,
@@ -534,7 +536,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         gap: 4.,
         ..Layout::column()
     };
-    visual::surface(world, content.root, visual::Surface::Content);
+    visual::transparent_plane(world, content.root);
     world.insert(content.root, Padding::all(0.));
     // Both lanes retain their entities and source documents across thread toggles.
     world.get_mut::<Layout>(content.content).unwrap().axis = Axis::Row;

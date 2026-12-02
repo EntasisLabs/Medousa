@@ -482,7 +482,7 @@ fn sync(w: &mut World) {
             w,
             s.tabs_root,
             UiId(0x42530000),
-            TabStripProps::new("Browser tabs"),
+            TabStripProps::new("Browser tabs").translucent(true),
             &tabs,
             TabId(s.active),
         )

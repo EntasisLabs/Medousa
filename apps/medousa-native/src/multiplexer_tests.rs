@@ -850,6 +850,61 @@ fn pane_headers_rise_into_the_titlebar_and_the_band_steps_aside() {
 }
 
 #[test]
+#[ignore = "GPU wallpaper and material acceptance"]
+fn mixed_workspace_wallpaper_visual_acceptance() {
+    use crate::shell_appearance::{self, Edit, Finish};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture();
+    let a = chat(&mut app, "glass-chat", "Inside a pane.");
+    shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+    shell_appearance::edit(app.world_mut(), Edit::Finish(Finish::Glass));
+    ui::visual_tests::render_dark(&mut app, "standalone-glass");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource));
+    command(&mut app, Action::Split(Edge::Right));
+    for (finish, name) in [
+        (Finish::Solid, "mixed-solid"),
+        (Finish::Glass, "mixed-glass"),
+    ] {
+        shell_appearance::edit(app.world_mut(), Edit::Finish(finish));
+        ui::visual_tests::render_dark(&mut app, name);
+    }
+    let standalone = image::open("verification/standalone-glass.png")
+        .unwrap()
+        .to_rgb8();
+    let solid = image::open("verification/mixed-solid.png")
+        .unwrap()
+        .to_rgb8();
+    let glass = image::open("verification/mixed-glass.png")
+        .unwrap()
+        .to_rgb8();
+    let w = app.world();
+    let groups = &w
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups;
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        let rect = w.get::<Rect>(group.root).unwrap();
+        let x = (rect.x + rect.w / 2.) as u32;
+        let y = (rect.y + rect.h * 0.75) as u32;
+        assert_ne!(
+            solid.get_pixel(x, y),
+            glass.get_pixel(x, y),
+            "pane at {rect:?}"
+        );
+        assert_eq!(
+            standalone.get_pixel(x, y),
+            glass.get_pixel(x, y),
+            "pane at {rect:?}"
+        );
+    }
+}
+
+#[test]
 fn a_chat_in_a_pane_is_not_a_card_within_a_card() {
     let mut app = fixture();
     let a = chat(&mut app, "pane-chat", "Inside a pane.");

@@ -940,7 +940,7 @@ fn render(world: &mut World, n: &mut Notes) {
             world,
             tabs,
             UiId(0x4e54_0001),
-            TabStripProps::new("Open notes"),
+            TabStripProps::new("Open notes").translucent(true),
             &specs,
             TabId(selected.tab),
         )
@@ -1969,7 +1969,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                         world.insert(
                             handle.editor,
                             UiStyle {
-                                background: Some(visual::canvas().into()),
+                                background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
                                 foreground: Some(visual::text().into()),
                                 typography: Some(rndr_ui::Typography::Code),
                                 ..Default::default()
@@ -1977,7 +1977,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                         );
                         world.insert(handle.editor, ResolvedColor);
                         // UiStyle owns the background across appearance changes.
-                        visual::surface(world, handle.root, visual::Surface::Content);
+                        visual::transparent_plane(world, handle.root);
                         let preview = markdown_view(
                             world,
                             document_body(&n.core.get(&path).unwrap().content),

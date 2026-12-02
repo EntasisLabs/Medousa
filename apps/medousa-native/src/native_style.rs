@@ -676,6 +676,14 @@ pub fn plane(world: &mut World, entity: Entity, color: Token) {
     );
 }
 
+/// Let the shell material show through a retained layout surface.
+pub fn transparent_plane(world: &mut World, entity: Entity) {
+    let mut style = world.get::<UiStyle>(entity).cloned().unwrap_or_default();
+    style.background = Some(UiColor::Explicit(Color::TRANSPARENT));
+    world.insert(entity, style);
+    world.insert(entity, ResolvedColor);
+}
+
 pub struct DocumentSidebar;
 /// A navigation sidebar that is not a document sidebar (chat, peers): its
 /// header takes the titlebar row beside the traffic lights.

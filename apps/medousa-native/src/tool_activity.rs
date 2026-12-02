@@ -800,7 +800,7 @@ fn open(world: &mut World, state: &mut Inspector) {
             ..Layout::column()
         },
     );
-    visual::surface(world, root, visual::Surface::Content);
+    visual::transparent_plane(world, root);
     // Keep a single visible edge in both docked and compact layouts.
     let edge = node(
         world,
@@ -999,10 +999,12 @@ fn place(world: &mut World, state: &mut Inspector) {
                     ..Default::default()
                 },
             );
+            visual::surface(world, root, visual::Surface::Content);
             world.insert(root, Layer(30));
             world.insert(sash, Hidden);
         }
     } else if world.has::<Absolute>(root) {
+        visual::transparent_plane(world, root);
         world.remove::<Absolute>(root);
         world.remove::<Layer>(root);
         world.remove::<Hidden>(sash);

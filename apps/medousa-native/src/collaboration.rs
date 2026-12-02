@@ -449,7 +449,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
         },
     );
     // The exchange shares the workspace surface with its conversation.
-    visual::surface(world, root, visual::Surface::Content);
+    visual::transparent_plane(world, root);
     let approvals = container(
         world,
         Some(detail),

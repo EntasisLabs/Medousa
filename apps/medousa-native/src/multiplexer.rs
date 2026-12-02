@@ -249,7 +249,6 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.insert(catalog, Scroll::default());
     let body = column(w, parent);
     crate::ui::chrome::frame_body(w, body);
-    w.insert(body, ResolvedColor);
     // Pane headers sit in the titlebar row, as Rex's do.
     w.insert(body, crate::ui::chrome::RisesIntoTitlebar);
     let parking = column(w, parent);
@@ -1404,7 +1403,9 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                     w,
                     root,
                     UiId(*id + 0x4d58_0000),
-                    TabStripProps::new("Workspace tabs").active(d.focused_group == *id),
+                    TabStripProps::new("Workspace tabs")
+                        .translucent(true)
+                        .active(d.focused_group == *id),
                     &specs,
                     TabId(g.active_tab.unwrap()),
                 )

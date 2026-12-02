@@ -520,12 +520,12 @@ fn row(w: &mut World, p: Entity) -> Entity {
     e
 }
 fn style_editor(w: &mut World, handle: EditorSurfaceHandle) {
-    visual::surface(w, handle.root, visual::Surface::Content);
+    visual::transparent_plane(w, handle.root);
     // No parallel text projection: core retains composition, selection and undo.
     w.insert(
         handle.editor,
         UiRecipe(UiStyle {
-            background: Some(visual::canvas().into()),
+            background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
             foreground: Some(visual::text().into()),
             typography: Some(Typography::Code),
             corner: Some(Corner::Square),
@@ -538,7 +538,7 @@ fn style_editor(w: &mut World, handle: EditorSurfaceHandle) {
             w.insert(
                 child,
                 UiRecipe(UiStyle {
-                    background: Some(visual::canvas().into()),
+                    background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
                     foreground: Some(visual::secondary().into()),
                     typography: Some(Typography::Code),
                     ..UiStyle::default()
@@ -1380,7 +1380,7 @@ fn render(w: &mut World, c: &mut Code) {
                 w,
                 parent,
                 UiId(0x434f_5441),
-                TabStripProps::new("Source files"),
+                TabStripProps::new("Source files").translucent(true),
                 &specs,
                 TabId(c.views[&key].id.0),
             )

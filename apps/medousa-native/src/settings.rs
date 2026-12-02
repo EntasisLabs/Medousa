@@ -100,6 +100,7 @@ impl Section {
 enum Action {
     Section(Section),
     Theme(String),
+    Appearance(crate::shell_appearance::Edit),
     Refresh,
     Install(String),
     Remove(String),
@@ -1487,6 +1488,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     s.busy = Some((serial, String::new()));
                 }
             }
+            Action::Appearance(edit) => crate::shell_appearance::edit(w, edit),
             Action::Theme(id) => choose_theme(w, s, id),
             Action::KeepShellOff => s.shell_confirm = false,
             Action::SharedMode(on) => {
@@ -1668,8 +1670,10 @@ pub fn update(w: &mut World) {
 }
 
 pub fn sync(w: &mut World) {
+    let appearance_changed = crate::shell_appearance::update(w);
     let active = crate::surfaces::active(w) == crate::surfaces::SurfaceId::Settings;
     with_state(w, |w, s| {
+        s.redraw |= appearance_changed;
         // An install reports progress from the worker; keep frames coming
         // while it runs so the bar moves, then hand frames back.
         let installing = matches!(&s.busy, Some((_, id)) if !id.is_empty());
