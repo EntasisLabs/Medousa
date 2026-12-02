@@ -825,14 +825,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     {
         w.resource_mut::<Focus>().unwrap().entity = None;
     }
-    let panes = children_of(w, s.root);
-    // Sidebar first, main pane last: the sidebar's resize divider sits
-    // between them once `crate::sidebars` seats it.
-    // The main pane may be seated in a content card's holder.
-    let (side, root) = (
-        panes[0],
-        crate::ui::chrome::card_in(w, *panes.last().unwrap()),
-    );
+    let side = children_of(w, s.root)[0];
+    let root = s.main;
     for e in children_of(w, side).into_iter().chain(children_of(w, root)) {
         despawn(w, e);
     }

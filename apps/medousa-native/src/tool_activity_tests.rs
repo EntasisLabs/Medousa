@@ -247,7 +247,9 @@ fn panel_reconciles_live_runs_retains_scroll_and_does_no_idle_remount() {
     s.revision = ChatRevision(2);
     sync(&mut world, Some(&s));
     assert_eq!(state(&world).root, Some(root));
-    assert_eq!(children_of(&world, body).len(), 2);
+    let calls = world.entities_with::<RunToggle>();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.into_iter().all(|call| within(&world, call, body)));
     assert_eq!(world.get::<Scroll>(body).unwrap().offset[1], -20.);
     assert!(
         markdown_has(&world, "Source loaded"),

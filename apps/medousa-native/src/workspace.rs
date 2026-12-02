@@ -186,9 +186,16 @@ pub fn mount(world: &mut World, root: Entity) -> (SplitSashHandle, SplitSashHand
         prefs.sidebar_ratio,
     )
     .unwrap();
+    let body = world.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        ..Layout::column()
+    },));
+    set_parent(world, body, outer.trailing);
+    crate::ui::chrome::frame_body(world, body);
     let inner = SplitSash::mount(
         world,
-        outer.trailing,
+        body,
         UiId(0x5753_0002),
         details_props(false, 1200.),
         1.,
@@ -287,6 +294,7 @@ pub fn sync(world: &mut World, sidebar_open: bool, details_open: bool) -> f32 {
     }
     let prefs = state.prefs;
     let available = width
+        - 2. * crate::ui::chrome::FRAME_MARGIN
         - if sidebar {
             ((width - 6.) * prefs.sidebar_ratio as f32).clamp(200., 360.) + 6.
         } else {
@@ -311,7 +319,7 @@ pub fn sync(world: &mut World, sidebar_open: bool, details_open: bool) -> f32 {
         .unwrap();
         SplitSash::mount(
             world,
-            outer.trailing,
+            world.get::<Parent>(inner.root).unwrap().entity,
             UiId(0x5753_0002),
             details_props(details_open, available),
             if details_open { prefs.chat_ratio } else { 1. },

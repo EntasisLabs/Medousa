@@ -50,6 +50,7 @@ pub enum Outcome {
         manuscript_id: String,
         instructions: String,
     },
+    InstructionsSaved,
     Opened(BotOpenResponse),
 }
 #[derive(Debug, Clone)]
@@ -204,7 +205,7 @@ async fn save_instructions(
     manuscript_id: &str,
     instructions: &str,
 ) -> Result<Outcome, String> {
-    let manuscript = client
+    client
         .manuscripts()
         .update(
             manuscript_id,
@@ -216,10 +217,7 @@ async fn save_instructions(
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Outcome::Instructions {
-        manuscript_id: manuscript.id,
-        instructions: manuscript.voice_appendix.unwrap_or_default(),
-    })
+    Ok(Outcome::InstructionsSaved)
 }
 
 #[cfg(test)]

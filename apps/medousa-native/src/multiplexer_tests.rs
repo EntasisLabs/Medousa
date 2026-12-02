@@ -828,7 +828,7 @@ fn pane_headers_rise_into_the_titlebar_and_the_band_steps_aside() {
         .as_ref()
         .unwrap()
         .groups[0];
-    let card = *w.get::<Rect>(children_of(w, first.root)[0]).unwrap();
+    let card = *w.get::<Rect>(first.root).unwrap();
     let toggle = children_of(w, first.header)
         .into_iter()
         .find(|e| {
@@ -859,24 +859,47 @@ fn a_chat_in_a_pane_is_not_a_card_within_a_card() {
         app.update();
     }
     let w = app.world();
-    let nested: Vec<Entity> = w
-        .entities_with::<crate::native_style::ContentCard>()
-        .into_iter()
-        .filter(|card| {
-            let mut e = w.get::<Parent>(*card).map(|p| p.entity);
-            while let Some(p) = e {
-                if w.has::<rndr_core::light::Elevation>(p) {
-                    return true;
-                }
-                e = w.get::<Parent>(p).map(|p| p.entity);
-            }
-            false
-        })
-        .collect();
-    assert!(!nested.is_empty(), "the chat sits in a pane card");
-    for card in nested {
-        let parent = w.get::<Parent>(card).unwrap().entity;
-        assert_eq!(crate::ui::chrome::card_in(w, parent), parent, "no holder");
-        assert!(w.get::<rndr_core::light::Elevation>(card).is_none(), "flat");
+    let group = &w
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups[0];
+    let header = w.get::<Rect>(group.header).unwrap();
+    let content = w.get::<Rect>(a.root).unwrap();
+    assert_eq!(header.x, content.x);
+    assert_eq!(header.w, content.w);
+    assert_eq!(header.y + header.h, content.y);
+}
+
+#[test]
+#[ignore = "GPU captures of the native shell across destinations"]
+fn shared_workspace_frame_visual_acceptance() {
+    let mut app = ui::app();
+    let mut workspace = crate::workspace::Workspace::default();
+    workspace.prefs.sidebar_open = false;
+    for side in &mut workspace.prefs.sides {
+        side.open = false;
+    }
+    app.world_mut().insert_resource(workspace);
+    let nord = crate::theme::resolve("nord");
+    app.world_mut()
+        .resource_mut::<rndr_ui::UiTheme>()
+        .unwrap()
+        .palette = nord.palette;
+    app.world_mut().insert_resource(nord.radii);
+    app.update();
+    let conversation = chat(&mut app, "linux-mini", "Pick up where we left off");
+    enter(&mut app);
+    command(&mut app, Action::Open(conversation.resource));
+    for (id, name) in [
+        (SurfaceId::Workspace, "shell-home"),
+        (SurfaceId::Chat, "shell-chat"),
+        (SurfaceId::Peers, "shell-peers"),
+    ] {
+        surfaces::select(app.world_mut(), id);
+        ui::visual_tests::render_dark(&mut app, name);
+        assert_eq!(surfaces::active(app.world()), id);
     }
 }

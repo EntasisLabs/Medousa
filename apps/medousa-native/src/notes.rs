@@ -346,7 +346,7 @@ pub fn mount(world: &mut World, parent: Entity) {
     let library = column(world, sidebar, Size::Fill, Size::Fill);
     let rows = column(world, sidebar, Size::Fill, Size::Hug);
     let content = column(world, root, Size::Fill, Size::Fill);
-    visual::content_card(world, content);
+    crate::ui::chrome::frame_body(world, content);
     world.insert(content, ResolvedColor);
     let tabs = column(world, content, Size::Fill, Size::Px(34.));
     *world.get_mut::<Layout>(tabs).unwrap() = Layout {

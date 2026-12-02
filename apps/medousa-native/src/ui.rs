@@ -250,8 +250,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Layout, bound_composer_triggers);
     app.add_system(Schedule::Layout, visual::fit_labels);
     app.add_system(Schedule::Layout, visual::path_crumbs);
-    // Before the band's pass: it re-hugs a scrolling sidebar's wrapper,
-    // and a drag's width must be read first.
+    // Apply sidebar visibility before positioning the window band.
     app.add_system(Schedule::Layout, crate::sidebars::sync);
     app.add_system(Schedule::Layout, chrome::polish);
     app.add_system(Schedule::Layout, visual::action_icons);
@@ -533,9 +532,8 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         gap: 4.,
         ..Layout::column()
     };
-    // The conversation and an open exchange are each a card; the tool panel
-    // docks beside them on the chrome.
-    visual::surface(world, content.root, visual::Surface::Navigation);
+    visual::surface(world, content.root, visual::Surface::Content);
+    world.insert(content.root, Padding::all(0.));
     // Both lanes retain their entities and source documents across thread toggles.
     world.get_mut::<Layout>(content.content).unwrap().axis = Axis::Row;
     // A round's tool panel docks here, beside the conversation and composer.
@@ -550,7 +548,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
             ..Layout::column()
         },
     );
-    visual::content_card(world, main);
+
     let exchange = collaboration::mount(world, main, content.content);
     let timeline = timeline::setup(world, main);
     // A separate retained surface keeps the timeline and its scroll position
@@ -4124,13 +4122,7 @@ fn runtime_error_current(world: &mut World, session: &str, error: String) {
 pub(crate) fn active_chat_session(world: &World) -> Option<String> {
     world
         .resource::<Model>()
-        .and_then(|m| m.chat.session().map(str::to_owned))
-}
-
-pub(crate) fn bot_identity_left(world: &World, width: f32) -> Option<f32> {
-    let ui = world.resource::<Ui>()?;
-    let bounds = world.get::<Rect>(ui.timeline)?;
-    (bounds.w >= width).then_some(bounds.x + (bounds.w - width) / 2.)
+        .and_then(|m| m.chat.session().or(m.requested_session.as_deref()).map(str::to_owned))
 }
 
 pub(crate) fn bot_composer_identity(world: &mut World, name: Option<&str>) {

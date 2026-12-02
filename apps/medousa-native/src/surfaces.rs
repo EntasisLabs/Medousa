@@ -130,6 +130,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
 struct SurfaceHost {
     active: SurfaceId,
     roots: [Entity; VIEW_COUNT],
+    bot_chat: Entity,
     rail: Entity,
     tiles: [Entity; SURFACE_COUNT],
     buttons: [controls::ControlHandle; SURFACE_COUNT],
@@ -196,6 +197,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         },
     );
     world.insert(rail, fill);
+    world.insert(rail, Padding { top: 8. + crate::ui::chrome::HEIGHT, ..Padding::all(8.) });
     world.insert(rail, ResolvedColor);
     // The rail's open top holds the traffic lights and drags the window.
     world.insert(rail, WindowDrag);
@@ -375,6 +377,16 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         world.insert(entity, Context::new(name));
         entity
     });
+    let bot_chat = panel(
+        world,
+        roots[SurfaceId::Bots.index()],
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    crate::ui::chrome::frame_body(world, bot_chat);
     crate::notes::mount(world, roots[1]);
     crate::code::mount(world, roots[2]);
     crate::create::mount(world, roots[3]);
@@ -392,6 +404,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
     world.insert_resource(SurfaceHost {
         active: SurfaceId::Chat,
         roots,
+        bot_chat,
         rail,
         tiles: tiles.try_into().ok().expect("one tile per surface"),
         buttons: buttons.try_into().ok().expect("one button per surface"),
@@ -497,6 +510,9 @@ pub fn root(world: &World, surface: SurfaceId) -> Option<Entity> {
     world
         .resource::<SurfaceHost>()
         .map(|h| h.roots[surface.index()])
+}
+pub(crate) fn bot_chat_host(world: &World) -> Entity {
+    world.resource::<SurfaceHost>().unwrap().bot_chat
 }
 /// Action context is the focused content, never the navigation destination.
 pub fn effective(world: &World) -> SurfaceId {
@@ -661,26 +677,8 @@ pub fn chrome(world: &mut World) {
         .and_then(|input| hit_test(world, input.pointer.position[0], input.pointer.position[1]));
     let theme = world.resource::<UiTheme>().cloned().unwrap_or_default();
     let curve = crate::native_style::anim::QUICK;
-    let (frame, rail) = {
-        let host = world.resource::<SurfaceHost>().unwrap();
-        (host.frame, host.rail)
-    };
+    let frame = world.resource::<SurfaceHost>().unwrap().frame;
     crate::native_style::plane(world, frame, crate::native_style::rail());
-    // The window band pads the frame; the tile layer fills the frame, so it
-    // takes that inset on top of its own.
-    let inset = world
-        .get::<Padding>(frame)
-        .copied()
-        .unwrap_or(Padding::all(0.));
-    let padded = Padding {
-        top: inset.top + 8.,
-        right: inset.right + 8.,
-        bottom: inset.bottom + 8.,
-        left: inset.left + 8.,
-    };
-    if world.get::<Padding>(rail) != Some(&padded) {
-        world.insert(rail, padded);
-    }
     let touched = world
         .resource::<Input>()
         .is_some_and(|i| i.pointer.pressed || !i.keys.is_empty() || i.key.is_some());

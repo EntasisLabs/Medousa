@@ -9,14 +9,17 @@ use rndr_ui::{
     text,
 };
 use std::collections::HashMap;
+#[path = "bot_profile_view.rs"]
+mod profile_view;
 const PLUS: u64 = 0x424f_0001;
 const CLOSE: u64 = 0x424f_0002;
 const NEW: u64 = 0x424f_0003;
 const SAVE: u64 = 0x424f_0004;
 const BACK: u64 = 0x424f_0005;
-const EDIT: u64 = 0x424f_0006;
+const PROFILE: u64 = 0x424f_0006;
 const REFRESH: u64 = 0x424f_0007;
 const PIN_NEW: u64 = 0x424f_0008;
+const RETRY_INSTRUCTIONS: u64 = 0x424f_0009;
 #[derive(Clone)]
 enum Action {
     Open(String),
@@ -40,6 +43,9 @@ struct Draft {
 }
 struct State {
     root: Entity,
+    overlay_host: Entity,
+    profile_panel: Entity,
+    profile: Option<String>,
     shortcuts: Entity,
     badge: Entity,
     binding: Option<Binding>,
@@ -218,6 +224,10 @@ fn descendants(w: &World, e: Entity) -> Vec<Entity> {
 }
 fn bot_accent(s: &State, id: &str) -> Option<Color> {
     let hex = s.snapshot.as_ref()?.bot_accent(id)?;
+    accent_color(&hex)
+}
+
+fn accent_color(hex: &str) -> Option<Color> {
     let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
     Some(Color::rgba(
         ((value >> 16) & 255) as f32 / 255.,
@@ -313,28 +323,28 @@ pub fn mount(w: &mut World, parent: Entity) {
     );
     crate::native_style::plane(w, root, crate::native_style::navigation());
     w.insert(root, Hidden);
+    let band = crate::ui::chrome::band(w).unwrap();
     let badge = panel(
         w,
-        parent,
+        band,
         Layout {
-            width: Size::Px(220.),
-            height: Size::Hug,
-            gap: 8.,
+            width: Size::Fill,
+            height: Size::Fill,
             ..Layout::row()
         },
     );
-    w.insert(
-        badge,
-        Absolute {
-            left: Some(420.),
-            top: Some(8.),
-            ..Default::default()
-        },
-    );
+    w.insert(badge, Align::center());
     w.insert(badge, Hidden);
-    w.insert(badge, Layer(40));
+    let profile_panel = crate::ui::chrome::mount_frame_panel(
+        w,
+        crate::surfaces::bot_chat_host(w),
+        profile_view::PANEL_WIDTH,
+    );
     w.insert_resource(Slot(Some(State {
+        profile_panel,
         root,
+        overlay_host: parent,
+        profile: None,
         shortcuts,
         badge,
         binding: None,
@@ -400,6 +410,13 @@ fn nav(s: &mut State, operation: crate::nav_layout::Operation) {
     }
 }
 fn render(w: &mut World, s: &mut State) {
+    let restore_pill_focus = w
+        .resource::<Focus>()
+        .and_then(|f| f.entity)
+        .is_some_and(|e| {
+            crate::surfaces::descendant(w, e, s.badge)
+                || (!s.open && crate::surfaces::descendant(w, e, s.root))
+        });
     clear(w, s.root);
     clear(w, s.shortcuts);
     clear(w, s.badge);
@@ -498,44 +515,26 @@ fn render(w: &mut World, s: &mut State) {
             }
         }
     }
-    let current = crate::ui::active_chat_session(w);
-    let current_bot = s
-        .bots
-        .iter()
-        .find(|b| {
-            b.primary_session_id.as_ref().is_some_and(|id| {
-                Some(crate::routing::qualify(
-                    s.binding.as_ref().map_or("", |b| b.authority.as_str()),
-                    id,
-                )) == current
-            })
-        })
-        .cloned();
-    if crate::surfaces::active(w) == SurfaceId::Chat && !s.open {
-        if let Some(bot) = current_bot {
-            crate::ui::bot_composer_identity(w, Some(&bot.display_name));
-            w.remove::<Hidden>(s.badge);
-            avatar(
-                w,
-                s.badge,
-                bot.avatar_ref.as_deref().unwrap_or("jellyfish-default"),
-                26.,
-            );
-            button(
-                w,
-                s.badge,
-                EDIT,
-                &format!("{} · Customize", bot.display_name),
-                ready,
-            );
-        } else {
-            crate::ui::bot_composer_identity(w, None);
-            w.insert(s.badge, Hidden);
+    let bot = active_bot(w, s)
+        .cloned()
+        .filter(|_| crate::surfaces::active(w) == SurfaceId::Bots);
+    crate::ui::bot_composer_identity(w, bot.as_ref().map(|b| b.display_name.as_str()));
+    if let Some(bot) = bot.as_ref().filter(|_| !s.open || s.profile.is_some()) {
+        w.remove::<Hidden>(s.badge);
+        let pill = profile_view::pill(w, s, bot);
+        if restore_pill_focus {
+            request_focus(w, pill);
         }
     } else {
         w.insert(s.badge, Hidden);
     }
-    if !s.open {
+    let contextual = s.profile.is_some();
+    if !s.open
+        || (contextual
+            && !bot
+                .as_ref()
+                .is_some_and(|b| Some(b.bot_id.as_str()) == s.profile.as_deref()))
+    {
         w.insert(s.root, Hidden);
         return;
     }
@@ -550,36 +549,56 @@ fn render(w: &mut World, s: &mut State) {
             ..Layout::row()
         },
     );
-    let title = label(
-        w,
-        head,
-        if s.draft.is_some() {
+    if contextual && s.draft.is_none() {
+        w.insert(
+            head,
+            Align {
+                items: Items::Center,
+                justify: Justify::End,
+            },
+        );
+    } else {
+        let caption = if contextual {
+            "Edit profile"
+        } else if s.draft.is_some() {
             "Make it yours"
         } else {
             "Customize navigation"
-        },
-        Typography::Title,
-    );
-    w.get_mut::<Layout>(title).unwrap().width = Size::Fill;
+        };
+        let title = label(w, head, caption, Typography::Title);
+        w.get_mut::<Layout>(title).unwrap().width = Size::Fill;
+    }
     crate::native_style::icon_action(
         w,
         head,
         CLOSE,
         Icon::X,
-        "Close navigation editor",
-        !s.pending,
+        if contextual {
+            "Close bot profile"
+        } else {
+            "Close navigation editor"
+        },
+        contextual || !s.pending,
     );
     // Keep the editor header reachable while the lists scroll independently.
-    if s.draft.is_some() {
-        w.insert(s.root, Scroll::default());
+    if contextual || s.draft.is_some() {
+        if !w.has::<Scroll>(s.root) {
+            w.insert(s.root, Scroll::default());
+        }
     } else {
         w.remove::<Scroll>(s.root);
     }
     if !s.notice.is_empty() {
         label(w, s.root, &s.notice, Typography::Caption);
     }
+    if contextual && s.draft.is_none() {
+        profile_view::overview(w, s, bot.as_ref().unwrap());
+        return;
+    }
     if let Some(d) = s.draft.clone() {
-        avatar(w, s.root, &d.avatar, 64.);
+        if !contextual {
+            avatar(w, s.root, &d.avatar, 64.);
+        }
         s.fields.push(field(w, s.root, "Name", &d.name, false));
         s.fields
             .push(field(w, s.root, "Description", &d.description, true));
@@ -594,26 +613,33 @@ fn render(w: &mut World, s: &mut State) {
                 ..Layout::row()
             },
         );
-        for key in ["jellyfish-default", "seahorse-default", "starfish-default"] {
-            let e = action_button(
+        for (name, key) in [
+            ("Jellyfish", "jellyfish-default"),
+            ("Seahorse", "seahorse-default"),
+            ("Starfish", "starfish-default"),
+        ] {
+            s.next += 1;
+            s.actions.insert(s.next, Action::Avatar(key.into()));
+            let selected =
+                crate::bot_assets::lookup(&d.avatar).is_some_and(|asset| asset.key == key);
+            let (tile, content) = profile_view::choice(w, choices, s.next, name, ready, selected);
+            w.get_mut::<Layout>(tile).unwrap().width = Size::Px(56.);
+            avatar(w, content, key, 30.);
+        }
+        if d.instructions_loaded {
+            s.fields
+                .push(field(w, s.root, "Instructions", &d.instructions, true));
+        } else if s.pending {
+            label(w, s.root, "Loading instructions…", Typography::Caption);
+        } else {
+            button(
                 w,
-                choices,
-                s,
-                key.split('-').next().unwrap(),
-                Action::Avatar(key.into()),
+                s.root,
+                RETRY_INSTRUCTIONS,
+                "Retry loading instructions",
                 ready,
             );
-            avatar(w, e, key, 28.);
         }
-        label(w, s.root, "Behavior", Typography::Label);
-        label(
-            w,
-            s.root,
-            "Describe how your bot should respond. Deeper capabilities stay in its manuscript.",
-            Typography::Caption,
-        );
-        s.fields
-            .push(field(w, s.root, "Instructions", &d.instructions, true));
         if d.bot.is_none() {
             button(
                 w,
@@ -627,7 +653,7 @@ fn render(w: &mut World, s: &mut State) {
                 ready,
             );
         }
-        if let Some(bot) = &d.bot {
+        if let Some(bot) = d.bot.as_ref().filter(|_| !contextual) {
             let id = bot.bot_id.to_string();
             let pin = pinned(s, &id);
             action_button(
@@ -655,6 +681,7 @@ fn render(w: &mut World, s: &mut State) {
                     ..Layout::row()
                 },
             );
+            w.insert(colors, Wrap { line_gap: 4. });
             for (name, hex) in [
                 ("Purple", "#a78bfa"),
                 ("Orange", "#f59e0b"),
@@ -662,14 +689,34 @@ fn render(w: &mut World, s: &mut State) {
                 ("Teal", "#14b8a6"),
                 ("Pink", "#ec4899"),
             ] {
-                action_button(
+                s.next += 1;
+                let id = bot.bot_id.to_string();
+                let selected = s
+                    .snapshot
+                    .as_ref()
+                    .and_then(|n| n.bot_accent(&id))
+                    .is_some_and(|v| v.eq_ignore_ascii_case(hex));
+                s.actions.insert(s.next, Action::Accent(id, hex.into()));
+                let (tile, row) = profile_view::choice(
                     w,
                     colors,
-                    s,
+                    s.next,
                     name,
-                    Action::Accent(bot.bot_id.to_string(), hex.into()),
                     !s.nav_pending && s.snapshot.is_some(),
+                    selected,
                 );
+                w.get_mut::<Layout>(tile).unwrap().width = Size::Px(40.);
+                let swatch = panel(
+                    w,
+                    row,
+                    Layout {
+                        width: Size::Px(18.),
+                        height: Size::Px(18.),
+                        ..Layout::column()
+                    },
+                );
+                w.insert(swatch, Radius(9.));
+                w.insert(swatch, accent_color(hex).unwrap());
             }
         }
         button(
@@ -863,13 +910,50 @@ fn nav_destinations(s: &State) -> Vec<(String, bool)> {
         })
         .unwrap_or_default()
 }
-pub(crate) fn is_bot_session(w: &World, session: &str) -> bool {
-    if crate::ui::is_known_bot_session(w, session) { return true; }
-    w.resource::<Slot>().and_then(|slot| slot.0.as_ref()).is_some_and(|s| {
-        s.bots.iter().any(|b| b.primary_session_id.as_ref().is_some_and(|id| {
-            crate::routing::qualify(s.binding.as_ref().map_or("", |b| b.authority.as_str()), id) == session
-        }))
+fn active_bot<'a>(w: &World, s: &'a State) -> Option<&'a BotProfile> {
+    let current = crate::ui::active_chat_session(w)?;
+    let owner = &s.binding.as_ref()?.authority;
+    s.bots.iter().find(|b| {
+        b.primary_session_id
+            .as_ref()
+            .is_some_and(|session| crate::routing::qualify(owner, session) == current)
     })
+}
+
+pub(crate) fn profile_header_inset(w: &World) -> f32 {
+    if crate::surfaces::active(w) == SurfaceId::Bots
+        && w.resource::<Slot>()
+            .and_then(|slot| slot.0.as_ref())
+            .is_some_and(|s| !w.has::<Hidden>(s.profile_panel))
+    {
+        profile_view::PANEL_WIDTH + crate::ui::chrome::FRAME_MARGIN
+    } else {
+        0.
+    }
+}
+
+pub(crate) fn pill_visible(w: &World) -> bool {
+    w.resource::<Slot>()
+        .and_then(|slot| slot.0.as_ref())
+        .is_some_and(|s| !w.has::<Hidden>(s.badge))
+}
+
+pub(crate) fn is_bot_session(w: &World, session: &str) -> bool {
+    if crate::ui::is_known_bot_session(w, session) {
+        return true;
+    }
+    w.resource::<Slot>()
+        .and_then(|slot| slot.0.as_ref())
+        .is_some_and(|s| {
+            s.bots.iter().any(|b| {
+                b.primary_session_id.as_ref().is_some_and(|id| {
+                    crate::routing::qualify(
+                        s.binding.as_ref().map_or("", |b| b.authority.as_str()),
+                        id,
+                    ) == session
+                })
+            })
+        })
 }
 pub(crate) fn has_active_identity(w: &World) -> bool {
     let Some(s) = w.resource::<Slot>().and_then(|slot| slot.0.as_ref()) else {
@@ -891,22 +975,10 @@ pub(crate) fn has_active_identity(w: &World) -> bool {
 pub fn sync(w: &mut World) {
     crate::bot_assets::sync(w);
     with(w, |w, s| {
-        let width = w.resource::<Viewport>().map_or(1200., |v| v.width);
-        let badge_left = crate::ui::bot_identity_left(w, 220.);
-        if let Some(position) = w.get_mut::<Absolute>(s.badge) {
-            position.left = Some(badge_left.unwrap_or_else(|| {
-                crate::surfaces::RAIL_WIDTH
-                    + (width - crate::surfaces::RAIL_WIDTH - 220.).max(0.) / 2.
-            }));
-        }
-        if let Some(viewport) = w.resource::<Viewport>() {
-            let width = (viewport.width - crate::surfaces::RAIL_WIDTH).clamp(260., 368.);
-            if let Some(layout) = w.get_mut::<Layout>(s.root) {
-                layout.width = Size::Px(width);
-            }
-        }
         if s.open
-            && !s.pending
+            && !w.has::<Hidden>(s.root)
+            && !composing(w, s)
+            && (!s.pending || s.profile.is_some())
             && w.resource::<Input>()
                 .is_some_and(|i| i.key == Some(Key::Escape))
         {
@@ -923,6 +995,7 @@ pub fn sync(w: &mut World) {
             }
             s.fields.clear();
             s.open = false;
+            s.profile = None;
             s.generation += 1;
             s.binding = owner.map(|a| Binding {
                 authority: a,
@@ -930,6 +1003,7 @@ pub fn sync(w: &mut World) {
             });
             s.bots.clear();
             s.snapshot = None;
+            s.save_instructions = None;
             s.pending = false;
             s.nav_pending = false;
             s.notice.clear();
@@ -954,6 +1028,7 @@ pub fn sync(w: &mut World) {
             render(w, s);
             s.dirty = false;
         }
+        profile_view::layout(w, s);
     });
 }
 struct BadgeKey((Option<String>, SurfaceId));
@@ -968,7 +1043,7 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     if a.is_none()
         && !matches!(
             *id,
-            PLUS | CLOSE | NEW | SAVE | BACK | EDIT | REFRESH | PIN_NEW
+            PLUS | CLOSE | NEW | SAVE | BACK | PROFILE | REFRESH | PIN_NEW | RETRY_INSTRUCTIONS
         )
     {
         return false;
@@ -980,6 +1055,7 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
         capture(w, s);
         match *id {
             PLUS => {
+                s.profile = None;
                 if s.draft.is_none() {
                     if let Some(binding) = &s.binding {
                         s.draft = s.parked.remove(&binding.authority);
@@ -988,9 +1064,11 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                 }
                 s.open = true;
             }
-            CLOSE if !s.pending => {
+            CLOSE if !s.pending || s.profile.is_some() => {
                 s.open = false;
-                s.draft = None;
+                if s.profile.is_none() {
+                    s.draft = None;
+                }
             }
             BACK if !s.pending => s.draft = None,
             NEW => {
@@ -1002,26 +1080,30 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                 s.fields.clear();
                 s.open = true;
             }
+            RETRY_INSTRUCTIONS => {
+                if let Some(bot) = s.draft.as_ref().and_then(|d| d.bot.as_ref()) {
+                    queue(
+                        s,
+                        api::Command::GetInstructions {
+                            manuscript_id: bot.primary_manuscript_id.clone(),
+                        },
+                    );
+                }
+            }
             REFRESH => {
                 queue(s, api::Command::List);
                 nav(s, crate::nav_layout::Operation::Read);
             }
-            EDIT => {
-                let session = crate::ui::active_chat_session(w);
-                if let Some(b) = s
-                    .bots
-                    .iter()
-                    .find(|b| {
-                        b.primary_session_id.as_ref().is_some_and(|id| {
-                            Some(crate::routing::qualify(
-                                s.binding.as_ref().map_or("", |b| b.authority.as_str()),
-                                id,
-                            )) == session
-                        })
-                    })
-                    .cloned()
-                {
-                    edit(s, b);
+            PROFILE if crate::surfaces::active(w) == SurfaceId::Bots => {
+                if let Some(bot) = active_bot(w, s) {
+                    let id = bot.bot_id.to_string();
+                    if s.profile.as_ref() == Some(&id) {
+                        s.open = !s.open;
+                    } else {
+                        s.profile = Some(id);
+                        s.draft = None;
+                        s.open = true;
+                    }
                 }
             }
             PIN_NEW => {
@@ -1211,7 +1293,10 @@ pub fn apply(w: &mut World, u: api::Update) {
             }
             Ok(api::Outcome::Listed(bots)) => {
                 for session in bots.iter().filter_map(|b| b.primary_session_id.as_ref()) {
-                    crate::ui::remember_bot_session(w, crate::routing::qualify(&u.binding.authority, session));
+                    crate::ui::remember_bot_session(
+                        w,
+                        crate::routing::qualify(&u.binding.authority, session),
+                    );
                 }
                 s.bots = bots.into_iter().filter(|b| !b.archived).collect();
                 s.notice.clear();
@@ -1239,6 +1324,7 @@ pub fn apply(w: &mut World, u: api::Update) {
                 manuscript_id,
                 instructions,
             }) => {
+                capture(w, s);
                 if let Some(d) = &mut s.draft {
                     if d.bot
                         .as_ref()
@@ -1250,6 +1336,9 @@ pub fn apply(w: &mut World, u: api::Update) {
                     }
                 }
                 s.notice.clear();
+            }
+            Ok(api::Outcome::InstructionsSaved) => {
+                s.notice = "Changes saved".into();
             }
             Ok(api::Outcome::Created(response)) | Ok(api::Outcome::Opened(response)) => {
                 let handle =
@@ -1273,6 +1362,7 @@ pub fn apply(w: &mut World, u: api::Update) {
                     s.bots.push(bot);
                 }
                 s.open = false;
+                s.profile = None;
                 s.draft = None;
                 s.notice.clear();
                 crate::ui::open_bot_conversation(w, handle);
@@ -1346,6 +1436,184 @@ mod tests {
             render(w, s);
         });
         app
+    }
+    fn profile_fixture() -> (App, tempfile::TempDir) {
+        let mut app = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let w = app.world_mut();
+        crate::workshops::install_fixture(
+            w,
+            dir.path().join("sources.json"),
+            &[("a", "Workshop A")],
+        );
+        crate::ui::open_bot_conversation(w, crate::routing::qualify("a", "primary-chat"));
+        for _ in 0..5 {
+            app.update();
+        }
+        (app, dir)
+    }
+
+    fn profile_click(app: &mut App, name: &str) {
+        let w = app.world();
+        let button = w
+            .query::<Semantics>()
+            .into_iter()
+            .find(|(e, sem)| {
+                w.has::<Button>(*e)
+                    && sem.name.as_deref() == Some(name)
+                    && w.get::<Rect>(*e).is_some_and(|r| r.w > 0.)
+            })
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .0;
+        let r = w.get::<Rect>(button).unwrap();
+        let at = [r.x + r.w / 2., r.y + r.h / 2.];
+        for (pressed, released) in [(true, false), (false, true), (false, false)] {
+            let input = app.world_mut().resource_mut::<Input>().unwrap();
+            input.pointer.position = at;
+            input.pointer.press_at = pressed.then_some(at);
+            input.pointer.down = pressed;
+            input.pointer.pressed = pressed;
+            input.pointer.released = released;
+            input.pointer.button = PointerButton::Left;
+            app.update();
+        }
+    }
+
+    #[test]
+    fn identity_pill_opens_its_own_profile_and_edit_form() {
+        let (mut app, _dir) = profile_fixture();
+        profile_click(&mut app, "Ada profile");
+        let w = app.world();
+        let s = w.resource::<Slot>().unwrap().0.as_ref().unwrap();
+        assert_eq!(s.profile.as_deref(), Some(BOT));
+        assert!(s.open && !w.has::<Absolute>(s.root));
+        let view = crate::surfaces::root(w, SurfaceId::Bots).unwrap();
+        assert!(crate::surfaces::descendant(w, s.profile_panel, view));
+        let chat_frame = w
+            .get::<Parent>(crate::surfaces::bot_chat_host(w))
+            .unwrap()
+            .entity;
+        let chat = *w.get::<Rect>(chat_frame).unwrap();
+        let panel = *w.get::<Rect>(s.profile_panel).unwrap();
+        assert!(w.has::<ClipRounded>(s.profile_panel));
+        assert!(crate::surfaces::descendant(w, s.root, s.profile_panel));
+        assert_eq!((panel.y, panel.h), (chat.y, chat.h));
+        assert_eq!(panel.x - (chat.x + chat.w), crate::ui::chrome::FRAME_MARGIN);
+        let pill = *w.get::<Rect>(children_of(w, s.badge)[0]).unwrap();
+        assert!(((pill.x + pill.w / 2.) - (chat.x + chat.w / 2.)).abs() < 5.);
+        profile_click(&mut app, "Ada profile");
+        let expanded = app.world().get::<Rect>(chat_frame).unwrap();
+        assert_eq!(
+            expanded.w,
+            chat.w + panel.w + crate::ui::chrome::FRAME_MARGIN
+        );
+        profile_click(&mut app, "Ada profile");
+        profile_click(&mut app, "Edit profile");
+        let w = app.world();
+        let s = w.resource::<Slot>().unwrap().0.as_ref().unwrap();
+        assert_eq!(s.draft.as_ref().unwrap().name, "Ada");
+        assert_eq!(s.fields.len(), 2);
+        app.world_mut().insert_resource(Viewport::new(760., 800.));
+        for _ in 0..4 {
+            app.update();
+        }
+        let w = app.world();
+        let s = w.resource::<Slot>().unwrap().0.as_ref().unwrap();
+        assert!(w.has::<Absolute>(s.profile_panel));
+        let compact = *w.get::<Rect>(s.profile_panel).unwrap();
+        assert_eq!(compact.y, crate::ui::chrome::FRAME_MARGIN);
+        assert_eq!(
+            compact.y + compact.h,
+            800. - crate::ui::chrome::FRAME_MARGIN
+        );
+        assert_eq!(
+            compact.x + compact.w,
+            760. - crate::ui::chrome::FRAME_MARGIN
+        );
+        assert_eq!(
+            crate::ui::active_chat_session(w),
+            Some(crate::routing::qualify("a", "primary-chat"))
+        );
+        let binding = s.binding.clone().unwrap();
+        let field = s.fields[0];
+        app.world_mut().get_mut::<Label>(field).unwrap().text = "Nova".into();
+        apply(
+            app.world_mut(),
+            api::Update {
+                binding: binding.clone(),
+                result: Ok(api::Outcome::Instructions {
+                    manuscript_id: "ada-identity".into(),
+                    instructions: "Be concise".into(),
+                }),
+            },
+        );
+        app.update();
+        let s = app.world().resource::<Slot>().unwrap().0.as_ref().unwrap();
+        assert_eq!(s.draft.as_ref().unwrap().name, "Nova");
+        assert_eq!(s.fields.len(), 3);
+        assert!(action(app.world_mut(), &HostIntent::Command(SAVE)));
+        let requests = take_commands(app.world_mut());
+        assert!(requests.iter().any(|r| matches!(&r.command, api::Command::Update { request, .. } if request.display_name == "Nova" && request.expected_revision == 7)));
+        let mut renamed = bot();
+        renamed.display_name = "Nova".into();
+        apply(
+            app.world_mut(),
+            api::Update {
+                binding: binding.clone(),
+                result: Ok(api::Outcome::Updated(renamed)),
+            },
+        );
+        assert!(take_commands(app.world_mut()).iter().any(|r| matches!(&r.command, api::Command::SaveInstructions { manuscript_id, instructions } if manuscript_id == "ada-identity" && instructions == "Be concise")));
+        apply(
+            app.world_mut(),
+            api::Update {
+                binding,
+                result: Ok(api::Outcome::InstructionsSaved),
+            },
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+        profile_click(&mut app, "Close bot profile");
+        profile_click(&mut app, "Nova profile");
+        let s = app.world().resource::<Slot>().unwrap().0.as_ref().unwrap();
+        assert!(s.open && !app.world().has::<Hidden>(s.root));
+    }
+
+    #[test]
+    #[ignore = "GPU capture of the bot profile inspector"]
+    fn bot_profile_visual_acceptance() {
+        let (mut app, _dir) = profile_fixture();
+        let nord = crate::theme::resolve("nord");
+        app.world_mut()
+            .resource_mut::<rndr_ui::UiTheme>()
+            .unwrap()
+            .palette = nord.palette;
+        app.world_mut().insert_resource(nord.radii);
+        profile_click(&mut app, "Ada profile");
+        crate::ui::visual_tests::render_dark(&mut app, "bot-profile");
+        profile_click(&mut app, "Edit profile");
+        let binding = app
+            .world()
+            .resource::<Slot>()
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap()
+            .binding
+            .clone()
+            .unwrap();
+        apply(
+            app.world_mut(),
+            api::Update {
+                binding,
+                result: Ok(api::Outcome::Instructions {
+                    manuscript_id: "ada-identity".into(),
+                    instructions: "Keep answers clear and concise.".into(),
+                }),
+            },
+        );
+        crate::ui::visual_tests::render_dark(&mut app, "bot-profile-edit");
     }
     #[test]
     fn navigation_editor_keeps_approved_overlay_and_does_not_navigate() {

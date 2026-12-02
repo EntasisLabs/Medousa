@@ -622,7 +622,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.get_mut::<Layout>(rows).unwrap().padding = 4.;
     w.insert(rows, Scroll::default());
     let content = column(w, root, Size::Fill, Size::Fill);
-    visual::content_card(w, content);
+    crate::ui::chrome::frame_body(w, content);
     let tabs = column(w, content, Size::Fill, Size::Hug);
     let toolbar = column(w, content, Size::Fill, Size::Hug);
     let panel = column(w, content, Size::Fill, Size::Px(240.));
@@ -1241,7 +1241,7 @@ fn render(w: &mut World, c: &mut Code) {
         );
         w.get_mut::<Layout>(status).unwrap().width = Size::Hug;
     }
-    visual::document_action(w, header, 0x5445_0001, "Terminal", c.selected.is_some());
+    visual::icon_action(w, header, 0x5445_0001, Icon::Terminal, "Terminal", c.selected.is_some());
     let commands = workbench::commands(c);
     let mut overflow = Vec::new();
     let has_editor = c.key().is_some_and(|k| c.views.contains_key(&k));

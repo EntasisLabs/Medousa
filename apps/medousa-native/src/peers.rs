@@ -110,6 +110,7 @@ struct State {
     compose: Entity,
     sidebar: Entity,
     detail: Entity,
+    page: Entity,
     search: Entity,
     editor: Option<Entity>,
     send: Option<Entity>,
@@ -144,6 +145,7 @@ fn empty(root: Entity) -> State {
         compose: root,
         sidebar: root,
         detail: root,
+        page: root,
         search: root,
         editor: None,
         send: None,
@@ -239,6 +241,11 @@ fn with_state(w: &mut World, f: impl FnOnce(&mut World, &mut State)) {
     f(w, &mut s);
     w.insert_resource(s);
 }
+/// Compact navigation and connection management own the full page.
+pub(crate) fn full_page(w: &World) -> bool {
+    w.resource::<State>().is_some_and(|s| s.narrow || s.managing)
+}
+
 pub fn sync(w: &mut World) {
     crate::peer_management::sync(w);
     let managing = crate::peer_management::active(w);

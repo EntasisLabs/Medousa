@@ -1576,6 +1576,7 @@ fn destination_landing_visual_acceptance() {
     );
     let mut exporter = rndr_render::Exporter::new().unwrap();
     std::fs::create_dir_all("verification").unwrap();
+    app.update();
     for (surface, name) in [
         (SurfaceId::Code, "code"),
         (SurfaceId::Reviews, "reviews"),

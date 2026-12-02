@@ -1066,7 +1066,7 @@ pub(super) fn sync_all(world: &mut World) {
         let root = world.resource::<Ui>().unwrap().content;
         let others: Vec<_> = world.resource::<Deck>().unwrap().parked.values().map(|p| p.ui.content).collect();
         for entity in others { world.insert(entity, Hidden); }
-        let host = crate::surfaces::root(world, crate::surfaces::SurfaceId::Bots).unwrap();
+        let host = crate::surfaces::bot_chat_host(world);
         set_parent(world, root, host);
         world.remove::<Hidden>(root);
         return;
@@ -1291,7 +1291,7 @@ pub(super) fn sync_all(world: &mut World) {
             model_is_bot(world, &world.resource::<Deck>().unwrap().parked[&r].model)
         };
         if bot {
-            let host = crate::surfaces::root(world, crate::surfaces::SurfaceId::Bots).unwrap();
+            let host = crate::surfaces::bot_chat_host(world);
             set_parent(world, root, host);
             world.insert(root, Hidden);
             continue;

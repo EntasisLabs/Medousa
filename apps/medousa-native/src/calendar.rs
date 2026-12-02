@@ -244,6 +244,7 @@ fn shift(day: NaiveDate, mode: Mode, n: i32) -> NaiveDate {
 }
 struct State {
     root: Entity,
+    main: Entity,
     mode: Mode,
     day: NaiveDate,
     events: Vec<CalendarEvent>,
@@ -324,9 +325,10 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::column()
     },));
     set_parent(w, main, root);
-    crate::native_style::content_card(w, main);
+    crate::ui::chrome::frame_body(w, main);
     w.insert_resource(State {
         root,
+        main,
         mode: Mode::Month,
         day: Local::now().date_naive(),
         events: vec![],
@@ -402,6 +404,7 @@ pub fn sync(w: &mut World) {
 fn empty_state(root: Entity) -> State {
     State {
         root,
+        main: root,
         mode: Mode::Month,
         day: Local::now().date_naive(),
         events: vec![],

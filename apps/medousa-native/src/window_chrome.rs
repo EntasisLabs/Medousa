@@ -1,10 +1,9 @@
 //! App-owned window band. RNDR owns native traffic lights, dragging, caption
 //! actions, resizing, tab semantics and drag/drop; no simulated macOS buttons.
 //!
-//! The band floats over the window's top edge with no fill of its own. Every
-//! pane below runs to the top and pads its contents clear of the band, so the
-//! navigation column and the content beside it are split the full height of
-//! the window rather than painted to look that way.
+//! Each destination frames its header and body together. The transparent
+//! window band supplies controls over that frame. Home draws its own pane
+//! headers there when the platform provides native caption controls.
 use super::*;
 use rndr_ui::tabs::TabStripHandle;
 
@@ -29,7 +28,6 @@ struct Chrome {
     band: Entity,
     side: Entity,
     more: Entity,
-    body: Entity,
     leading: Entity,
     chat: Entity,
     tabs: Entity,
@@ -45,7 +43,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         Some(root),
         Layout {
             width: Size::Fill,
-            height: Size::Px(HEIGHT),
+            height: Size::Px(HEADER_HEIGHT),
             gap: 8.,
             padding: 6.,
             ..Layout::row()
@@ -56,7 +54,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         band,
         Absolute {
             left: Some(0.),
-            top: Some(0.),
+            top: Some(FRAME_MARGIN),
             right: Some(0.),
             bottom: None,
         },
@@ -196,7 +194,6 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         band,
         side,
         more,
-        body,
         leading,
         chat,
         tabs,
@@ -224,45 +221,10 @@ fn caption_action(world: &mut World, entity: Entity) {
     };
     request_window_action(world, action);
 }
-/// Right edge of the visible navigation column: the rail plus whichever
-/// sidebar the active destination shows. Read from the last layout.
-fn navigation_edge(world: &World) -> f32 {
-    let shown = |mut entity: Entity| loop {
-        if world.has::<Hidden>(entity) {
-            return false;
-        }
-        match world.get::<Parent>(entity) {
-            Some(parent) => entity = parent.entity,
-            None => return true,
-        }
-    };
-    // Every navigation sidebar: document sidebars, chat's, and the others
-    // marked as sidebars (Peers), so the band never covers one.
-    let sidebars = world
-        .entities_with::<visual::DocumentSidebar>()
-        .into_iter()
-        .chain(world.entities_with::<visual::SidebarPane>())
-        .chain(world.resource::<Ui>().map(|ui| ui.sidebar));
-    let edge = crate::surfaces::rail(world)
-        .into_iter()
-        .chain(sidebars)
-        .filter(|&e| shown(e))
-        .filter_map(|e| world.get::<Rect>(e))
-        .filter(|r| r.w > 1.)
-        .map(|r| r.x + r.w)
-        .fold(0., f32::max);
-    // A resize sash after the sidebar draws its hairline at its center; meet
-    // that line instead of leaving a sliver of canvas before it.
-    world
-        .entities_with::<Splitter>()
-        .into_iter()
-        .filter(|&e| shown(e))
-        .filter_map(|e| world.get::<Rect>(e))
-        .filter(|r| r.h > r.w && r.x >= edge - 1. && r.x <= edge + 16.)
-        .map(|r| r.x + r.w / 2.)
-        .fold(edge, f32::max)
-}
 fn show(world: &mut World, entity: Entity, visible: bool) {
+    if visible != world.has::<Hidden>(entity) {
+        return;
+    }
     if visible {
         world.remove::<Hidden>(entity);
     } else {
@@ -389,224 +351,77 @@ pub(super) fn pane_commands(world: &mut World, multiple: bool, split: bool) {
     }
 }
 
-/// A pane padded clear of the band. Keeps any inset the app authored.
-struct TitlebarInset {
-    authored: Option<Padding>,
+/// One continuous surface for the titlebar and the destination below it.
+pub(crate) const FRAME_MARGIN: f32 = 8.;
+pub(crate) const HEADER_HEIGHT: f32 = HEIGHT - FRAME_MARGIN;
+
+struct FrameSlot {
+    surface: Entity,
+    body: Entity,
 }
-impl Component for TitlebarInset {}
+impl Component for FrameSlot {}
 
-/// Structure that only arranges panes side by side: rows, and a column whose
-/// one visible child is such a row (a surface host or a split's pane).
-fn passes_through(world: &World, entity: Entity) -> bool {
-    let row = |e: Entity| {
-        !world.has::<Scroll>(e) && world.get::<Layout>(e).is_some_and(|l| l.axis == Axis::Row)
-    };
-    if row(entity) {
-        return true;
-    }
-    let shown: Vec<_> = children_of(world, entity)
-        .into_iter()
-        .filter(|&c| !world.has::<Hidden>(c))
-        .collect();
-    !world.has::<Scroll>(entity) && shown.len() == 1 && row(shown[0])
-}
-
-/// Holds a scrolling pane below the band. Padding on the scroller itself
-/// would scroll away with its content and slide it under the band.
-struct TitlebarWrap {
-    pane: Entity,
-}
-impl Component for TitlebarWrap {}
-
-/// Gap between a content card and the window's right and bottom edges.
-pub const CARD_GUTTER: f32 = 8.;
-
-/// The chrome-colored holder of a [`visual::ContentCard`]: it supplies the
-/// gutter, and the band inset when the card reaches the window's top.
-struct CardWrap {
-    card: Entity,
-}
-impl Component for CardWrap {}
-
-/// Whether a content card was last given the card look or the flat one.
-struct SeatedCard(bool);
-impl Component for SeatedCard {}
-
-/// The container `entity` sits in, looking past a content card's holder:
-/// for code that sizes a card by the space its siblings share.
-pub(crate) fn container_of(world: &World, entity: Entity) -> Option<Entity> {
-    let parent = world.get::<Parent>(entity)?.entity;
-    if world.has::<CardWrap>(parent) {
-        world.get::<Parent>(parent).map(|p| p.entity)
-    } else {
-        Some(parent)
-    }
-}
-
-/// The card `entity` holds when it is a card's holder, else `entity`: for
-/// code that finds a pane by its place among its siblings.
-pub(crate) fn card_in(world: &World, entity: Entity) -> Entity {
-    world.get::<CardWrap>(entity).map_or(entity, |w| w.card)
-}
-
-fn gutter() -> Padding {
-    Padding {
-        top: 0.,
-        right: CARD_GUTTER,
-        bottom: CARD_GUTTER,
-        left: 0.,
-    }
-}
-
-/// A card already rests on something lifted, such as a multiplexer pane.
-fn nested(world: &World, card: Entity) -> bool {
-    let mut cursor = world.get::<Parent>(card).map(|p| p.entity);
-    while let Some(e) = cursor {
-        if !world.has::<CardWrap>(e) && world.has::<light::Elevation>(e) {
-            return true;
-        }
-        cursor = world.get::<Parent>(e).map(|p| p.entity);
-    }
-    false
-}
-
-/// Remove a card's holder, putting the card back in its place.
-fn unseat(world: &mut World, card: Entity, holder: Entity) {
-    let Some(parent) = world.get::<Parent>(holder).map(|p| p.entity) else {
+/// Wrap the destination at mount time. Its body can be a scroller, split,
+/// or retained route. The outer slot stays in the same position in its row.
+pub(crate) fn frame_body(world: &mut World, body: Entity) {
+    visual::surface(world, body, visual::Surface::Content);
+    if world.resource::<Chrome>().is_none() {
         return;
+    }
+    let parent = world.get::<Parent>(body).unwrap().entity;
+    let index = children_of(world, parent)
+        .iter()
+        .position(|e| *e == body)
+        .unwrap();
+    let fill = Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        ..Layout::column()
     };
-    world.remove::<Parent>(card);
-    world.insert(card, Parent { entity: parent });
-    if let Some(index) = world
-        .get::<Children>(parent)
-        .and_then(|c| c.list.iter().position(|&c| c == holder))
-    {
-        world.get_mut::<Children>(parent).unwrap().list[index] = card;
-    }
-    if let Some(children) = world.get_mut::<Children>(holder) {
-        children.list.retain(|&c| c != card);
-    }
-    despawn(world, holder);
+    let slot = container(world, Some(parent), fill);
+    world.insert(slot, Padding::all(FRAME_MARGIN));
+    visual::surface(world, slot, visual::Surface::Navigation);
+    let surface = container(world, Some(slot), fill);
+    style_frame(world, surface);
+    set_parent(world, body, surface);
+    let siblings = &mut world.get_mut::<Children>(parent).unwrap().list;
+    siblings.retain(|e| *e != slot);
+    siblings.insert(index, slot);
+    world.insert(slot, FrameSlot { surface, body });
 }
 
-/// Seat every content card in its holder, keep holders sized and shown like
-/// their cards, and drop holders whose card is gone. A card nested in a
-/// lifted surface goes back to a flat plane with no holder.
-fn seat_cards(world: &mut World) {
-    for card in world.entities_with::<visual::ContentCard>() {
-        let parent = world.get::<Parent>(card).map(|p| p.entity);
-        let wrapped = parent.filter(|p| world.has::<CardWrap>(*p));
-        let seated = !nested(world, card);
-        if world.get::<SeatedCard>(card).map(|s| s.0) != Some(seated) {
-            visual::seat_content_card(world, card, seated);
-            world.insert(card, SeatedCard(seated));
-        }
-        if !seated {
-            if let Some(holder) = wrapped {
-                unseat(world, card, holder);
-            }
-            continue;
-        }
-        let holder = match parent {
-            Some(p) if world.has::<CardWrap>(p) => p,
-            Some(p) => {
-                let holder = world.spawn((Layout::column(), CardWrap { card }, gutter()));
-                world.insert(holder, Parent { entity: p });
-                let children = world.get_mut::<Children>(p).unwrap();
-                let index = children.list.iter().position(|&c| c == card).unwrap();
-                children.list[index] = holder;
-                world.remove::<Parent>(card);
-                set_parent(world, card, holder);
-                holder
-            }
-            None => continue,
-        };
-        let inner = *world.get::<Layout>(card).unwrap();
-        let layout = world.get_mut::<Layout>(holder).unwrap();
-        layout.width = if inner.width == Size::Fill {
-            Size::Fill
-        } else {
-            inner.width
-        };
-        layout.height = Size::Fill;
-        layout.min_width = inner.min_width;
-        world.get_mut::<Layout>(card).unwrap().height = Size::Fill;
-        visual::plane(world, holder, visual::navigation());
-        // A lane collapsed to nothing takes its gutter with it.
-        let collapsed = inner.width == Size::Px(0.);
-        show(world, holder, !world.has::<Hidden>(card) && !collapsed);
-    }
-    for holder in world.entities_with::<CardWrap>() {
-        let card = world.get::<CardWrap>(holder).unwrap().card;
-        if !world.is_alive(card) || world.get::<Parent>(card).map(|p| p.entity) != Some(holder) {
-            despawn(world, holder);
-        }
-    }
+fn style_frame(world: &mut World, surface: Entity) {
+    visual::surface(world, surface, visual::Surface::Card);
+    let radius = world.get::<Radius>(surface).unwrap().0;
+    world.insert(surface, ClipRounded::radius(radius));
 }
 
-/// Put `pane` inside a wrapper that takes its place among its siblings.
-fn wrap(world: &mut World, pane: Entity) -> Entity {
-    let parent = world.get::<Parent>(pane).unwrap().entity;
-    let wrapper = world.spawn((Layout::column(), TitlebarWrap { pane }));
-    world.insert(wrapper, Parent { entity: parent });
-    let children = world.get_mut::<Children>(parent).unwrap();
-    let index = children.list.iter().position(|&c| c == pane).unwrap();
-    children.list[index] = wrapper;
-    world.remove::<Parent>(pane);
-    set_parent(world, pane, wrapper);
-    sync_wrap(world, wrapper, pane);
-    wrapper
+/// Mount a sibling inside the workspace's outer margins. Both surfaces
+/// start at the titlebar and share the same bottom edge.
+pub(crate) fn mount_frame_panel(world: &mut World, body: Entity, width: f32) -> Entity {
+    let slot = world
+        .query::<FrameSlot>()
+        .into_iter()
+        .find(|(_, s)| s.body == body)
+        .map(|(e, _)| e)
+        .expect("framed workspace body");
+    let layout = world.get_mut::<Layout>(slot).unwrap();
+    layout.axis = Axis::Row;
+    layout.gap = FRAME_MARGIN;
+    let panel = container(
+        world,
+        Some(slot),
+        Layout {
+            width: Size::Px(width),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    style_frame(world, panel);
+    world.insert(panel, Hidden);
+    panel
 }
 
-/// Keep a wrapper sized, painted and shown like its pane. A remounted surface
-/// drops the old pane; its empty wrapper goes with it.
-fn sync_wrap(world: &mut World, wrapper: Entity, pane: Entity) -> bool {
-    if !world.is_alive(pane) || world.get::<Parent>(pane).map(|p| p.entity) != Some(wrapper) {
-        despawn(world, wrapper);
-        return false;
-    }
-    let inner = *world.get::<Layout>(pane).unwrap();
-    let layout = world.get_mut::<Layout>(wrapper).unwrap();
-    layout.width = if inner.width == Size::Fill {
-        Size::Fill
-    } else {
-        Size::Hug
-    };
-    layout.height = Size::Fill;
-    layout.min_width = inner.min_width;
-    world.get_mut::<Layout>(pane).unwrap().height = Size::Fill;
-    match world.get::<UiStyle>(pane).and_then(|s| s.background) {
-        Some(background) => world.insert(
-            wrapper,
-            UiStyle {
-                background: Some(background),
-                ..Default::default()
-            },
-        ),
-        None => {
-            world.remove::<UiStyle>(wrapper);
-        }
-    }
-    show(world, wrapper, !world.has::<Hidden>(pane));
-    true
-}
-
-/// Every pane whose top is the window's top pads its contents below the band.
-/// Sashes stay full height so their hairline runs to the top too.
-/// A navigation sidebar: no traffic lights above it, so its header takes
-/// the titlebar row instead of sitting below an empty band.
-fn sidebar(world: &World, pane: Entity) -> bool {
-    let mut stack = vec![(pane, 0)];
-    while let Some((e, depth)) = stack.pop() {
-        if world.has::<visual::DocumentSidebar>(e) || world.has::<visual::SidebarPane>(e) {
-            return true;
-        }
-        if depth < 3 {
-            stack.extend(children_of(world, e).into_iter().map(|c| (c, depth + 1)));
-        }
-    }
-    false
-}
 /// The sidebar's first header row or title, which then drags the window as
 /// the band does over the content column.
 fn header(world: &World, pane: Entity) -> Option<Entity> {
@@ -625,92 +440,46 @@ fn header(world: &World, pane: Entity) -> Option<Entity> {
     }
     None
 }
-fn inset_panes(world: &mut World, rising: bool) {
-    let Some(body) = world.resource::<Chrome>().map(|c| c.body) else {
-        return;
-    };
-    seat_cards(world);
-    let mut panes = Vec::new();
-    let mut stack = children_of(world, body);
-    while let Some(entity) = stack.pop() {
-        if world.has::<Splitter>(entity) || world.get::<Layout>(entity).is_none() {
-            continue;
-        }
-        if rising && world.has::<RisesIntoTitlebar>(entity) {
-            continue;
-        }
-        if world.has::<CardWrap>(entity) {
-            // A card's holder takes the band inset; the card is left alone.
-            panes.push(entity);
-        } else if let Some(wrap) = world.get::<TitlebarWrap>(entity).map(|w| w.pane) {
-            if sync_wrap(world, entity, wrap) {
-                panes.push(entity);
+fn layout_frames(world: &mut World, rising: bool) -> Option<f32> {
+    let mut left = None;
+    for slot in world.entities_with::<FrameSlot>() {
+        let FrameSlot { surface, body } = *world.get::<FrameSlot>(slot).unwrap();
+        show(world, slot, !world.has::<Hidden>(body));
+        if world.get::<Rect>(surface).is_some_and(|r| r.w > 0.) {
+            let mut ancestor = slot;
+            while !world.has::<Hidden>(ancestor) {
+                let Some(parent) = world.get::<Parent>(ancestor) else {
+                    left = world.get::<Rect>(surface).map(|r| r.x);
+                    break;
+                };
+                ancestor = parent.entity;
             }
-        } else if passes_through(world, entity) {
-            stack.extend(children_of(world, entity));
-        } else if world.has::<Scroll>(entity) {
-            panes.push(wrap(world, entity));
+        }
+        let header = if rising && world.has::<RisesIntoTitlebar>(body) {
+            0.
         } else {
-            panes.push(entity);
-        }
-    }
-    for &pane in &panes {
-        if world.has::<CardWrap>(pane) {
-            if !world.has::<TitlebarInset>(pane) {
-                world.insert(
-                    pane,
-                    TitlebarInset {
-                        authored: Some(gutter()),
-                    },
-                );
-            }
-            let padded = Padding {
-                top: HEIGHT,
-                ..gutter()
-            };
-            if world.get::<Padding>(pane) != Some(&padded) {
-                world.insert(pane, padded);
-            }
-            continue;
-        }
-        if !world.has::<TitlebarInset>(pane) {
-            let authored = world.get::<Padding>(pane).copied();
-            world.insert(pane, TitlebarInset { authored });
-        }
-        let base = world
-            .get::<TitlebarInset>(pane)
-            .and_then(|i| i.authored)
-            .unwrap_or_else(|| Padding::all(world.get::<Layout>(pane).unwrap().padding));
-        let navigation = sidebar(world, pane);
-        if navigation {
-            if let Some(header) = header(world, pane) {
-                if !world.has::<WindowDrag>(header) {
-                    world.insert(header, WindowDrag);
-                }
-            }
-        }
-        let padded = Padding {
-            top: base.top + if navigation { 0. } else { HEIGHT },
-            ..base
+            HEADER_HEIGHT
         };
-        if world.get::<Padding>(pane) != Some(&padded) {
-            world.insert(pane, padded);
+        let padding = Padding {
+            top: header,
+            ..Padding::default()
+        };
+        if world.get::<Padding>(surface) != Some(&padding) {
+            world.insert(surface, padding);
         }
     }
-    let stale: Vec<_> = world
-        .entities_with::<TitlebarInset>()
+    for sidebar in world
+        .entities_with::<visual::DocumentSidebar>()
         .into_iter()
-        .filter(|e| !panes.contains(e))
-        .collect();
-    for entity in stale {
-        match world.get::<TitlebarInset>(entity).and_then(|i| i.authored) {
-            Some(authored) => world.insert(entity, authored),
-            None => {
-                world.remove::<Padding>(entity);
+        .chain(world.entities_with::<visual::SidebarPane>())
+    {
+        if let Some(header) = header(world, sidebar) {
+            if !world.has::<WindowDrag>(header) {
+                world.insert(header, WindowDrag);
             }
         }
-        world.remove::<TitlebarInset>(entity);
     }
+    left
 }
 
 pub fn polish(world: &mut World) {
@@ -737,16 +506,16 @@ pub fn polish(world: &mut World) {
     // The band floats over the content column only. The navigation column
     // owns its own top: the rail holds the traffic lights and a sidebar's
     // header rises into the titlebar row beside them.
-    let edge = navigation_edge(world);
     let band = world.resource::<Chrome>().unwrap().band;
     // Drawn caption buttons sit at the band's far end, so only a band without
     // them can shrink away from a rising pane tree.
     let rising = crate::surfaces::active(world) == crate::surfaces::SurfaceId::Workspace
         && !frame.draws_controls;
-    let right = (!rising).then_some(0.);
+    let right = (!rising).then_some(FRAME_MARGIN + crate::bots::profile_header_inset(world));
+    let left = layout_frames(world, rising).unwrap_or(crate::surfaces::RAIL_WIDTH + FRAME_MARGIN);
     if let Some(pin) = world.get_mut::<Absolute>(band) {
-        if pin.left != Some(edge) {
-            pin.left = Some(edge);
+        if pin.left != Some(left) {
+            pin.left = Some(left);
         }
         if pin.right != right {
             pin.right = right;
@@ -756,8 +525,7 @@ pub fn polish(world: &mut World) {
     if world.get::<Layout>(band).is_some_and(|l| l.width != width) {
         world.get_mut::<Layout>(band).unwrap().width = width;
     }
-    world.get_mut::<Layout>(leading).unwrap().width = Size::Px((native - edge).max(0.));
-    inset_panes(world, rising);
+    world.get_mut::<Layout>(leading).unwrap().width = Size::Px((native - left).max(0.));
     show(world, caption, frame.draws_controls);
     let active = crate::surfaces::active(world);
     show(world, chat, active == crate::surfaces::SurfaceId::Chat);
@@ -787,18 +555,14 @@ pub fn polish(world: &mut World) {
         // Workspace names itself in its sidebar; the row stays for the window.
         active != crate::surfaces::SurfaceId::Chat
             && active != crate::surfaces::SurfaceId::Workspace
+            && !crate::bots::pill_visible(world)
             && !has_document,
     );
-    world.get_mut::<Label>(destination).unwrap().text = match active {
-        crate::surfaces::SurfaceId::Notes => "Notes",
-        crate::surfaces::SurfaceId::Code => "Code",
-        crate::surfaces::SurfaceId::Artifacts => "Artifacts",
-        crate::surfaces::SurfaceId::Terminal => "Terminal",
-        crate::surfaces::SurfaceId::Workspace => "Workspace",
-        crate::surfaces::SurfaceId::Bots => "Bot chat",
-        _ => "Medousa",
-    }
-    .into();
+    world.get_mut::<Label>(destination).unwrap().text = crate::surfaces::DESTINATIONS
+        .iter()
+        .find(|(id, _, _)| *id == active)
+        .map_or("Bot chat", |(_, _, name)| *name)
+        .into();
     let mut bars: Vec<_> = [tabs, documents[0], documents[1], documents[3]]
         .into_iter()
         .flat_map(|host| children_of(world, host))
@@ -976,60 +740,41 @@ pub fn polish(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn card_holder(world: &World, card: Entity) -> Option<Entity> {
-        world
-            .get::<Parent>(card)
-            .map(|p| p.entity)
-            .filter(|p| world.has::<CardWrap>(*p))
-    }
-    fn shown_card(world: &World, root: Entity) -> Entity {
-        world
-            .entities_with::<visual::ContentCard>()
-            .into_iter()
-            .find(|e| {
-                crate::surfaces::descendant(world, *e, root)
-                    && world.get::<Rect>(*e).is_some_and(|r| r.w > 300.)
-            })
-            .expect("a content card in the shown destination")
-    }
     #[test]
-    fn destinations_seat_their_main_area_as_a_card_on_the_chrome() {
-        use crate::surfaces::{SurfaceId, root, select};
+    fn destinations_share_one_frame_from_header_to_body() {
+        use crate::surfaces::{DESTINATIONS, SurfaceId, select};
         let mut app = fixture();
-        // A main area that reaches the window's top sits below the band.
-        select(app.world_mut(), SurfaceId::Notes);
-        for _ in 0..4 {
-            app.update();
+        for (width, id) in [1200., 760.]
+            .into_iter()
+            .flat_map(|width| DESTINATIONS.into_iter().map(move |(id, _, _)| (width, id)))
+        {
+            app.world_mut().insert_resource(Viewport::new(width, 850.));
+            select(app.world_mut(), id);
+            for _ in 0..5 {
+                app.update();
+            }
+            let w = app.world();
+            let slots: Vec<_> = w
+                .query::<FrameSlot>()
+                .into_iter()
+                .filter(|(slot, _)| visible(w, *slot))
+                .collect();
+            assert_eq!(slots.len(), 1, "{id:?}");
+            let slot = slots[0].1;
+            let surface = *w.get::<Rect>(slot.surface).unwrap();
+            let body = *w.get::<Rect>(slot.body).unwrap();
+            let band = *w.get::<Rect>(w.resource::<Chrome>().unwrap().band).unwrap();
+            assert_eq!(surface.y, FRAME_MARGIN, "{id:?}");
+            assert_eq!(surface.y + surface.h, 850. - FRAME_MARGIN, "{id:?}");
+            assert_eq!(surface.x + surface.w, width - FRAME_MARGIN, "{id:?}");
+            assert_eq!(surface.x, body.x, "{id:?}");
+            assert_eq!(surface.w, body.w, "{id:?}");
+            assert!(w.has::<ClipRounded>(slot.surface));
+            if id != SurfaceId::Workspace {
+                assert_eq!(band.x, surface.x, "{id:?}");
+                assert_eq!(body.y, band.y + band.h, "{id:?}");
+            }
         }
-        let w = app.world();
-        let card = shown_card(w, root(w, SurfaceId::Notes).unwrap());
-        let holder = card_holder(w, card).expect("seated in a holder");
-        assert_eq!(
-            w.get::<Padding>(holder).copied(),
-            Some(Padding {
-                top: HEIGHT,
-                ..gutter()
-            })
-        );
-        assert!(w.get::<light::Elevation>(card).is_some_and(|h| h.0 > 0.));
-        assert!(w.get::<ClipRounded>(card).is_some());
-        let r = *w.get::<Rect>(card).unwrap();
-        assert!((r.y - HEIGHT).abs() < 0.5, "below the band: {r:?}");
-        assert!(r.x + r.w <= 1200. - CARD_GUTTER + 0.5, "{r:?}");
-        assert!(r.y + r.h <= 850. - CARD_GUTTER + 0.5, "{r:?}");
-        // Chat's conversation is already below its header: gutter only.
-        select(app.world_mut(), SurfaceId::Chat);
-        for _ in 0..4 {
-            app.update();
-        }
-        let w = app.world();
-        let card = shown_card(w, root(w, SurfaceId::Chat).unwrap());
-        let holder = card_holder(w, card).expect("seated in a holder");
-        assert_eq!(w.get::<Padding>(holder).copied(), Some(gutter()));
-        // The holder is the chrome, and code that finds the pane by place
-        // can look through it.
-        assert_eq!(card_in(w, holder), card);
-        assert_eq!(card_in(w, card), card);
     }
     fn fixture() -> App {
         let mut app = super::super::app();
@@ -1067,7 +812,7 @@ mod tests {
             let w = app.world();
             let c = w.resource::<Chrome>().unwrap();
             assert_eq!(visible(w, c.caption), controls);
-            assert_eq!(w.get::<Rect>(c.band).unwrap().h, HEIGHT);
+            assert_eq!(w.get::<Rect>(c.band).unwrap().h, HEADER_HEIGHT);
             let ui = w.resource::<Ui>().unwrap();
             // The band covers the content column only, past the sidebar.
             let sidebar = *w.get::<Rect>(ui.sidebar).unwrap();
@@ -1123,8 +868,9 @@ mod tests {
             assert!(w.get::<Padding>(rail).unwrap().top >= HEIGHT);
             // The navigation column is rail + sidebar, side by side from y=0.
             let sidebar = w
-                .entities_with::<TitlebarInset>()
+                .entities_with::<visual::SidebarPane>()
                 .into_iter()
+                .chain(w.entities_with::<visual::DocumentSidebar>())
                 .filter(|&e| visible(w, e) && e != rail)
                 .filter_map(|e| w.get::<Rect>(e).map(|r| (e, *r)))
                 .find(|(_, r)| (r.x - crate::surfaces::RAIL_WIDTH).abs() < 0.5)

@@ -121,7 +121,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::column()
     },));
     set_parent(w, root, parent);
-    crate::native_style::plane(w, root, crate::native_style::canvas());
+    crate::ui::chrome::frame_body(w, root);
     let bar = row(w, root, 48.);
     w.get_mut::<Layout>(bar).unwrap().padding = 8.;
     w.insert(

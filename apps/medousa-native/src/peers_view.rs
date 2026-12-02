@@ -127,9 +127,19 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
         },
     );
     w.insert(list, Scroll::default());
-    let detail = panel(
+    let page = panel(
         w,
         root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    crate::ui::chrome::frame_body(w, page);
+    let detail = panel(
+        w,
+        page,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
@@ -138,7 +148,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::column()
         },
     );
-    visual::content_card(w, detail);
+
     let header = col(w, detail);
     let thread = panel(
         w,
@@ -156,6 +166,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
     let mut s = empty(root);
     s.sidebar = sidebar;
     s.detail = detail;
+    s.page = page;
     s.search = search;
     s.list = list;
     s.header = header;
@@ -182,11 +193,32 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     clear(w, s.header);
     clear(w, s.thread);
     if s.managing {
+        w.insert(s.page, Hidden);
         w.insert(s.sidebar, Hidden);
         w.insert(s.detail, Hidden);
         return;
     }
+    w.remove::<Hidden>(s.page);
     let list_only = s.narrow && s.selected.is_none();
+    // On compact windows the retained list is itself the workspace body.
+    let host = if list_only { s.page } else { s.root };
+    if w.get::<Parent>(s.sidebar).map(|p| p.entity) != Some(host) {
+        set_parent(w, s.sidebar, host);
+        if !list_only {
+            let siblings = &mut w.get_mut::<Children>(host).unwrap().list;
+            siblings.retain(|e| *e != s.sidebar);
+            siblings.insert(0, s.sidebar);
+        }
+        visual::plane(
+            w,
+            s.sidebar,
+            if list_only {
+                visual::canvas()
+            } else {
+                visual::navigation()
+            },
+        );
+    }
     // The band's toggle collapses the list beside a conversation; a narrow
     // window showing only the list keeps it, since it is the whole page.
     let collapsed = !crate::sidebars::open(w, crate::surfaces::SurfaceId::Peers);

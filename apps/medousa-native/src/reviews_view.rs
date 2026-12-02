@@ -601,7 +601,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::column()
         },
     );
-    visual::content_card(w, main);
+    crate::ui::chrome::frame_body(w, main);
     let detail = panel(
         w,
         main,

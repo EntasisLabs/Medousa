@@ -249,12 +249,10 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.get_mut::<Layout>(catalog).unwrap().gap = 2.;
     w.insert(catalog, Scroll::default());
     let body = column(w, parent);
-    // Panes are inset cards on the chrome plane, so gutters read as frame.
-    crate::native_style::surface(w, body, crate::native_style::Surface::Navigation);
+    crate::ui::chrome::frame_body(w, body);
     w.insert(body, ResolvedColor);
     // Pane headers sit in the titlebar row, as Rex's do.
     w.insert(body, crate::ui::chrome::RisesIntoTitlebar);
-    w.get_mut::<Layout>(body).unwrap().padding = GUTTER / 2.;
     let parking = column(w, parent);
     w.insert(parking, Hidden);
     let mut s = w
@@ -1279,7 +1277,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
             };
             props.min_leading = 80.;
             props.min_trailing = 80.;
-            // Gutters are the chrome plane; only the rounded cards are content.
+            // Split panes share the workspace surface behind the sash.
             props.leading_fill = rndr_ui::split::PaneFill::Transparent;
             props.trailing_fill = rndr_ui::split::PaneFill::Transparent;
             let h = SplitSash::mount(w, parent, UiId(0x4d58_0000 + s.next), props, *ratio).unwrap();
@@ -1312,14 +1310,10 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
             // Only the pane you're in carries controls; the rest stay quiet.
             let controls_here = !several || d.focused_group == *id;
             let zoomed = d.zoomed_group == Some(*id);
-            // Outer frame supplies half the gutter; the workspace body the rest.
             let root = column(w, parent);
-            w.get_mut::<Layout>(root).unwrap().padding = GUTTER / 2.;
-            let card = column(w, root);
-            pane_card(w, card);
             let header = panel(
                 w,
-                card,
+                root,
                 Layout {
                     width: Size::Fill,
                     height: Size::Px(HEADER),
@@ -1361,7 +1355,6 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                 layout.height = Size::Px(HEADER - 8.);
                 s.group_actions.insert(id, Action::ToggleSidebar);
             }
-            crate::native_style::rule(w, card);
             let mut actions = vec![];
             let mut context = None;
             let body;
@@ -1376,7 +1369,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         ..Padding::default()
                     },
                 );
-                body = launcher(w, s, card);
+                body = launcher(w, s, root);
                 w.insert(
                     root,
                     rndr_ui::drag::DropTarget {
@@ -1410,7 +1403,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                     .collect();
                 let h = TabStrip::mount(
                     w,
-                    card,
+                    root,
                     UiId(*id + 0x4d58_0000),
                     TabStripProps::new("Workspace tabs").active(d.focused_group == *id),
                     &specs,
@@ -1581,18 +1574,9 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
         }
     }
 }
-const GUTTER: f32 = 8.;
-const HEADER: f32 = 36.;
+const HEADER: f32 = crate::ui::chrome::HEADER_HEIGHT;
 /// Below this pane width the workshop caption yields to the tab title.
 const NARROW: f32 = 440.;
-/// Inset content plane, as Rex's panes: a card lifted off the gutters,
-/// clipped to its corners. Focus shows through the header's controls and
-/// selected tab, not the outline.
-fn pane_card(w: &mut World, card: Entity) {
-    crate::native_style::surface(w, card, crate::native_style::Surface::Card);
-    let radius = w.get::<Radius>(card).map_or(0., |r| r.0);
-    w.insert(card, ClipRounded::radius(radius));
-}
 fn kind_icon(r: &Resource) -> Icon {
     match r {
         Resource::Chat { .. } => Icon::MessageCircle,

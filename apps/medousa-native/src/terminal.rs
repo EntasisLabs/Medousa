@@ -517,7 +517,7 @@ pub fn mount_view(w: &mut World, parent: Entity) {
     w.get_mut::<Layout>(sidebar).unwrap().gap = 8.;
     w.insert(sidebar, visual::SidebarPane);
     let main = column(w, row);
-    visual::content_card(w, main);
+    crate::ui::chrome::frame_body(w, main);
     let header = column(w, main);
     w.get_mut::<Layout>(header).unwrap().padding = 12.;
     w.get_mut::<Layout>(header).unwrap().gap = 6.;

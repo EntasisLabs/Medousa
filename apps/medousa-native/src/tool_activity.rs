@@ -689,19 +689,6 @@ fn node(world: &mut World, parent: Entity, layout: Layout) -> Entity {
     set_parent(world, e, parent);
     e
 }
-fn hairline(world: &mut World, parent: Entity) {
-    let line = node(
-        world,
-        parent,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(1.),
-            ..Layout::column()
-        },
-    );
-    let stroke = visual::color(world, visual::stroke());
-    world.insert(line, stroke);
-}
 fn open(world: &mut World, state: &mut Inspector) {
     if state.width <= 0. {
         state.width = PANEL_DEFAULT;
@@ -725,17 +712,6 @@ fn open(world: &mut World, state: &mut Inspector) {
         },
     ));
     set_parent(world, sash, dock);
-    let line = node(
-        world,
-        sash,
-        Layout {
-            width: Size::Px(1.),
-            height: Size::Fill,
-            ..Layout::column()
-        },
-    );
-    let stroke = visual::color(world, visual::stroke());
-    world.insert(line, stroke);
     let root = node(
         world,
         dock,
@@ -745,8 +721,28 @@ fn open(world: &mut World, state: &mut Inspector) {
             ..Layout::column()
         },
     );
-    // Opaque, as the sidebars, and lifted beside the conversation.
-    visual::surface(world, root, visual::Surface::Panel);
+    visual::surface(world, root, visual::Surface::Content);
+    // Keep a single visible edge in both docked and compact layouts.
+    let edge = node(
+        world,
+        root,
+        Layout {
+            width: Size::Px(1.),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        edge,
+        Absolute {
+            left: Some(0.),
+            top: Some(0.),
+            bottom: Some(0.),
+            ..Default::default()
+        },
+    );
+    world.insert(edge, ResizeSash);
+    visual::plane(world, edge, visual::stroke());
     world.insert(
         root,
         Semantics {
@@ -780,7 +776,7 @@ fn open(world: &mut World, state: &mut Inspector) {
             ..Default::default()
         },
     );
-    let title = text(world, header, "Tool activity", Typography::Emphasis).unwrap();
+    let title = text(world, header, "Tool activity", Typography::Heading).unwrap();
     world.get_mut::<Layout>(title).unwrap().width = Size::Fill;
     let mut close_props = ButtonProps::new("Close tool activity", HostIntent::Command(CLOSE));
     close_props.variant = ButtonVariant::Quiet;
@@ -812,7 +808,6 @@ fn open(world: &mut World, state: &mut Inspector) {
             ..Layout::row()
         },
     );
-    hairline(world, root);
     // One scrollport; RNDR's indicator is its only scrollbar, as in the
     // sidebars. A second, draggable rail beside it read as a double edge.
     let body = node(
@@ -821,9 +816,15 @@ fn open(world: &mut World, state: &mut Inspector) {
         Layout {
             width: Size::Fill,
             height: Size::Fill,
-            padding: 8.,
-            gap: 2.,
+            gap: 6.,
             ..Layout::column()
+        },
+    );
+    world.insert(
+        body,
+        Padding {
+            top: 0.,
+            ..Padding::all(16.)
         },
     );
     world.insert(body, Scroll::default());
@@ -929,7 +930,7 @@ fn resize(world: &mut World, state: &mut Inspector) {
     let over = !world.has::<Hidden>(sash)
         && hit_test(world, pointer.position[0], pointer.position[1])
             .and_then(|hit| ancestor_with::<ResizeSash>(world, hit))
-            == Some(sash);
+            .is_some();
     if !pointer.down {
         state.dragging = None;
     } else if pointer.pressed && over {
@@ -1093,8 +1094,24 @@ fn render(world: &mut World, state: &mut Inspector) {
         let mut kinds: Vec<String> = round.tools.iter().map(|r| kind(&r.tool_name)).collect();
         kinds.dedup();
         let mixed = kinds.len() > 1;
-        for run in &shown {
-            render_run(world, body, run, state, mixed);
+        if !shown.is_empty() {
+            let list = node(
+                world,
+                body,
+                Layout {
+                    width: Size::Fill,
+                    height: Size::Hug,
+                    padding: 4.,
+                    ..Layout::column()
+                },
+            );
+            visual::surface_filled(world, list, visual::Surface::Card, visual::raised());
+            for (index, run) in shown.iter().enumerate() {
+                if index > 0 {
+                    visual::rule(world, list);
+                }
+                render_run(world, list, run, state, mixed);
+            }
         }
         if shown.is_empty() {
             let none = caption(world, body, "No calls match this filter.", Token::Tertiary);

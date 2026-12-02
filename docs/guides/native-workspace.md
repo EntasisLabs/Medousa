@@ -51,10 +51,11 @@ chat-session history and tabs. Selecting **Chat** restores the previous normal
 conversation; reopening a bot retains its conversation and unsent draft. Bot
 avatars still open the same daemon-backed primary session, never a duplicate.
 
-In a bot's primary chat, its avatar/name and **Customize** control distinguish it
-from an ordinary conversation. The right-hand editor changes its name,
-description, character avatar, instructions, pin, and accent color without
-replacing the chat machinery. Profile changes use the bot's revision, preserving
+Click the bot’s avatar and name at the top of its chat to open its profile on the
+right. The panel shows its description and lets you pin or unpin its rail shortcut.
+Choose **Edit profile** to change the name, description, character, instructions,
+or accent. On wide windows the chat sits beside the panel. On compact windows
+the panel opens over the chat. Click the pill again or press Escape to hide it. Profile changes use the bot's revision, preserving
 advanced capabilities and executor bindings. Instructions are stored in the
 primary manuscript's voice appendix; they do not replace its tools or task
 template. Unsaved editor drafts remain in this window and are parked by owning

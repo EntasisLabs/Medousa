@@ -41,18 +41,11 @@ fn slot(surface: SurfaceId) -> Option<usize> {
     SURFACES.iter().position(|s| *s == surface)
 }
 
-/// The sidebar and the entity that sits in its row: the sidebar, or the
-/// wrapper that holds a scrolling sidebar below the band.
-fn find(world: &World, root: Entity) -> Option<(Entity, Entity)> {
+fn find(world: &World, root: Entity) -> Option<Entity> {
     let mut stack = vec![(root, 0)];
     while let Some((e, depth)) = stack.pop() {
         if world.has::<visual::DocumentSidebar>(e) || world.has::<visual::SidebarPane>(e) {
-            let parent = world.get::<Parent>(e)?.entity;
-            let wrapped = world
-                .get::<Layout>(parent)
-                .is_some_and(|l| l.axis == Axis::Column)
-                && children_of(world, parent).len() == 1;
-            return Some((e, if wrapped { parent } else { e }));
+            return Some(e);
         }
         if depth < 4 {
             stack.extend(children_of(world, e).into_iter().map(|c| (c, depth + 1)));
@@ -64,7 +57,8 @@ fn find(world: &World, root: Entity) -> Option<(Entity, Entity)> {
 /// Whether the active destination has a sidebar to toggle.
 pub fn available(world: &World) -> bool {
     let active = crate::surfaces::active(world);
-    slot(active).is_some()
+    !(active == SurfaceId::Peers && crate::peers::full_page(world))
+        && slot(active).is_some()
         && crate::surfaces::root(world, active).is_some_and(|root| find(world, root).is_some())
 }
 
@@ -106,13 +100,21 @@ pub fn sync(world: &mut World) {
         let Some(root) = crate::surfaces::root(world, surface) else {
             continue;
         };
-        let Some((sidebar, slot)) = find(world, root) else {
+        if surface == SurfaceId::Peers && crate::peers::full_page(world) {
+            for sash in world.entities_with::<Sash>() {
+                if world.get::<Sash>(sash).unwrap().surface == i {
+                    world.insert(sash, Hidden);
+                }
+            }
+            continue;
+        }
+        let Some(sidebar) = find(world, root) else {
             continue;
         };
-        let Some(row) = world.get::<Parent>(slot).map(|p| p.entity) else {
+        let Some(row) = world.get::<Parent>(sidebar).map(|p| p.entity) else {
             continue;
         };
-        let sash = ensure_sash(world, row, slot, i);
+        let sash = ensure_sash(world, row, sidebar, i);
         // A destination showing its sidebar as the whole page (Peers' narrow
         // list) owns that layout: no divider, no width of ours.
         if world
@@ -124,7 +126,7 @@ pub fn sync(world: &mut World) {
         }
         let mut state = side(world, i);
         // A drag writes the slot's width; adopt it as the remembered width.
-        if let Some(Size::Px(w)) = world.get::<Layout>(slot).map(|l| l.width) {
+        if let Some(Size::Px(w)) = world.get::<Layout>(sidebar).map(|l| l.width) {
             let dragged = (w - state.width).abs() > 0.5 && world.has::<Rect>(sash);
             if dragged && slot_width_was_dragged(world, sash) {
                 state.width = w.clamp(SIDE_MIN, SIDE_MAX);
@@ -145,14 +147,11 @@ pub fn sync(world: &mut World) {
                 SIDE_MAX
             })
             .max(SIDE_MIN);
-        for e in [sidebar, slot] {
-            if let Some(layout) = world.get_mut::<Layout>(e) {
-                if layout.width != Size::Px(fit) {
-                    layout.width = Size::Px(fit);
-                }
+        if let Some(layout) = world.get_mut::<Layout>(sidebar) {
+            if layout.width != Size::Px(fit) {
+                layout.width = Size::Px(fit);
             }
         }
-        // Hide the sidebar itself: a scrolling sidebar's wrapper mirrors it.
         crate::workspace::reveal(world, sidebar, state.open, -12.);
         if state.open {
             world.remove::<Hidden>(sash);
