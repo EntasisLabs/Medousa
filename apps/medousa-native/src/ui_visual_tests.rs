@@ -1404,6 +1404,64 @@ fn tool_rounds() -> serde_json::Value {
 }
 
 #[test]
+#[ignore = "Tool activity presentation GPU acceptance"]
+fn tool_activity_stream_and_history_visual_acceptance() {
+    let (mut app, _rx) = fixture();
+    let mut parts = vec![
+        serde_json::json!({"kind":"text","segment_id":"intro","markdown":"I’ll check the checkout and run the build."}),
+    ];
+    for (i, (tool, request, status)) in [
+        ("shell_session_run", serde_json::json!({"intent":"Inspect the checkout before building","command":"git status -sb"}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"command":"git worktree list --porcelain"}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"poll":true,"session_id":"build"}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"poll":true,"session_id":"build"}), "succeeded"),
+        ("schema", serde_json::json!({"types":["turn.finish"]}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"reason":"Verify the release build","command":"cargo build --release"}), "running"),
+        ("store_read", serde_json::json!({"action":"work.get"}), "failed"),
+        ("shell_session_run", serde_json::json!({"command":"git status --short --branch"}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"command":"git log -8 --oneline"}), "succeeded"),
+        ("shell_session_run", serde_json::json!({"command":"git worktree list --porcelain | sed -n '1,8p'"}), "succeeded"),
+        ("store_read", serde_json::json!({"action":"assignment.get"}), "succeeded"),
+        ("schema", serde_json::json!({"types":["turn.checkpoint","assignment.get"]}), "succeeded"),
+        ("turn", serde_json::json!({"reason":"Record the completed checkout inspection"}), "succeeded"),
+    ].into_iter().enumerate() {
+        parts.push(serde_json::json!({"kind":"tool_run","run_id":format!("call-{i}"),"tool_name":format!("cognition_{tool}"),"tool_round":1,"status":status,"input_summary":request.to_string(),"started_at":"2026-12-01T12:00:00Z"}));
+    }
+    app.world_mut().resource_mut::<Model>().unwrap().chat.hydrate("s".into(), "a".into(), vec![
+        serde_json::json!({"entry_id":"a","entry_seq":1,"role":"assistant","content":"","parts":parts}),
+    ], None).unwrap();
+    settle(&mut app);
+    let trigger = app
+        .world()
+        .query::<Semantics>()
+        .into_iter()
+        .find(|(_, s)| {
+            s.name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Open tool activity:"))
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        try_activate(app.world_mut(), trigger),
+        ActivationResult::Accepted
+    );
+    let nord = crate::theme::resolve("nord");
+    app.world_mut()
+        .resource_mut::<rndr_ui::UiTheme>()
+        .unwrap()
+        .palette = nord.palette;
+    app.world_mut().insert_resource(nord.radii);
+    render_dark(&mut app, "native-tool-activity");
+    assert!(
+        app.world()
+            .query::<Semantics>()
+            .into_iter()
+            .any(|(_, s)| s.name.as_deref() == Some("Expand Check shell session ×2"))
+    );
+}
+
+#[test]
 #[ignore = "Tool thread panel GPU acceptance"]
 fn tool_thread_visual_acceptance() {
     let (mut app, _rx) = fixture();

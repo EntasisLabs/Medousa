@@ -259,7 +259,7 @@ fn panel_reconciles_live_runs_retains_scroll_and_does_no_idle_remount() {
         .into_iter()
         .filter_map(|e| world.get::<Label>(e).map(|l| l.text.clone()))
         .collect();
-    assert_eq!(stats[0], "Round 1 · 2 calls");
+    assert_eq!(stats, ["Round 1", "1 running", "1 completed"]);
     assert_eq!(stats.len(), 3, "round, running and done: {stats:?}");
     s.session_id = "other".into();
     sync(&mut world, Some(&s));
@@ -304,8 +304,8 @@ fn calls_expand_in_place_several_at_once_with_readable_parameters() {
     assert!(markdown_has(&world, "finish"));
     assert!(markdown_has(&world, "Second result"));
     assert!(
-        !markdown_has(&world, "Load schemas"),
-        "intent is not repeated"
+        markdown_has(&world, "Load schemas"),
+        "expanded arguments retain the stated intent"
     );
     assert!(!markdown_has(&world, "truncated"));
     toggle(&mut world, "r2");
@@ -439,18 +439,21 @@ fn expanded_image_call_keeps_its_gallery() {
 #[test]
 fn intent_leads_and_kind_drops_the_namespace() {
     let mut r = run("1", "cognition_coder_shell_run", "succeeded");
-    assert_eq!(intent(&r), "Read source");
+    assert_eq!(call_preview(&r).title, "Read source");
     r.input_params = Some(vec![ToolInputParam {
         key: "Description".into(),
         value: "Inspect icon   and packaging\nconfiguration".into(),
         truncated: false,
     }]);
-    assert_eq!(intent(&r), "Inspect icon and packaging configuration");
+    assert_eq!(
+        call_preview(&r).title,
+        "Inspect icon and packaging configuration"
+    );
     assert_eq!(kind("cognition_coder_shell_run"), "Shell");
     assert_eq!(kind("cognition_coder_read_batch"), "Read batch");
     r.input_params = None;
     r.input_summary = None;
-    assert_eq!(intent(&r), "Coder shell run");
+    assert_eq!(call_preview(&r).title, "Shell");
 }
 #[test]
 fn only_a_failure_offers_a_filter() {
@@ -476,39 +479,60 @@ fn only_a_failure_offers_a_filter() {
     assert_eq!(world.get::<RunToggle>(rows[0]).unwrap().0, "2");
 }
 #[test]
-fn kind_trails_a_call_only_when_the_round_mixes_kinds() {
-    let mut world = World::new();
-    let s = history(
-        vec![
-            run("1", "coder_shell_run", "succeeded"),
-            run("2", "coder_shell_run", "succeeded"),
-        ],
-        1,
+fn headings_use_intent_then_reason_then_meaningful_arguments() {
+    let mut r = run("1", "cognition_shell_session_run", "succeeded");
+    r.input_summary = Some(r#"{"command":"git status","intent":"Inspect the checkout","description":"Run git","reason":"Check for edits"}"#.into());
+    assert_eq!(call_preview(&r).title, "Inspect the checkout");
+    r.input_summary = Some(
+        r#"{"reason":"Check for edits","description":"Run git","command":"git status"}"#.into(),
     );
-    launch(&mut world, &s);
-    for row in world.entities_with::<RunToggle>() {
-        let name = world.get::<Semantics>(row).unwrap().name.clone().unwrap();
-        assert!(!name.contains("Shell"), "{name}");
+    assert_eq!(call_preview(&r).title, "Check for edits");
+    r.input_summary = Some(r#"{"command":"git status"}"#.into());
+    assert_eq!(call_preview(&r).title, "git status");
+    r.input_summary = Some(r#"{"command":"truncated…"#.into());
+    assert_eq!(call_preview(&r).title, "Shell");
+    r.tool_name = "cognition_schema".into();
+    r.input_summary = Some(r#"{"types":["code.read","turn.finish"]}"#.into());
+    assert_eq!(call_preview(&r).title, "Look up code.read, turn.finish");
+    r.tool_name = "cognition_store_read".into();
+    r.input_summary = Some(r#"{"action":"code.read","path":"src/lib.rs"}"#.into());
+    assert_eq!(call_preview(&r).title, "Read src/lib.rs");
+}
+
+#[test]
+fn consecutive_polls_expand_individually_and_preserve_status_and_intent_boundaries() {
+    let mut rows = Vec::new();
+    for (i, (sid, reason, status)) in [
+        ("a", "Check build", "succeeded"),
+        ("a", "Check build", "succeeded"),
+        ("a", "Check tests", "succeeded"),
+        ("a", "Check tests", "failed"),
+        ("b", "Check build", "succeeded"),
+        ("b", "Check build", "succeeded"),
+        ("b", "Check build", "running"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = run(&i.to_string(), "cognition_shell_session_run", status);
+        r.input_summary =
+            Some(serde_json::json!({"poll":true,"session_id":sid,"reason":reason}).to_string());
+        r.output_summary = Some(format!("Result for poll {i}"));
+        rows.push(r);
     }
-    let mut world = World::new();
-    let s = history(
-        vec![
-            run("1", "coder_shell_run", "succeeded"),
-            run("2", "coder_read_batch", "succeeded"),
-        ],
-        1,
-    );
-    launch(&mut world, &s);
-    let names: Vec<_> = world
-        .entities_with::<RunToggle>()
+    let mut w = World::new();
+    launch(&mut w, &history(rows, 1));
+    assert_eq!(w.entities_with::<PollToggle>().len(), 2);
+    assert_eq!(w.entities_with::<RunToggle>().len(), 3);
+    let first = w
+        .entities_with::<PollToggle>()
         .into_iter()
-        .map(|e| world.get::<Semantics>(e).unwrap().name.clone().unwrap())
-        .collect();
-    assert!(names.iter().any(|n| n.ends_with(", Shell")), "{names:?}");
-    assert!(
-        names.iter().any(|n| n.ends_with(", Read batch")),
-        "{names:?}"
-    );
+        .find(|e| w.get::<PollToggle>(*e).unwrap().0 == "0")
+        .unwrap();
+    assert!(click(&mut w, first));
+    toggle(&mut w, "1");
+    assert!(markdown_has(&w, "Result for poll 1"));
+    assert_eq!(w.entities_with::<RunToggle>().len(), 5);
 }
 #[test]
 fn long_results_preview_then_show_all_and_copy_the_whole_result() {

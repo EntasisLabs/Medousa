@@ -9,7 +9,7 @@ use medousa_app_core::{ChatRevision, ChatSnapshot, contract::ToolRunState};
 use rndr_core::*;
 use rndr_ui::{
     Token, Typography, UiId, UiStyle,
-    controls::{self, ButtonProps, ButtonVariant, HostIntent, NavigationMeta},
+    controls::{self, ButtonProps, ButtonVariant, HostIntent},
     text,
 };
 use std::collections::HashSet;
@@ -21,6 +21,7 @@ const ROUND: u64 = 0x746f6f6c04;
 const JUMP: u64 = 0x746f6f6c05;
 const FILTER: u64 = 0x746f6f6c06;
 const FULL: u64 = 0x746f6f6c07;
+const POLLS: u64 = 0x746f6f6c08;
 const PANEL_DEFAULT: f32 = 380.;
 const PANEL_MIN: f32 = 300.;
 const PANEL_MAX: f32 = 640.;
@@ -33,9 +34,9 @@ const RESULT_PREVIEW: usize = 1200;
 /// Parameters that say what a call was for; the first present is its title.
 const INTENT_KEYS: [&str; 6] = [
     "intent",
-    "description",
-    "purpose",
     "reason",
+    "purpose",
+    "description",
     "goal",
     "summary",
 ];
@@ -57,6 +58,9 @@ impl Component for ActivityChevron {}
 /// A call's row; activating it expands or collapses the call.
 struct RunToggle(String);
 impl Component for RunToggle {}
+/// A group of consecutive shell polls, keyed by its first run.
+struct PollToggle(String);
+impl Component for PollToggle {}
 /// A call's "Show all" for a long result.
 struct FullToggle(String);
 impl Component for FullToggle {}
@@ -88,6 +92,7 @@ struct Inspector {
     expanded: HashSet<String>,
     /// Calls whose long result is shown in full, by run id.
     full: HashSet<String>,
+    open_polls: HashSet<String>,
     filter: Filter,
     /// The panel's width this run; zero until first opened.
     width: f32,
@@ -220,29 +225,105 @@ fn one_line(value: &str, max: usize) -> String {
         line
     }
 }
-/// The parameter that says what the call was for, if it has one.
-fn intent_param(run: &ToolRunState) -> Option<&str> {
-    let params = run.input_params.as_ref()?;
-    INTENT_KEYS.iter().find_map(|key| {
-        params
-            .iter()
-            .find(|p| p.key.eq_ignore_ascii_case(key) && !p.value.trim().is_empty())
-            .map(|p| p.key.as_str())
-    })
+/// Titles and poll identities are derived from recorded input only.
+struct CallPreview {
+    title: String,
+    icon: Icon,
+    poll_session: Option<String>,
 }
-/// What the call was for: its intent, else its request, else its tool.
-fn intent(run: &ToolRunState) -> String {
-    let stated = intent_param(run).and_then(|key| {
-        run.input_params
-            .as_ref()?
+
+fn call_preview(run: &ToolRunState) -> CallPreview {
+    let summary = run.input_summary.as_deref().unwrap_or("").trim();
+    let structured = summary.starts_with(['{', '[']);
+    let mut args = std::collections::BTreeMap::new();
+    if structured {
+        // The daemon can elide the middle of a quoted argument in a bounded summary.
+        let preview = summary.replace("\n...\n", "…");
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&preview) {
+            for (key, value) in fields {
+                let value = match value {
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Null => continue,
+                    other => other.to_string(),
+                };
+                args.insert(key.to_ascii_lowercase(), value);
+            }
+        }
+    }
+    for param in run.input_params.iter().flatten() {
+        args.insert(param.key.to_ascii_lowercase(), param.value.clone());
+    }
+    let arg = |key: &str| args.get(key).map(|s| s.trim()).filter(|v| !v.is_empty());
+    let stated = INTENT_KEYS.iter().find_map(|key| arg(key));
+    let tool = kind(&run.tool_name);
+    let action = arg("action").unwrap_or("");
+    let shell = tool == "Shell";
+    let polling = shell
+        && arg("poll") == Some("true")
+        && ["command", "cmd", "input", "stdin"]
             .iter()
-            .find(|p| p.key == key)
-            .map(|p| p.value.clone())
+            .all(|key| arg(key).is_none());
+    let plain = (!structured && !summary.is_empty() && summary != action).then_some(summary);
+    let operation = activity(if action.is_empty() {
+        &run.tool_name
+    } else {
+        action
     });
-    let raw = stated
-        .or_else(|| run.input_summary.clone().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| readable(&run.tool_name));
-    one_line(&raw, 120)
+    let icon = if polling {
+        Icon::RefreshCw
+    } else if shell {
+        Icon::Terminal
+    } else {
+        match operation.as_deref() {
+            Some("Read") => Icon::File,
+            Some("Search") => Icon::Search,
+            Some("Edit") => Icon::PenLine,
+            Some("Delegate") => Icon::GitBranch,
+            Some("Check" | "Test") => Icon::CircleCheck,
+            _ if tool == "Turn" || run.tool_name.contains("turn_finish") => Icon::CheckCheck,
+            _ => Icon::Code,
+        }
+    };
+    let title = if let Some(why) = stated {
+        why.to_owned()
+    } else if polling {
+        plain.unwrap_or("Check shell session").to_owned()
+    } else if shell && let Some(cmd) = arg("command").or_else(|| arg("cmd")) {
+        cmd.to_owned()
+    } else if let Some(q) = arg("query") {
+        format!("Search for {q}")
+    } else if let Some(path) = arg("path") {
+        format!("{} {path}", operation.as_deref().unwrap_or(&tool))
+    } else if let Some(types) = arg("types")
+        .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+        .filter(|v| !v.is_empty())
+    {
+        format!("Look up {}", types.join(", "))
+    } else if let Some(text) = plain.or_else(|| arg("task")).or_else(|| arg("message")) {
+        text.to_owned()
+    } else if !action.is_empty() {
+        readable(action)
+    } else {
+        tool
+    };
+    let poll_session = arg("session_id")
+        .filter(|id| {
+            polling
+                && matches!(run.status.as_str(), "completed" | "succeeded")
+                && !id.contains('…')
+                && !id.contains("\n...\n")
+                && !run
+                    .input_params
+                    .iter()
+                    .flatten()
+                    .any(|p| p.truncated && p.key.eq_ignore_ascii_case("session_id"))
+        })
+        .map(str::to_owned);
+    CallPreview {
+        title: title.split_whitespace().collect::<Vec<_>>().join(" "),
+        icon,
+        poll_session,
+    }
 }
 /// What kind of tool did it, without the namespace: "Shell", "Read batch".
 fn kind(tool: &str) -> String {
@@ -279,13 +360,6 @@ fn filters(runs: &[ToolRunState]) -> Vec<(Filter, String)> {
         ]
     } else {
         vec![]
-    }
-}
-fn mark(run: &ToolRunState) -> char {
-    match run.status.as_str() {
-        "running" => Icon::Loader.scalar(),
-        "failed" => Icon::X.scalar(),
-        _ => Icon::Check.scalar(),
     }
 }
 fn button(
@@ -412,6 +486,7 @@ fn restore(world: &mut World, state: &mut Inspector) {
     if let (true, Some(focus), Some(f)) = (inside, focus, world.resource_mut::<Focus>()) {
         f.entity = Some(focus);
     }
+    state.open_polls.clear();
     state.selected = None;
     state.rounds.clear();
     state.filter = Filter::All;
@@ -514,9 +589,11 @@ pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
             world.insert_resource(state);
             true
         }
-        TOGGLE | FULL => {
+        TOGGLE | FULL | POLLS => {
             let id = if command == TOGGLE {
                 world.get::<RunToggle>(target).map(|r| r.0.clone())
+            } else if command == POLLS {
+                world.get::<PollToggle>(target).map(|r| r.0.clone())
             } else {
                 world.get::<FullToggle>(target).map(|r| r.0.clone())
             };
@@ -526,6 +603,8 @@ pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
             let mut state = take(world);
             let set = if command == TOGGLE {
                 &mut state.expanded
+            } else if command == POLLS {
+                &mut state.open_polls
             } else {
                 &mut state.full
             };
@@ -755,9 +834,17 @@ fn open(world: &mut World, state: &mut Inspector) {
         root,
         Layout {
             width: Size::Fill,
-            padding: 16.,
             gap: 10.,
             ..Layout::column()
+        },
+    );
+    world.insert(
+        top,
+        Padding {
+            left: 20.,
+            right: 12.,
+            top: 10.,
+            bottom: 10.,
         },
     );
     let header = node(
@@ -1010,26 +1097,20 @@ fn render(world: &mut World, state: &mut Inspector) {
         .position(|p| p.id == group.part.id)
         .unwrap_or(0);
     // Status: which round, how many calls, and how they went.
+    let headed = rounds.len() > 1;
     if let Some(stats) = clear(world, state.stats) {
-        let label = caption(
-            world,
-            stats,
-            &format!("Round {} · {}", index + 1, calls(runs.len())),
-            Token::Secondary,
-        );
-        world.get_mut::<Layout>(label).unwrap().width = Size::Fill;
-        let done = runs.iter().filter(|r| !failed(r) && !running(r)).count();
-        let busy = runs.iter().filter(|r| running(r)).count();
-        let broke = runs.iter().filter(|r| failed(r)).count();
-        for (count, icon, ink) in [
-            (busy, Icon::Loader, Token::Secondary),
-            (done, Icon::Check, Token::HueGreen),
-            (broke, Icon::X, Token::HueRed),
-        ] {
-            if count > 0 {
-                let e = caption(world, stats, &format!("{} {count}", icon.scalar()), ink);
-                world.get_mut::<Layout>(e).unwrap().width = Size::Hug;
-            }
+        if headed {
+            world.insert(stats, Hidden);
+        } else {
+            world.remove::<Hidden>(stats);
+            world.insert(
+                stats,
+                Align {
+                    items: Items::Center,
+                    ..Default::default()
+                },
+            );
+            round_labels(world, stats, &format!("Round {}", index + 1), runs);
         }
     }
     // Filters narrow the open round; a filter that no longer applies resets.
@@ -1077,7 +1158,6 @@ fn render(world: &mut World, state: &mut Inspector) {
     let Some(body) = clear(world, state.body) else {
         return;
     };
-    let headed = rounds.len() > 1;
     for (i, round) in rounds.iter().enumerate() {
         let open = round.id == group.part.id;
         if headed {
@@ -1090,10 +1170,8 @@ fn render(world: &mut World, state: &mut Inspector) {
             .tools
             .iter()
             .filter(|r| shows(&state.filter, r))
+            .map(|r| (r, call_preview(r)))
             .collect();
-        let mut kinds: Vec<String> = round.tools.iter().map(|r| kind(&r.tool_name)).collect();
-        kinds.dedup();
-        let mixed = kinds.len() > 1;
         if !shown.is_empty() {
             let list = node(
                 world,
@@ -1106,11 +1184,64 @@ fn render(world: &mut World, state: &mut Inspector) {
                 },
             );
             visual::surface_filled(world, list, visual::Surface::Card, visual::raised());
-            for (index, run) in shown.iter().enumerate() {
+            let groups = shown.chunk_by(|(a, lhs), (b, rhs)| {
+                lhs.poll_session.is_some()
+                    && lhs.poll_session == rhs.poll_session
+                    && lhs.title == rhs.title
+                    && a.tool_name == b.tool_name
+                    && a.round == b.round
+            });
+            for (index, group) in groups.enumerate() {
                 if index > 0 {
-                    visual::rule(world, list);
+                    let inset = node(
+                        world,
+                        list,
+                        Layout {
+                            width: Size::Fill,
+                            ..Layout::column()
+                        },
+                    );
+                    world.insert(
+                        inset,
+                        Padding {
+                            left: 31.,
+                            right: 8.,
+                            ..Default::default()
+                        },
+                    );
+                    let rule = visual::rule(world, inset);
+                    world.insert(rule, Opacity(0.65));
                 }
-                render_run(world, list, run, state, mixed);
+                let nested = group.len() > 1;
+                if nested {
+                    let (first, preview) = &group[0];
+                    let open = state.open_polls.contains(&first.run_id);
+                    let item = node(
+                        world,
+                        list,
+                        Layout {
+                            width: Size::Fill,
+                            ..Layout::column()
+                        },
+                    );
+                    let h = call_button(
+                        world,
+                        item,
+                        POLLS,
+                        &format!("{} ×{}", preview.title, group.len()),
+                        Icon::RefreshCw,
+                        "",
+                        open,
+                        false,
+                    );
+                    world.insert(h, PollToggle(first.run_id.clone()));
+                    if !open {
+                        continue;
+                    }
+                }
+                for (run, preview) in group {
+                    render_run(world, list, run, preview, state, nested);
+                }
             }
         }
         if shown.is_empty() {
@@ -1152,58 +1283,177 @@ fn render(world: &mut World, state: &mut Inspector) {
     }
 }
 
-/// A round of the open turn: "Round 2   48 calls", with a disclosure.
-fn round_heading(world: &mut World, body: Entity, i: usize, round: &Part, open: bool) {
-    let broke = round.tools.iter().filter(|r| failed(r)).count();
-    let meta = if broke > 0 {
-        format!("{} · {broke} failed", calls(round.tools.len()))
-    } else {
-        calls(round.tools.len())
-    };
-    let mut props = ButtonProps::new(format!("Round {}", i + 1), HostIntent::Command(ROUND));
-    props.variant = ButtonVariant::Quiet;
-    let h = controls::NavigationRow::mount(
+fn round_labels(world: &mut World, row: Entity, title: &str, runs: &[ToolRunState]) {
+    let label = text(world, row, title, Typography::Emphasis).unwrap();
+    world.get_mut::<Layout>(label).unwrap().width = Size::Fill;
+    let busy = runs.iter().filter(|r| running(r)).count();
+    let broke = runs.iter().filter(|r| failed(r)).count();
+    let done = runs.len() - busy - broke;
+    for (count, status, ink) in [
+        (busy, "running", Token::Accent),
+        (broke, "failed", Token::HueRed),
+        (done, "completed", Token::Secondary),
+    ] {
+        if count > 0 {
+            let e = caption(world, row, &format!("{count} {status}"), ink);
+            world.insert(e, LabelBox::CONTENT);
+            world.get_mut::<Layout>(e).unwrap().width = Size::Hug;
+        }
+    }
+}
+
+fn inset_face(world: &mut World, root: Entity, left: f32) -> Entity {
+    let face = node(
         world,
-        body,
-        UiId(ROUND + ((i as u64 + 1) << 40)),
-        props,
-        NavigationMeta {
-            secondary: Some(meta.clone()),
+        root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            gap: 8.,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        face,
+        Absolute {
+            left: Some(left),
+            right: Some(8.),
+            top: Some(0.),
+            bottom: Some(0.),
+        },
+    );
+    world.insert(
+        face,
+        Align {
+            items: Items::Center,
             ..Default::default()
         },
-    )
-    .unwrap();
-    *world.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Px(visual::ROW_HEIGHT),
-        padding: 4.,
-        ..Layout::row()
-    };
-    world.insert(h.root, Radius(visual::CONTROL_RADIUS));
-    world.insert(h.root, RoundTarget(round.id.clone()));
-    style(
-        world,
-        h.label,
-        Typography::Emphasis,
-        if open { Token::Text } else { Token::Secondary },
     );
-    visual::trailing_meta(world, h);
-    if let Some(face) = visual::label_face(world, h.root) {
-        visual::disclosure(world, h.root, face, open);
-    }
+    world.insert(face, IgnorePointer);
+    face
+}
+
+fn round_heading(world: &mut World, body: Entity, i: usize, round: &Part, open: bool) {
+    let title = format!("Round {}", i + 1);
+    let h = button(world, body, ROUND + ((i as u64 + 1) << 40), &title, ROUND);
+    let layout = world.get_mut::<Layout>(h.root).unwrap();
+    layout.width = Size::Fill;
+    layout.height = Size::Px(36.);
+    world.insert(h.label, Hidden);
+    let face = inset_face(world, h.root, 6.);
+    let arrow = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let glyph = caption(world, face, &arrow.scalar().to_string(), Token::Secondary);
+    world.get_mut::<Layout>(glyph).unwrap().width = Size::Px(14.);
+    world.insert(glyph, LabelBox::CONTENT);
+    world.insert(glyph, visual::IconSize(12.));
+    round_labels(world, face, &title, &round.tools);
+    world.insert(h.root, RoundTarget(round.id.clone()));
     world.insert(
         h.root,
         Semantics {
-            name: Some(format!("Round {}, {meta}", i + 1)),
+            name: Some(format!("{title}, {}", calls(round.tools.len()))),
             description: if open { "Expanded" } else { "Collapsed" }.into(),
             ..Default::default()
         },
     );
 }
 
-/// One call: what it was for over what kind of tool did it. Expanded, its
-/// parameters and result follow in place.
-fn render_run(world: &mut World, body: Entity, run: &ToolRunState, state: &Inspector, mixed: bool) {
+fn call_button(
+    world: &mut World,
+    parent: Entity,
+    command: u64,
+    title: &str,
+    icon: Icon,
+    status: &str,
+    expanded: bool,
+    nested: bool,
+) -> Entity {
+    let display = one_line(title, 120);
+    let h = button(world, parent, command, &display, command);
+    let layout = world.get_mut::<Layout>(h.root).unwrap();
+    layout.width = Size::Fill;
+    layout.height = Size::Px(36.);
+    world.insert(h.label, Hidden);
+    let face = inset_face(world, h.root, if nested { 26. } else { 8. });
+    let glyph = caption(world, face, &icon.scalar().to_string(), Token::Tertiary);
+    world.insert(glyph, visual::IconSize(13.));
+    world.insert(glyph, LabelBox::CONTENT);
+    let t = text(
+        world,
+        face,
+        &display,
+        if expanded {
+            Typography::Emphasis
+        } else {
+            Typography::Label
+        },
+    )
+    .unwrap();
+    world.get_mut::<Layout>(t).unwrap().width = Size::Fill;
+    world.get_mut::<Label>(t).unwrap().overflow = TextOverflow::Ellipsis;
+    world.insert(t, LabelBox::CONTENT);
+    if !status.is_empty() {
+        let e = caption(
+            world,
+            face,
+            status,
+            if status == "Failed" {
+                Token::HueRed
+            } else {
+                Token::Accent
+            },
+        );
+        world.get_mut::<Layout>(e).unwrap().width = Size::Hug;
+        world.insert(e, LabelBox::CONTENT);
+    }
+    if expanded || command == POLLS {
+        let arrow = if expanded {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let e = caption(world, face, &arrow.scalar().to_string(), Token::Secondary);
+        world.insert(e, visual::IconSize(12.));
+        world.insert(e, LabelBox::CONTENT);
+    }
+    world.insert(
+        h.root,
+        Semantics {
+            name: Some(format!(
+                "{} {title}",
+                if expanded { "Collapse" } else { "Expand" }
+            )),
+            description: status.to_owned(),
+            ..Default::default()
+        },
+    );
+    world.insert(
+        h.root,
+        SelectionAccess {
+            role: AccessRole::Button,
+            expanded: Some(expanded),
+            checked: None,
+            multiselect: false,
+            controls: None,
+            labelled_by: None,
+            active_descendant: None,
+        },
+    );
+    h.root
+}
+
+fn render_run(
+    world: &mut World,
+    body: Entity,
+    run: &ToolRunState,
+    preview: &CallPreview,
+    state: &Inspector,
+    nested: bool,
+) {
     let expanded = state.expanded.contains(&run.run_id);
     let card = node(
         world,
@@ -1213,82 +1463,24 @@ fn render_run(world: &mut World, body: Entity, run: &ToolRunState, state: &Inspe
             ..Layout::column()
         },
     );
-    let title = intent(run);
-    let mut props = ButtonProps::new(title.clone(), HostIntent::Command(TOGGLE));
-    props.variant = ButtonVariant::Quiet;
-    props.name = Some(format!(
-        "{} {title}",
-        if expanded { "Collapse" } else { "Expand" }
-    ));
-    // One line: what the call was for. The tool's kind trails it only when
-    // the round mixes kinds; a column of identical "Shell" says nothing.
-    let h = controls::NavigationRow::mount(
+    let status = if failed(run) {
+        "Failed"
+    } else if running(run) {
+        "Running"
+    } else {
+        ""
+    };
+    let h = call_button(
         world,
         card,
-        UiId(TOGGLE),
-        props,
-        NavigationMeta {
-            secondary: mixed.then(|| kind(&run.tool_name)),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    *world.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Px(visual::ROW_HEIGHT),
-        ..Layout::row()
-    };
-    world.insert(
-        h.root,
-        Padding {
-            left: 22.,
-            right: 6.,
-            top: 0.,
-            bottom: 0.,
-        },
+        TOGGLE,
+        &preview.title,
+        preview.icon,
+        status,
+        expanded,
+        nested,
     );
-    world.insert(h.root, Radius(visual::CONTROL_RADIUS));
-    world.insert(h.root, controls::QuietSelection);
-    world.insert(h.root, RunToggle(run.run_id.clone()));
-    if mixed {
-        visual::trailing_meta(world, h);
-    }
-    let ink = if failed(run) {
-        Token::HueRed
-    } else {
-        Token::Text
-    };
-    style(
-        world,
-        h.label,
-        if expanded {
-            Typography::Emphasis
-        } else {
-            Typography::Label
-        },
-        ink,
-    );
-    // Only a call that needs attention carries a mark.
-    if failed(run) || running(run) {
-        let status = caption(
-            world,
-            h.root,
-            &mark(run).to_string(),
-            if failed(run) {
-                Token::HueRed
-            } else {
-                Token::Tertiary
-            },
-        );
-        world.insert(
-            status,
-            Absolute {
-                left: Some(6.),
-                top: Some(9.),
-                ..Default::default()
-            },
-        );
-    }
+    world.insert(h, RunToggle(run.run_id.clone()));
     if !expanded {
         return;
     }
@@ -1310,14 +1502,8 @@ fn render_run(world: &mut World, body: Entity, run: &ToolRunState, state: &Inspe
             bottom: 12.,
         },
     );
-    // The intent is already the title; the rest are the call's parameters.
-    let skip = intent_param(run);
-    let params: Vec<_> = run
-        .input_params
-        .iter()
-        .flatten()
-        .filter(|p| Some(p.key.as_str()) != skip)
-        .collect();
+    // Expanded evidence includes the original intent, even when the headline was clipped.
+    let params = run.input_params.as_deref().unwrap_or_default();
     if !params.is_empty() {
         for param in params {
             let row = node(
@@ -1340,7 +1526,7 @@ fn render_run(world: &mut World, body: Entity, run: &ToolRunState, state: &Inspe
     } else if let Some(request) = run
         .input_summary
         .as_deref()
-        .filter(|s| !s.trim().is_empty() && one_line(s, 120) != title)
+        .filter(|s| !s.trim().is_empty())
     {
         caption(world, detail, "request", Token::Tertiary);
         selectable(world, detail, request, Typography::Secondary);

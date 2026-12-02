@@ -240,6 +240,15 @@ Expanded previews load a higher-resolution copy through the same authenticated,
 session-scoped media endpoint; they do not open a local file or external URL.
 Very large images are downsampled to a bounded preview, not an original-file editor.
 
+## Inspect tool activity
+
+Select a tool summary in Chat to open **Tool activity**. Calls appear in order.
+Each row leads with the agent’s recorded intent or reason when available. A
+command, search query, file path, or tool name identifies calls without one.
+Running and failed calls show their state beside the title. Consecutive completed
+polls with the same purpose and shell session fold into one row. Expand it to
+inspect each check’s recorded arguments and result.
+
 ## Inspect delegated collaboration
 
 The summary below the composer counts running assignments, results with Medousa,
