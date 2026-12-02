@@ -78,12 +78,6 @@ fn icon_button(
 
 /// Append the status foot to the rail, below its destinations.
 pub(super) fn mount(world: &mut World, rail: Entity) {
-    let spacer = world.spawn((Layout {
-        width: Size::Fill,
-        height: Size::Fill,
-        ..Layout::column()
-    },));
-    set_parent(world, spacer, rail);
     let connection = icon_button(world, rail, CONNECTION, Icon::CircleAlert, "Connection");
     world.insert(
         connection.label,

@@ -260,7 +260,6 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::row()
     },));
     set_parent(w, root, parent);
-    crate::native_style::surface(w, root, crate::native_style::Surface::Navigation);
     let parts = view::mount(w, root, SLOT);
     w.insert_resource(Host(Some(State {
         sidebar: parts.sidebar,

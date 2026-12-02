@@ -191,7 +191,6 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             justify: Justify::Start,
         },
     );
-    label(w, header, "Create", Typography::Emphasis);
     let id = next();
     visual::icon_action(
         w,

@@ -187,6 +187,7 @@ pub fn mount(world: &mut World, root: Entity) -> (SplitSashHandle, SplitSashHand
         prefs.sidebar_ratio,
     )
     .unwrap();
+    world.insert(outer.sash, crate::sidebars::NavigationDivider);
     let body = world.spawn((Layout {
         width: Size::Fill,
         height: Size::Fill,
@@ -216,8 +217,9 @@ fn sidebar_props(width: f32, visible: bool) -> SplitSashProps {
     props.page = 0.05;
     props.default_ratio = CHAT_SIDEBAR_RATIO;
     props.enabled = visible;
-    // The pane keeps the sidebar's own surface while its contents ease in.
-    props.leading_fill = PaneFill::Theme(Surface::Navigation);
+    // The shell owns both backdrops around this split.
+    props.leading_fill = PaneFill::Transparent;
+    props.trailing_fill = PaneFill::Transparent;
     props
 }
 fn details_props(visible: bool, width: f32) -> SplitSashProps {
@@ -348,10 +350,10 @@ pub fn chrome(world: &mut World) {
     let Some(state) = world.resource::<Workspace>() else {
         return;
     };
-    let handles = [state.outer, state.inner];
+    let inner = state.inner;
     let focus = world.resource::<Focus>().and_then(|f| f.entity);
     let drag = world.resource::<Drag>().and_then(|d| d.entity);
-    for handle in handles.into_iter().flatten() {
+    if let Some(handle) = inner {
         if focus != Some(handle.sash) && drag != Some(handle.sash) {
             world.insert(
                 handle.sash,

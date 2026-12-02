@@ -17,7 +17,7 @@ restart the daemon, provision credentials, or add remote pairing.
 
 Use **Chat** (conversation icon), **Notes** (book icon), **Code** (code icon), or **Reviews** (check icon)
 in the left rail. Hover
-for labels, or Tab to a control and press Enter/Space. The conversation sidebar
+for labels, or Tab to a control and press Enter/Space. The sidebar toggle follows the panel’s right edge as you expand, resize, or collapse it. The open panel’s name appears above it, beside the window controls. The conversation sidebar
 belongs to Chat. Each row shows the last activity time and turn count when available.
 Expand the arrow beside a parent chat to see its delegated chats. Select a title
 to open that conversation. Search includes individual child chats and shows their
@@ -47,6 +47,8 @@ background streams in this window. Returning restores the chat workspace. Chat
 send shortcuts do not send a message while another workspace is active.
 
 ## Customize navigation and pin bots
+
+On shorter windows, scroll the navigation icons to reach more destinations or pinned bots. The **+** and **Settings** buttons stay at the bottom.
 
 Press **+** on the navigation rail to open **Customize navigation**. Toggle
 supported app destinations, and use the up/down controls to change their order.

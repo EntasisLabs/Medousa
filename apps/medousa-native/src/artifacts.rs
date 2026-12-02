@@ -172,7 +172,6 @@ pub fn mount(w: &mut World, root: Entity) {
             ..Layout::row()
         },
     );
-    caption(w, header, "Artifacts", Typography::Emphasis);
     let refresh_id = next();
     visual::icon_action(
         w,

@@ -1187,17 +1187,14 @@ fn icon_buttons_are_one_square_shape_with_a_centred_glyph() {
                 continue;
             }
             assert_eq!((l.w, l.h), (visual::ACTION_ICON, visual::ACTION_ICON));
-            // One shape everywhere: compact actions are the standard square.
-            // (A tab's close glyph is smaller and belongs to its tab.)
-            if r.w >= 24.
-                && w.get::<Semantics>(root).and_then(|s| s.name.as_deref()) != Some("Send message")
-            {
-                assert_eq!(
-                    (r.w, r.h),
-                    (visual::ACTION_SIZE, visual::ACTION_SIZE),
-                    "{surface:?} {:?}",
-                    w.get::<Semantics>(root).and_then(|s| s.name.clone())
-                );
+            let name = w.get::<Semantics>(root).and_then(|s| s.name.as_deref());
+            if r.w >= 24. && name != Some("Send message") {
+                let size = if name == Some("Customize navigation") {
+                    crate::surfaces::NAV_TARGET
+                } else {
+                    visual::ACTION_SIZE
+                };
+                assert_eq!((r.w, r.h), (size, size), "{surface:?} {name:?}");
             }
             let dx = (l.x + l.w / 2.) - (r.x + r.w / 2.);
             let dy = (l.y + l.h / 2.) - (r.y + r.h / 2.);
@@ -1302,13 +1299,13 @@ fn destination_sidebars_collapse_expand_and_resize_like_chat() {
         assert!(sidebar_rect(&app).is_none(), "{surface:?} collapsed");
         click(&mut app);
         let open = sidebar_rect(&app).expect("expanded");
-        // The band starts past an open sidebar, never over its header.
+        // Expanded navigation starts below the full-width titlebar.
         let band = *app
             .world()
             .get::<Rect>(chrome::band(app.world()).unwrap())
             .unwrap();
         assert!(
-            band.x >= open.x + open.w - 1.,
+            band.y + band.h <= open.y + 1.,
             "{surface:?} band {band:?} over {open:?}"
         );
         // Drag its divider 60pt wider.
@@ -1818,4 +1815,33 @@ fn chat_table_copy_visual_acceptance() {
     app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(table);
     settle(&mut app);
     assert_eq!(opacity(&app, table), 1.);
+}
+
+#[test]
+#[ignore = "Native navigation frame expanded and collapsed visual acceptance"]
+fn navigation_frame_visual_acceptance() {
+    let (mut app, _rx) = fixture();
+    app.world_mut()
+        .resource_mut::<Model>()
+        .unwrap()
+        .sidebar_open = true;
+    render_dark(&mut app, "native-navigation-frame-expanded");
+    app.world_mut()
+        .resource_mut::<Model>()
+        .unwrap()
+        .sidebar_open = false;
+    render_dark(&mut app, "native-navigation-frame-collapsed");
+    for (surface, capture) in [
+        (
+            crate::surfaces::SurfaceId::Reviews,
+            "native-navigation-frame-reviews",
+        ),
+        (
+            crate::surfaces::SurfaceId::Workspace,
+            "native-navigation-frame-workspace",
+        ),
+    ] {
+        crate::surfaces::select(app.world_mut(), surface);
+        render_dark(&mut app, capture);
+    }
 }

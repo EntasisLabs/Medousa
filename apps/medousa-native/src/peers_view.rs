@@ -92,7 +92,6 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::row()
         },
     );
-    visual::surface(w, root, visual::Surface::Navigation);
     crate::peer_management::mount(w, root);
     let sidebar = panel(
         w,
@@ -105,9 +104,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::column()
         },
     );
-    visual::plane(w, sidebar, visual::navigation());
     w.insert(sidebar, visual::SidebarPane);
-    label(w, sidebar, "Peers", Typography::Title);
     label(
         w,
         sidebar,
@@ -209,15 +206,6 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             siblings.retain(|e| *e != s.sidebar);
             siblings.insert(0, s.sidebar);
         }
-        visual::plane(
-            w,
-            s.sidebar,
-            if list_only {
-                visual::canvas()
-            } else {
-                visual::navigation()
-            },
-        );
     }
     // The band's toggle collapses the list beside a conversation; a narrow
     // window showing only the list keeps it, since it is the whole page.

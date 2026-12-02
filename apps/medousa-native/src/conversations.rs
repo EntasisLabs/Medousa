@@ -1725,6 +1725,8 @@ mod tests {
         for _ in 0..8 {
             app.update();
         }
+        // The expanded sidebar leaves the full titlebar available to tabs.
+        app.world_mut().insert_resource(Viewport::new(760., 850.));
         for i in 0..6 {
             loaded(&mut app, &format!("extra-{i}"));
         }

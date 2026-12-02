@@ -189,7 +189,6 @@ pub fn mount(w: &mut World, parent: Entity) {
     );
     crate::native_style::navigation_frame(w, sidebar);
     w.insert(sidebar, crate::native_style::SidebarPane);
-    text(w, sidebar, "Workspace", Typography::Emphasis).unwrap();
     let name = w.spawn((
         Layout {
             width: Size::Fill,

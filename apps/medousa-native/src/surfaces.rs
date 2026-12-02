@@ -7,12 +7,11 @@ use rndr_ui::{
     *,
 };
 
-/// Wide enough that the macOS traffic lights sit inside the rail, so the
-/// navigation column runs to the window's top even with no sidebar open:
-/// 16pt each side of the lights' 54pt span, as medousa-home places them.
-pub const RAIL_WIDTH: f32 = 86.;
-const NAV_TARGET: f32 = 48.;
-const NAV_ICON: f32 = 24.;
+pub const RAIL_WIDTH: f32 = 52.;
+pub(crate) const NAV_TARGET: f32 = 36.;
+pub(crate) const NAV_RADIUS: f32 = 9.;
+const RAIL_PADDING: f32 = 6.;
+const NAV_ICON: f32 = 18.;
 const CHAT: u64 = 0x5355_0001;
 const NOTES: u64 = 0x5355_0002;
 const CODE: u64 = 0x5355_0003;
@@ -132,6 +131,7 @@ struct SurfaceHost {
     roots: [Entity; VIEW_COUNT],
     bot_chat: Entity,
     rail: Entity,
+    footer_host: Entity,
     tiles: [Entity; SURFACE_COUNT],
     buttons: [controls::ControlHandle; SURFACE_COUNT],
     icons: [Entity; SURFACE_COUNT],
@@ -141,8 +141,6 @@ struct SurfaceHost {
     /// it was last sent to.
     marker: Entity,
     marker_at: Option<(usize, f32)>,
-    /// The rail's frame, which carries its color behind the pill.
-    frame: Entity,
     /// The person has pressed or typed since launch. Until then the pill
     /// snaps: a restored or scripted destination should not animate in.
     interacted: bool,
@@ -156,8 +154,7 @@ fn panel(world: &mut World, parent: Entity, layout: Layout) -> Entity {
 /// Further surfaces can supply their own retained root without changing Chat.
 pub fn mount(world: &mut World, root: Entity) -> Entity {
     // The rail is a frame holding two layers that fill it, painted in order:
-    // the selection pill's lane, then the tiles. The frame carries the
-    // rail's color; the tile column above it stays clear so the pill shows.
+    // the selection pill's lane, then the tiles, above the navigation card.
     let frame = panel(
         world,
         root,
@@ -167,40 +164,65 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Layout::column()
         },
     );
-    crate::native_style::plane(world, frame, crate::native_style::rail());
-    let fill = Absolute {
-        left: Some(0.),
-        top: Some(0.),
-        right: Some(0.),
-        bottom: Some(0.),
-    };
-    let lane = panel(
+    // Only destinations scroll. The workshop controls, + and Settings retain
+    // their space below the viewport even when many bots are pinned.
+    let footer_host = panel(
         world,
         frame,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            gap: 8.,
+            padding: RAIL_PADDING,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        footer_host,
+        Absolute {
+            top: Some(crate::ui::chrome::HEADER_HEIGHT),
+            ..Absolute::fill(0.)
+        },
+    );
+    world.insert(
+        footer_host,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    world.insert(frame, WindowDrag);
+    let viewport = panel(
+        world,
+        footer_host,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
             ..Layout::column()
         },
     );
-    world.insert(lane, fill);
-    world.insert(lane, IgnorePointer);
-    let rail = panel(
+    let lane = panel(
         world,
-        frame,
+        viewport,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
-            padding: 8.,
+            ..Layout::column()
+        },
+    );
+    world.insert(lane, IgnorePointer);
+    let rail = panel(
+        world,
+        viewport,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
             gap: 8.,
             ..Layout::column()
         },
     );
-    world.insert(rail, fill);
-    world.insert(rail, Padding { top: 8. + crate::ui::chrome::HEIGHT, ..Padding::all(8.) });
-    world.insert(rail, ResolvedColor);
-    // The rail's open top holds the traffic lights and drags the window.
-    world.insert(rail, WindowDrag);
+    world.insert(rail, Absolute::fill(0.));
+    world.insert(rail, Scroll::default());
     world.insert(
         rail,
         Align {
@@ -224,11 +246,11 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Layout::column()
         },
         Absolute {
-            left: Some((RAIL_WIDTH - NAV_TARGET) / 2.),
+            left: Some((RAIL_WIDTH - 2. * RAIL_PADDING - NAV_TARGET) / 2.),
             top: Some(0.),
             ..Default::default()
         },
-        Radius(12.),
+        Radius(NAV_RADIUS),
         IgnorePointer,
         Hidden,
     ));
@@ -260,7 +282,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
                 ..Layout::column()
             },
         );
-        world.insert(tile, Radius(12.));
+        world.insert(tile, Radius(NAV_RADIUS));
         world.insert(tile, ResolvedColor);
         let mut props = ButtonProps::new(name, HostIntent::Command(command));
         props.variant = controls::ButtonVariant::Quiet;
@@ -347,8 +369,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Layout::column()
         },
     );
-    // Destinations sit on the chrome; each one's main area is a card on it.
-    crate::native_style::surface(world, content, crate::native_style::Surface::Navigation);
+    // Each destination paints its content card over the shared shell.
     let roots = [
         "Chat",
         "Notes",
@@ -406,6 +427,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         roots,
         bot_chat,
         rail,
+        footer_host,
         tiles: tiles.try_into().ok().expect("one tile per surface"),
         buttons: buttons.try_into().ok().expect("one button per surface"),
         icons: icons.try_into().ok().expect("one icon per surface"),
@@ -413,7 +435,6 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         focus: [None; VIEW_COUNT],
         marker,
         marker_at: None,
-        frame,
         interacted: false,
     });
     roots[0]
@@ -424,7 +445,7 @@ pub fn settings_to_foot(world: &mut World) {
     let Some(host) = world.resource::<SurfaceHost>() else {
         return;
     };
-    let (rail, tile) = (host.rail, host.tiles[SurfaceId::Settings.index()]);
+    let (rail, tile) = (host.footer_host, host.tiles[SurfaceId::Settings.index()]);
     set_parent(world, tile, rail);
     if let Some(children) = world.get_mut::<Children>(rail) {
         children.list.retain(|e| *e != tile);
@@ -524,6 +545,9 @@ pub fn effective(world: &World) -> SurfaceId {
 }
 /// The destination rail, once mounted.
 pub fn rail(world: &World) -> Option<Entity> {
+    world.resource::<SurfaceHost>().map(|h| h.footer_host)
+}
+pub(crate) fn rail_destinations(world: &World) -> Option<Entity> {
     world.resource::<SurfaceHost>().map(|h| h.rail)
 }
 pub fn active(world: &World) -> SurfaceId {
@@ -645,7 +669,7 @@ pub fn chat_width(world: &World) -> f32 {
         .map(|v| v.width)
         .unwrap_or(1200.);
     if world.resource::<SurfaceHost>().is_some() {
-        (width - RAIL_WIDTH).max(0.)
+        (width - RAIL_WIDTH - 2. * crate::ui::chrome::FRAME_MARGIN).max(0.)
     } else {
         width
     }
@@ -671,14 +695,29 @@ pub fn chrome(world: &mut World) {
             .unwrap_or_default()
             .pixels_per_point())
     .ceil()
-    .clamp(20., 320.) as u32;
+    .clamp(NAV_ICON, 320.) as u32;
     let hover = world
         .resource::<Input>()
         .and_then(|input| hit_test(world, input.pointer.position[0], input.pointer.position[1]));
+    // The footer stays still. Show the destination scrollbar when the
+    // pointer is in the list, or when the keyboard is navigating it.
+    let rail = host.rail;
+    let marker = host.marker;
+    let over_list = hover.is_some_and(|e| descendant(world, e, rail));
+    let focused_list = world
+        .resource::<Focus>()
+        .and_then(|f| f.entity)
+        .is_some_and(|e| descendant(world, e, rail));
+    if !over_list && !focused_list {
+        world.remove::<ScrollIndicator>(rail);
+    }
     let theme = world.resource::<UiTheme>().cloned().unwrap_or_default();
+    let nav = world
+        .resource::<crate::theme::NavigationColors>()
+        .copied()
+        .unwrap_or_else(|| crate::theme::NavigationColors::from_theme(&theme));
+    world.get_mut::<UiStyle>(marker).unwrap().background = Some(UiColor::Explicit(nav.selected));
     let curve = crate::native_style::anim::QUICK;
-    let frame = world.resource::<SurfaceHost>().unwrap().frame;
-    crate::native_style::plane(world, frame, crate::native_style::rail());
     let touched = world
         .resource::<Input>()
         .is_some_and(|i| i.pointer.pressed || !i.keys.is_empty() || i.key.is_some());
@@ -690,27 +729,22 @@ pub fn chrome(world: &mut World) {
         let pressed = interaction_pressed(world, buttons[i].root);
         let hovered = hover.is_some_and(|e| descendant(world, e, buttons[i].root));
         // At rest a tile is clear, so the selection pill behind it shows.
-        let fill = if pressed && theme.contrast == Contrast::High {
-            Some(Token::Text)
+        let background = if pressed && theme.contrast == Contrast::High {
+            Token::Text.into()
         } else if pressed {
-            Some(Token::ControlPressed)
+            Token::ControlPressed.into()
         } else if hovered {
-            Some(Token::ControlHover)
+            Token::ControlHover.into()
+        } else if i == active && i == SurfaceId::Settings.index() {
+            UiColor::Explicit(nav.selected)
         } else {
-            None
+            UiColor::Explicit(Color::TRANSPARENT)
         };
         // Style only the tile and inner face/border. The canonical root/gap
         // still owns keyboard focus, release activation and cancellation.
         let face = world.get::<Parent>(buttons[i].label).unwrap().entity;
         let border = world.get::<Parent>(face).unwrap().entity;
-        let color = match fill {
-            Some(token) => crate::native_style::color(world, token),
-            None => crate::native_style::color(world, crate::native_style::rail()).with_alpha(0.),
-        };
-        let background = match fill {
-            Some(token) => token.into(),
-            None => UiColor::Explicit(color),
-        };
+        let color = background.resolve(&theme);
         for entity in [tiles[i], border, face] {
             world.insert(
                 entity,
@@ -725,18 +759,18 @@ pub fn chrome(world: &mut World) {
             motion::animate_color(world, entity, motion::ColorProp::Fill, color, curve);
         }
         let ink = if pressed && theme.contrast == Contrast::High {
-            Token::Canvas
+            UiColor::Token(Token::Canvas)
         } else if i == active {
-            Token::Accent
+            UiColor::Explicit(nav.icon)
         } else if hovered || pressed {
-            crate::native_style::text()
+            crate::native_style::text().into()
         } else {
-            crate::native_style::secondary()
+            crate::native_style::secondary().into()
         };
         world.insert(
             buttons[i].label,
             UiStyle {
-                foreground: Some(ink.into()),
+                foreground: Some(ink),
                 ..Default::default()
             },
         );
@@ -747,7 +781,7 @@ pub fn chrome(world: &mut World) {
             .unwrap()
             .text
             .clear();
-        let color = crate::native_style::color(world, ink);
+        let color = ink.resolve(&theme);
         let rgba =
             [color.r, color.g, color.b, color.a].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
         let filled = i == active;
@@ -781,7 +815,7 @@ fn place_marker(world: &mut World, active: usize) {
     let (marker, at, interacted) = (host.marker, host.marker_at, host.interacted);
     let holder = world.get::<Parent>(marker).map(|p| p.entity);
     let target = host.tiles.get(active).copied().and_then(|tile| {
-        if world.has::<Hidden>(tile) {
+        if active == SurfaceId::Settings.index() || world.has::<Hidden>(tile) {
             return None;
         }
         let (tile, base) = (world.get::<Rect>(tile)?, world.get::<Rect>(holder?)?);
@@ -920,7 +954,11 @@ mod tests {
                     let (px, rgba, filled) = host.icon_keys[i].unwrap();
                     assert_eq!(filled, i == surface.index());
                     if filled {
-                        let color = crate::native_style::color(app.world(), Token::Accent);
+                        let color = app
+                            .world()
+                            .resource::<crate::theme::NavigationColors>()
+                            .unwrap()
+                            .icon;
                         assert_eq!(
                             rgba,
                             [color.r, color.g, color.b, color.a]
@@ -986,7 +1024,44 @@ mod tests {
             .unwrap();
     }
     #[test]
-    fn nav_icons_are_twenty_points_centered_in_equal_targets() {
+    fn short_window_scrolls_destinations_above_the_fixed_footer() {
+        let mut app = app();
+        app.world_mut().insert_resource(Viewport::new(760., 540.));
+        for _ in 0..6 {
+            app.update();
+        }
+        let w = app.world();
+        let host = w.resource::<SurfaceHost>().unwrap();
+        let rail = host.rail;
+        let settings = host.tiles[SurfaceId::Settings.index()];
+        let plus = w
+            .query::<Semantics>()
+            .into_iter()
+            .find(|(e, s)| s.name.as_deref() == Some("Customize navigation") && w.has::<Button>(*e))
+            .unwrap()
+            .0;
+        let list = *w.get::<Rect>(rail).unwrap();
+        let add = *w.get::<Rect>(plus).unwrap();
+        let foot = *w.get::<Rect>(settings).unwrap();
+        assert!(list.y + list.h <= add.y && add.y + add.h <= foot.y);
+        assert!(foot.y + foot.h <= 540. - crate::ui::chrome::FRAME_MARGIN);
+        let scroll = w.get::<Scroll>(rail).unwrap();
+        assert!(scroll.content[1] > list.h);
+        let last = *children_of(w, rail).last().unwrap();
+        let distance = scroll.content[1];
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.position = [list.x + list.w / 2., list.y + 20.];
+        input.scroll = [0., -distance];
+        app.update();
+        let w = app.world();
+        let end = w.get::<Rect>(last).unwrap();
+        assert!(end.y >= list.y && end.y + end.h <= list.y + list.h + 1.);
+        assert_eq!(*w.get::<Rect>(settings).unwrap(), foot);
+        assert_eq!(*w.get::<Rect>(plus).unwrap(), add);
+    }
+
+    #[test]
+    fn nav_icons_are_centered_in_compact_targets() {
         let mut app = app();
         for width in [1200., 760.] {
             app.world_mut().insert_resource(Viewport::new(width, 650.));
@@ -1012,7 +1087,13 @@ mod tests {
                 assert_eq!(style.align, TextAlign::Center);
                 assert_eq!(rect.w, NAV_TARGET);
                 assert_eq!(rect.h, NAV_TARGET);
-                assert!((rect.x + rect.w / 2. - RAIL_WIDTH / 2.).abs() < 1.);
+                assert!(
+                    (rect.x + rect.w / 2.
+                        - w.get::<Rect>(host.footer_host).unwrap().x
+                        - RAIL_WIDTH / 2.)
+                        .abs()
+                        < 1.
+                );
                 assert!((label.x + label.w / 2. - tile.x - tile.w / 2.).abs() < 1.);
                 assert!(
                     (label.y + label.h / 2. - tile.y - tile.h / 2.).abs() < 1.,
@@ -1422,7 +1503,12 @@ mod tests {
         let mut app = app();
         let host = app.world().resource::<SurfaceHost>().unwrap();
         for tile in host.tiles {
-            assert_eq!(app.world().get::<Parent>(tile).unwrap().entity, host.rail);
+            let expected = if tile == host.tiles[SurfaceId::Settings.index()] {
+                host.footer_host
+            } else {
+                host.rail
+            };
+            assert_eq!(app.world().get::<Parent>(tile).unwrap().entity, expected);
             assert!(!app.world().has::<Hidden>(tile));
         }
         select(app.world_mut(), SurfaceId::Notes);
@@ -1444,7 +1530,10 @@ mod tests {
     fn rail_is_fixed_width_and_does_not_fetch_notes_until_selected() {
         let mut app = app();
         assert!(crate::notes::drain_commands(app.world_mut()).is_empty());
-        assert_eq!(chat_width(app.world()), 1200. - RAIL_WIDTH);
+        assert_eq!(
+            chat_width(app.world()),
+            1200. - RAIL_WIDTH - 2. * crate::ui::chrome::FRAME_MARGIN
+        );
         select(app.world_mut(), SurfaceId::Notes);
         let commands = crate::notes::drain_commands(app.world_mut());
         assert!(!commands.is_empty());

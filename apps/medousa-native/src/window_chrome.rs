@@ -8,6 +8,9 @@ use super::*;
 use rndr_ui::tabs::TabStripHandle;
 
 pub const HEIGHT: f32 = 48.;
+// Fallback reservation through the rightmost macOS traffic light.
+const MAC_CONTROL_INSET: f32 = 86.;
+const NAV_TITLE_CONTROL_GAP: f32 = 16.;
 /// Titlebar tabs: slim chips, as medousa-home draws them.
 const TAB_HEIGHT: f32 = 28.;
 const TAB_TEXT: f32 = 13.;
@@ -25,6 +28,10 @@ impl Component for BandStrip {}
 pub(crate) struct RisesIntoTitlebar;
 impl Component for RisesIntoTitlebar {}
 struct Chrome {
+    main: Entity,
+    navigation: Entity,
+    nav_header: Entity,
+    nav_title: Entity,
     band: Entity,
     side: Entity,
     more: Entity,
@@ -38,6 +45,35 @@ struct Chrome {
 }
 
 pub fn mount(world: &mut World, root: Entity) -> Entity {
+    let nav_header = container(
+        world,
+        Some(root),
+        Layout {
+            width: Size::Px(0.),
+            height: Size::Px(HEADER_HEIGHT),
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        nav_header,
+        Absolute {
+            top: Some(FRAME_MARGIN),
+            left: Some(0.),
+            ..Default::default()
+        },
+    );
+    world.insert(
+        nav_header,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    world.insert(nav_header, WindowDrag);
+    world.insert(nav_header, Hidden);
+    let nav_title = text(world, nav_header, "", Typography::Emphasis).unwrap();
+    world.get_mut::<Label>(nav_title).unwrap().overflow = TextOverflow::Ellipsis;
+    world.get_mut::<Layout>(nav_title).unwrap().width = Size::Fill;
     let band = container(
         world,
         Some(root),
@@ -181,7 +217,9 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         world.insert(h.root, kind);
         world.insert(h.root, ActivationHandler(caption_action));
     }
-    let body = container(
+    // The shell paints one navigation card below the operating row. Both the
+    // rail and the resizable sidebar draw over it, with no seam between them.
+    let shell = container(
         world,
         Some(root),
         Layout {
@@ -190,7 +228,73 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Layout::row()
         },
     );
+    // Keep the window fill on the painted layer so quiet controls in the
+    // foreground can rest transparently on the card below them.
+    let backdrop = container(
+        world,
+        Some(shell),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    visual::plane(world, backdrop, visual::navigation());
+    world.insert(backdrop, IgnorePointer);
+    world.insert(backdrop, Padding::all(FRAME_MARGIN));
+    let main = container(
+        world,
+        Some(backdrop),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    style_frame(world, main);
+    let navigation = container(
+        world,
+        Some(main),
+        Layout {
+            width: Size::Px(crate::surfaces::RAIL_WIDTH),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        navigation,
+        Absolute {
+            left: Some(FRAME_MARGIN),
+            top: Some(HEADER_HEIGHT),
+            bottom: Some(FRAME_MARGIN),
+            ..Default::default()
+        },
+    );
+    visual::surface_filled(world, navigation, visual::Surface::Card, Token::Raised);
+    world.insert(navigation, IgnorePointer);
+    let body = container(
+        world,
+        Some(shell),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        body,
+        Absolute {
+            left: Some(2. * FRAME_MARGIN),
+            right: Some(0.),
+            top: Some(FRAME_MARGIN),
+            bottom: Some(2. * FRAME_MARGIN),
+        },
+    );
     world.insert_resource(Chrome {
+        main,
+        navigation,
+        nav_header,
+        nav_title,
         band,
         side,
         more,
@@ -379,10 +483,28 @@ pub(crate) fn frame_body(world: &mut World, body: Entity) {
         ..Layout::column()
     };
     let slot = container(world, Some(parent), fill);
-    world.insert(slot, Padding::all(FRAME_MARGIN));
-    visual::surface(world, slot, visual::Surface::Navigation);
+    world.insert(
+        slot,
+        Padding {
+            left: FRAME_MARGIN,
+            right: FRAME_MARGIN,
+            ..Default::default()
+        },
+    );
     let surface = container(world, Some(slot), fill);
-    style_frame(world, surface);
+    // The shell draws the full-window card. This slot just keeps the
+    // destination and its header aligned beside navigation.
+    let radius = world
+        .get::<Radius>(world.resource::<Chrome>().unwrap().main)
+        .unwrap()
+        .0;
+    world.insert(
+        surface,
+        ClipRounded {
+            corners: [0., radius, radius, 0.],
+            feather: 0.,
+        },
+    );
     set_parent(world, body, surface);
     let siblings = &mut world.get_mut::<Children>(parent).unwrap().list;
     siblings.retain(|e| *e != slot);
@@ -422,24 +544,6 @@ pub(crate) fn mount_frame_panel(world: &mut World, body: Entity, width: f32) -> 
     panel
 }
 
-/// The sidebar's first header row or title, which then drags the window as
-/// the band does over the content column.
-fn header(world: &World, pane: Entity) -> Option<Entity> {
-    let mut node = pane;
-    for _ in 0..6 {
-        let first = children_of(world, node)
-            .into_iter()
-            .find(|c| !world.has::<Hidden>(*c) && !world.has::<Absolute>(*c))?;
-        let row = world
-            .get::<Layout>(first)
-            .is_some_and(|l| l.axis == Axis::Row);
-        if row || world.has::<Label>(first) {
-            return Some(first);
-        }
-        node = first;
-    }
-    None
-}
 fn layout_frames(world: &mut World, rising: bool) -> Option<f32> {
     let mut left = None;
     for slot in world.entities_with::<FrameSlot>() {
@@ -473,10 +577,22 @@ fn layout_frames(world: &mut World, rising: bool) -> Option<f32> {
         .into_iter()
         .chain(world.entities_with::<visual::SidebarPane>())
     {
-        if let Some(header) = header(world, sidebar) {
-            if !world.has::<WindowDrag>(header) {
-                world.insert(header, WindowDrag);
-            }
+        // Chat's sash owns the width, so inset its leading pane. Document
+        // sidebars own their width directly. Compact Peers uses its list as content.
+        let chat = world.resource::<Ui>().map(|ui| ui.sidebar) == Some(sidebar);
+        let pane = if chat {
+            world.get::<Parent>(sidebar).unwrap().entity
+        } else {
+            sidebar
+        };
+        let parent = world.get::<Parent>(pane).unwrap().entity;
+        let inline = !chat && world.get::<Layout>(pane).unwrap().width == Size::Fill;
+        if inline {
+            world.get_mut::<Layout>(pane).unwrap().height = Size::Fill;
+            world.remove::<AlignSelf>(pane);
+        } else if let Some(h) = world.get::<Rect>(parent).map(|r| r.h) {
+            world.get_mut::<Layout>(pane).unwrap().height = Size::Px((h - HEADER_HEIGHT).max(0.));
+            world.insert(pane, AlignSelf(Items::End));
         }
     }
     left
@@ -499,23 +615,63 @@ pub fn polish(world: &mut World) {
         .unwrap_or_default();
     // Headless captures reserve the expected macOS controls but never draw fakes.
     let native = if cfg!(target_os = "macos") && !frame.draws_controls {
-        frame.leading.max(crate::surfaces::RAIL_WIDTH)
+        frame.leading.max(MAC_CONTROL_INSET)
     } else {
         frame.leading
     };
-    // The band floats over the content column only. The navigation column
-    // owns its own top: the rail holds the traffic lights and a sidebar's
-    // header rises into the titlebar row beside them.
+    // Native window controls stay in the main titlebar above navigation.
     let band = world.resource::<Chrome>().unwrap().band;
     // Drawn caption buttons sit at the band's far end, so only a band without
     // them can shrink away from a rising pane tree.
     let rising = crate::surfaces::active(world) == crate::surfaces::SurfaceId::Workspace
         && !frame.draws_controls;
-    let right = (!rising).then_some(FRAME_MARGIN + crate::bots::profile_header_inset(world));
-    let left = layout_frames(world, rising).unwrap_or(crate::surfaces::RAIL_WIDTH + FRAME_MARGIN);
+    let content_left =
+        layout_frames(world, rising).unwrap_or(crate::surfaces::RAIL_WIDTH + 3. * FRAME_MARGIN);
+    let navigation = world.resource::<Chrome>().unwrap().navigation;
+    let width = Size::Px((content_left - 3. * FRAME_MARGIN).max(crate::surfaces::RAIL_WIDTH));
+    if let Some(colors) = world.resource::<crate::theme::NavigationColors>().copied() {
+        world.get_mut::<UiStyle>(navigation).unwrap().background =
+            Some(UiColor::Explicit(colors.panel));
+    }
+    let layout = world.get_mut::<Layout>(navigation).unwrap();
+    if layout.width != width {
+        layout.width = width;
+        frame_wake(world).wake();
+    }
+    let active = crate::surfaces::active(world);
+    let destination_name = crate::surfaces::DESTINATIONS
+        .iter()
+        .find(|(id, _, _)| *id == active)
+        .map_or("Bot chat", |(_, _, name)| *name);
+    let nav_name = match active {
+        crate::surfaces::SurfaceId::Chat => "Chats",
+        crate::surfaces::SurfaceId::Code => "Explorer",
+        _ => destination_name,
+    };
+    let bot_pill = crate::bots::pill_visible(world);
+    // The sidebar and its header share the measured content edge, including
+    // during a resize. Leave the operating system its traffic-light space.
+    let title_left =
+        (native + NAV_TITLE_CONTROL_GAP).max(crate::surfaces::RAIL_WIDTH + 3. * FRAME_MARGIN);
+    let title_width = (content_left - FRAME_MARGIN - title_left).max(0.);
+    let toggle = active != crate::surfaces::SurfaceId::Chat && crate::sidebars::available(world);
+    let expanded = title_width > 0. && (active == crate::surfaces::SurfaceId::Chat || toggle);
+    let chrome = world.resource::<Chrome>().unwrap();
+    let (nav_header, nav_title) = (chrome.nav_header, chrome.nav_title);
+    show(world, nav_header, expanded);
+    world.get_mut::<Absolute>(nav_header).unwrap().left = Some(title_left);
+    world.get_mut::<Layout>(nav_header).unwrap().width = Size::Px(title_width);
+    nav_name.clone_into(&mut world.get_mut::<Label>(nav_title).unwrap().text);
+    let leading_inset = (native - content_left).max(0.);
+    // Balance the traffic-light inset so the bot pill stays centered over chat.
+    let right = (!rising).then_some(
+        FRAME_MARGIN
+            + crate::bots::profile_header_inset(world)
+            + if bot_pill { leading_inset } else { 0. },
+    );
     if let Some(pin) = world.get_mut::<Absolute>(band) {
-        if pin.left != Some(left) {
-            pin.left = Some(left);
+        if pin.left != Some(content_left) {
+            pin.left = Some(content_left);
         }
         if pin.right != right {
             pin.right = right;
@@ -525,12 +681,10 @@ pub fn polish(world: &mut World) {
     if world.get::<Layout>(band).is_some_and(|l| l.width != width) {
         world.get_mut::<Layout>(band).unwrap().width = width;
     }
-    world.get_mut::<Layout>(leading).unwrap().width = Size::Px((native - left).max(0.));
+    world.get_mut::<Layout>(leading).unwrap().width = Size::Px(leading_inset);
     show(world, caption, frame.draws_controls);
-    let active = crate::surfaces::active(world);
     show(world, chat, active == crate::surfaces::SurfaceId::Chat);
     let side = world.resource::<Chrome>().unwrap().side;
-    let toggle = active != crate::surfaces::SurfaceId::Chat && crate::sidebars::available(world);
     // A rising pane tree carries its own toggle in its top-left header.
     show(world, side, toggle && !rising);
     let documents = world.resource::<Chrome>().unwrap().documents;
@@ -552,17 +706,14 @@ pub fn polish(world: &mut World) {
     show(
         world,
         destination,
-        // Workspace names itself in its sidebar; the row stays for the window.
+        // Workspace supplies its own pane title in the content column.
         active != crate::surfaces::SurfaceId::Chat
             && active != crate::surfaces::SurfaceId::Workspace
-            && !crate::bots::pill_visible(world)
+            && !bot_pill
             && !has_document,
     );
-    world.get_mut::<Label>(destination).unwrap().text = crate::surfaces::DESTINATIONS
-        .iter()
-        .find(|(id, _, _)| *id == active)
-        .map_or("Bot chat", |(_, _, name)| *name)
-        .into();
+    world.get_mut::<Label>(destination).unwrap().text =
+        if expanded { "" } else { destination_name }.into();
     let mut bars: Vec<_> = [tabs, documents[0], documents[1], documents[3]]
         .into_iter()
         .flat_map(|host| children_of(world, host))
@@ -765,8 +916,24 @@ mod tests {
             let body = *w.get::<Rect>(slot.body).unwrap();
             let band = *w.get::<Rect>(w.resource::<Chrome>().unwrap().band).unwrap();
             assert_eq!(surface.y, FRAME_MARGIN, "{id:?}");
-            assert_eq!(surface.y + surface.h, 850. - FRAME_MARGIN, "{id:?}");
+            assert_eq!(surface.y + surface.h, 850. - 2. * FRAME_MARGIN, "{id:?}");
             assert_eq!(surface.x + surface.w, width - FRAME_MARGIN, "{id:?}");
+            let nav = *w
+                .get::<Rect>(w.resource::<Chrome>().unwrap().navigation)
+                .unwrap();
+            let main = *w.get::<Rect>(w.resource::<Chrome>().unwrap().main).unwrap();
+            assert_eq!(
+                (main.x, main.y, main.w, main.h),
+                (
+                    FRAME_MARGIN,
+                    FRAME_MARGIN,
+                    width - 2. * FRAME_MARGIN,
+                    850. - 2. * FRAME_MARGIN
+                )
+            );
+            assert_eq!((nav.x, nav.y), (main.x + FRAME_MARGIN, HEIGHT));
+            assert_eq!(nav.y + nav.h, main.y + main.h - FRAME_MARGIN);
+            assert_eq!(nav.x + nav.w + FRAME_MARGIN, surface.x, "{id:?}");
             assert_eq!(surface.x, body.x, "{id:?}");
             assert_eq!(surface.w, body.w, "{id:?}");
             assert!(w.has::<ClipRounded>(slot.surface));
@@ -814,9 +981,8 @@ mod tests {
             assert_eq!(visible(w, c.caption), controls);
             assert_eq!(w.get::<Rect>(c.band).unwrap().h, HEADER_HEIGHT);
             let ui = w.resource::<Ui>().unwrap();
-            // The band covers the content column only, past the sidebar.
             let sidebar = *w.get::<Rect>(ui.sidebar).unwrap();
-            assert!(w.get::<Rect>(c.band).unwrap().x >= sidebar.x + sidebar.w - 1.);
+            assert!(w.get::<Rect>(c.band).unwrap().x >= sidebar.x + sidebar.w);
             if controls {
                 for (button, _) in w.query::<WindowButton>() {
                     assert!(visible(w, button));
@@ -844,8 +1010,13 @@ mod tests {
         }
     }
     #[test]
-    fn panes_run_to_the_top_and_sidebar_headers_take_the_titlebar_row() {
+    fn open_sidebar_is_named_once_above_the_panel() {
         let mut app = fixture();
+        let controls_end = 102.;
+        app.world_mut().insert_resource(WindowChrome {
+            leading: controls_end,
+            ..Default::default()
+        });
         for surface in [
             crate::surfaces::SurfaceId::Chat,
             crate::surfaces::SurfaceId::Notes,
@@ -864,26 +1035,42 @@ mod tests {
                     .is_none()
             );
             let rail = crate::surfaces::rail(w).unwrap();
-            assert_eq!(w.get::<Rect>(rail).unwrap().y, 0.);
-            assert!(w.get::<Padding>(rail).unwrap().top >= HEIGHT);
-            // The navigation column is rail + sidebar, side by side from y=0.
+            assert_eq!(w.get::<Rect>(rail).unwrap().y, HEIGHT);
+            // The rail and sidebar start at the same inset as the content frame.
             let sidebar = w
                 .entities_with::<visual::SidebarPane>()
                 .into_iter()
                 .chain(w.entities_with::<visual::DocumentSidebar>())
                 .filter(|&e| visible(w, e) && e != rail)
                 .filter_map(|e| w.get::<Rect>(e).map(|r| (e, *r)))
-                .find(|(_, r)| (r.x - crate::surfaces::RAIL_WIDTH).abs() < 0.5)
+                .find(|(_, r)| (r.x - crate::surfaces::RAIL_WIDTH - 2. * FRAME_MARGIN).abs() < 0.5)
                 .expect("a pane beside the rail");
-            assert_eq!(sidebar.1.y, 0., "{surface:?}");
-            // No traffic lights above a sidebar: its header takes the
-            // titlebar row and drags the window like the band beside it.
-            let head = header(w, sidebar.0).expect("a sidebar header");
-            let r = *w.get::<Rect>(head).unwrap();
-            assert!(r.y < HEIGHT && r.y + r.h <= HEIGHT, "{surface:?} {r:?}");
-            assert!(w.has::<WindowDrag>(head), "{surface:?}");
+            assert_eq!(sidebar.1.y, HEIGHT, "{surface:?}");
+            assert!(visible(w, c.nav_header));
+            let header = *w.get::<Rect>(c.nav_header).unwrap();
+            assert_eq!(header.y + header.h, sidebar.1.y);
+            assert!(header.x >= sidebar.1.x);
+            let title = w.get::<Rect>(c.nav_title).unwrap();
+            assert_eq!(title.x - controls_end, NAV_TITLE_CONTROL_GAP);
+            assert!(w.has::<WindowDrag>(c.nav_header));
+            let name = w.get::<Label>(c.nav_title).unwrap().text.as_str();
+            assert_eq!(
+                name,
+                match surface {
+                    crate::surfaces::SurfaceId::Chat => "Chats",
+                    crate::surfaces::SurfaceId::Notes => "Notes",
+                    _ => "Settings",
+                }
+            );
+            assert!(
+                !w.query::<Label>()
+                    .into_iter()
+                    .any(|(entity, label)| label.text == name
+                        && visible(w, entity)
+                        && crate::surfaces::descendant(w, entity, sidebar.0))
+            );
             let band = *w.get::<Rect>(c.band).unwrap();
-            assert!(band.x >= sidebar.1.x + sidebar.1.w - 1., "{surface:?}");
+            assert!(band.y + band.h <= sidebar.1.y, "{surface:?}");
         }
     }
     #[test]

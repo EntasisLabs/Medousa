@@ -280,6 +280,7 @@ pub fn sync_appearance(world: &mut World) {
         world.resource_mut::<MarkdownTheme>().unwrap().surface = Color::rgba(0., 0., 0., 0.);
         crate::code::refresh_appearance(world);
         crate::diff_presentation::refresh_appearance(world);
+        world.insert_resource(crate::theme::NavigationColors::from_theme(&effective));
         world.insert_resource(AppliedTheme(effective));
     }
 }
@@ -631,8 +632,13 @@ pub fn quiet_chrome(world: &mut World) {
         let vertical = rect.h >= rect.w;
         let span = if vertical { rect.w } else { rect.h };
         let inset = ((span - 1.) * 0.5).max(0.);
+        let ink = if world.has::<crate::sidebars::NavigationDivider>(sash) {
+            Color::TRANSPARENT
+        } else {
+            line
+        };
         for child in children_of(world, sash) {
-            world.insert(child, line);
+            world.insert(child, ink);
             world.insert(
                 child,
                 if vertical {
@@ -721,7 +727,6 @@ pub fn document_layouts(world: &mut World) {
 
 /// Document navigation matches chat's quiet sidebar without nested cards.
 pub fn navigation_frame(world: &mut World, entity: Entity) {
-    surface(world, entity, Surface::Navigation);
     world.insert(entity, DocumentSidebar);
     world.insert(entity, ResolvedColor);
     world.get_mut::<Layout>(entity).unwrap().padding = 8.;

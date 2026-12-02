@@ -232,7 +232,7 @@ pub fn app() -> App {
         title: "Medousa".into(),
         size: LogicalSize::new(1200., 850.),
         min_size: Some(LogicalSize::new(760., 540.)),
-        titlebar: Some(Titlebar::new(chrome::HEIGHT).traffic_lights(16., 18.)),
+        titlebar: Some(Titlebar::new(chrome::HEIGHT).traffic_lights(16. + chrome::FRAME_MARGIN, 21.)),
         ..Default::default()
     });
     app.add_system(Schedule::Startup, setup);
@@ -369,7 +369,7 @@ fn setup(world: &mut World) {
     let model = world.resource_mut::<Model>().unwrap();
     model.sidebar_open = prefs.sidebar_open;
     model.details_open = prefs.details_open;
-    let sidebar = Surface::Navigation
+    let sidebar = Surface::Transparent
         .mount(world, navigation_split.leading, UiId(1))
         .unwrap();
     *world.get_mut::<Layout>(sidebar.root).unwrap() = Layout {
@@ -384,7 +384,6 @@ fn setup(world: &mut World) {
         gap: 4.,
         ..Layout::column()
     };
-    visual::surface(world, sidebar.root, visual::Surface::Navigation);
     world.insert(sidebar.root, visual::SidebarPane);
     // One inset, the content's: the header lines up with the titlebar row
     // and the other sidebars instead of stacking the surface's padding too.

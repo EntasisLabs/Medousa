@@ -28,6 +28,10 @@ const SASH: f32 = 6.;
 const NARROW: f32 = 960.;
 const NARROW_SIDE: f32 = 232.;
 
+/// Its hit target remains available across the edge of the navigation card.
+pub(crate) struct NavigationDivider;
+impl Component for NavigationDivider {}
+
 /// The divider after a destination's sidebar.
 struct Sash {
     surface: usize,
@@ -92,9 +96,8 @@ fn side(world: &World, i: usize) -> Side {
 /// a width the user dragged to.
 pub fn sync(world: &mut World) {
     let window = world.resource::<Viewport>().map_or(1200., |v| v.width);
-    let rail = crate::surfaces::RAIL_WIDTH;
+    let rail = crate::surfaces::RAIL_WIDTH + 2. * crate::ui::chrome::FRAME_MARGIN;
     let stroke = visual::color(world, visual::stroke());
-    let plane = visual::color(world, visual::navigation());
     let mut changed = false;
     for (i, surface) in SURFACES.into_iter().enumerate() {
         let Some(root) = crate::surfaces::root(world, surface) else {
@@ -160,7 +163,7 @@ pub fn sync(world: &mut World) {
         }
         // Quiet divider, as chat's: the plane with a centred hairline.
         if world.resource::<Drag>().and_then(|d| d.entity) != Some(sash) {
-            world.insert(sash, plane);
+            world.insert(sash, Color::TRANSPARENT);
         }
         for line in children_of(world, sash) {
             if world.has::<Hairline>(line) {
@@ -215,6 +218,7 @@ fn ensure_sash(world: &mut World, row: Entity, slot: Entity, surface: usize) -> 
         },
         ResolvedColor,
     ));
+    world.insert(sash, NavigationDivider);
     let line = world.spawn((
         Layout {
             width: Size::Px(1.),

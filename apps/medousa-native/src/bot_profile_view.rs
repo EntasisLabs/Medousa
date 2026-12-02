@@ -260,8 +260,8 @@ pub(super) fn layout(w: &mut World, s: &State) {
             s.profile_panel,
             Absolute {
                 right: Some(margin),
-                top: Some(margin),
-                bottom: Some(margin),
+                top: Some(0.),
+                bottom: Some(0.),
                 ..Default::default()
             },
         );

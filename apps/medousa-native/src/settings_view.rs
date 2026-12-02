@@ -125,7 +125,6 @@ fn mark(w: &mut World, root: Entity) {
 
 fn nav(w: &mut World, s: &mut State) {
     let nav = s.nav;
-    label(w, nav, "Settings", Typography::Emphasis);
     let mut group = None;
     for section in Section::ALL {
         if group != Some(section.machine()) {

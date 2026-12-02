@@ -751,7 +751,7 @@ fn compact_toolbar_reserves_document_space_and_keeps_actions_reachable() {
         let w = a.world();
         let s = w.resource::<State>().unwrap();
         let rect = w.get::<Rect>(s.viewport.unwrap()).unwrap();
-        assert!(rect.y <= 56. && rect.h >= 740., "{width}: {rect:?}");
+        assert!(rect.y <= 56. && rect.y + rect.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN, "{width}: {rect:?}");
         let host = crate::ui::chrome::artifact_toolbar_host(w).unwrap();
         assert_eq!(children_of(w, host).len(), 1);
         let toolbar = children_of(w, host)[0];
@@ -804,5 +804,5 @@ fn document_toolbar_is_retained_without_duplicate_rows_and_follows_surface_visib
     assert_eq!(children_of(w, host).len(), 1);
     let s = w.resource::<State>().unwrap();
     let viewport = w.get::<Rect>(s.viewport.unwrap()).unwrap();
-    assert!(viewport.y <= 56. && viewport.h >= 740., "{viewport:?}");
+    assert!(viewport.y <= 56. && viewport.y + viewport.h >= 800. - 2. * crate::ui::chrome::FRAME_MARGIN, "{viewport:?}");
 }

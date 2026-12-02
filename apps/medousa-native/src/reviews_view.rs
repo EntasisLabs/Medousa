@@ -563,7 +563,6 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::row()
         },
     );
-    visual::surface(w, root, visual::Surface::Navigation);
     let sidebar = panel(
         w,
         root,
@@ -576,7 +575,6 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
         },
     );
     visual::navigation_frame(w, sidebar);
-    heading(w, sidebar, "Reviews");
     let search = prompt(w, sidebar, "Search reviews", "", 38.);
     let queue_tools = column(w, sidebar);
     let queue_panel = panel(

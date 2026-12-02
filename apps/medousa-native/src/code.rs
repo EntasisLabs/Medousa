@@ -580,8 +580,6 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
-    let title = text(w, heading, "Explorer", Typography::Emphasis).unwrap();
-    w.get_mut::<Layout>(title).unwrap().width = Size::Fill;
     let explorer_actions = w.spawn((Layout::row(),));
     set_parent(w, explorer_actions, heading);
     let explorer_context = column(w, sidebar, Size::Fill, Size::Hug);

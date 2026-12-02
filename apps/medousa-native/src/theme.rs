@@ -2,7 +2,7 @@
 //! theme contract (`npm run themes:native`), so both shells share one source of
 //! truth. This module only decides how Medousa's roles land on RNDR tokens.
 use rndr_core::Color;
-use rndr_ui::{Appearance, ColorPalette, RadiusScale, Token};
+use rndr_ui::{Appearance, ColorPalette, Contrast, RadiusScale, Token, UiTheme};
 use serde_json::Value;
 
 const CATALOG: &str = include_str!("../themes/medousa-themes.json");
@@ -46,6 +46,57 @@ fn over(color: Color, base: Color, alpha: f32) -> Color {
         mix(color.g, base.g),
         mix(color.b, base.b),
     )
+}
+
+fn ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| {
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(crate) const NAV_SELECTION_TINT: f32 = 0.20;
+
+#[derive(Clone, Copy)]
+pub(crate) struct NavigationColors {
+    pub panel: Color,
+    pub selected: Color,
+    pub icon: Color,
+}
+
+impl NavigationColors {
+    pub fn from_theme(theme: &UiTheme) -> Self {
+        let raised = theme.color(Token::Raised);
+        let accent = theme.color(Token::Accent);
+        if theme.contrast == Contrast::High {
+            return Self {
+                panel: raised,
+                selected: theme.color(Token::Selected),
+                icon: accent,
+            };
+        }
+        let panel = over(accent, raised, 0.10);
+        let selected = over(accent, panel, NAV_SELECTION_TINT);
+        // A pale accent can disappear into its own wash in light themes.
+        let icon = if ratio(accent, selected) < 3.0 {
+            over(theme.color(Token::Text), accent, 0.5)
+        } else {
+            accent
+        };
+        Self {
+            panel,
+            selected,
+            icon,
+        }
+    }
 }
 
 fn translucent(color: Color, alpha: f32) -> Color {
@@ -237,7 +288,6 @@ fn launch_id(appearance: &std::path::Path, registry: &std::path::Path) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rndr_ui::{Contrast, UiTheme};
 
     #[test]
     fn launch_appearance_preserves_prior_remote_theme_and_native_override_without_writes() {
@@ -263,21 +313,6 @@ mod tests {
             std::fs::read(&appearance).unwrap(),
             br#"{"theme":"native-theme"}"#
         );
-    }
-
-    fn ratio(a: Color, b: Color) -> f32 {
-        let lum = |c: Color| {
-            let linear = |v: f32| {
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
-        };
-        let (a, b) = (lum(a), lum(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
     fn ids() -> Vec<String> {
@@ -313,6 +348,15 @@ mod tests {
                     palette: medousa.palette.clone(),
                     ..UiTheme::default()
                 };
+                let nav = NavigationColors::from_theme(&theme);
+                assert!(
+                    ratio(nav.icon, nav.selected) >= 3.,
+                    "{id} {appearance:?} selected nav icon"
+                );
+                assert!(
+                    ratio(theme.color(Secondary), nav.panel) >= 4.5,
+                    "{id} {appearance:?} sidebar text"
+                );
                 let c = |token| theme.color(token);
                 for surface in [Canvas, Navigation, Raised, ControlHover, Selected] {
                     for (ink, min) in [(Text, 4.5), (Secondary, 4.5), (Quiet, 3.0)] {

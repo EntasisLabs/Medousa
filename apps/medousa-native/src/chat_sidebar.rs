@@ -586,8 +586,6 @@ pub(super) fn header(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
-    let title = text(w, identity, "Chats", Typography::Emphasis).unwrap();
-    w.get_mut::<Layout>(title).unwrap().width = Size::Hug;
     let chip = container(
         w,
         Some(identity),

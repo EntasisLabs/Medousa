@@ -370,8 +370,6 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
             ..Default::default()
         },
     );
-    let title = text(w, tools, "Calendar", Typography::Emphasis).unwrap();
-    w.get_mut::<Layout>(title).unwrap().width = Size::Fill;
     tool(
         w,
         tools,

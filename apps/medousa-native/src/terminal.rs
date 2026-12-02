@@ -1120,8 +1120,6 @@ fn render(w: &mut World, d: &mut View) {
     d.actions.clear();
     let available = w.resource::<Service>().is_some_and(|s| !s.tx.is_closed());
     let title = sidebar_row(w, d.sidebar);
-    let label = text(w, title, "Terminal", Typography::Label).unwrap();
-    w.get_mut::<Layout>(label).unwrap().width = Size::Fill;
     visual::icon_action(
         w,
         title,

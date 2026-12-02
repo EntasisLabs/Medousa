@@ -1,6 +1,10 @@
 //! Identity-first bot shortcuts and a shared navigation editor. A bot shortcut
 //! resumes the daemon's primary conversation; it never creates a parallel chat.
-use crate::{bot_backend as api, routing::Binding, surfaces::SurfaceId};
+use crate::{
+    bot_backend as api,
+    routing::Binding,
+    surfaces::{NAV_RADIUS, NAV_TARGET, SurfaceId},
+};
 use medousa_types::BotProfile;
 use rndr_core::*;
 use rndr_ui::{
@@ -11,6 +15,7 @@ use rndr_ui::{
 use std::collections::HashMap;
 #[path = "bot_profile_view.rs"]
 mod profile_view;
+const RAIL_AVATAR: f32 = 28.;
 const PLUS: u64 = 0x424f_0001;
 const CLOSE: u64 = 0x424f_0002;
 const NEW: u64 = 0x424f_0003;
@@ -113,8 +118,8 @@ fn rail_button(
     props.enabled = enabled;
     let h = controls::IconButton::icon(w, p, UiId(id), icon, name, props).unwrap();
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Px(52.),
-        height: Size::Px(52.),
+        width: Size::Px(NAV_TARGET),
+        height: Size::Px(NAV_TARGET),
         padding: 2.,
         ..Layout::column()
     };
@@ -129,7 +134,7 @@ fn rail_button(
             min_height: 0.,
         },
     );
-    w.insert(h.root, Radius(14.));
+    w.insert(h.root, Radius(NAV_RADIUS));
     rndr_ui::inputs::Tooltip::attach(w, h.root, name).unwrap();
     h
 }
@@ -258,9 +263,10 @@ fn with(w: &mut World, f: impl FnOnce(&mut World, &mut State)) {
 }
 pub fn mount(w: &mut World, parent: Entity) {
     let rail = crate::surfaces::rail(w).unwrap();
+    let destinations = crate::surfaces::rail_destinations(w).unwrap();
     let shortcuts = panel(
         w,
-        rail,
+        destinations,
         Layout {
             width: Size::Fill,
             height: Size::Hug,
@@ -275,7 +281,7 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
-    if let Some(c) = w.get_mut::<Children>(rail) {
+    if let Some(c) = w.get_mut::<Children>(destinations) {
         c.list.retain(|e| *e != shortcuts);
         c.list.insert(1.min(c.list.len()), shortcuts);
     }
@@ -435,7 +441,7 @@ fn render(w: &mut World, s: &mut State) {
             w,
             s.shortcuts,
             Layout {
-                width: Size::Px(36.),
+                width: Size::Px(24.),
                 height: Size::Px(1.),
                 ..Layout::column()
             },
@@ -466,13 +472,13 @@ fn render(w: &mut World, s: &mut State) {
             w,
             e,
             bot.avatar_ref.as_deref().unwrap_or("jellyfish-default"),
-            44.,
+            RAIL_AVATAR,
         );
         w.insert(
             image,
             Absolute {
-                left: Some(4.),
-                top: Some(4.),
+                left: Some((NAV_TARGET - RAIL_AVATAR) / 2.),
+                top: Some((NAV_TARGET - RAIL_AVATAR) / 2.),
                 ..Default::default()
             },
         );
@@ -486,28 +492,15 @@ fn render(w: &mut World, s: &mut State) {
                 )) == crate::ui::active_chat_session(w)
             });
         if selected {
-            let mut color = bot_accent(s, &bot.bot_id.to_string())
-                .unwrap_or_else(|| crate::native_style::color(w, rndr_ui::Token::Accent));
-            color.a = 0.14;
-            let wash = panel(
-                w,
-                e,
-                Layout {
-                    width: Size::Px(48.),
-                    height: Size::Px(48.),
-                    ..Layout::column()
-                },
-            );
-            w.insert(
-                wash,
-                Absolute {
-                    left: Some(2.),
-                    top: Some(2.),
-                    ..Default::default()
-                },
-            );
-            w.insert(wash, color);
-            w.insert(wash, Radius(12.));
+            let wash = panel(w, e, Layout::column());
+            w.insert(wash, Absolute::fill(0.));
+            if let Some(color) = bot_accent(s, &bot.bot_id.to_string()) {
+                w.insert(wash, color);
+            } else {
+                crate::native_style::plane(w, wash, rndr_ui::Token::Accent);
+            }
+            w.insert(wash, Opacity(crate::theme::NAV_SELECTION_TINT));
+            w.insert(wash, Radius(NAV_RADIUS));
             // Artwork paints above the wash.
             if let Some(children) = w.get_mut::<Children>(e) {
                 children.list.retain(|child| *child != wash);
@@ -1524,7 +1517,7 @@ mod tests {
         assert_eq!(compact.y, crate::ui::chrome::FRAME_MARGIN);
         assert_eq!(
             compact.y + compact.h,
-            800. - crate::ui::chrome::FRAME_MARGIN
+            800. - 2. * crate::ui::chrome::FRAME_MARGIN
         );
         assert_eq!(
             compact.x + compact.w,
@@ -1825,7 +1818,7 @@ mod tests {
         });
     }
     #[test]
-    fn bot_and_edit_targets_keep_improved_geometry_on_original_rail() {
+    fn bot_and_customize_targets_match_the_destination_rail() {
         let mut app = fixture();
         let dir = tempfile::tempdir().unwrap();
         let _channels = crate::workshops::install_fixture(
@@ -1846,13 +1839,13 @@ mod tests {
                 .find(|e| w.has::<Focusable>(*e))
                 .expect("pinned bot target");
             let rect = w.get::<Rect>(target).unwrap();
-            assert_eq!((rect.w, rect.h), (52., 52.));
+            assert_eq!((rect.w, rect.h), (NAV_TARGET, NAV_TARGET));
             let artwork = children_of(w, target)
                 .into_iter()
                 .find(|e| w.has::<ImageView>(*e))
                 .unwrap();
             let image = w.get::<Rect>(artwork).unwrap();
-            assert_eq!((image.w, image.h), (44., 44.));
+            assert_eq!((image.w, image.h), (RAIL_AVATAR, RAIL_AVATAR));
             assert!((image.x + image.w / 2. - rect.x - rect.w / 2.).abs() < 0.1);
             assert!((image.y + image.h / 2. - rect.y - rect.h / 2.).abs() < 0.1);
             for node in w.entities_with::<Semantics>() {
@@ -1860,7 +1853,7 @@ mod tests {
                     && w.has::<Focusable>(node)
                 {
                     let r = w.get::<Rect>(node).unwrap();
-                    assert_eq!((r.w, r.h), (52., 52.));
+                    assert_eq!((r.w, r.h), (NAV_TARGET, NAV_TARGET));
                     assert!(
                         r.y >= 0. && r.y + r.h <= height,
                         "footer must remain reachable: {r:?}"
