@@ -193,6 +193,7 @@ pub fn app() -> App {
     app.add_plugin(MarkdownPlugin);
     app.add_plugin(SelectablePlugin);
     app.add_system(Schedule::PostUpdate, timeline::code_blocks::sync);
+    app.add_system(Schedule::PostUpdate, timeline::table_copy::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
     app.add_plugin(rndr_markdown_ui::MarkdownPlugin);
     app.add_plugin(rndr_term::TerminalPlugin);

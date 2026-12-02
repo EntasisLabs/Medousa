@@ -1769,3 +1769,53 @@ fn chat_code_cards_visual_acceptance() {
     }
     assert_eq!(count, 3);
 }
+
+#[test]
+#[ignore = "Native chat table-copy action visual acceptance"]
+fn chat_table_copy_visual_acceptance() {
+    let (mut app, _rx) = fixture();
+    let clock = ManualClock::handle();
+    app.set_clock(clock.clone());
+    let settle = |app: &mut App| {
+        for _ in 0..20 {
+            clock.advance(std::time::Duration::from_millis(16));
+            app.update();
+        }
+    };
+    app.world_mut().resource_mut::<Model>().unwrap().chat.hydrate("tables".into(),"a".into(),vec![
+        serde_json::json!({"entry_id":"summary","entry_seq":1,"role":"assistant","content":"Here are the results from the workshop.\n\n| Component | Owner | Status |\n| --- | --- | --- |\n| Session catalog | Medousa | Verified |\n| Native sidebar | Codex | In review |"})
+    ],None).unwrap();
+    settle(&mut app);
+    let w = app.world();
+    let control = |name| {
+        w.query::<Semantics>()
+            .iter()
+            .find_map(|(e, s)| {
+                (s.name.as_deref() == Some(name) && w.has::<Button>(*e)).then_some(*e)
+            })
+            .unwrap()
+    };
+    let copy = control("Copy message");
+    let table = control("Copy table");
+    let opacity = |app: &App, e| app.world().get::<Opacity>(e).unwrap().0;
+    assert_eq!((opacity(&app, copy), opacity(&app, table)), (0., 0.));
+    let at = w.get::<Rect>(table).unwrap();
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .pointer
+        .position = [at.x + 4., at.y + 4.];
+    settle(&mut app);
+    render_dark(&mut app, "native-chat-table-copy");
+    assert_eq!((opacity(&app, copy), opacity(&app, table)), (1., 1.));
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .pointer
+        .position = [0., 0.];
+    settle(&mut app);
+    assert_eq!((opacity(&app, copy), opacity(&app, table)), (0., 0.));
+    app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(table);
+    settle(&mut app);
+    assert_eq!(opacity(&app, table), 1.);
+}

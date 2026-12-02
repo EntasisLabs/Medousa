@@ -37,6 +37,11 @@ inside a folded preview. Blocks longer than 12 lines have a **Show all** control
 When a line exceeds the available width, use **Wrap lines** or **Unwrap** to
 switch between reading the line in place and scrolling horizontally.
 
+Hover over a reply to reveal the grid icon, or use Tab to focus **Copy table**.
+Activate it to copy the header and rows. If the reply contains several tables,
+choose one by its column headings. The clipboard includes a formatted table and
+tab-separated text for pasting into documents or spreadsheets.
+
 Switching to Notes, Code, or Reviews keeps chat tabs, split panes, unsent drafts, undo history and
 background streams in this window. Returning restores the chat workspace. Chat
 send shortcuts do not send a message while another workspace is active.

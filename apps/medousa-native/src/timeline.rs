@@ -7,6 +7,8 @@ use rndr_core::*;
 use std::collections::{HashMap, HashSet};
 #[path = "chat_code_blocks.rs"]
 pub(super) mod code_blocks;
+#[path = "chat_table_copy.rs"]
+pub(super) mod table_copy;
 #[path = "tool_activity.rs"]
 mod tool_activity;
 pub use tool_activity::ToolDock;
@@ -229,6 +231,8 @@ fn sync_navigation(world: &mut World, root: Entity) {
         }
     }
 }
+struct RevealOnMessageHover;
+impl Component for RevealOnMessageHover {}
 struct CopyText(String);
 impl Component for CopyText {}
 struct RowBody;
@@ -259,22 +263,21 @@ fn reveal_copy(world: &mut World, root: Entity) {
     let pointer = world.resource::<Input>().map(|i| i.pointer.position);
     let focus = world.resource::<Focus>().and_then(|f| f.entity);
     for row in rows {
-        let Some(copy) = children_of(world, row)
-            .into_iter()
-            .find(|&e| world.has::<CopyText>(e))
-        else {
-            continue;
-        };
         let hovered = world.get::<Rect>(row).is_some_and(|r| {
             pointer.is_some_and(|[x, y]| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
         });
-        let focused = focus.is_some_and(|f| f == copy || is_descendant(world, f, copy));
-        visual::ease(
-            world,
-            copy,
-            motion::Prop::Opacity,
-            if hovered || focused { 1. } else { 0. },
-        );
+        for control in children_of(world, row) {
+            if world.has::<RevealOnMessageHover>(control) {
+                let focused =
+                    focus.is_some_and(|f| f == control || is_descendant(world, f, control));
+                visual::ease(
+                    world,
+                    control,
+                    motion::Prop::Opacity,
+                    if hovered || focused { 1. } else { 0. },
+                );
+            }
+        }
     }
 }
 
@@ -881,6 +884,7 @@ fn sync_row(
         .find(|&e| world.has::<CopyText>(e))
         .unwrap_or_else(|| {
             let copy = timeline_button(world, row.entity, 2, "Copy message", COPY);
+            world.insert(copy, RevealOnMessageHover);
             world.insert(copy, Opacity(0.));
             copy
         });
@@ -921,19 +925,28 @@ fn sync_row(
     if let Some(children) = world.get_mut::<Children>(body) {
         children.list = row.parts.iter().map(|p| p.entity).collect();
     }
-    if let Some(children) = world.get_mut::<Children>(row.entity) {
-        children.list = if item.role == ChatItemRole::User {
-            vec![copy, body]
-        } else {
-            vec![body, copy]
-        };
-    }
+    let mut ordered = if item.role == ChatItemRole::User {
+        vec![copy, body]
+    } else {
+        vec![body, copy]
+    };
+    table_copy::queue(
+        world,
+        row.entity,
+        body,
+        item.role != ChatItemRole::User,
+        &mut ordered,
+    );
+    world.get_mut::<Children>(row.entity).unwrap().list = ordered;
 }
 
 /// Host routes native button intents here before domain actions. Markdown's own
 /// text selection/copy remains handled by MarkdownPlugin.
 pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
-    if code_blocks::action(world, intent) || tool_activity::action(world, intent) {
+    if table_copy::action(world, intent)
+        || code_blocks::action(world, intent)
+        || tool_activity::action(world, intent)
+    {
         return true;
     }
     let command = rndr_ui::controls::host_intent(world, intent);
