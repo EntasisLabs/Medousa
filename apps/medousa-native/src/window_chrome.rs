@@ -418,6 +418,132 @@ struct TitlebarWrap {
 }
 impl Component for TitlebarWrap {}
 
+/// Gap between a content card and the window's right and bottom edges.
+pub const CARD_GUTTER: f32 = 8.;
+
+/// The chrome-colored holder of a [`visual::ContentCard`]: it supplies the
+/// gutter, and the band inset when the card reaches the window's top.
+struct CardWrap {
+    card: Entity,
+}
+impl Component for CardWrap {}
+
+/// Whether a content card was last given the card look or the flat one.
+struct SeatedCard(bool);
+impl Component for SeatedCard {}
+
+/// The container `entity` sits in, looking past a content card's holder:
+/// for code that sizes a card by the space its siblings share.
+pub(crate) fn container_of(world: &World, entity: Entity) -> Option<Entity> {
+    let parent = world.get::<Parent>(entity)?.entity;
+    if world.has::<CardWrap>(parent) {
+        world.get::<Parent>(parent).map(|p| p.entity)
+    } else {
+        Some(parent)
+    }
+}
+
+/// The card `entity` holds when it is a card's holder, else `entity`: for
+/// code that finds a pane by its place among its siblings.
+pub(crate) fn card_in(world: &World, entity: Entity) -> Entity {
+    world.get::<CardWrap>(entity).map_or(entity, |w| w.card)
+}
+
+fn gutter() -> Padding {
+    Padding {
+        top: 0.,
+        right: CARD_GUTTER,
+        bottom: CARD_GUTTER,
+        left: 0.,
+    }
+}
+
+/// A card already rests on something lifted, such as a multiplexer pane.
+fn nested(world: &World, card: Entity) -> bool {
+    let mut cursor = world.get::<Parent>(card).map(|p| p.entity);
+    while let Some(e) = cursor {
+        if !world.has::<CardWrap>(e) && world.has::<light::Elevation>(e) {
+            return true;
+        }
+        cursor = world.get::<Parent>(e).map(|p| p.entity);
+    }
+    false
+}
+
+/// Remove a card's holder, putting the card back in its place.
+fn unseat(world: &mut World, card: Entity, holder: Entity) {
+    let Some(parent) = world.get::<Parent>(holder).map(|p| p.entity) else {
+        return;
+    };
+    world.remove::<Parent>(card);
+    world.insert(card, Parent { entity: parent });
+    if let Some(index) = world
+        .get::<Children>(parent)
+        .and_then(|c| c.list.iter().position(|&c| c == holder))
+    {
+        world.get_mut::<Children>(parent).unwrap().list[index] = card;
+    }
+    if let Some(children) = world.get_mut::<Children>(holder) {
+        children.list.retain(|&c| c != card);
+    }
+    despawn(world, holder);
+}
+
+/// Seat every content card in its holder, keep holders sized and shown like
+/// their cards, and drop holders whose card is gone. A card nested in a
+/// lifted surface goes back to a flat plane with no holder.
+fn seat_cards(world: &mut World) {
+    for card in world.entities_with::<visual::ContentCard>() {
+        let parent = world.get::<Parent>(card).map(|p| p.entity);
+        let wrapped = parent.filter(|p| world.has::<CardWrap>(*p));
+        let seated = !nested(world, card);
+        if world.get::<SeatedCard>(card).map(|s| s.0) != Some(seated) {
+            visual::seat_content_card(world, card, seated);
+            world.insert(card, SeatedCard(seated));
+        }
+        if !seated {
+            if let Some(holder) = wrapped {
+                unseat(world, card, holder);
+            }
+            continue;
+        }
+        let holder = match parent {
+            Some(p) if world.has::<CardWrap>(p) => p,
+            Some(p) => {
+                let holder = world.spawn((Layout::column(), CardWrap { card }, gutter()));
+                world.insert(holder, Parent { entity: p });
+                let children = world.get_mut::<Children>(p).unwrap();
+                let index = children.list.iter().position(|&c| c == card).unwrap();
+                children.list[index] = holder;
+                world.remove::<Parent>(card);
+                set_parent(world, card, holder);
+                holder
+            }
+            None => continue,
+        };
+        let inner = *world.get::<Layout>(card).unwrap();
+        let layout = world.get_mut::<Layout>(holder).unwrap();
+        layout.width = if inner.width == Size::Fill {
+            Size::Fill
+        } else {
+            inner.width
+        };
+        layout.height = Size::Fill;
+        layout.min_width = inner.min_width;
+        world.get_mut::<Layout>(card).unwrap().height = Size::Fill;
+        visual::plane(world, holder, visual::navigation());
+        // A lane collapsed to nothing takes its gutter with it.
+        let collapsed = inner.width == Size::Px(0.);
+        show(world, holder, !world.has::<Hidden>(card) && !collapsed);
+    }
+    for holder in world.entities_with::<CardWrap>() {
+        let card = world.get::<CardWrap>(holder).unwrap().card;
+        if !world.is_alive(card) || world.get::<Parent>(card).map(|p| p.entity) != Some(holder) {
+            despawn(world, holder);
+        }
+    }
+}
+
 /// Put `pane` inside a wrapper that takes its place among its siblings.
 fn wrap(world: &mut World, pane: Entity) -> Entity {
     let parent = world.get::<Parent>(pane).unwrap().entity;
@@ -503,6 +629,7 @@ fn inset_panes(world: &mut World, rising: bool) {
     let Some(body) = world.resource::<Chrome>().map(|c| c.body) else {
         return;
     };
+    seat_cards(world);
     let mut panes = Vec::new();
     let mut stack = children_of(world, body);
     while let Some(entity) = stack.pop() {
@@ -512,7 +639,10 @@ fn inset_panes(world: &mut World, rising: bool) {
         if rising && world.has::<RisesIntoTitlebar>(entity) {
             continue;
         }
-        if let Some(wrap) = world.get::<TitlebarWrap>(entity).map(|w| w.pane) {
+        if world.has::<CardWrap>(entity) {
+            // A card's holder takes the band inset; the card is left alone.
+            panes.push(entity);
+        } else if let Some(wrap) = world.get::<TitlebarWrap>(entity).map(|w| w.pane) {
             if sync_wrap(world, entity, wrap) {
                 panes.push(entity);
             }
@@ -525,6 +655,24 @@ fn inset_panes(world: &mut World, rising: bool) {
         }
     }
     for &pane in &panes {
+        if world.has::<CardWrap>(pane) {
+            if !world.has::<TitlebarInset>(pane) {
+                world.insert(
+                    pane,
+                    TitlebarInset {
+                        authored: Some(gutter()),
+                    },
+                );
+            }
+            let padded = Padding {
+                top: HEIGHT,
+                ..gutter()
+            };
+            if world.get::<Padding>(pane) != Some(&padded) {
+                world.insert(pane, padded);
+            }
+            continue;
+        }
         if !world.has::<TitlebarInset>(pane) {
             let authored = world.get::<Padding>(pane).copied();
             world.insert(pane, TitlebarInset { authored });
@@ -828,6 +976,61 @@ pub fn polish(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn card_holder(world: &World, card: Entity) -> Option<Entity> {
+        world
+            .get::<Parent>(card)
+            .map(|p| p.entity)
+            .filter(|p| world.has::<CardWrap>(*p))
+    }
+    fn shown_card(world: &World, root: Entity) -> Entity {
+        world
+            .entities_with::<visual::ContentCard>()
+            .into_iter()
+            .find(|e| {
+                crate::surfaces::descendant(world, *e, root)
+                    && world.get::<Rect>(*e).is_some_and(|r| r.w > 300.)
+            })
+            .expect("a content card in the shown destination")
+    }
+    #[test]
+    fn destinations_seat_their_main_area_as_a_card_on_the_chrome() {
+        use crate::surfaces::{SurfaceId, root, select};
+        let mut app = fixture();
+        // A main area that reaches the window's top sits below the band.
+        select(app.world_mut(), SurfaceId::Notes);
+        for _ in 0..4 {
+            app.update();
+        }
+        let w = app.world();
+        let card = shown_card(w, root(w, SurfaceId::Notes).unwrap());
+        let holder = card_holder(w, card).expect("seated in a holder");
+        assert_eq!(
+            w.get::<Padding>(holder).copied(),
+            Some(Padding {
+                top: HEIGHT,
+                ..gutter()
+            })
+        );
+        assert!(w.get::<light::Elevation>(card).is_some_and(|h| h.0 > 0.));
+        assert!(w.get::<ClipRounded>(card).is_some());
+        let r = *w.get::<Rect>(card).unwrap();
+        assert!((r.y - HEIGHT).abs() < 0.5, "below the band: {r:?}");
+        assert!(r.x + r.w <= 1200. - CARD_GUTTER + 0.5, "{r:?}");
+        assert!(r.y + r.h <= 850. - CARD_GUTTER + 0.5, "{r:?}");
+        // Chat's conversation is already below its header: gutter only.
+        select(app.world_mut(), SurfaceId::Chat);
+        for _ in 0..4 {
+            app.update();
+        }
+        let w = app.world();
+        let card = shown_card(w, root(w, SurfaceId::Chat).unwrap());
+        let holder = card_holder(w, card).expect("seated in a holder");
+        assert_eq!(w.get::<Padding>(holder).copied(), Some(gutter()));
+        // The holder is the chrome, and code that finds the pane by place
+        // can look through it.
+        assert_eq!(card_in(w, holder), card);
+        assert_eq!(card_in(w, card), card);
+    }
     fn fixture() -> App {
         let mut app = super::super::app();
         app.world_mut().insert_resource(Viewport::new(1200., 850.));

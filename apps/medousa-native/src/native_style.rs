@@ -408,6 +408,33 @@ pub fn surface(world: &mut World, entity: Entity, role: Surface) {
     surface_filled(world, entity, role, role.fill());
 }
 
+/// A destination's main area. It is seated as a card on the chrome: below
+/// the window band when it reaches the window's top, and inset from the
+/// window's right and bottom edges (see `window_chrome`).
+pub struct ContentCard;
+impl Component for ContentCard {}
+
+/// Marks `entity` as its destination's main area: the content plane as a
+/// card, clipped to its corners, with everything around it on the chrome.
+/// Inside something already lifted (a multiplexer pane), it stays a flat
+/// content plane instead, so cards never nest.
+pub fn content_card(world: &mut World, entity: Entity) {
+    world.insert(entity, ContentCard);
+    seat_content_card(world, entity, true);
+}
+
+/// Give a marked area the card look, or the flat plane it has when nested.
+pub fn seat_content_card(world: &mut World, entity: Entity, seated: bool) {
+    if seated {
+        surface(world, entity, Surface::Card);
+        let radius = world.get::<Radius>(entity).map_or(0., |r| r.0);
+        world.insert(entity, ClipRounded::radius(radius));
+    } else {
+        surface(world, entity, Surface::Content);
+        world.remove::<ClipRounded>(entity);
+    }
+}
+
 /// [`surface`] with another fill, for a card that should read as raised
 /// rather than as the plane it rests on.
 pub fn surface_filled(world: &mut World, entity: Entity, role: Surface, fill: Token) {

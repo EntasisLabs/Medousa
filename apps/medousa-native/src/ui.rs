@@ -533,7 +533,9 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
         gap: 4.,
         ..Layout::column()
     };
-    visual::surface(world, content.root, visual::Surface::Content);
+    // The conversation and an open exchange are each a card; the tool panel
+    // docks beside them on the chrome.
+    visual::surface(world, content.root, visual::Surface::Navigation);
     // Both lanes retain their entities and source documents across thread toggles.
     world.get_mut::<Layout>(content.content).unwrap().axis = Axis::Row;
     // A round's tool panel docks here, beside the conversation and composer.
@@ -548,6 +550,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
             ..Layout::column()
         },
     );
+    visual::content_card(world, main);
     let exchange = collaboration::mount(world, main, content.content);
     let timeline = timeline::setup(world, main);
     // A separate retained surface keeps the timeline and its scroll position

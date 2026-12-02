@@ -622,7 +622,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     w.get_mut::<Layout>(rows).unwrap().padding = 4.;
     w.insert(rows, Scroll::default());
     let content = column(w, root, Size::Fill, Size::Fill);
-    visual::surface(w, content, visual::Surface::Content);
+    visual::content_card(w, content);
     let tabs = column(w, content, Size::Fill, Size::Hug);
     let toolbar = column(w, content, Size::Fill, Size::Hug);
     let panel = column(w, content, Size::Fill, Size::Px(240.));

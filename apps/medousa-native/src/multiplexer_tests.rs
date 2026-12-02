@@ -848,3 +848,35 @@ fn pane_headers_rise_into_the_titlebar_and_the_band_steps_aside() {
     }
     assert!(crate::ui::chrome::titlebar_overlay(app.world()).is_none());
 }
+
+#[test]
+fn a_chat_in_a_pane_is_not_a_card_within_a_card() {
+    let mut app = fixture();
+    let a = chat(&mut app, "pane-chat", "Inside a pane.");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    for _ in 0..4 {
+        app.update();
+    }
+    let w = app.world();
+    let nested: Vec<Entity> = w
+        .entities_with::<crate::native_style::ContentCard>()
+        .into_iter()
+        .filter(|card| {
+            let mut e = w.get::<Parent>(*card).map(|p| p.entity);
+            while let Some(p) = e {
+                if w.has::<rndr_core::light::Elevation>(p) {
+                    return true;
+                }
+                e = w.get::<Parent>(p).map(|p| p.entity);
+            }
+            false
+        })
+        .collect();
+    assert!(!nested.is_empty(), "the chat sits in a pane card");
+    for card in nested {
+        let parent = w.get::<Parent>(card).unwrap().entity;
+        assert_eq!(crate::ui::chrome::card_in(w, parent), parent, "no holder");
+        assert!(w.get::<rndr_core::light::Elevation>(card).is_none(), "flat");
+    }
+}

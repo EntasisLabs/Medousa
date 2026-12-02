@@ -337,7 +337,8 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
             bottom: 0.,
         },
     );
-    visual::plane(world, root, visual::raised());
+    // A lane of its own beside the conversation: a card like it.
+    visual::content_card(world, root);
     let approvals = container(
         world,
         Some(root),
@@ -738,11 +739,11 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
     let open = selected.is_some();
     // Compact windows use one lane, but both lanes remain mounted. A wide
     // window always keeps the main conversation and its composer usable.
-    let available = world
-        .get::<Parent>(ui.exchange.root)
-        .and_then(|p| world.get::<Rect>(p.entity))
+    // The lanes share a row; each may sit in its content card's holder.
+    let available = crate::ui::chrome::container_of(world, ui.exchange.root)
+        .and_then(|p| world.get::<Rect>(p))
         .map_or(1000., |r| r.w);
-    if let Some(parent) = world.get::<Parent>(ui.exchange.root).map(|p| p.entity) {
+    if let Some(parent) = crate::ui::chrome::container_of(world, ui.exchange.root) {
         world.get_mut::<Layout>(parent).unwrap().gap = if open { 4. } else { 0. };
     }
     let narrow = available < 860.;

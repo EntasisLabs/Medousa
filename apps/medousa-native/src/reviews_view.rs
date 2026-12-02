@@ -563,7 +563,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::row()
         },
     );
-    visual::surface(w, root, visual::Surface::Content);
+    visual::surface(w, root, visual::Surface::Navigation);
     let sidebar = panel(
         w,
         root,
@@ -601,6 +601,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
             ..Layout::column()
         },
     );
+    visual::content_card(w, main);
     let detail = panel(
         w,
         main,

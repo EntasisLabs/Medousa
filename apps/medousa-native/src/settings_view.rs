@@ -40,6 +40,7 @@ pub(super) fn mount(w: &mut World, root: Entity) -> (Entity, Entity) {
         },
     );
     w.insert(scroll, Scroll::default());
+    visual::content_card(w, scroll);
     w.insert(
         scroll,
         Align {

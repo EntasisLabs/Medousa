@@ -136,6 +136,15 @@ struct SurfaceHost {
     icons: [Entity; SURFACE_COUNT],
     icon_keys: [Option<(u32, [u8; 4], bool)>; SURFACE_COUNT],
     focus: [Option<Entity>; VIEW_COUNT],
+    /// The selection pill behind the tiles, and the destination and offset
+    /// it was last sent to.
+    marker: Entity,
+    marker_at: Option<(usize, f32)>,
+    /// The rail's frame, which carries its color behind the pill.
+    frame: Entity,
+    /// The person has pressed or typed since launch. Until then the pill
+    /// snaps: a restored or scripted destination should not animate in.
+    interacted: bool,
 }
 fn panel(world: &mut World, parent: Entity, layout: Layout) -> Entity {
     let entity = world.spawn((layout,));
@@ -145,18 +154,48 @@ fn panel(world: &mut World, parent: Entity, layout: Layout) -> Entity {
 /// Mount registered destinations once. Only real destinations get rail entries.
 /// Further surfaces can supply their own retained root without changing Chat.
 pub fn mount(world: &mut World, root: Entity) -> Entity {
-    let rail = panel(
+    // The rail is a frame holding two layers that fill it, painted in order:
+    // the selection pill's lane, then the tiles. The frame carries the
+    // rail's color; the tile column above it stays clear so the pill shows.
+    let frame = panel(
         world,
         root,
         Layout {
             width: Size::Px(RAIL_WIDTH),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    crate::native_style::plane(world, frame, crate::native_style::rail());
+    let fill = Absolute {
+        left: Some(0.),
+        top: Some(0.),
+        right: Some(0.),
+        bottom: Some(0.),
+    };
+    let lane = panel(
+        world,
+        frame,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    world.insert(lane, fill);
+    world.insert(lane, IgnorePointer);
+    let rail = panel(
+        world,
+        frame,
+        Layout {
+            width: Size::Fill,
             height: Size::Fill,
             padding: 8.,
             gap: 8.,
             ..Layout::column()
         },
     );
-    crate::native_style::plane(world, rail, crate::native_style::rail());
+    world.insert(rail, fill);
     world.insert(rail, ResolvedColor);
     // The rail's open top holds the traffic lights and drags the window.
     world.insert(rail, WindowDrag);
@@ -174,6 +213,25 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Default::default()
         },
     );
+    // One selection pill behind the tiles. It slides to the current
+    // destination instead of each tile fading its own fill in and out.
+    let marker = world.spawn((
+        Layout {
+            width: Size::Px(NAV_TARGET),
+            height: Size::Px(NAV_TARGET),
+            ..Layout::column()
+        },
+        Absolute {
+            left: Some((RAIL_WIDTH - NAV_TARGET) / 2.),
+            top: Some(0.),
+            ..Default::default()
+        },
+        Radius(12.),
+        IgnorePointer,
+        Hidden,
+    ));
+    set_parent(world, marker, lane);
+    crate::native_style::plane(world, marker, Token::Selected);
     let mut tiles = Vec::new();
     let mut buttons = Vec::new();
     let mut icons = Vec::new();
@@ -287,6 +345,8 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
             ..Layout::column()
         },
     );
+    // Destinations sit on the chrome; each one's main area is a card on it.
+    crate::native_style::surface(world, content, crate::native_style::Surface::Navigation);
     let roots = [
         "Chat",
         "Notes",
@@ -338,6 +398,10 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         icons: icons.try_into().ok().expect("one icon per surface"),
         icon_keys: [None; SURFACE_COUNT],
         focus: [None; VIEW_COUNT],
+        marker,
+        marker_at: None,
+        frame,
+        interacted: false,
     });
     roots[0]
 }
@@ -582,7 +646,6 @@ pub fn chrome(world: &mut World) {
     };
     let tiles = host.tiles;
     let buttons = host.buttons;
-    let rail = host.rail;
     let icons = host.icons;
     let icon_keys = host.icon_keys;
     let px = (NAV_ICON
@@ -598,28 +661,66 @@ pub fn chrome(world: &mut World) {
         .and_then(|input| hit_test(world, input.pointer.position[0], input.pointer.position[1]));
     let theme = world.resource::<UiTheme>().cloned().unwrap_or_default();
     let curve = crate::native_style::anim::QUICK;
-    crate::native_style::plane(world, rail, crate::native_style::rail());
+    let (frame, rail) = {
+        let host = world.resource::<SurfaceHost>().unwrap();
+        (host.frame, host.rail)
+    };
+    crate::native_style::plane(world, frame, crate::native_style::rail());
+    // The window band pads the frame; the tile layer fills the frame, so it
+    // takes that inset on top of its own.
+    let inset = world
+        .get::<Padding>(frame)
+        .copied()
+        .unwrap_or(Padding::all(0.));
+    let padded = Padding {
+        top: inset.top + 8.,
+        right: inset.right + 8.,
+        bottom: inset.bottom + 8.,
+        left: inset.left + 8.,
+    };
+    if world.get::<Padding>(rail) != Some(&padded) {
+        world.insert(rail, padded);
+    }
+    let touched = world
+        .resource::<Input>()
+        .is_some_and(|i| i.pointer.pressed || !i.keys.is_empty() || i.key.is_some());
+    if touched {
+        world.resource_mut::<SurfaceHost>().unwrap().interacted = true;
+    }
+    place_marker(world, active);
     for i in 0..SURFACE_COUNT {
         let pressed = interaction_pressed(world, buttons[i].root);
         let hovered = hover.is_some_and(|e| descendant(world, e, buttons[i].root));
+        // At rest a tile is clear, so the selection pill behind it shows.
         let fill = if pressed && theme.contrast == Contrast::High {
-            Token::Text
+            Some(Token::Text)
         } else if pressed {
-            Token::ControlPressed
+            Some(Token::ControlPressed)
         } else if hovered {
-            Token::ControlHover
-        } else if i == active {
-            Token::Selected
+            Some(Token::ControlHover)
         } else {
-            crate::native_style::rail()
+            None
         };
         // Style only the tile and inner face/border. The canonical root/gap
         // still owns keyboard focus, release activation and cancellation.
         let face = world.get::<Parent>(buttons[i].label).unwrap().entity;
         let border = world.get::<Parent>(face).unwrap().entity;
-        let color = crate::native_style::color(world, fill);
+        let color = match fill {
+            Some(token) => crate::native_style::color(world, token),
+            None => crate::native_style::color(world, crate::native_style::rail()).with_alpha(0.),
+        };
+        let background = match fill {
+            Some(token) => token.into(),
+            None => UiColor::Explicit(color),
+        };
         for entity in [tiles[i], border, face] {
-            crate::native_style::plane(world, entity, fill);
+            world.insert(
+                entity,
+                UiStyle {
+                    background: Some(background),
+                    ..Default::default()
+                },
+            );
             if world.get::<Color>(entity).is_none() {
                 world.insert(entity, color);
             }
@@ -670,6 +771,46 @@ pub fn chrome(world: &mut World) {
             .into();
         }
     }
+}
+
+/// Slide the selection pill to the current destination's tile, or hide it
+/// when no tile is current (a bot holds the selection) or the tile is not
+/// shown. It slides only when the person moves to another destination: its
+/// first placement, a destination chosen before they have pressed or typed
+/// anything, and the same tile moving as the rail reflows, all snap.
+fn place_marker(world: &mut World, active: usize) {
+    let host = world.resource::<SurfaceHost>().unwrap();
+    let (marker, at, interacted) = (host.marker, host.marker_at, host.interacted);
+    let holder = world.get::<Parent>(marker).map(|p| p.entity);
+    let target = host.tiles.get(active).copied().and_then(|tile| {
+        if world.has::<Hidden>(tile) {
+            return None;
+        }
+        let (tile, base) = (world.get::<Rect>(tile)?, world.get::<Rect>(holder?)?);
+        Some(tile.y - base.y)
+    });
+    let Some(y) = target else {
+        world.insert(marker, Hidden);
+        world.resource_mut::<SurfaceHost>().unwrap().marker_at = None;
+        return;
+    };
+    world.remove::<Hidden>(marker);
+    if at == Some((active, y)) {
+        return;
+    }
+    match at {
+        Some((from, _)) if from != active && interacted => {
+            motion::animate(
+                world,
+                marker,
+                motion::Prop::Y,
+                y,
+                crate::native_style::anim::MOVE,
+            );
+        }
+        _ => motion::set(world, marker, motion::Prop::Y, y),
+    }
+    world.resource_mut::<SurfaceHost>().unwrap().marker_at = Some((active, y));
 }
 
 // The GPU caches textures by identity, so appearance and DPI variants need
@@ -1012,6 +1153,82 @@ mod tests {
         app.world_mut().resource_mut::<Input>().unwrap().key = None;
         frames(&mut app, &clock, 1);
         assert_eq!(active(app.world()), SurfaceId::Chat);
+    }
+    fn marker_y(app: &App) -> f32 {
+        let host = app.world().resource::<SurfaceHost>().unwrap();
+        let rail = app.world().get::<Rect>(host.rail).unwrap().y;
+        app.world().get::<Rect>(host.marker).unwrap().y - rail
+            + app
+                .world()
+                .get::<Transform>(host.marker)
+                .map_or(0., |t| t.translate[1])
+    }
+    fn tile_y(app: &App, surface: SurfaceId) -> f32 {
+        let host = app.world().resource::<SurfaceHost>().unwrap();
+        let rail = app.world().get::<Rect>(host.rail).unwrap().y;
+        app.world()
+            .get::<Rect>(host.tiles[surface.index()])
+            .unwrap()
+            .y
+            - rail
+    }
+    #[test]
+    fn the_selection_pill_slides_to_the_current_destination() {
+        let mut app = app();
+        let clock = ManualClock::handle();
+        app.set_clock(clock.clone());
+        frames(&mut app, &clock, 3);
+        let marker = app.world().resource::<SurfaceHost>().unwrap().marker;
+        assert!(!app.world().has::<Hidden>(marker));
+        assert_eq!(
+            marker_y(&app),
+            tile_y(&app, SurfaceId::Chat),
+            "placed, not slid"
+        );
+        // Chosen in code before anyone has touched the app: it snaps.
+        select(app.world_mut(), SurfaceId::Notes);
+        frames(&mut app, &clock, 1);
+        assert!((marker_y(&app) - tile_y(&app, SurfaceId::Notes)).abs() < 0.5);
+        select(app.world_mut(), SurfaceId::Chat);
+        frames(&mut app, &clock, 1);
+        // A click on Calendar slides it there.
+        let button = app.world().resource::<SurfaceHost>().unwrap().buttons
+            [SurfaceId::Calendar.index()]
+        .root;
+        let rect = *app.world().get::<Rect>(button).unwrap();
+        let point = [rect.x + rect.w / 2., rect.y + rect.h / 2.];
+        pointer(&mut app, point, true, false);
+        frames(&mut app, &clock, 1);
+        pointer(&mut app, point, false, true);
+        frames(&mut app, &clock, 1);
+        pointer(&mut app, [500., 400.], false, false);
+        assert_eq!(active(app.world()), SurfaceId::Calendar);
+        frames(&mut app, &clock, 2);
+        let (from, to) = (
+            tile_y(&app, SurfaceId::Chat),
+            tile_y(&app, SurfaceId::Calendar),
+        );
+        let mid = marker_y(&app);
+        assert!(mid > from && mid < to, "on its way: {from} < {mid} < {to}");
+        frames(&mut app, &clock, 60);
+        assert!((marker_y(&app) - to).abs() < 0.5, "settled on the tile");
+        // Under reduced motion it jumps.
+        publish_system_appearance(
+            app.world_mut(),
+            SystemAppearance {
+                reduced_motion: true,
+                ..Default::default()
+            },
+        );
+        select(app.world_mut(), SurfaceId::Notes);
+        frames(&mut app, &clock, 2);
+        assert!((marker_y(&app) - tile_y(&app, SurfaceId::Notes)).abs() < 0.5);
+        // A resting tile is clear so the pill shows through it.
+        let tile = app.world().resource::<SurfaceHost>().unwrap().tiles[SurfaceId::Notes.index()];
+        match app.world().get::<UiStyle>(tile).unwrap().background {
+            Some(UiColor::Explicit(c)) => assert_eq!(c.a, 0.),
+            other => panic!("resting tile fill {other:?}"),
+        }
     }
     #[test]
     fn nav_reduced_motion_disables_press_scaling_but_keeps_feedback() {

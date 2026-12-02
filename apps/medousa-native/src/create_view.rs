@@ -41,6 +41,7 @@ pub(super) fn mount(w: &mut World, root: Entity, slot_id: u64) -> Parts {
             ..Layout::column()
         },
     );
+    crate::native_style::content_card(w, main);
     let editor = panel(
         w,
         main,

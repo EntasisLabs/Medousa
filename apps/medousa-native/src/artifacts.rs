@@ -223,7 +223,7 @@ pub fn mount(w: &mut World, root: Entity) {
     let list = column(w, sidebar, true);
     w.insert(list, Scroll::default());
     let main = column(w, root, true);
-    visual::plane(w, main, visual::canvas());
+    visual::content_card(w, main);
     // The shared window chrome already identifies this destination. Keep one
     // compact document toolbar instead of stacking another surface heading.
     w.get_mut::<Layout>(main).unwrap().gap = 0.;
