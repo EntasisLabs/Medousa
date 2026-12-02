@@ -102,6 +102,7 @@ impl Default for Preferences {
 struct Picture {
     path: PathBuf,
     pixels: image::RgbaImage,
+    tones: Tones,
 }
 type Load = Result<Option<Picture>, String>;
 #[derive(Default)]
@@ -110,9 +111,12 @@ pub struct Appearance {
     file: Option<PathBuf>,
     pending: Option<Mutex<mpsc::Receiver<Load>>>,
     size: Option<(u32, u32)>,
+    tones: Option<Tones>,
     generation: u64,
     pub notice: String,
     dirty: bool,
+    /// Whether Settings last showed the legibility note.
+    boosted: bool,
 }
 impl Appearance {
     pub fn loading(&self) -> bool {
@@ -169,7 +173,12 @@ fn decode(path: PathBuf) -> Result<Picture, String> {
         image
     }
     .into_rgba8();
-    Ok(Picture { path, pixels })
+    let tones = Tones::measure(&pixels);
+    Ok(Picture {
+        path,
+        pixels,
+        tones,
+    })
 }
 fn load(w: &mut World, path: Option<PathBuf>) {
     let wake = frame_wake(w);
@@ -209,6 +218,7 @@ pub fn edit(w: &mut World, edit: Edit) {
         Edit::Remove => {
             state.prefs.wallpaper = None;
             state.size = None;
+            state.tones = None;
             state.pending = None;
         }
         Edit::Effect(value) => state.prefs.effect = value,
@@ -289,6 +299,7 @@ pub fn update(w: &mut World) -> bool {
                     .expect("decoded RGBA size");
                 let state = w.resource_mut::<Appearance>().unwrap();
                 state.size = Some((width, height));
+                state.tones = Some(image.tones);
                 state.dirty |= state.prefs.wallpaper.as_ref() != Some(&image.path);
                 state.prefs.wallpaper = Some(image.path);
             }
@@ -300,7 +311,13 @@ pub fn update(w: &mut World) -> bool {
         }
     }
     let dragging = w.resource::<Input>().is_some_and(|i| i.pointer.down);
+    // The legibility note follows the sliders once a drag ends.
+    let boosted = legibility_boosted(w);
     let state = w.resource_mut::<Appearance>().unwrap();
+    if !dragging && state.boosted != boosted {
+        state.boosted = boosted;
+        redraw = true;
+    }
     if state.dirty && !dragging {
         state.dirty = false;
         if let Some(file) = &state.file
@@ -344,6 +361,144 @@ fn cover(size: (u32, u32), rect: Rect) -> [f32; 4] {
     let dy = (1. - ratio.recip().min(1.)) * 0.5;
     [dx, dy, 1. - dx, 1. - dy]
 }
+/// The wallpaper's lightest and darkest areas, each the average of a block
+/// about a line of text tall on a typical window. Measured once, off the UI
+/// thread, when the image loads. Alpha is how much of the block the image
+/// covers; the rest shows the theme background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Tones {
+    pub light: Color,
+    pub dark: Color,
+}
+
+impl Tones {
+    /// Grid cells along the longer side.
+    const GRID: u32 = 48;
+
+    fn measure(pixels: &image::RgbaImage) -> Self {
+        let (w, h) = pixels.dimensions();
+        let (cols, rows) = if w >= h {
+            (Self::GRID, (Self::GRID * h / w.max(1)).max(1))
+        } else {
+            ((Self::GRID * w / h.max(1)).max(1), Self::GRID)
+        };
+        // Area averaging, so each cell is the mean a blurred panel would see.
+        let grid = image::imageops::thumbnail(pixels, cols, rows);
+        let mut cells: Vec<Color> = grid
+            .pixels()
+            .map(|p| {
+                let [r, g, b, a] = p.0.map(|v| f32::from(v) / 255.);
+                Color::rgba(r, g, b, a)
+            })
+            .collect();
+        cells.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
+        // Percentiles, so a few specks of highlight do not decide the look.
+        let at = |q: f32| cells[((cells.len() - 1) as f32 * q).round() as usize];
+        Self {
+            light: at(0.95),
+            dark: at(0.05),
+        }
+    }
+
+    /// The tones as an effect redraws them.
+    fn through(self, effect: Effect, theme: &UiTheme) -> Self {
+        let map = |c: Color| match effect {
+            Effect::Duotone => {
+                let l = luminance(c).clamp(0., 1.);
+                let (lo, hi) = (theme.color(Token::Content), theme.color(Token::Accent));
+                crate::theme::over(hi, lo, l).with_alpha(c.a)
+            }
+            Effect::Grayscale => {
+                let l = luminance(c);
+                Color::rgba(l, l, l, c.a)
+            }
+            _ => c,
+        };
+        Self {
+            light: map(self.light),
+            dark: map(self.dark),
+        }
+    }
+}
+
+/// `color` at `alpha` over opaque `base`, blended in linear light as the
+/// renderer composites translucent layers. (Blending sRGB values directly
+/// predicts a darker result than the screen shows over a bright image.)
+fn over_linear(color: Color, base: Color, alpha: f32) -> Color {
+    let to = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let from = |v: f32| {
+        if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        }
+    };
+    let mix = |top: f32, bottom: f32| from(to(top) * alpha + to(bottom) * (1. - alpha));
+    Color::rgb(mix(color.r, base.r), mix(color.g, base.g), mix(color.b, base.b))
+}
+
+/// Relative luminance of an sRGB color, ignoring alpha.
+fn luminance(c: Color) -> f32 {
+    let l = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    l(c.r) * 0.2126 + l(c.g) * 0.7152 + l(c.b) * 0.0722
+}
+
+/// What a plane of `tint` at `alpha` shows over the wallpaper's `tones`, at
+/// `art` opacity over the window `backdrop`, must keep `inks` readable:
+/// the least alpha from `start` at which every ink keeps its contrast over
+/// both the lightest and darkest areas. `inset` adds a denser layer on top
+/// (tint and alpha above the plane), which must stay readable too.
+fn legible(
+    plane: (Color, f32),
+    inset: Option<(Color, f32)>,
+    tones: Tones,
+    art: f32,
+    backdrop: Color,
+    inks: &[(Color, f32)],
+) -> (f32, f32) {
+    use crate::theme::ratio;
+    let over = over_linear;
+    let reads = |fill: Color| inks.iter().all(|(ink, min)| ratio(*ink, fill) >= *min);
+    let behind = [tones.light, tones.dark].map(|t| over(t, backdrop, t.a * art));
+    let mut alpha = plane.1;
+    loop {
+        let planes = behind.map(|b| over(plane.0, b, alpha));
+        let ok = match inset {
+            None => planes.iter().all(|p| reads(*p)),
+            Some((tint, extra)) => planes
+                .iter()
+                .all(|p| reads(*p) && reads(over(tint, *p, inset_alpha(alpha, extra)))),
+        };
+        if ok || alpha >= 1. {
+            return (alpha, inset.map_or(1., |(_, extra)| inset_alpha(alpha, extra)));
+        }
+        alpha = (alpha + 0.02).min(1.);
+    }
+}
+
+/// Inset alpha over a plane of `plane` alpha: denser than the plane at every
+/// strength, and opaque over an opaque plane.
+fn inset_alpha(plane: f32, base: f32) -> f32 {
+    if plane >= 1. {
+        1.
+    } else {
+        // A quarter of the way from a dense plane to opaque, at least.
+        (base + 0.35 * plane).max(plane + 0.25 * (1. - plane)).min(1.)
+    }
+}
+
 /// How every surface role draws under the current look. One place decides
 /// the material for the whole app, so the shell, the planes on it, the insets
 /// on those (composer, bubbles, code, terminal) and chrome floating above all
@@ -352,15 +507,25 @@ fn cover(size: (u32, u32), rect: Rect) -> [f32; 4] {
 pub(crate) struct Recipes {
     /// Navigation behind the rail and sidebars.
     pub shell: Finish,
+    /// Fill alpha of the navigation plane.
+    pub shell_alpha: f32,
     /// Reading planes and split panes. Solid without a wallpaper to show.
     pub content: Finish,
+    /// Fill alpha of reading planes.
+    pub content_alpha: f32,
     /// `0..=1` from the strength slider.
     pub strength: f32,
     /// Fill alpha of insets resting on content; 1 is opaque.
     pub inset: f32,
     /// Toolbars and chrome floating over content.
     pub floating: Finish,
+    /// The wallpaper made a plane denser than the look asked for, to keep
+    /// text readable.
+    pub boosted: bool,
 }
+
+/// Inset alpha at a transparent plane.
+const INSET_BASE: f32 = 0.55;
 
 impl Recipes {
     pub(crate) fn resolve(prefs: &Preferences, wallpaper: bool, solid_only: bool) -> Self {
@@ -371,19 +536,96 @@ impl Recipes {
         };
         let content = if wallpaper { finish } else { Finish::Solid };
         let strength = f32::from(prefs.strength) / 100.;
-        let inset = match content {
-            Finish::Solid => 1.,
-            // Denser than the plane under it at every strength.
-            _ => 0.55 + 0.35 * plane_alpha(content, strength),
-        };
+        let content_alpha = plane_alpha(content, strength);
         Self {
             shell: finish,
+            shell_alpha: plane_alpha(finish, strength),
             content,
+            content_alpha,
             strength,
-            inset,
+            inset: inset_alpha(content_alpha, INSET_BASE),
             floating: finish,
+            boosted: false,
         }
     }
+
+    /// Raise plane alphas just enough that the theme's reading inks keep
+    /// their contrast over the wallpaper's lightest and darkest areas.
+    /// Text sits on these planes everywhere, so a bright or busy image makes
+    /// glass a little denser rather than letting text wash out.
+    pub(crate) fn legible(
+        mut self,
+        theme: &UiTheme,
+        tones: Tones,
+        art: f32,
+        shell_tint: Color,
+    ) -> Self {
+        let backdrop = theme.color(Token::Navigation);
+        let ink = |t| theme.color(t);
+        // Body text and hints, as the theme's own contrast tests hold them.
+        let inks = [
+            (ink(Token::Text), 4.5),
+            (ink(Token::Secondary), 4.5),
+            (ink(Token::Quiet), 3.),
+        ];
+        if self.shell != Finish::Solid {
+            let (alpha, _) = legible(
+                (shell_tint, self.shell_alpha),
+                None,
+                tones,
+                art,
+                backdrop,
+                &inks,
+            );
+            self.boosted |= alpha > self.shell_alpha + 0.001;
+            self.shell_alpha = alpha;
+        }
+        if self.content != Finish::Solid {
+            let (alpha, inset) = legible(
+                (theme.color(Token::Content), self.content_alpha),
+                Some((theme.color(Token::Raised).with_alpha(1.), INSET_BASE)),
+                tones,
+                art,
+                backdrop,
+                &inks,
+            );
+            self.boosted |= alpha > self.content_alpha + 0.001;
+            self.content_alpha = alpha;
+            self.inset = inset;
+        }
+        self
+    }
+}
+
+/// The look as it draws now: the preferences, contrast and transparency
+/// settings, and the loaded wallpaper's tones under its effect.
+pub(crate) fn recipes(w: &World, shell_tint: Color) -> Recipes {
+    let state = w.resource::<Appearance>().unwrap();
+    let theme = w.resource::<UiTheme>().unwrap();
+    let reduced = w.resource::<Transparency>() == Some(&Transparency::Reduced);
+    let high = theme.contrast == Contrast::High;
+    let wallpaper = state.size.is_some() && !high;
+    let recipes = Recipes::resolve(&state.prefs, wallpaper, high || reduced);
+    match state.tones.filter(|_| wallpaper) {
+        Some(tones) => recipes.legible(
+            theme,
+            tones.through(state.prefs.effect, theme),
+            1. - f32::from(state.prefs.fade) / 100.,
+            shell_tint,
+        ),
+        None => recipes,
+    }
+}
+
+/// Whether the current wallpaper made panels denser than the look asked for.
+pub fn legibility_boosted(w: &World) -> bool {
+    let tint = w
+        .resource::<crate::theme::NavigationColors>()
+        .map_or_else(
+            || w.resource::<UiTheme>().unwrap().color(Token::Raised),
+            |c| c.panel,
+        );
+    recipes(w, tint).boosted
 }
 
 /// Fill alpha of a shell plane under `finish`.
@@ -401,22 +643,24 @@ pub(crate) struct FloatingSurface;
 impl Component for FloatingSurface {}
 
 pub fn paint(w: &mut World, main: Entity, nav: Entity, tint: Color) {
+    let recipes = recipes(w, tint);
     let state = w.resource::<Appearance>().unwrap();
     let theme = w.resource::<UiTheme>().unwrap();
-    let reduced = w.resource::<Transparency>() == Some(&Transparency::Reduced);
-    let solid_only = theme.contrast == Contrast::High || reduced;
     let fade = f32::from(state.prefs.fade) / 100.;
     let texture = TEXTURE + state.generation;
     let size = state.size.filter(|_| theme.contrast != Contrast::High);
-    let recipes = Recipes::resolve(&state.prefs, size.is_some(), solid_only);
     let filters = size
         .map(|_| state.prefs.effect.filters(theme))
         .unwrap_or_default();
     let base = theme.color(Token::Content);
-    apply_finish(w, nav, recipes.shell, recipes.strength, tint);
-    apply_finish(w, main, recipes.content, recipes.strength, base);
+    let (shell, content) = (
+        (recipes.shell, recipes.shell_alpha),
+        (recipes.content, recipes.content_alpha),
+    );
+    apply_finish(w, nav, shell, recipes.strength, tint);
+    apply_finish(w, main, content, recipes.strength, base);
     for pane in w.entities_with::<ContentPanel>() {
-        apply_finish(w, pane, recipes.content, recipes.strength, base);
+        apply_finish(w, pane, content, recipes.strength, base);
     }
     apply_insets(w, recipes.inset);
     paint_terminals(w, recipes.inset);
@@ -452,8 +696,13 @@ fn set_background(w: &mut World, e: Entity, color: UiColor) {
     }
 }
 
-fn apply_finish(w: &mut World, panel: Entity, finish: Finish, strength: f32, tint: Color) {
-    let alpha = plane_alpha(finish, strength);
+fn apply_finish(
+    w: &mut World,
+    panel: Entity,
+    (finish, alpha): (Finish, f32),
+    strength: f32,
+    tint: Color,
+) {
     set_background(w, panel, UiColor::Explicit(tint.with_alpha(alpha * tint.a)));
     match finish {
         Finish::Solid => {
@@ -624,7 +873,7 @@ pub(crate) mod tests {
                     ..Preferences::default()
                 };
                 let r = Recipes::resolve(&prefs, true, false);
-                let plane = plane_alpha(r.content, r.strength);
+                let plane = r.content_alpha;
                 assert!(r.inset > plane || r.inset == 1., "{finish:?} {strength}");
                 assert!(r.inset <= 1.);
                 assert_eq!(r.floating, finish);
@@ -640,6 +889,119 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    fn flat(rgb: [u8; 3]) -> Tones {
+        let c = Color::rgb(
+            f32::from(rgb[0]) / 255.,
+            f32::from(rgb[1]) / 255.,
+            f32::from(rgb[2]) / 255.,
+        );
+        Tones { light: c, dark: c }
+    }
+
+    fn themed(id: &str, appearance: rndr_ui::Appearance) -> UiTheme {
+        UiTheme {
+            appearance,
+            palette: crate::theme::resolve(id).palette,
+            ..UiTheme::default()
+        }
+    }
+
+    fn glass(strength: u8) -> Recipes {
+        let prefs = Preferences {
+            finish: Finish::Glass,
+            strength,
+            fade: 0,
+            ..Preferences::default()
+        };
+        Recipes::resolve(&prefs, true, false)
+    }
+
+    /// Every reading ink keeps its contrast on the composite a plane draws.
+    fn assert_reads(theme: &UiTheme, tones: Tones, r: &Recipes, tag: &str) {
+        use crate::theme::ratio;
+        let over = over_linear;
+        let backdrop = theme.color(Token::Navigation);
+        for tone in [tones.light, tones.dark] {
+            let behind = over(tone, backdrop, tone.a);
+            let plane = over(theme.color(Token::Content), behind, r.content_alpha);
+            let inset = over(theme.color(Token::Raised).with_alpha(1.), plane, r.inset);
+            for fill in [plane, inset] {
+                for (ink, min) in [(Token::Text, 4.5), (Token::Secondary, 4.5), (Token::Quiet, 3.)] {
+                    let got = ratio(theme.color(ink), fill);
+                    assert!(got >= min, "{tag} {ink:?} {got:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tones_are_the_wallpapers_lightest_and_darkest_blocks() {
+        let pixels = image::RgbaImage::from_fn(400, 200, |x, _| {
+            image::Rgba(if x < 200 { [250, 250, 250, 255] } else { [5, 5, 5, 255] })
+        });
+        let tones = Tones::measure(&pixels);
+        assert!(luminance(tones.light) > 0.9, "{:?}", tones.light);
+        assert!(luminance(tones.dark) < 0.01, "{:?}", tones.dark);
+        // A single bright speck does not decide the look.
+        let speck = image::RgbaImage::from_fn(480, 480, |x, y| {
+            image::Rgba(if x < 10 && y < 10 { [255; 4] } else { [10, 10, 10, 255] })
+        });
+        assert!(luminance(Tones::measure(&speck).light) < 0.01);
+    }
+
+    #[test]
+    fn a_bright_wallpaper_makes_glass_denser_until_text_reads() {
+        let dark = themed("medousa", rndr_ui::Appearance::Dark);
+        let tint = dark.color(Token::Navigation);
+        let bright = flat([245, 245, 245]);
+        let before = glass(100);
+        let after = before.legible(&dark, bright, 1., tint);
+        assert!(after.boosted);
+        assert!(after.content_alpha > before.content_alpha);
+        assert!(after.shell_alpha > before.shell_alpha);
+        assert!(after.inset > after.content_alpha || after.inset == 1.);
+        assert_reads(&dark, bright, &after, "medousa dark on white");
+        // A dark image needs nothing, so the slider keeps its full range.
+        let night = flat([8, 10, 18]);
+        assert_eq!(before.legible(&dark, night, 1., tint), before);
+        // Fading the image out needs less help than showing it fully.
+        let faded = before.legible(&dark, bright, 0.3, tint);
+        assert!(faded.content_alpha < after.content_alpha);
+    }
+
+    #[test]
+    fn every_theme_reads_over_white_and_black_wallpapers() {
+        for swatch in crate::theme::swatches() {
+            for appearance in [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light] {
+                let theme = themed(&swatch.id, appearance);
+                let tint = theme.color(Token::Navigation);
+                for (name, tones) in [
+                    ("white", flat([255, 255, 255])),
+                    ("black", flat([0, 0, 0])),
+                    ("busy", Tones {
+                        light: Color::rgb(1., 0.9, 0.4),
+                        dark: Color::rgb(0.05, 0.1, 0.4),
+                    }),
+                ] {
+                    for strength in [0, 55, 100] {
+                        let r = glass(strength).legible(&theme, tones, 1., tint);
+                        let tag = format!("{} {appearance:?} {name} {strength}", swatch.id);
+                        assert_reads(&theme, tones, &r, &tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_planes_are_left_alone() {
+        let theme = themed("medousa", rndr_ui::Appearance::Dark);
+        let prefs = Preferences::default();
+        let solid = Recipes::resolve(&prefs, true, false);
+        let tint = theme.color(Token::Navigation);
+        assert_eq!(solid.legible(&theme, flat([255; 3]), 1., tint), solid);
     }
 
     #[test]
@@ -692,6 +1054,35 @@ pub(crate) mod tests {
         assert_eq!(raised(w), [1., 1.]);
         let theme = w.resource::<UiTheme>().unwrap().clone();
         assert_eq!(w.get::<Color>(terminal), Some(&terminal_fill(&theme, 1.)));
+    }
+
+    #[test]
+    #[ignore = "GPU wallpaper and material acceptance"]
+    fn bright_wallpaper_visual_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bright.png");
+        // A pale sky with a white band: the hardest case for light ink.
+        image::RgbImage::from_fn(800, 400, |_, y| {
+            image::Rgb(if (150..250).contains(&y) {
+                [255, 255, 255]
+            } else {
+                [205, 225, 245]
+            })
+        })
+        .save(&path)
+        .unwrap();
+        let mut app = crate::ui::app();
+        app.update();
+        select(app.world_mut(), SurfaceId::Workspace);
+        install(app.world_mut(), dir.path());
+        load(app.world_mut(), Some(path));
+        wait_load(&mut app);
+        edit(app.world_mut(), Edit::Finish(Finish::Glass));
+        let state = app.world_mut().resource_mut::<Appearance>().unwrap();
+        state.prefs.strength = 100;
+        state.prefs.fade = 0;
+        crate::ui::visual_tests::render_dark(&mut app, "wallpaper-bright-glass");
+        assert!(legibility_boosted(app.world()));
     }
 
     #[test]

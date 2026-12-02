@@ -62,7 +62,9 @@ Adjust the material strength or choose **Solid** for an opaque reading surface.
 Everything resting on a panel follows the same material: the composer, your
 messages, code cards, launcher tiles and the terminal stay slightly denser than
 the panel under them, and floating toolbars turn frosted or glass too. The
-terminal always uses your theme's dark background.
+terminal always uses your theme's dark background. Over a bright or busy image,
+Medousa makes panels a little denser so text stays readable, and Settings says
+so when it does; fading the wallpaper gives the material more room.
 High contrast uses solid panels and the theme background.
 
 ## Customize navigation and pin bots

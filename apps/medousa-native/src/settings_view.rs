@@ -640,6 +640,13 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
     if prefs.finish != Finish::Solid {
         shell::slider(w, body, Adjustment::Strength);
     }
+    if shell::legibility_boosted(w) {
+        quiet(
+            w,
+            body,
+            "Panels are a little denser over this image so text stays readable.",
+        );
+    }
 }
 fn appearance_row(w: &mut World, body: Entity) -> Entity {
     let row = panel(

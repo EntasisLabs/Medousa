@@ -39,7 +39,7 @@ impl Variant<'_> {
 /// `color` at `alpha` composited over an opaque `base`. RNDR tokens are
 /// opaque by contract, so medousa-home's translucent washes are flattened onto
 /// the surface they sit on there.
-fn over(color: Color, base: Color, alpha: f32) -> Color {
+pub(crate) fn over(color: Color, base: Color, alpha: f32) -> Color {
     let mix = |top: f32, bottom: f32| top * alpha + bottom * (1. - alpha);
     Color::rgb(
         mix(color.r, base.r),
@@ -48,7 +48,7 @@ fn over(color: Color, base: Color, alpha: f32) -> Color {
     )
 }
 
-fn ratio(a: Color, b: Color) -> f32 {
+pub(crate) fn ratio(a: Color, b: Color) -> f32 {
     let lum = |c: Color| {
         let linear = |v: f32| {
             if v <= 0.04045 {
