@@ -109,7 +109,16 @@ struct Root;
 impl Component for Root {}
 struct ThreadHost(Entity);
 impl Component for ThreadHost {}
-struct OpenRequest(String);
+struct OpenRequest(String, String);
+pub(crate) fn pending_threads(world: &World, root: Entity) -> Vec<(String, String)> {
+    children_of(world, root)
+        .into_iter()
+        .filter_map(|e| {
+            let request = world.get::<OpenRequest>(e)?;
+            Some((request.0.clone(), request.1.clone()))
+        })
+        .collect()
+}
 impl Component for OpenRequest {}
 const OPEN_THREAD: u64 = 0x61707001;
 pub(crate) fn thread_host(world: &mut World, root: Entity, detail: Entity) {
@@ -383,7 +392,10 @@ pub fn sync(
                 props.variant = controls::ButtonVariant::Quiet;
                 let button = controls::Button::mount(world, root, UiId(serial()), props).unwrap();
                 world.get_mut::<Label>(button.label).unwrap().overflow = TextOverflow::Wrap;
-                world.insert(button.root, OpenRequest(format!("approval:{key}")));
+                world.insert(
+                    button.root,
+                    OpenRequest(format!("approval:{key}"), heading.to_owned()),
+                );
                 if selected.as_deref() != Some(key.as_str()) {
                     continue;
                 }

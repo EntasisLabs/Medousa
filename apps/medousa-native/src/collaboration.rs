@@ -1,6 +1,8 @@
 //! Conversation-local collaboration reading. Durable worker records own identity,
 //! placement and lifecycle; opening an exchange never navigates the parent Chat.
 use super::*;
+#[path = "collaboration_board.rs"]
+mod board;
 #[path = "collaboration_peers.rs"]
 pub(crate) mod peers;
 #[cfg(test)]
@@ -17,7 +19,10 @@ use std::{
 const OPEN: u64 = 0x636f6c01;
 const BACK: u64 = 0x636f6c02;
 const RETRY: u64 = 0x636f6c03;
-const EARLIER: u64 = 0x636f6c04;
+const BOARD: u64 = 0x636f6c04;
+const FEEDBACK: u64 = 0x636f6c0d;
+const TOGGLE_TOPIC: u64 = 0x636f6c0c;
+const HISTORY: u64 = 0x636f6c0b;
 const HISTORY_VISIBILITY: u64 = 0x636f6c08;
 const HISTORY_DISMISS: u64 = 0x636f6c09;
 const HISTORY_RESTORE: u64 = 0x636f6c0a;
@@ -94,7 +99,10 @@ pub(super) struct State {
     error: Option<String>,
     return_focus: Option<Entity>,
     projection: Option<ChatSnapshot>,
-    earlier_open: bool,
+    board_open: bool,
+    history_open: bool,
+    feedback_open: bool,
+    board: board::Cache,
     force_selected: bool,
     drafts: HashMap<String, DocumentId>,
     reply_document: Option<DocumentId>,
@@ -118,9 +126,10 @@ pub(super) struct View {
     title: Entity,
     status: Entity,
     timeline: Entity,
-    earlier: Entity,
-    earlier_rows: Entity,
-    earlier_label: Entity,
+    summary: Entity,
+    branches: Entity,
+    summary_label: Entity,
+    footer: Entity,
     back: Entity,
     execution: Entity,
     pub(super) approvals: Entity,
@@ -200,9 +209,9 @@ fn label(world: &mut World, parent: Entity, text: &str) -> Entity {
     set_parent(world, e, parent);
     e
 }
-/// Seat the earlier-collaborations chip in its row under the composer.
+/// Seat the collaboration summary in its row under the composer.
 pub(super) fn place_chip(world: &mut World, view: &View, parent: Entity) {
-    set_parent(world, view.earlier, parent);
+    set_parent(world, view.summary, parent);
 }
 pub(crate) fn selected(world: &World) -> Option<&str> {
     world.resource::<Model>()?.collaboration.selected.as_deref()
@@ -214,21 +223,24 @@ pub(crate) fn open(world: &mut World, id: String, origin: Entity) {
     state.selected = Some(id);
     state.projection = None;
     state.force_selected = true;
-    state.return_focus = Some(origin);
+    if !state.board_open {
+        state.return_focus = Some(origin);
+    }
     state.refreshed = None;
     state.peers.refreshed = None;
     state.reply_notice = None;
-    state.earlier_open = false;
     close_popup(world, ui.behavior, false);
-    close_popup(world, ui.exchange.earlier_rows, false);
     visible(world, ui.exchange.root, true);
-    world.resource_mut::<Focus>().unwrap().entity = Some(ui.exchange.back);
+    let focus = if crate::surfaces::descendant(world, origin, ui.exchange.branches) {
+        origin
+    } else {
+        ui.exchange.back
+    };
+    world.resource_mut::<Focus>().unwrap().entity = Some(focus);
 }
 
 pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) -> View {
-    // Collaborations with no place in the transcript are an index, not a
-    // message: a chip under the composer opens them in a popup.
-    let earlier = container(
+    let summary = container(
         world,
         Some(parent),
         Layout {
@@ -238,59 +250,25 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
         },
     );
     world.insert(
-        earlier,
+        summary,
         Align {
             items: Items::Center,
             justify: Justify::End,
         },
     );
-    world.insert(earlier, Hidden);
-    let mut earlier_props =
-        ButtonProps::new("Earlier collaborations", HostIntent::Command(EARLIER));
-    earlier_props.variant = controls::ButtonVariant::Quiet;
-    let earlier_button =
-        controls::Button::mount(world, earlier, UiId(EARLIER), earlier_props).unwrap();
+    world.insert(summary, Hidden);
+    let mut summary_props = ButtonProps::new("Collaborations", HostIntent::Command(BOARD));
+    summary_props.variant = controls::ButtonVariant::Quiet;
+    let summary_button =
+        controls::Button::mount(world, summary, UiId(BOARD), summary_props).unwrap();
     // A quiet disclosure sized to its label, not a full-width bordered slab.
     world.insert(
-        earlier_button.root,
+        summary_button.root,
         crate::native_style::FitLabel {
-            label: earlier_button.label,
+            label: summary_button.label,
             extra: 4.,
             min: 48.,
             max: 360.,
-        },
-    );
-    let earlier_rows = container(
-        world,
-        None,
-        Layout {
-            width: Size::Px(380.),
-            height: Size::Hug,
-            padding: 8.,
-            gap: 4.,
-            ..Layout::column()
-        },
-    );
-    world.insert(earlier_rows, Hidden);
-    world.insert(
-        earlier_rows,
-        AnchoredPopup {
-            anchor: earlier_button.root,
-            max_height: 480.,
-            closed: |world, _| {
-                if let Some(m) = world.resource_mut::<Model>() {
-                    m.collaboration.earlier_open = false;
-                }
-            },
-        },
-    );
-    world.insert(earlier_rows, PopupPlacement::Below);
-    visual::surface(world, earlier_rows, visual::Surface::Floating);
-    world.insert(
-        earlier_rows,
-        Semantics {
-            name: Some("Earlier collaborations".into()),
-            ..Default::default()
         },
     );
     let root = container(
@@ -304,6 +282,26 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
         },
     );
     world.insert(root, Hidden);
+    let edge = container(
+        world,
+        Some(root),
+        Layout {
+            width: Size::Px(1.),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        edge,
+        Absolute {
+            left: Some(0.),
+            top: Some(0.),
+            bottom: Some(0.),
+            ..Default::default()
+        },
+    );
+    world.insert(edge, IgnorePointer);
+    visual::plane(world, edge, visual::stroke());
     let header = container(
         world,
         Some(root),
@@ -315,16 +313,78 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
             ..Layout::row()
         },
     );
-    let back = controls::Button::mount(
+    world.insert(
+        header,
+        Padding {
+            left: 20.,
+            right: 12.,
+            top: 10.,
+            bottom: 6.,
+        },
+    );
+    world.insert(
+        header,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let heading = text(world, header, "Collaborations", Typography::Heading).unwrap();
+    world.get_mut::<Layout>(heading).unwrap().width = Size::Fill;
+    let mut refresh_props = ButtonProps::new("Refresh collaborations", HostIntent::Command(RETRY));
+    refresh_props.variant = controls::ButtonVariant::Quiet;
+    let refresh = controls::IconButton::icon(
+        world,
+        header,
+        UiId(RETRY),
+        Icon::RefreshCw,
+        "Refresh collaborations",
+        refresh_props,
+    )
+    .unwrap();
+    world.get_mut::<Layout>(refresh.root).unwrap().width = Size::Px(30.);
+    let mut props = ButtonProps::new("Close collaborations", HostIntent::Command(BACK));
+    props.variant = controls::ButtonVariant::Quiet;
+    let back = controls::IconButton::icon(
         world,
         header,
         UiId(BACK),
-        ButtonProps::new("Close thread", HostIntent::Command(BACK)),
+        Icon::X,
+        "Close collaborations",
+        props,
     )
     .unwrap()
     .root;
-    world.get_mut::<Layout>(back).unwrap().width = Size::Px(108.);
-    let title = label(world, header, "Medousa ↔ Agent");
+    world.get_mut::<Layout>(back).unwrap().width = Size::Px(30.);
+    let branches = container(
+        world,
+        Some(root),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            padding: 16.,
+            gap: 6.,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        branches,
+        Padding {
+            top: 0.,
+            ..Padding::all(16.)
+        },
+    );
+    world.insert(branches, Scroll::default());
+    world.insert(branches, Hidden);
+    let title = label(world, root, "Medousa ↔ Agent");
+    world.insert(
+        title,
+        Padding {
+            left: 12.,
+            right: 12.,
+            ..Default::default()
+        },
+    );
     world.get_mut::<Label>(title).unwrap().overflow = TextOverflow::Ellipsis;
     let status = label(world, root, "Read-only exchange");
     world.get_mut::<Label>(status).unwrap().overflow = TextOverflow::Wrap;
@@ -416,22 +476,15 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     .root;
     world.get_mut::<Layout>(execution).unwrap().width = Size::Px(174.);
     world.insert(execution, Hidden);
-    let refresh = controls::Button::mount(
-        world,
-        footer,
-        UiId(RETRY),
-        ButtonProps::new("Refresh", HostIntent::Command(RETRY)),
-    )
-    .unwrap();
-    world.get_mut::<Layout>(refresh.root).unwrap().width = Size::Px(80.);
     View {
         root,
         title,
         status,
         timeline,
-        earlier,
-        earlier_rows,
-        earlier_label: earlier_button.label,
+        summary,
+        branches,
+        summary_label: summary_button.label,
+        footer,
         back,
         execution,
         approvals,
@@ -458,6 +511,7 @@ pub(super) fn receive(
         Err(error) => state.error = Some(error),
         Ok(rows) => {
             state.error = None;
+            state.board.invalidate();
             if rows
                 .iter()
                 .any(|row| state.selected.as_deref() == Some(work_id(row)))
@@ -516,7 +570,10 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         OPEN,
         BACK,
         RETRY,
-        EARLIER,
+        BOARD,
+        HISTORY,
+        TOGGLE_TOPIC,
+        FEEDBACK,
         HISTORY_VISIBILITY,
         HISTORY_DISMISS,
         HISTORY_RESTORE,
@@ -526,9 +583,34 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         return false;
     }
     let ui = *world.resource::<Ui>().unwrap();
-    if command == EARLIER {
+    if command == BOARD {
         let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
-        state.earlier_open = !state.earlier_open;
+        if !state.board_open {
+            state.return_focus = Some(intent.entity);
+        } else {
+            state.selected = None;
+        }
+        state.board_open = !state.board_open;
+        let focus = if state.board_open {
+            ui.exchange.back
+        } else {
+            intent.entity
+        };
+        world.resource_mut::<Focus>().unwrap().entity = Some(focus);
+        return true;
+    }
+    if command == TOGGLE_TOPIC {
+        board::toggle_topic(world, intent.entity);
+        return true;
+    }
+    if command == FEEDBACK {
+        let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+        state.feedback_open = !state.feedback_open;
+        return true;
+    }
+    if command == HISTORY {
+        let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+        state.history_open = !state.history_open;
         return true;
     }
     if [HISTORY_VISIBILITY, HISTORY_DISMISS, HISTORY_RESTORE].contains(&command) {
@@ -577,10 +659,17 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         let Some(id) = world.get::<Target>(intent.entity).map(|t| t.0.clone()) else {
             return true;
         };
-        open(world, id, intent.entity);
+        let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+        if state.board_open && state.selected.as_deref() == Some(&id) {
+            state.selected = None;
+            state.projection = None;
+        } else {
+            open(world, id, intent.entity);
+        }
     } else if command == BACK {
         let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
         state.selected = None;
+        state.board_open = false;
         state.peers.refreshed = None;
         let focus = state.return_focus.take();
         visible(world, ui.exchange.root, false);
@@ -618,15 +707,13 @@ fn anchor<'a>(snapshot: &'a ChatSnapshot, row: &WorkCardDetail) -> Option<&'a st
         .find(|item| item.role == ChatItemRole::Assistant && item.turn_id.as_deref() == Some(turn))
         .map(|item| item.id.as_str())
 }
-fn marker(world: &mut World, parent: Entity, row: &WorkCardDetail, earlier: bool) {
-    // Inside the earlier-collaborations popup the heading already says so.
-    let text = format!(
-        "{}{} · {}  ›",
-        if earlier { "" } else { "Working with " },
-        title(row),
-        lifecycle(row)
+fn marker(world: &mut World, parent: Entity, row: &WorkCardDetail) {
+    marker_entry(
+        world,
+        parent,
+        work_id(row),
+        format!("{} · {}  ›", lifecycle(row), title(row)),
     );
-    marker_entry(world, parent, work_id(row), text);
 }
 fn marker_entry(world: &mut World, parent: Entity, id: &str, text: String) {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -685,16 +772,22 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
                 ..Default::default()
             };
         }
-        peers::request(&mut state.peers, state.selected.as_deref(), snapshot, model);
-        let interval = if snapshot.active_turn_id.is_some() || state.selected.is_some() {
-            3
-        } else {
-            15
-        };
+        let interval = Duration::from_secs(
+            if snapshot.active_turn_id.is_some() || state.selected.is_some() || state.board_open {
+                3
+            } else {
+                15
+            },
+        );
+        peers::request(
+            &mut state.peers,
+            state.selected.as_deref(),
+            snapshot,
+            model,
+            interval,
+        );
         let due = !state.inflight
-            && state
-                .refreshed
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(interval))
+            && state.refreshed.is_none_or(|at| at.elapsed() >= interval)
             && model.commands.is_some();
         let request = if due {
             state.inflight = true;
@@ -736,7 +829,7 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
             state.error = Some("Collaboration connection unavailable. Refresh to retry.".into());
         }
     }
-    let open = selected.is_some();
+    let open = selected.is_some() || state.board_open;
     // Compact windows use one lane, but both lanes remain mounted. A wide
     // window always keeps the main conversation and its composer usable.
     let parent = world.get::<Parent>(ui.exchange.root).map(|p| p.entity);
@@ -777,113 +870,50 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
         .is_some_and(|id| id.starts_with("approval:"));
     visible(world, ui.exchange.approvals, approval);
     if let Some(frame) = world.get::<Parent>(ui.exchange.timeline).map(|p| p.entity) {
-        visible(world, frame, !approval);
+        visible(world, frame, selected.is_some() && !approval);
     }
-    visible(world, ui.exchange.reply, open && !approval);
-    let mut earlier = false;
-    // An earlier marker may gain a canonical anchor after history reconciliation.
-    for entity in children_of(world, ui.exchange.earlier_rows) {
-        let keep = world.get::<Target>(entity).is_some_and(|target| {
-            rows.iter().any(|row| {
-                work_id(row) == target.0
-                    && anchor(snapshot, row).is_none()
-                    && (!dismissed.contains(work_id(row)) || show_dismissed)
-            }) || peers::earlier(&state.peers, snapshot, &target.0)
-        });
-        visible(world, entity, keep);
-    }
-    let dismissed_count = rows
-        .iter()
-        .filter(|row| {
-            finished_history(row)
-                && dismissed.contains(work_id(row))
-                && anchor(snapshot, row).is_none()
-        })
-        .count();
-    if state.earlier_open && dismissed_count > 0 {
-        history_control(
-            world,
-            ui.exchange.earlier_rows,
-            HISTORY_VISIBILITY,
-            "",
-            &format!(
-                "{} dismissed finished work ({dismissed_count}) · this window",
-                if show_dismissed { "Hide" } else { "Show" }
-            ),
-            snapshot,
-        );
-    }
+    visible(world, ui.exchange.reply, selected.is_some() && !approval);
+    visible(world, ui.exchange.title, selected.is_some());
+    visible(world, ui.exchange.footer, selected.is_some());
+    visible(world, ui.exchange.branches, state.board_open);
+    let board_height = if selected.is_some() {
+        Size::Px(
+            (world.get::<Rect>(ui.exchange.root).map_or(800., |r| r.h) * 0.24).clamp(82., 190.),
+        )
+    } else {
+        Size::Fill
+    };
+    world
+        .get_mut::<Layout>(ui.exchange.branches)
+        .unwrap()
+        .height = board_height;
     for row in rows {
-        if let Some(id) = anchor(snapshot, row) {
-            if let Some(parent) = timeline::mounted_row(world, ui.timeline, id) {
-                marker(world, parent, row, false);
-            }
-        } else {
-            if state.earlier_open && (!dismissed.contains(work_id(row)) || show_dismissed) {
-                marker(world, ui.exchange.earlier_rows, row, true);
-                if finished_history(row) {
-                    let hidden = dismissed.contains(work_id(row));
-                    history_control(
-                        world,
-                        ui.exchange.earlier_rows,
-                        if hidden {
-                            HISTORY_RESTORE
-                        } else {
-                            HISTORY_DISMISS
-                        },
-                        work_id(row),
-                        if hidden {
-                            "Restore finished work · this window"
-                        } else {
-                            "Dismiss finished work · this window"
-                        },
-                        snapshot,
-                    );
-                }
-            }
-            earlier = true;
+        if let Some(parent) =
+            anchor(snapshot, row).and_then(|id| timeline::mounted_row(world, ui.timeline, id))
+        {
+            marker(world, parent, row);
         }
     }
-    let peer_count = peers::markers(world, ui, snapshot, &state.peers, false, state.earlier_open);
-    earlier |= peer_count > 0;
-    visible(world, ui.exchange.earlier, earlier);
-    let shown = !world.has::<Hidden>(ui.exchange.earlier_rows);
-    let popup = ui.exchange.earlier_rows;
-    let opened = state.earlier_open && earlier && !shown && open_popup(world, popup);
-    // A popup stays open only while focus is inside it, including after a
-    // dismiss or restore rebuilds the control that had it.
-    let focus = world.resource::<Focus>().and_then(|f| f.entity);
-    let inside =
-        focus.is_some_and(|e| world.is_alive(e) && crate::surfaces::descendant(world, e, popup));
-    if opened || (state.earlier_open && shown && !inside) {
-        let mut stack = children_of(world, popup);
-        stack.reverse();
-        while let Some(e) = stack.pop() {
-            if request_focus(world, e) {
-                break;
-            }
-            let mut children = children_of(world, e);
-            children.reverse();
-            stack.extend(children);
-        }
-    } else if !state.earlier_open && shown {
-        close_popup(world, ui.exchange.earlier_rows, false);
-    }
-    let count = rows
-        .iter()
-        .filter(|row| anchor(snapshot, row).is_none())
-        .count()
-        + peer_count;
-    let earlier_text = format!(
-        "{count} earlier collaboration{}",
-        if count == 1 { "" } else { "s" }
+    peers::markers(world, ui, snapshot, &state.peers);
+    let summary_text = board::sync(world, ui, snapshot, &mut state, &dismissed, show_dismissed);
+    let rows = &state.rows;
+    let notice = state.error.as_ref().or(state.peers.error.as_ref());
+    visible(
+        world,
+        ui.exchange.status,
+        selected.is_some() || notice.is_some(),
     );
+    if selected.is_none() {
+        if let Some(notice) = notice {
+            set_label(world, ui.exchange.status, notice.clone());
+        }
+    }
     // RNDR republishes a button's label from its props, so update through
     // the control rather than its Label.
-    if world.get::<Label>(ui.exchange.earlier_label).unwrap().text != earlier_text {
-        let mut props = ButtonProps::new(&earlier_text, HostIntent::Command(EARLIER));
+    if world.get::<Label>(ui.exchange.summary_label).unwrap().text != summary_text {
+        let mut props = ButtonProps::new(&summary_text, HostIntent::Command(BOARD));
         props.variant = controls::ButtonVariant::Quiet;
-        controls::Button::mount(world, ui.exchange.earlier, UiId(EARLIER), props).unwrap();
+        controls::Button::mount(world, ui.exchange.summary, UiId(BOARD), props).unwrap();
     }
     visible(world, ui.exchange.execution, false);
     if let Some(id) = selected {

@@ -242,9 +242,17 @@ Very large images are downsampled to a bounded preview, not an original-file edi
 
 ## Inspect delegated collaboration
 
-When Medousa delegates a turn worker, a compact **Working with…** marker appears
+The summary below the composer counts running assignments, results with Medousa,
+and decisions that need you. Select it to open **Collaborations**. Each branch
+shows its assignment, status and available activity. Select a branch to inspect
+its exchange and select a sibling to switch. **Changes requested** holds review feedback on returned assignments.
+**Past exchanges** holds other recorded outcomes. Both start collapsed. Open a repeated title within a section to
+inspect its individual assignments. A returned result stays active
+when its handoff explicitly awaits sender review.
+
+When Medousa delegates a turn worker, a compact status and assignment marker appears
 with the matching assistant turn. Select it to inspect the assignment, recorded
-follow-ups, live output and persisted result in the same pane. **Back to Medousa**
+follow-ups, live output and persisted result in the same pane. **Close collaborations**
 returns to the retained parent draft, viewport and focus; the parent can continue
 working while you read. Opening this view does not create another chat.
 
@@ -276,7 +284,7 @@ Activity refreshes periodically while Chat is visible; **Refresh** retries an
 unavailable exchange without sending another task. Recorded content remains
 available after a read error. Discovery uses the latest 100 workspace cards for
 this parent session, including retained terminal cards. If the parent turn is
-outside loaded history, use the collapsed **Earlier collaborations** group;
+outside loaded history, look in the corresponding status section in the collaboration panel;
 the app never attaches it to an unrelated turn. Placement is rebuilt from durable
 work IDs and parent-turn bindings after reloading history or relaunching, subject
 to daemon retention. Parent drafts and the currently open reading view remain
@@ -307,7 +315,7 @@ not create a chat link. Cross-authority assignments and work without an addressa
 chat are not projected by this flow. Inbox pages are followed up to a defensive
 100-page bound; read failures preserve prior recorded content. Placement uses the
 canonical proposal-to-turn relationship where available; otherwise the link is in
-**Earlier collaborations**, never attached to a guessed parent turn. Live reads
+the collaboration panel under its recorded status, never attached to a guessed parent turn. Live reads
 reconcile with persisted history and deduplicate replay through the shared chat
 core. Returning from an exchange only detaches its reader; it does not cancel work.
 A returned result remains separate from Medousa review, approval or integration.

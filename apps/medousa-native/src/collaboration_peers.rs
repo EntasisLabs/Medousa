@@ -9,10 +9,10 @@ use medousa_types::coordination::*;
 pub(crate) const EXECUTION: u64 = 0x636f6c05;
 #[derive(Default)]
 pub(super) struct State {
-    rows: Vec<PeerProposalReviewRecord>,
+    pub(super) rows: Vec<PeerProposalReviewRecord>,
     inflight: bool,
     pub(super) refreshed: Option<Instant>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     history: Option<(String, Chat)>,
     history_error: Option<String>,
 }
@@ -40,7 +40,7 @@ impl Reading {
         ))
     }
 }
-fn key(row: &PeerProposalReviewRecord) -> String {
+pub(super) fn key(row: &PeerProposalReviewRecord) -> String {
     // Coordination channel + proposal is the durable UI key, not provider/session labels.
     format!(
         "peer:{}",
@@ -69,7 +69,7 @@ fn bound<'a>(row: &'a PeerProposalReviewRecord, session: &str, authority: &str) 
     }
     Some(binding.execution_session.session_id.as_str())
 }
-fn name(row: &PeerProposalReviewRecord) -> String {
+pub(super) fn name(row: &PeerProposalReviewRecord) -> String {
     row.proposal
         .request
         .instructions
@@ -98,7 +98,10 @@ fn status(row: &PeerProposalReviewRecord) -> &'static str {
         _ => "Assignment accepted",
     }
 }
-fn anchor<'a>(snapshot: &'a ChatSnapshot, row: &PeerProposalReviewRecord) -> Option<&'a str> {
+pub(super) fn anchor<'a>(
+    snapshot: &'a ChatSnapshot,
+    row: &PeerProposalReviewRecord,
+) -> Option<&'a str> {
     snapshot.agent_groups.iter().find_map(|group| {
         let matches = group.entries.iter().any(|entry| matches!(entry,
             medousa_app_core::AgentPlacementEntry::Proposal { proposal_id, origin_proposal_id, .. }
@@ -112,17 +115,9 @@ pub(super) fn request(
     selected: Option<&str>,
     snapshot: &ChatSnapshot,
     model: &Model,
+    interval: Duration,
 ) {
-    if state.inflight
-        || state.refreshed.is_some_and(|t| {
-            t.elapsed()
-                < Duration::from_secs(if selected.is_some() || snapshot.active_turn_id.is_some() {
-                    3
-                } else {
-                    15
-                })
-        })
-    {
+    if state.inflight || state.refreshed.is_some_and(|t| t.elapsed() < interval) {
         return;
     }
     let Some(tx) = &model.commands else {
@@ -151,6 +146,7 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
     if model.collaboration.session != session {
         return;
     }
+    model.collaboration.board.invalidate();
     let selected = model.collaboration.selected.clone();
     let state = &mut model.collaboration.peers;
     state.inflight = false;
@@ -190,41 +186,19 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
         }
     }
 }
-pub(super) fn earlier(state: &State, snapshot: &ChatSnapshot, id: &str) -> bool {
-    state
-        .rows
-        .iter()
-        .any(|row| key(row) == id && anchor(snapshot, row).is_none())
-}
-pub(super) fn markers(
-    world: &mut World,
-    ui: Ui,
-    snapshot: &ChatSnapshot,
-    state: &State,
-    open: bool,
-    earlier_open: bool,
-) -> usize {
-    let mut count = 0;
+pub(super) fn markers(world: &mut World, ui: Ui, snapshot: &ChatSnapshot, state: &State) {
     for row in &state.rows {
-        let parent = if let Some(anchor) = anchor(snapshot, row) {
-            if open {
-                continue;
-            }
-            timeline::mounted_row(world, ui.timeline, anchor)
-        } else {
-            count += 1;
-            earlier_open.then_some(ui.exchange.earlier_rows)
-        };
-        if let Some(parent) = parent {
+        if let Some(parent) =
+            anchor(snapshot, row).and_then(|id| timeline::mounted_row(world, ui.timeline, id))
+        {
             marker_entry(
                 world,
                 parent,
                 &key(row),
-                format!("Working with {} · {}  ›", name(row), status(row)),
+                format!("{} · {}", board::peer_phase(row).1, name(row)),
             );
         }
     }
-    count
 }
 fn project(row: &PeerProposalReviewRecord, history: Option<&ChatSnapshot>) -> ChatSnapshot {
     let id = key(row);
@@ -243,6 +217,22 @@ fn project(row: &PeerProposalReviewRecord, history: Option<&ChatSnapshot>) -> Ch
     }
     if let Some(receipt) = &row.receipt {
         items.push(serde_json::json!({"id":format!("{id}:receipt:{}",receipt.receipt_id),"role":"system","content":format!("Recorded result · {}\n{}",status(row),receipt.result)}));
+    }
+    if let Some(review) = row.handoff.as_ref().and_then(|h| h.review.as_ref())
+        && row
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.receipt_id == review.receipt_id)
+    {
+        use medousa_types::work_handoff::PeerHandoffVerdict;
+        let verdict = match review.verdict {
+            PeerHandoffVerdict::Accept => "Accepted",
+            PeerHandoffVerdict::ChangesRequested => "Changes requested",
+        };
+        items.push(
+            serde_json::json!({"id":format!("{id}:review:{}",review.receipt_id),"role":"system",
+            "content":format!("Medousa review · {verdict}\n{}",review.reason)}),
+        );
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_vec(&items).unwrap().hash(&mut hash);
@@ -280,7 +270,7 @@ pub(super) fn render(world: &mut World, ui: Ui, state: &State, id: &str, snapsho
     set_label(
         world,
         ui.exchange.status,
-        format!("{} · {notice}", status(row)),
+        format!("{} · {notice}", board::peer_phase(row).1),
     );
     world.insert(
         ui.exchange.timeline,

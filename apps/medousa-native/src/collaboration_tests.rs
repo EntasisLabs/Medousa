@@ -279,15 +279,15 @@ fn wrong_session_and_mismatched_full_history_cannot_leak_into_exchange() {
     assert_eq!(work_id(&state.rows[0]), "worker-1");
 }
 #[test]
-fn unanchored_history_is_collapsed_and_reconciles_to_correct_turn() {
+fn live_branch_keeps_its_place_when_its_parent_turn_is_loaded() {
     let mut app = fixture();
     receive(app.world_mut(), "parent", Ok(vec![row("older", None)]));
     for _ in 0..4 {
         app.update();
     }
     let ui = *app.world().resource::<Ui>().unwrap();
-    assert!(!app.world().has::<Hidden>(ui.exchange.earlier));
-    assert!(app.world().has::<Hidden>(ui.exchange.earlier_rows));
+    assert!(!app.world().has::<Hidden>(ui.exchange.summary));
+    assert!(app.world().has::<Hidden>(ui.exchange.branches));
     assert!(
         !app.world()
             .query::<Target>()
@@ -298,7 +298,7 @@ fn unanchored_history_is_collapsed_and_reconciles_to_correct_turn() {
         .resource_mut::<Model>()
         .unwrap()
         .collaboration
-        .earlier_open = true;
+        .board_open = true;
     app.update();
     let earlier = target(&app, "older");
     receive(
@@ -307,8 +307,41 @@ fn unanchored_history_is_collapsed_and_reconciles_to_correct_turn() {
         Ok(vec![row("older", Some("turn-1"))]),
     );
     app.update();
-    assert!(app.world().has::<Hidden>(earlier));
-    assert!(app.world().has::<Hidden>(ui.exchange.earlier));
+    assert!(app.world().is_alive(earlier));
+    assert!(!app.world().has::<Hidden>(earlier));
+    assert!(!app.world().has::<Hidden>(ui.exchange.summary));
+    assert_eq!(
+        app.world()
+            .get::<Label>(ui.exchange.summary_label)
+            .unwrap()
+            .text,
+        "2 running"
+    );
+    let mut returned = row("older", Some("turn-1"));
+    returned.card.column = WorkBoardColumn::WrappingUp;
+    receive(app.world_mut(), "parent", Ok(vec![returned]));
+    app.update();
+    assert!(app.world().is_alive(earlier));
+    assert_eq!(
+        app.world()
+            .get::<Label>(ui.exchange.summary_label)
+            .unwrap()
+            .text,
+        "1 running · 1 with Medousa"
+    );
+    activate(&mut app, earlier);
+    assert!(!app.world().has::<Hidden>(ui.exchange.branches));
+    let sibling = app
+        .world()
+        .query::<Target>()
+        .into_iter()
+        .find(|(e, t)| {
+            t.0 == "worker-1" && crate::surfaces::descendant(app.world(), *e, ui.exchange.branches)
+        })
+        .unwrap()
+        .0;
+    activate(&mut app, sibling);
+    assert_eq!(selected(app.world()), Some("worker-1"));
 }
 fn history_action(app: &App, command: u64, work: &str) -> Entity {
     app.world()
@@ -341,12 +374,30 @@ fn finished_history_dismiss_restore_is_local_and_live_work_reappears() {
         .resource_mut::<Model>()
         .unwrap()
         .collaboration
-        .earlier_open = true;
+        .board_open = true;
     app.update();
+    let toggle = children_of(
+        app.world(),
+        app.world().resource::<Ui>().unwrap().exchange.branches,
+    )
+    .into_iter()
+    .find(|e| {
+        app.world().get::<Button>(*e).is_some_and(|b| {
+            controls::host_intent(
+                app.world(),
+                &ActionIntent {
+                    entity: *e,
+                    name: b.action.clone(),
+                },
+            ) == Some(HostIntent::Command(HISTORY))
+        })
+    })
+    .unwrap();
+    activate(&mut app, toggle);
     let marker = target(&app, "older");
     let dismiss = history_action(&app, HISTORY_DISMISS, "older");
     activate(&mut app, dismiss);
-    assert!(app.world().has::<Hidden>(marker));
+    assert!(!app.world().is_alive(marker));
     // Both canonical worker rows remain intact; receive merges the older row
     // with the current turn's worker rather than replacing the existing row.
     let rows = &app.world().resource::<Model>().unwrap().collaboration.rows;
@@ -357,14 +408,14 @@ fn finished_history_dismiss_restore_is_local_and_live_work_reappears() {
     assert!(rows.iter().any(|r| r.card.id == expected_current));
     let show = history_action(&app, HISTORY_VISIBILITY, "");
     activate(&mut app, show);
-    assert!(!app.world().has::<Hidden>(marker));
+    assert!(!app.world().has::<Hidden>(target(&app, "older")));
     let restore = history_action(&app, HISTORY_RESTORE, "older");
     activate(&mut app, restore);
     let dismiss = history_action(&app, HISTORY_DISMISS, "older");
     activate(&mut app, dismiss);
     receive(app.world_mut(), "parent", Ok(vec![row("older", None)]));
     app.update();
-    assert!(!app.world().has::<Hidden>(marker));
+    assert!(!app.world().has::<Hidden>(target(&app, "older")));
     assert!(
         app.world()
             .resource::<Model>()
@@ -638,6 +689,37 @@ fn collaboration_visual_acceptance() {
         )
         .unwrap();
     }
+}
+
+#[test]
+#[ignore = "GPU render of live and returned assignments"]
+fn collaboration_board_visual_acceptance() {
+    let mut app = fixture();
+    let mut live = row("worker-1", Some("turn-1"));
+    live.user_ack = Some("Check sidebar clipping".into());
+    live.live_status_line = Some("Comparing the narrow and wide layouts".into());
+    let mut returned = row("worker-2", Some("turn-1"));
+    returned.user_ack = Some("Verify keyboard navigation".into());
+    returned.card.column = WorkBoardColumn::WrappingUp;
+    let mut done = row("worker-3", None);
+    done.terminal = true;
+    done.card.column = WorkBoardColumn::Done;
+    receive(app.world_mut(), "parent", Ok(vec![live, returned, done]));
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let chip = children_of(app.world(), ui.exchange.summary)[0];
+    activate(&mut app, chip);
+    super::super::visual_tests::render_dark(&mut app, "collaboration-branches");
+    let target = app
+        .world()
+        .query::<Target>()
+        .into_iter()
+        .find(|(e, t)| {
+            t.0 == "worker-2" && crate::surfaces::descendant(app.world(), *e, ui.exchange.branches)
+        })
+        .unwrap()
+        .0;
+    activate(&mut app, target);
+    super::super::visual_tests::render_dark(&mut app, "collaboration-branch-exchange");
 }
 
 fn reply_text(app: &mut App, value: &str) -> DocumentId {

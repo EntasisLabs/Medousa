@@ -27,7 +27,7 @@ fn app_fixture() -> App {
         .resource_mut::<Model>()
         .unwrap()
         .collaboration
-        .earlier_open = true;
+        .board_open = true;
     for _ in 0..8 {
         app.update();
     }
@@ -369,4 +369,177 @@ fn linked_exchange_visual_acceptance() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn terminal_receipt_and_sender_review_have_distinct_branch_states() {
+    use board::Phase;
+    use medousa_types::work_handoff::{PeerHandoffState, PeerHandoffSummary};
+    let mut peer = row();
+    assert_eq!(board::peer_phase(&peer).0, Phase::Running);
+    peer.progress.as_mut().unwrap().state = PeerExecutionState::Unobserved;
+    assert_eq!(board::peer_phase(&peer).0, Phase::Unknown);
+    peer.receipt = Some(ExternalPeerAssignmentReceipt {
+        receipt_id: "returned".into(),
+        binding: peer.binding.clone().unwrap(),
+        outcome: PeerAssignmentOutcome::Completed,
+        result: "Verification complete".into(),
+    });
+    assert_eq!(
+        board::peer_phase(&peer),
+        (Phase::Finished, "Result returned")
+    );
+    peer.handoff = Some(PeerHandoffSummary {
+        policy: Default::default(),
+        admission: Default::default(),
+        responsible_session: peer.proposal.request.owner_session.clone(),
+        state: PeerHandoffState::AwaitingSenderReview,
+        review: None,
+    });
+    assert_eq!(
+        board::peer_phase(&peer),
+        (Phase::Review, "With Medousa for review")
+    );
+    use medousa_types::work_handoff::{PeerHandoffReview, PeerHandoffVerdict};
+    let handoff = peer.handoff.as_mut().unwrap();
+    handoff.state = PeerHandoffState::ChangesRequested;
+    handoff.review = Some(PeerHandoffReview {
+        reviewed_at: None,
+        receipt_id: "returned".into(),
+        verdict: PeerHandoffVerdict::ChangesRequested,
+        reason: "Verify reconnect behavior".into(),
+        sender_session: peer.proposal.request.owner_session.clone(),
+        turn_id: "review".into(),
+    });
+    assert_eq!(
+        board::peer_phase(&peer),
+        (Phase::Feedback, "Changes requested")
+    );
+    assert!(
+        project(&peer, None)
+            .items
+            .iter()
+            .any(|i| i.content.contains("Verify reconnect behavior"))
+    );
+    peer.handoff
+        .as_mut()
+        .unwrap()
+        .review
+        .as_mut()
+        .unwrap()
+        .receipt_id = "another-receipt".into();
+    assert!(
+        !project(&peer, None)
+            .items
+            .iter()
+            .any(|i| i.content.contains("Verify reconnect behavior"))
+    );
+    peer.handoff.as_mut().unwrap().review = None;
+    peer.handoff.as_mut().unwrap().state = PeerHandoffState::Accepted;
+    assert_eq!(
+        board::peer_phase(&peer),
+        (Phase::Finished, "Result accepted")
+    );
+}
+
+/// Same distribution as the crowded board: 24 accepted, six reviewed for changes,
+/// three waiting for sender review and one execution with no current observation.
+fn crowded_fixture() -> (App, String) {
+    use medousa_types::work_handoff::{PeerHandoffState as H, PeerHandoffSummary};
+    let mut app = app_fixture();
+    let mut rows = Vec::new();
+    for i in 0..34 {
+        let mut peer = row();
+        peer.proposal.proposal_id = format!("proposal-{i}");
+        let assignment = format!("assignment-{i}");
+        peer.proposal.request.assignment_id = assignment.clone();
+        peer.binding.as_mut().unwrap().assignment_id = assignment;
+        let title = match i {
+            30 | 31 | 33 => "Dispositor M1 — Grapheme adapters",
+            32 => "Dispositor M1 — Stasis execution",
+            _ if i % 2 == 0 => "Dispositor P10 — RabbitMQ",
+            _ => "Dispositor P10 — gRPC",
+        };
+        peer.proposal.request.instructions = format!("{title}\nRun check {i}");
+        peer.proposal.request.context.created_at += chrono::Duration::minutes(i);
+        if i < 33 {
+            peer.receipt = Some(ExternalPeerAssignmentReceipt {
+                receipt_id: format!("receipt-{i}"),
+                binding: peer.binding.clone().unwrap(),
+                outcome: PeerAssignmentOutcome::Completed,
+                result: format!("Returned verification results for check {i}."),
+            });
+            peer.handoff = Some(PeerHandoffSummary {
+                policy: Default::default(),
+                admission: Default::default(),
+                responsible_session: peer.proposal.request.owner_session.clone(),
+                state: match i {
+                    0..24 => H::Accepted,
+                    24..30 => H::ChangesRequested,
+                    _ => H::AwaitingSenderReview,
+                },
+                review: None,
+            });
+        } else {
+            peer.progress.as_mut().unwrap().state = PeerExecutionState::Unobserved;
+        }
+        rows.push(peer);
+    }
+    let selected = key(&rows[31]);
+    receive(
+        app.world_mut(),
+        "parent",
+        Ok(Reading {
+            rows,
+            selected: None,
+            history: None,
+        }),
+    );
+    for _ in 0..6 {
+        app.update();
+    }
+    (app, selected)
+}
+
+#[test]
+fn crowded_reviews_fold_by_title_and_open_the_exact_assignment() {
+    let (mut app, id) = crowded_fixture();
+    let ui = *app.world().resource::<Ui>().unwrap();
+    let w = app.world();
+    assert_eq!(
+        w.get::<Label>(ui.exchange.summary_label).unwrap().text,
+        "3 with Medousa · 1 status unknown"
+    );
+    assert!(!w.query::<Target>().iter().any(|(_, t)| t.0 == id));
+    let topic = w
+        .query::<SelectionAccess>()
+        .into_iter()
+        .find(|(e, s)| {
+            s.expanded == Some(false) && crate::surfaces::descendant(w, *e, ui.exchange.branches)
+        })
+        .unwrap()
+        .0;
+    activate(&mut app, topic);
+    let assignment = app
+        .world()
+        .query::<Target>()
+        .into_iter()
+        .find(|(_, t)| t.0 == id)
+        .unwrap()
+        .0;
+    activate(&mut app, assignment);
+    assert_eq!(super::super::selected(app.world()), Some(id.as_str()));
+}
+
+#[test]
+#[ignore = "GPU render of a crowded collaboration panel"]
+fn crowded_board_visual_acceptance() {
+    let (mut app, _) = crowded_fixture();
+    let nord = crate::theme::resolve("nord");
+    app.world_mut()
+        .resource_mut::<rndr_ui::UiTheme>()
+        .unwrap()
+        .palette = nord.palette;
+    app.world_mut().insert_resource(nord.radii);
+    super::super::super::visual_tests::render_dark(&mut app, "collaboration-crowded");
 }
