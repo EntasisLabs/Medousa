@@ -10892,6 +10892,16 @@
           "session_id": {
             "type": "string"
           },
+          "sidebar": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionSidebar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "turns": {
             "format": "uint",
             "minimum": 0.0,
@@ -10957,6 +10967,107 @@
         ],
         "title": "SessionSetDisplayNameResponse",
         "type": "object"
+      },
+      "SessionSidebar": {
+        "description": "Presentation metadata scoped to one workshop and the requesting operator.",
+        "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionSidebarActivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assignment_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_children": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentModeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_children": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "running_children": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "runtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkUnitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SessionSidebarActivity": {
+        "enum": [
+          "running",
+          "waiting",
+          "blocked",
+          "needs_decision",
+          "awaiting_review",
+          "changes_requested"
+        ],
+        "type": "string"
       },
       "SessionTranscriptSearchHit": {
         "properties": {
@@ -40316,7 +40427,48 @@
     "/v1/sessions": {
       "get": {
         "operationId": "sessions.get",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_verification",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_sidebar",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

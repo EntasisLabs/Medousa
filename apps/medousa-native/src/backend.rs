@@ -21,6 +21,11 @@ pub enum Command {
     New,
     NewWithMode(AgentModeId),
     List(String),
+    RefreshSidebar {
+        revision: u64,
+        query: String,
+        count: usize,
+    },
     More {
         query: String,
         cursor: String,
@@ -103,6 +108,12 @@ pub enum Update {
     Stream(TurnStreamEnvelopeV3),
     Defaults(Box<medousa_types::TuiDefaults>),
     Models(Vec<(String, String)>),
+    SessionFamily(SessionFamily),
+    SidebarSnapshot {
+        revision: u64,
+        query: String,
+        summaries: Vec<medousa_types::SessionHistorySummary>,
+    },
     Sessions(Vec<(String, String)>),
     SessionsPage {
         query: String,
@@ -126,6 +137,14 @@ pub enum Update {
     Failure(String),
     Unavailable(String),
 }
+/// A complete read of one owner's recorded execution-chat bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionFamily {
+    pub parent: String,
+    pub title: String,
+    pub children: Vec<(String, String)>,
+}
+
 #[derive(Clone)]
 pub struct Reply {
     pub generation: u64,
@@ -190,22 +209,37 @@ impl Sink {
                 qualify(source);
                 qualify(session);
             }
+            Update::SessionFamily(family) => {
+                qualify(&mut family.parent);
+                for (child, _) in &mut family.children {
+                    qualify(child);
+                }
+            }
             Update::Sessions(rows) => {
                 for (session, _) in rows {
                     qualify(session);
                 }
             }
-            Update::SessionsPage {
-                rows, summaries, ..
-            } => {
+            Update::SessionsPage { rows, .. } => {
                 for (session, _) in rows {
                     qualify(session);
                 }
-                for row in summaries {
-                    qualify(&mut row.session_id);
-                }
             }
             _ => {}
+        }
+        if let Update::SessionsPage { summaries, .. } | Update::SidebarSnapshot { summaries, .. } =
+            &mut reply.update
+        {
+            for row in summaries {
+                qualify(&mut row.session_id);
+                if let Some(parent) = row
+                    .sidebar
+                    .as_mut()
+                    .and_then(|facts| facts.parent_session_id.as_mut())
+                {
+                    qualify(parent);
+                }
+            }
         }
         self.tx.send(reply).map_err(|_| ())
     }
@@ -370,18 +404,15 @@ async fn sessions(
     cursor: Option<&str>,
 ) -> Result<Update, medousa_sdk::SdkError> {
     let query = query.trim();
-    let mut params = vec![("limit", "100".to_string())];
-    if !query.is_empty() {
-        params.push(("q", query.to_string()));
-    }
-    if let Some(cursor) = cursor {
-        params.push(("cursor", cursor.to_string()));
-    }
-    // op_path_query is private to the SDK. Public get_query uses the same
-    // SDK path_with_query encoder, with the canonical generated operation.
-    let page: medousa_types::SessionHistoryListResponse = client
-        .http()
-        .get_query(medousa_sdk::operations::SESSIONS_GET.path, &params)
+    let page = client
+        .sessions()
+        .list_page(&medousa_types::SessionHistoryListRequest {
+            limit: Some(100),
+            include_sidebar: Some(true),
+            q: (!query.is_empty()).then(|| query.to_owned()),
+            cursor: cursor.map(str::to_owned),
+            ..Default::default()
+        })
         .await?;
     let summaries = page.sessions;
     let rows = summaries
@@ -408,6 +439,84 @@ async fn sessions(
         cursor: page.next_cursor,
         append: cursor.is_some(),
     })
+}
+
+fn discover_page(update: &Update, pages: &mpsc::UnboundedSender<Vec<(String, String)>>) {
+    if let Update::SessionsPage {
+        rows,
+        query,
+        summaries,
+        ..
+    } = update
+        && query.is_empty()
+        && !rows.is_empty()
+    {
+        let projected: std::collections::HashSet<_> = summaries
+            .iter()
+            .filter(|s| s.sidebar.is_some())
+            .map(|s| &s.session_id)
+            .collect();
+        let legacy: Vec<_> = rows
+            .iter()
+            .filter(|(id, _)| !projected.contains(id))
+            .cloned()
+            .collect();
+        if !legacy.is_empty() {
+            let _ = pages.send(legacy);
+        }
+    }
+}
+
+async fn discover_families(
+    client: Arc<MedousaClient>,
+    tx: Sink,
+    mut pages: mpsc::UnboundedReceiver<Vec<(String, String)>>,
+) {
+    let mut scanned = HashMap::new();
+    let mut published = std::collections::HashSet::new();
+    while let Some(rows) = pages.recv().await {
+        let now = std::time::Instant::now();
+        scanned.retain(|_, last: &mut std::time::Instant| last.elapsed().as_secs() < 60);
+        let parents: Vec<_> = rows
+            .into_iter()
+            .filter(|(id, _)| {
+                if scanned.contains_key(id) {
+                    return false;
+                }
+                scanned.insert(id.clone(), now);
+                true
+            })
+            .collect();
+        let mut reads = futures_util::stream::iter(parents)
+            .map(|(parent, title)| {
+                let client = &client;
+                let authority = &tx.authority;
+                async move {
+                    let records =
+                        crate::ui::collaboration::peers::bound_rows(client, &parent, authority)
+                            .await
+                            .ok()?;
+                    Some(SessionFamily {
+                        children: crate::ui::collaboration::peers::children(&records),
+                        parent,
+                        title,
+                    })
+                }
+            })
+            .buffer_unordered(3);
+        while let Some(result) = reads.next().await {
+            if let Some(family) = result {
+                if family.children.is_empty() {
+                    if !published.remove(&family.parent) {
+                        continue;
+                    }
+                } else {
+                    published.insert(family.parent.clone());
+                }
+                emit(&tx, tx.catalog_route, Update::SessionFamily(family));
+            }
+        }
+    }
 }
 
 async fn fork(client: &MedousaClient, source: &str) -> Result<Update, medousa_sdk::SdkError> {
@@ -735,9 +844,20 @@ pub(crate) async fn serve(
     // Independent, read-only catalogs must not serialize startup or gate history.
     // Own these tasks until shutdown rather than detaching network work.
     let mut metadata_tasks = tokio::task::JoinSet::new();
+    let (pages, incoming) = mpsc::unbounded_channel();
+    let family_reader = if tx.authority.is_empty() {
+        None
+    } else {
+        Some(tokio::spawn(discover_families(
+            client.clone(),
+            tx.clone(),
+            incoming,
+        )))
+    };
     {
         let client = client.clone();
         let tx = tx.clone();
+        let pages = pages.clone();
         metadata_tasks.spawn(async move {
             let started = std::time::Instant::now();
             let initial = sessions(&client, "", None).await.unwrap_or_else(|_| {
@@ -745,6 +865,7 @@ pub(crate) async fn serve(
                     "Chat list unavailable. Check the local daemon connection and retry.".into(),
                 )
             });
+            discover_page(&initial, &pages);
             emit(&tx, tx.catalog_route, initial);
             timing("sessions", started);
         });
@@ -1009,6 +1130,48 @@ pub(crate) async fn serve(
         let result = match command {
             Command::New => create_chat(&client, AgentModeId::Assistant).await,
             Command::NewWithMode(mode) => create_chat(&client, mode).await,
+            Command::RefreshSidebar {
+                query,
+                count,
+                revision,
+            } => {
+                let client = client.clone();
+                let tx = tx.clone();
+                metadata_tasks.spawn(async move {
+                    let mut summaries = Vec::new();
+                    let mut cursor = None;
+                    while summaries.len() < count {
+                        let request = medousa_types::SessionHistoryListRequest {
+                            limit: Some((count - summaries.len()).min(1000)),
+                            q: (!query.is_empty()).then(|| query.clone()),
+                            cursor: cursor.clone(),
+                            include_sidebar: Some(true),
+                            ..Default::default()
+                        };
+                        let Ok(page) = client.sessions().list_page(&request).await else {
+                            break;
+                        };
+                        if page.sessions.is_empty() {
+                            break;
+                        }
+                        summaries.extend(page.sessions);
+                        if page.next_cursor.is_none() || page.next_cursor == cursor {
+                            break;
+                        }
+                        cursor = page.next_cursor;
+                    }
+                    emit(
+                        &tx,
+                        generation,
+                        Update::SidebarSnapshot {
+                            query,
+                            summaries,
+                            revision,
+                        },
+                    );
+                });
+                continue;
+            }
             Command::List(query) => sessions(&client, &query, None).await,
             Command::More { query, cursor } => sessions(&client, &query, Some(&cursor)).await,
             Command::Rename { session, title } => client
@@ -1103,6 +1266,7 @@ pub(crate) async fn serve(
             Update::History(id, _, _, Some(turn)) => Some((id.clone(), turn.clone())),
             _ => None,
         };
+        discover_page(&update, &pages);
         if !emit(&tx, generation, update) {
             break;
         }
@@ -1136,6 +1300,10 @@ pub(crate) async fn serve(
                 );
             }
         }
+    }
+    if let Some(reader) = family_reader {
+        reader.abort();
+        let _ = reader.await;
     }
     idle_wake.abort();
     let _ = idle_wake.await;

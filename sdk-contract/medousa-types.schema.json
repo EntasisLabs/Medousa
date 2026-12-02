@@ -39842,6 +39842,17 @@
       }
     },
     "definitions": {
+      "AgentModeId": {
+        "description": "Behavioral runtime profile for an agent turn.\n\nThis is distinct from [`TurnTicketMode`], which selects interactive versus background delivery. Agent modes preserve one Medousa identity while changing context, tools, lane policy, and completion behavior.",
+        "type": "string",
+        "enum": [
+          "general",
+          "assistant",
+          "teacher",
+          "instant",
+          "coder"
+        ]
+      },
       "SessionHistorySummary": {
         "type": "object",
         "required": [
@@ -39915,6 +39926,16 @@
           "session_id": {
             "type": "string"
           },
+          "sidebar": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SessionSidebar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "turns": {
             "type": "integer",
             "format": "uint",
@@ -39926,6 +39947,120 @@
             "minimum": 0.0
           }
         }
+      },
+      "SessionSidebar": {
+        "description": "Presentation metadata scoped to one workshop and the requesting operator.",
+        "type": "object",
+        "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SessionSidebarActivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assignment_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/AgentModeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "running_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "runtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_state": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkUnitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SessionSidebarActivity": {
+        "type": "string",
+        "enum": [
+          "running",
+          "waiting",
+          "blocked",
+          "needs_decision",
+          "awaiting_review",
+          "changes_requested"
+        ]
+      },
+      "WorkUnitState": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "active",
+          "waiting",
+          "needs_attention",
+          "paused",
+          "satisfied",
+          "failed",
+          "cancelled"
+        ]
       }
     }
   },

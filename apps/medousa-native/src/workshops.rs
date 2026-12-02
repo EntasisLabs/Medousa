@@ -40,6 +40,9 @@ const CONNECT: u64 = 0x5753_1000;
 const START: u64 = 0x5753_2000;
 #[derive(Default, Clone)]
 struct Catalog {
+    sidebar_checked: Option<std::time::Instant>,
+    sidebar_pending: bool,
+    sidebar_revision: u64,
     defaults: Option<medousa_types::TuiDefaults>,
     defaults_saved: bool,
     chatgpt_models: Option<Vec<String>>,
@@ -656,15 +659,6 @@ pub(crate) fn source_label(w: &World, owner: &str) -> String {
         label.into()
     }
 }
-pub(crate) fn provenance(w: &World, session: &str) -> Option<String> {
-    let s = w.resource::<Workshops>()?;
-    (s.entries.len() > 1).then(|| source_for_session(w, session))
-}
-pub(crate) fn source_for_session(w: &World, session: &str) -> String {
-    SessionKey::parse(session)
-        .map(|k| source_label(w, &k.authority))
-        .unwrap_or_else(|| "Workshop".into())
-}
 pub(crate) fn binding(w: &World, surface: SurfaceId) -> Option<Binding> {
     w.resource::<Workshops>()?.bindings.get(&surface).cloned()
 }
@@ -759,6 +753,10 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
     let Some(owner) = owner else {
         return false;
     };
+    if let Update::SessionFamily(family) = &reply.update {
+        crate::ui::receive_session_family(w, family.clone());
+        return true;
+    }
     let s = w.resource_mut::<Workshops>().unwrap();
     let c = s.catalogs.entry(owner.clone()).or_default();
     match &reply.update {
@@ -772,6 +770,8 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
             if query != &s.query {
                 return true;
             }
+            c.sidebar_revision = c.sidebar_revision.wrapping_add(1);
+            c.sidebar_checked = Some(std::time::Instant::now());
             if !append {
                 c.rows.clear();
                 c.summaries.clear();
@@ -795,6 +795,40 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
                 }
             }
             c.cursor = cursor.clone();
+        }
+        Update::SidebarSnapshot {
+            query,
+            summaries,
+            revision,
+        } => {
+            c.sidebar_pending = false;
+            if *revision != c.sidebar_revision || query != &s.query {
+                return true;
+            }
+            let fresh: HashMap<_, _> = summaries.iter().map(|r| (&r.session_id, r)).collect();
+            let mut changed = false;
+            for previous in &mut c.summaries {
+                if let Some(next) = fresh.get(&previous.session_id) {
+                    changed |= previous.sidebar != next.sidebar
+                        || previous.turns != next.turns
+                        || previous.last_timestamp != next.last_timestamp;
+                    previous.sidebar.clone_from(&next.sidebar);
+                    previous.turns = next.turns;
+                    previous.last_timestamp = next.last_timestamp;
+                } else if let Some(f) = &mut previous.sidebar {
+                    changed |= f.activity.is_some()
+                        || f.work_state.is_some()
+                        || f.running_children + f.review_children + f.decision_children > 0;
+                    f.activity = None;
+                    f.work_state = None;
+                    f.running_children = 0;
+                    f.review_children = 0;
+                    f.decision_children = 0;
+                }
+            }
+            if !changed {
+                return true;
+            }
         }
         Update::Defaults(defaults) => {
             // A startup GET may finish after a settings PUT accepted newer data.
@@ -880,6 +914,35 @@ fn persist(w: &World) {
 pub fn tick(w: &mut World) {
     if w.resource::<Workshops>().is_none() {
         return;
+    }
+    if crate::ui::chat_list_visible(w) {
+        let s = w.resource_mut::<Workshops>().unwrap();
+        for entry in &s.entries {
+            let Some(owner) = entry.owner.as_ref() else {
+                continue;
+            };
+            let (Some(c), Some(tx)) = (s.catalogs.get_mut(owner), s.commands.get(owner)) else {
+                continue;
+            };
+            if c.sidebar_pending
+                || c.sidebar_checked
+                    .is_some_and(|t| t.elapsed().as_secs() < 20)
+                || !c.summaries.iter().any(|r| r.sidebar.is_some())
+            {
+                continue;
+            }
+            c.sidebar_checked = Some(std::time::Instant::now());
+            c.sidebar_pending = tx
+                .send(Request {
+                    generation: entry.catalog_route,
+                    command: Command::RefreshSidebar {
+                        revision: c.sidebar_revision,
+                        query: s.query.clone(),
+                        count: c.summaries.len(),
+                    },
+                })
+                .is_ok();
+        }
     }
     let errors = w.resource::<Workshops>().unwrap().preferences.errors();
     for error in errors {

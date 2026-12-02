@@ -147,6 +147,7 @@ pub fn row_matches_profile(row: &SessionCatalogRow, active_profile_id: &str) -> 
 impl From<SessionCatalogRow> for SessionHistorySummary {
     fn from(row: SessionCatalogRow) -> Self {
         SessionHistorySummary {
+            sidebar: None,
             session_id: row.session_id,
             display_name: row.display_name,
             turns: row.turn_count,

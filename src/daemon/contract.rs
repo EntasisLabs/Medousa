@@ -122,6 +122,22 @@ pub fn operation_from_policy(policy: &RoutePolicy, profile: FeatureProfile) -> O
             schema: SchemaRef::named("ApiErrorEnvelope"),
         });
     }
+    if operation_id == "sessions.get" {
+        for (name, kind) in [
+            ("limit", "integer"),
+            ("q", "string"),
+            ("cursor", "string"),
+            ("include_verification", "boolean"),
+            ("include_sidebar", "boolean"),
+        ] {
+            spec.parameters.push(ParameterSpec {
+                name: name.into(),
+                location: ParameterLocation::Query,
+                required: false,
+                schema: SchemaRef::named(kind),
+            });
+        }
+    }
     if operation_id == "sessions.derive.post" {
         spec.parameters.push(ParameterSpec {
             name: "Idempotency-Key".to_string(),

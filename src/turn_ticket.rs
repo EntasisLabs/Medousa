@@ -233,6 +233,19 @@ pub async fn list_active_for_session(
         .collect()
 }
 
+#[cfg(feature = "full-daemon")]
+pub(crate) async fn sidebar_phases(
+    registry: &TurnTicketRegistry,
+) -> Vec<(String, TurnTicketPhase)> {
+    let guard = registry.read().await;
+    guard
+        .by_id
+        .values()
+        .filter(|t| !t.phase.terminal())
+        .map(|t| (t.session_id.clone(), t.phase))
+        .collect()
+}
+
 pub async fn get_active_interactive_turn(
     registry: &TurnTicketRegistry,
     session_id: &str,

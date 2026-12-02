@@ -1056,6 +1056,17 @@ class DesktopNavStyle(Enum):
     compact = 'compact'
 
 
+class EnvironmentNavigation(MedousaModel):
+    botAccents: dict[str, str] | None = {}
+    botPins: list[str] | None = []
+    nativeHidden: list[str] | None = Field(
+        None, description='Hidden native-only destinations (create/reviews/terminal).'
+    )
+    nativeOrder: list[str] | None = Field(
+        None, description='Native shell order override; empty follows the shared active preset.'
+    )
+
+
 class EnvironmentTheme(MedousaModel):
     brandColor: str | None = None
     colorThemeId: str | None = None
@@ -2691,28 +2702,24 @@ class SessionDeletionSurfaceResult(MedousaModel):
     surface: str
 
 
-class SessionHistorySummary(MedousaModel):
-    catalog: str | None = Field(
-        None,
-        description='`shared` when indexed in the multi-member catalog; omitted for single-seat chats.',
-    )
-    display_name: str | None = None
-    has_code_work: bool | None = Field(
-        None, description='Sticky once a Forge code binding was set on the session.'
-    )
-    last_timestamp: AwareDatetime | None = None
-    last_verification_confidence: float | None = None
-    last_verification_coverage: float | None = None
-    last_verification_timestamp: AwareDatetime | None = None
-    last_verification_verified: bool | None = None
-    origin_surface: str | None = Field(
-        None,
-        description='First sticky non-home host surface (`vscode` | `neovim` | `obsidian` | `browser`).',
-    )
-    preview: str
-    session_id: str
-    turns: int = Field(..., ge=0)
-    verification_runs: int = Field(..., ge=0)
+class SessionSidebarActivity(Enum):
+    running = 'running'
+    waiting = 'waiting'
+    blocked = 'blocked'
+    needs_decision = 'needs_decision'
+    awaiting_review = 'awaiting_review'
+    changes_requested = 'changes_requested'
+
+
+class WorkUnitState(Enum):
+    accepted = 'accepted'
+    active = 'active'
+    waiting = 'waiting'
+    needs_attention = 'needs_attention'
+    paused = 'paused'
+    satisfied = 'satisfied'
+    failed = 'failed'
+    cancelled = 'cancelled'
 
 
 class SessionTranscriptSearchHit(MedousaModel):
@@ -3533,6 +3540,14 @@ class ResourceResolution(Enum):
     tombstoned = 'tombstoned'
 
 
+class WorkAssignmentRef(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    assignment_id: str
+    channel: CoordinationChannelRef
+
+
 class WorkBudgetDisposition1(Enum):
     completed = 'completed'
 
@@ -3612,6 +3627,17 @@ class Operation28(Enum):
     advance_provider_stage = 'advance_provider_stage'
 
 
+class WorkGraphMutation3(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    event_revision: int = Field(..., ge=0)
+    operation: Operation28
+    reason: str
+    state: WorkUnitState | None = None
+    subscription_id: str
+
+
 class Operation29(Enum):
     stop_subscription = 'stop_subscription'
 
@@ -3659,127 +3685,142 @@ class Operation32(Enum):
 
 
 class Operation33(Enum):
-    set_scope = 'set_scope'
+    bind_assignment = 'bind_assignment'
+
+
+class WorkGraphMutation8(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    assignment: WorkAssignmentRef
+    intent: str | None = Field(
+        None, description='Present for implicit creation from the admitted user request.'
+    )
+    operation: Operation33
+    origin: SessionRef
+    owner_turn: str
+    work_unit_id: str
 
 
 class Operation34(Enum):
-    set_state = 'set_state'
+    set_scope = 'set_scope'
 
 
 class Operation35(Enum):
-    set_contact = 'set_contact'
+    set_state = 'set_state'
 
 
 class WorkGraphMutation10(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    contact: WorkContactPreference
+    evidence: list[ResourceRef]
     operation: Operation35
+    reason: str
+    state: WorkUnitState
     work_unit_id: str
 
 
 class Operation36(Enum):
-    attach_conversation = 'attach_conversation'
+    set_contact = 'set_contact'
 
 
 class WorkGraphMutation11(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
+    contact: WorkContactPreference
     operation: Operation36
-    session: SessionRef
     work_unit_id: str
 
 
 class Operation37(Enum):
-    record_readiness = 'record_readiness'
+    attach_conversation = 'attach_conversation'
 
 
-class Operation38(Enum):
-    set_budget = 'set_budget'
-
-
-class WorkGraphMutation13(MedousaModel):
+class WorkGraphMutation12(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    limits: WorkBudgetLimits
-    operation: Operation38
+    operation: Operation37
+    session: SessionRef
     work_unit_id: str
 
 
+class Operation38(Enum):
+    record_readiness = 'record_readiness'
+
+
 class Operation39(Enum):
-    reserve_budget = 'reserve_budget'
+    set_budget = 'set_budget'
 
 
 class WorkGraphMutation14(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    execution: ResourceRef
+    limits: WorkBudgetLimits
     operation: Operation39
-    reservation_id: str
-    reserved_cost_microusd: int = Field(..., ge=0)
     work_unit_id: str
 
 
 class Operation40(Enum):
-    settle_budget = 'settle_budget'
+    reserve_budget = 'reserve_budget'
 
 
 class WorkGraphMutation15(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    actual_cost_microusd: int = Field(..., ge=0)
-    disposition: WorkBudgetDisposition
+    execution: ResourceRef
     operation: Operation40
     reservation_id: str
+    reserved_cost_microusd: int = Field(..., ge=0)
+    work_unit_id: str
 
 
 class Operation41(Enum):
-    register_provider_request = 'register_provider_request'
+    settle_budget = 'settle_budget'
 
 
-class Operation42(Enum):
-    register_provider_dispatch = 'register_provider_dispatch'
-
-
-class Operation43(Enum):
-    register_coordinator_wake = 'register_coordinator_wake'
-
-
-class Operation44(Enum):
-    claim_coordinator_wake = 'claim_coordinator_wake'
-
-
-class WorkGraphMutation19(MedousaModel):
+class WorkGraphMutation16(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    attempt: WorkCoordinatorAttempt
-    conversation_id: str
-    operation: Operation44
-    request_id: str
+    actual_cost_microusd: int = Field(..., ge=0)
+    disposition: WorkBudgetDisposition
+    operation: Operation41
+    reservation_id: str
+
+
+class Operation42(Enum):
+    register_provider_request = 'register_provider_request'
+
+
+class Operation43(Enum):
+    register_provider_dispatch = 'register_provider_dispatch'
+
+
+class Operation44(Enum):
+    register_coordinator_wake = 'register_coordinator_wake'
 
 
 class Operation45(Enum):
-    complete_coordinator_wake = 'complete_coordinator_wake'
+    claim_coordinator_wake = 'claim_coordinator_wake'
 
 
 class WorkGraphMutation20(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
+    attempt: WorkCoordinatorAttempt
     conversation_id: str
-    decision: WorkCoordinatorDecision
     operation: Operation45
     request_id: str
 
 
 class Operation46(Enum):
-    block_coordinator_wake = 'block_coordinator_wake'
+    complete_coordinator_wake = 'complete_coordinator_wake'
 
 
 class WorkGraphMutation21(MedousaModel):
@@ -3787,13 +3828,13 @@ class WorkGraphMutation21(MedousaModel):
         extra='forbid',
     )
     conversation_id: str
+    decision: WorkCoordinatorDecision
     operation: Operation46
-    reason: str
     request_id: str
 
 
 class Operation47(Enum):
-    close_provider_dispatch = 'close_provider_dispatch'
+    block_coordinator_wake = 'block_coordinator_wake'
 
 
 class WorkGraphMutation22(MedousaModel):
@@ -3807,7 +3848,7 @@ class WorkGraphMutation22(MedousaModel):
 
 
 class Operation48(Enum):
-    claim_provider_request = 'claim_provider_request'
+    close_provider_dispatch = 'close_provider_dispatch'
 
 
 class WorkGraphMutation23(MedousaModel):
@@ -3816,10 +3857,24 @@ class WorkGraphMutation23(MedousaModel):
     )
     conversation_id: str
     operation: Operation48
+    reason: str
     request_id: str
 
 
 class Operation49(Enum):
+    claim_provider_request = 'claim_provider_request'
+
+
+class WorkGraphMutation24(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    conversation_id: str
+    operation: Operation49
+    request_id: str
+
+
+class Operation50(Enum):
     record_provider_event = 'record_provider_event'
 
 
@@ -3930,17 +3985,6 @@ class WorkSubscriptionInput(MedousaModel):
 class WorkUnitKind(Enum):
     finite = 'finite'
     maintenance = 'maintenance'
-
-
-class WorkUnitState(Enum):
-    accepted = 'accepted'
-    active = 'active'
-    waiting = 'waiting'
-    needs_attention = 'needs_attention'
-    paused = 'paused'
-    satisfied = 'satisfied'
-    failed = 'failed'
-    cancelled = 'cancelled'
 
 
 class RelationshipDirection(Enum):
@@ -5351,11 +5395,6 @@ class SessionDeleteResponse(MedousaModel):
     surfaces: list[SessionDeletionSurfaceResult] | None = Field([], validate_default=True)
 
 
-class SessionHistoryListResponse(MedousaModel):
-    next_cursor: str | None = None
-    sessions: list[SessionHistorySummary]
-
-
 class SessionHistoryRequest(MedousaModel):
     cursor: str | None = Field(
         None, description='Opaque pagination cursor from a prior response (`next_cursor`).'
@@ -6193,6 +6232,10 @@ class PeerHandoffRecord(MedousaModel):
     )
     source: TranscriptEntryRef
     source_digest: str
+    work_unit_id: str | None = Field(
+        None,
+        description='Existing outcome to continue. Direct delegation creates one from the human request by default.',
+    )
 
 
 class PeerAssignmentProgress(MedousaModel):
@@ -6391,6 +6434,21 @@ class TurnPart(
     root: TurnPart1 | TurnPart2 | TurnPart3 | TurnPart4 | TurnPart5 | TurnPart6 | TurnPart7 | TurnPart8 | TurnPart9 | TurnPart10 | TurnPart11 | TurnPart12
 
 
+class SessionSidebar(MedousaModel):
+    activity: SessionSidebarActivity | None = None
+    assignment_title: str | None = None
+    branch: str | None = None
+    decision_children: int | None = Field(0, ge=0)
+    mode: AgentModeId | None = None
+    parent_session_id: str | None = None
+    project: str | None = None
+    review_children: int | None = Field(0, ge=0)
+    running_children: int | None = Field(0, ge=0)
+    runtime: str | None = None
+    work_state: WorkUnitState | None = None
+    worktree: str | None = None
+
+
 class TranscriptEntry(MedousaModel):
     answer_state: str | None = None
     caused_by: ExecutionRef | None = None
@@ -6474,17 +6532,6 @@ class WorkGraphMutation1(MedousaModel):
     operation: Operation26
 
 
-class WorkGraphMutation3(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    event_revision: int = Field(..., ge=0)
-    operation: Operation28
-    reason: str
-    state: WorkUnitState | None = None
-    subscription_id: str
-
-
 class WorkGraphMutation7(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -6498,15 +6545,7 @@ class WorkGraphMutation7(MedousaModel):
     kind: WorkUnitKind
     operation: Operation32
     origin: SessionRef | None = None
-    scope: WorkScope
-    work_unit_id: str
-
-
-class WorkGraphMutation8(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: Operation33
+    owner_turn: str | None = None
     scope: WorkScope
     work_unit_id: str
 
@@ -6515,21 +6554,19 @@ class WorkGraphMutation9(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    evidence: list[ResourceRef]
     operation: Operation34
-    reason: str
-    state: WorkUnitState
+    scope: WorkScope
     work_unit_id: str
 
 
-class WorkGraphMutation12(MedousaModel):
+class WorkGraphMutation13(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
     condition: str
     evidence: list[WorkRevisionEvidence]
     expected_scope_revision: int = Field(..., ge=0)
-    operation: Operation37
+    operation: Operation38
     valid_for_seconds: int = Field(
         ...,
         description='Checkpoints expire; the runtime does not infer continuing freshness.',
@@ -6538,11 +6575,11 @@ class WorkGraphMutation12(MedousaModel):
     work_unit_id: str
 
 
-class WorkGraphMutation18(MedousaModel):
+class WorkGraphMutation19(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    operation: Operation43
+    operation: Operation44
     wake: WorkCoordinatorWake
 
 
@@ -6967,6 +7004,10 @@ class PeerHandoffIntent(MedousaModel):
         description='Optional human-readable executor chat title. Names are not execution authority.',
     )
     through_entry_seq: int = Field(..., ge=0)
+    work_unit_id: str | None = Field(
+        None,
+        description='Existing outcome to continue. Direct delegation creates one from the human request by default.',
+    )
 
 
 class PeerHandoffView(MedousaModel):
@@ -7343,6 +7384,31 @@ class ConversationTurn(MedousaModel):
     tool_names: list[str]
 
 
+class SessionHistorySummary(MedousaModel):
+    catalog: str | None = Field(
+        None,
+        description='`shared` when indexed in the multi-member catalog; omitted for single-seat chats.',
+    )
+    display_name: str | None = None
+    has_code_work: bool | None = Field(
+        None, description='Sticky once a Forge code binding was set on the session.'
+    )
+    last_timestamp: AwareDatetime | None = None
+    last_verification_confidence: float | None = None
+    last_verification_coverage: float | None = None
+    last_verification_timestamp: AwareDatetime | None = None
+    last_verification_verified: bool | None = None
+    origin_surface: str | None = Field(
+        None,
+        description='First sticky non-home host surface (`vscode` | `neovim` | `obsidian` | `browser`).',
+    )
+    preview: str
+    session_id: str
+    sidebar: SessionSidebar | None = None
+    turns: int = Field(..., ge=0)
+    verification_runs: int = Field(..., ge=0)
+
+
 class TurnStreamEventV223(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -7473,20 +7539,20 @@ class TurnStreamEventV3(
     ) = Field(..., description='Chronological turn facts. Visible prose is addressed by `segment_id`, tool receipts update by `tool_run_id`, and terminal settlement never replaces the preceding timeline.', title='TurnStreamEventV3')
 
 
-class WorkGraphMutation16(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: Operation41
-    request: WorkProviderRequest
-
-
 class WorkGraphMutation17(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    dispatch: WorkProviderDispatch
     operation: Operation42
+    request: WorkProviderRequest
+
+
+class WorkGraphMutation18(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    dispatch: WorkProviderDispatch
+    operation: Operation43
 
 
 class WorkProviderEvent(MedousaModel):
@@ -7693,6 +7759,11 @@ class SessionBotResponse(MedousaModel):
     session_id: str
 
 
+class SessionHistoryListResponse(MedousaModel):
+    next_cursor: str | None = None
+    sessions: list[SessionHistorySummary]
+
+
 class TurnStreamEnvelopeV2(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -7727,12 +7798,12 @@ class LayoutPreset(MedousaModel):
     )
 
 
-class WorkGraphMutation24(MedousaModel):
+class WorkGraphMutation25(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
     event: WorkProviderEvent
-    operation: Operation49
+    operation: Operation50
 
 
 class WorkGraphMutation(
@@ -7761,9 +7832,10 @@ class WorkGraphMutation(
         | WorkGraphMutation22
         | WorkGraphMutation23
         | WorkGraphMutation24
+        | WorkGraphMutation25
     ]
 ):
-    root: WorkGraphMutation1 | WorkGraphMutation2 | WorkGraphMutation3 | WorkGraphMutation4 | WorkGraphMutation5 | WorkGraphMutation6 | WorkGraphMutation7 | WorkGraphMutation8 | WorkGraphMutation9 | WorkGraphMutation10 | WorkGraphMutation11 | WorkGraphMutation12 | WorkGraphMutation13 | WorkGraphMutation14 | WorkGraphMutation15 | WorkGraphMutation16 | WorkGraphMutation17 | WorkGraphMutation18 | WorkGraphMutation19 | WorkGraphMutation20 | WorkGraphMutation21 | WorkGraphMutation22 | WorkGraphMutation23 | WorkGraphMutation24
+    root: WorkGraphMutation1 | WorkGraphMutation2 | WorkGraphMutation3 | WorkGraphMutation4 | WorkGraphMutation5 | WorkGraphMutation6 | WorkGraphMutation7 | WorkGraphMutation8 | WorkGraphMutation9 | WorkGraphMutation10 | WorkGraphMutation11 | WorkGraphMutation12 | WorkGraphMutation13 | WorkGraphMutation14 | WorkGraphMutation15 | WorkGraphMutation16 | WorkGraphMutation17 | WorkGraphMutation18 | WorkGraphMutation19 | WorkGraphMutation20 | WorkGraphMutation21 | WorkGraphMutation22 | WorkGraphMutation23 | WorkGraphMutation24 | WorkGraphMutation25
 
 
 class WorkGraphCommand(MedousaModel):
@@ -7806,6 +7878,7 @@ class EnvironmentSpec(MedousaModel):
     activePresetId: str | None = None
     components: list[ComponentDef]
     layoutPresets: list[LayoutPreset] | None = None
+    nav: EnvironmentNavigation | None = None
     profileId: str
     shellChrome: ShellChromeDef | None = None
     surfaces: list[SurfaceDef]

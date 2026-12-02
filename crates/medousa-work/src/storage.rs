@@ -69,6 +69,53 @@ macro_rules! current_tables {
 }
 
 impl WorkGraphStore {
+    /// Read current units only. Completed command history and provider payloads
+    /// are irrelevant to the session list. V1 snapshots remain readable.
+    pub fn session_states(
+        &self,
+        domain: &UserDomainRef,
+        ids: &std::collections::HashSet<String>,
+    ) -> Result<BTreeMap<String, WorkUnitState>> {
+        let snapshot = self.read_state(domain, false)?;
+        let mut latest = BTreeMap::new();
+        let mut observe = |unit: &WorkUnit| {
+            for session in unit.origin.iter().chain(&unit.conversations) {
+                let id = session.session_id.as_str();
+                if session.authority_id != domain.authority_id || !ids.contains(id) {
+                    continue;
+                }
+                let key = (
+                    !unit.state.is_terminal(),
+                    unit.updated_at,
+                    unit.work_unit_id.clone(),
+                );
+                let current = latest
+                    .entry(id.to_owned())
+                    .or_insert_with(|| (key.clone(), unit.state));
+                if key > current.0 {
+                    *current = (key, unit.state);
+                }
+            }
+        };
+        if let Some(journal) = &snapshot.journal {
+            let table = journal
+                .read
+                .open_table(TableDefinition::<&str, &[u8]>::new("work_units"))
+                .map_err(db_error)?;
+            for row in table.iter().map_err(db_error)? {
+                observe(&decode(row.map_err(db_error)?.1.value())?);
+            }
+        } else {
+            for unit in snapshot.work_units.values() {
+                observe(unit);
+            }
+        }
+        Ok(latest
+            .into_iter()
+            .map(|(id, (_, state))| (id, state))
+            .collect())
+    }
+
     fn database(&self, domain: &UserDomainRef, create: bool) -> Result<Arc<Database>> {
         let path = Self::path(domain, "redb")?;
         let root = self.transaction.root();

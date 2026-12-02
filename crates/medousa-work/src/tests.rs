@@ -4446,3 +4446,28 @@ fn blocker_audit_treats_rewording_as_the_same_blocker() {
     ));
     assert!(!same_blocker("unavailable", "GitHub token missing"));
 }
+
+#[test]
+fn sidebar_work_state_is_scoped_to_domain_and_session() {
+    let dir = tempdir();
+    let store = WorkGraphStore::open(dir.path()).unwrap();
+    let mut mutation = accept("work", WorkScope::default());
+    let WorkGraphMutation::AcceptWork { origin, .. } = &mut mutation else {
+        unreachable!()
+    };
+    *origin = Some(medousa_types::SessionRef {
+        authority_id: domain("user:a").authority_id,
+        session_id: medousa_types::SessionId::parse("chat-a").unwrap(),
+    });
+    next(&store, mutation);
+    let ids = std::collections::HashSet::from(["chat-a".to_string(), "chat-b".to_string()]);
+    let states = store.session_states(&domain("user:a"), &ids).unwrap();
+    assert_eq!(states.len(), 1);
+    assert!(states.contains_key("chat-a"));
+    assert!(
+        store
+            .session_states(&domain("user:b"), &ids)
+            .unwrap()
+            .is_empty()
+    );
+}

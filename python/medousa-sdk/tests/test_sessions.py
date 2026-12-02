@@ -125,3 +125,36 @@ async def test_derive_session_sends_idempotency_header_and_decodes_provenance():
     assert result.session_id == target_id
     assert result.derivation.manifest.sources[0].selection.through_entry_seq == 3
     assert transport.calls[0][2]["headers"] == {"Idempotency-Key": "derive-test-1"}
+
+
+@pytest.mark.asyncio
+async def test_sidebar_page_keeps_cursor_and_separates_work_from_activity():
+    response = {
+        "sessions": [
+            {
+                "session_id": "worker",
+                "turns": 1,
+                "verification_runs": 0,
+                "preview": "",
+                "sidebar": {
+                    "runtime": "codex",
+                    "activity": "awaiting_review",
+                    "work_state": "active",
+                },
+            }
+        ],
+        "next_cursor": "next",
+    }
+    transport = MockTransport(
+        {
+            (
+                "GET",
+                "/v1/sessions?limit=2&include_sidebar=true&q=worker&cursor=x",
+            ): lambda *_a, **_k: response,
+        }
+    )
+    client = MedousaClient("http://127.0.0.1:7419", transport=transport)
+    page = await client.sessions().list(2, include_sidebar=True, q="worker", cursor="x")
+    assert page.next_cursor == "next"
+    assert page.sessions[0].sidebar.activity.value == "awaiting_review"
+    assert page.sessions[0].sidebar.work_state.value == "active"

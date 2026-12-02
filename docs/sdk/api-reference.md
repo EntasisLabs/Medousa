@@ -169,6 +169,7 @@ scoped to the authenticated principal on the connected workshop.
 |--------|------|-------|
 | `create(request)` | `POST /v1/sessions` | `CreateSessionRequest` → `CreateSessionResponse` |
 | `list(limit)` | `GET /v1/sessions?limit=` | `SessionHistoryListResponse` |
+| `list_page(request)` | `GET /v1/sessions?include_sidebar=true&q=&cursor=` | Rust async and blocking. Python accepts `include_sidebar=True` on `list`. TypeScript accepts `includeSidebar: true` on `sessions` and `sessionsPage`. |
 | `search_transcripts(query, limit)` | `GET /v1/sessions/search?q=&limit=` | `SessionTranscriptSearchResponse` |
 | `derive(request, idempotency_key)` | `POST /v1/sessions/derive` | `DeriveSessionResponse` |
 | `history(session_id)` | `GET /v1/sessions/{id}/history` | `SessionHistoryResponse` |

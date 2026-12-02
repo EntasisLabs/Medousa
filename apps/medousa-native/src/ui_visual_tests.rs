@@ -1662,6 +1662,37 @@ fn destination_landing_visual_acceptance() {
     }
 }
 
+#[test]
+#[ignore = "Single-line and wrapped user bubble GPU acceptance"]
+fn user_bubble_alignment_visual_acceptance() {
+    let (mut app, _rx) = fixture();
+    app.world_mut().resource_mut::<Model>().unwrap().chat.hydrate("s".into(), "a".into(), vec![
+        serde_json::json!({"entry_id":"u1","entry_seq":1,"role":"user","content":"Looks good"}),
+        serde_json::json!({"entry_id":"u2","entry_seq":2,"role":"user","content":"ayeeee perfect! okay could you do me a favor and clean up disk from all the worktrees we used"}),
+    ], None).unwrap();
+    render_dark(&mut app, "native-user-bubble-alignment");
+    let world = app.world();
+    let views = world.query::<MarkdownView>();
+    let bubble = |needle: &str| {
+        let (view, _) = views
+            .iter()
+            .find(|(_, view)| view.source().contains(needle))
+            .unwrap();
+        *world
+            .get::<Rect>(world.get::<Parent>(*view).unwrap().entity)
+            .unwrap()
+    };
+    let short = bubble("Looks good");
+    let wrapped = bubble("worktrees");
+    let viewport = world
+        .get::<Rect>(world.resource::<Ui>().unwrap().timeline)
+        .unwrap();
+    assert!(short.h < 50., "short message wrapped");
+    assert!(wrapped.h > short.h + 15.);
+    assert!((short.x + short.w - wrapped.x - wrapped.w).abs() <= 1.);
+    assert!(wrapped.x + wrapped.w <= viewport.x + viewport.w);
+}
+
 /// Settle `app` in dark mode and save `verification/{name}.png` at 1200×800.
 pub(crate) fn render_dark(app: &mut App, name: &str) {
     app.world_mut().insert_resource(Viewport::new(1200., 800.));

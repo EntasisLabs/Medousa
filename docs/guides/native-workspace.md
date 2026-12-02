@@ -18,7 +18,19 @@ restart the daemon, provision credentials, or add remote pairing.
 Use **Chat** (conversation icon), **Notes** (book icon), **Code** (code icon), or **Reviews** (check icon)
 in the left rail. Hover
 for labels, or Tab to a control and press Enter/Space. The conversation sidebar
-belongs to Chat; it is not the app-level navigation.
+belongs to Chat. Each row shows the last activity time and turn count when available.
+Expand the arrow beside a parent chat to see its delegated chats. Select a title
+to open that conversation. Search includes individual child chats and shows their
+parent when known. Pinning a child places it in **Pinned**. The header shows the
+workshop when the list comes from one source. In a mixed list, root rows show
+their own workshop.
+
+A chat can show its runtime, Medousa role, project and branch. When a turn is
+running, a return is in review, or a decision needs you, that status takes the
+place of the time and turn count. A collapsed parent can show how many children
+are running or in review. “Needs you” means the workshop has a pending approval.
+While the list is open it refreshes about every 20 seconds. Older workshops
+still show the usual history rows.
 
 Switching to Notes, Code, or Reviews keeps chat tabs, split panes, unsent drafts, undo history and
 background streams in this window. Returning restores the chat workspace. Chat

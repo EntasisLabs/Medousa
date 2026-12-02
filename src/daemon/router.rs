@@ -669,7 +669,7 @@ pub fn build_workshop_surface() -> DeclaredRouter<AppState> {
         .methods([
             (
                 workshop_read_policy("/v1/sessions"),
-                get(crate::daemon_handlers::list_session_history),
+                get(crate::daemon::session_sidebar::list),
             ),
             (
                 workshop_mutation_policy(

@@ -447,6 +447,7 @@ pub(crate) fn file_build_history_summaries_from_files(
                 .collect::<String>();
 
             SessionHistorySummary {
+                sidebar: None,
                 session_id: session_id.to_string(),
                 display_name: None,
                 turns: turns.len(),
@@ -637,6 +638,7 @@ pub fn list_history_sessions_page_for_profile(
         }
         crate::session_catalog::ensure_named_session(&session_id, Some(display_name.clone()));
         page.sessions.push(SessionHistorySummary {
+            sidebar: None,
             session_id,
             display_name: Some(display_name),
             turns: 0,

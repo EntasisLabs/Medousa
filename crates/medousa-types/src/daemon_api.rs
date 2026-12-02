@@ -344,9 +344,11 @@ pub struct EnqueueResponse {
     pub accepted_at_utc: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct SessionHistoryListRequest {
+    /// Include operator-scoped session context and live activity.
+    pub include_sidebar: Option<bool>,
     pub limit: Option<usize>,
     /// When `false`, omit verification trust fields from each session row (smaller payloads).
     pub include_verification: Option<bool>,

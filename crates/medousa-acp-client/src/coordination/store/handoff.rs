@@ -16,7 +16,7 @@ fn projection_path(channel: &CoordinationChannelRef, id: &str) -> Result<StorePa
     Ok(StorePath::parse(PENDING_REVIEWS)?.join(&object_path(channel, "review-projection", id)?)?)
 }
 
-fn review_state(
+pub(super) fn review_state(
     receipt: Option<&ExternalPeerAssignmentReceipt>,
     review: Option<&PeerHandoffReview>,
     accepted: bool,

@@ -163,6 +163,19 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
     if model.collaboration.session != session {
         return;
     }
+    // A newly accepted handoff can arrive between catalog reads.
+    let family = result.as_ref().ok().and_then(|reading| {
+        let owner = crate::routing::SessionKey::parse(session)?;
+        let (_, title) = model.sessions.iter().find(|(id, _)| id == session)?;
+        Some(crate::backend::SessionFamily {
+            parent: session.to_owned(),
+            title: title.clone(),
+            children: children(&reading.rows)
+                .into_iter()
+                .map(|(child, task)| (crate::routing::qualify(&owner.authority, &child), task))
+                .collect(),
+        })
+    });
     model.collaboration.board.invalidate();
     let selected = model.collaboration.selected.clone();
     let state = &mut model.collaboration.peers;
@@ -201,6 +214,9 @@ pub(crate) fn receive(world: &mut World, session: &str, result: Result<Reading, 
                 }
             }
         }
+    }
+    if let Some(family) = family {
+        crate::ui::receive_session_family(world, family);
     }
 }
 pub(super) fn markers(world: &mut World, ui: Ui, snapshot: &ChatSnapshot, state: &State) {
@@ -434,12 +450,22 @@ impl Subscriptions {
     }
 }
 
-pub(crate) async fn fetch(
+pub(crate) fn children(rows: &[PeerProposalReviewRecord]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter_map(|row| {
+            let binding = row
+                .binding
+                .as_ref()
+                .or_else(|| row.receipt.as_ref().map(|r| &r.binding))?;
+            Some((binding.execution_session.session_id.to_string(), name(row)))
+        })
+        .collect()
+}
+pub(crate) async fn bound_rows(
     client: &medousa_sdk::MedousaClient,
     session: &str,
     authority: &str,
-    selected: Option<&str>,
-) -> Result<Reading, String> {
+) -> Result<Vec<PeerProposalReviewRecord>, String> {
     let mut rows = Vec::new();
     let mut cursor = None;
     let mut seen = std::collections::HashSet::new();
@@ -470,6 +496,15 @@ pub(crate) async fn fetch(
     }
     rows.sort_by_key(key);
     rows.dedup_by_key(|row| key(row));
+    Ok(rows)
+}
+pub(crate) async fn fetch(
+    client: &medousa_sdk::MedousaClient,
+    session: &str,
+    authority: &str,
+    selected: Option<&str>,
+) -> Result<Reading, String> {
+    let rows = bound_rows(client, session, authority).await?;
     let mut reading = Reading {
         rows,
         selected: selected.map(str::to_owned),

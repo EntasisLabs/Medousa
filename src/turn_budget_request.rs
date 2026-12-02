@@ -370,6 +370,16 @@ impl TurnBudgetRequestStore {
             .cloned()
     }
 
+    pub(crate) fn pending_sessions(&self) -> std::collections::HashSet<String> {
+        self.records
+            .lock()
+            .expect("turn budget records")
+            .values()
+            .filter(|r| r.status == TurnBudgetRequestStatus::Pending)
+            .map(|r| r.session_id.clone())
+            .collect()
+    }
+
     pub fn list_pending(&self, limit: usize) -> Vec<TurnBudgetRequest> {
         let limit = limit.clamp(1, 200);
         let mut rows: Vec<_> = self

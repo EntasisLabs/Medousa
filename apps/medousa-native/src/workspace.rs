@@ -25,6 +25,7 @@ impl Default for Side {
     }
 }
 pub const SIDE_DEFAULT: f32 = 288.;
+const CHAT_SIDEBAR_RATIO: f64 = 0.30;
 pub const SIDE_MIN: f32 = 200.;
 pub const SIDE_MAX: f32 = 480.;
 /// Sidebars of the non-chat destinations, by surface name.
@@ -53,7 +54,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            sidebar_ratio: 0.20,
+            sidebar_ratio: CHAT_SIDEBAR_RATIO,
             chat_ratio: 0.68,
             sidebar_open: true,
             details_open: false,
@@ -213,7 +214,7 @@ fn sidebar_props(width: f32, visible: bool) -> SplitSashProps {
     props.min_trailing = (width - 368.).max(440.);
     props.step = 0.015;
     props.page = 0.05;
-    props.default_ratio = 0.20;
+    props.default_ratio = CHAT_SIDEBAR_RATIO;
     props.enabled = visible;
     // The pane keeps the sidebar's own surface while its contents ease in.
     props.leading_fill = PaneFill::Theme(Surface::Navigation);

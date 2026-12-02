@@ -100,6 +100,13 @@ pub async fn list_session_history(
     Extension(principal): Extension<crate::request_principal::RequestPrincipal>,
     Query(request): Query<SessionHistoryListRequest>,
 ) -> Result<Json<SessionHistoryListResponse>, (StatusCode, String)> {
+    Ok(Json(history_page(&request, principal.profile_id())))
+}
+
+pub(crate) fn history_page(
+    request: &SessionHistoryListRequest,
+    profile: Option<&str>,
+) -> SessionHistoryListResponse {
     let limit = request.limit.unwrap_or(200).clamp(1, 1000);
     let query = request
         .q
@@ -111,12 +118,8 @@ pub async fn list_session_history(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let mut page = crate::session::list_history_sessions_page_for_profile(
-        principal.profile_id(),
-        limit,
-        query,
-        cursor,
-    );
+    let mut page =
+        crate::session::list_history_sessions_page_for_profile(profile, limit, query, cursor);
     if request.include_verification == Some(false) {
         page.sessions = page
             .sessions
@@ -124,10 +127,10 @@ pub async fn list_session_history(
             .map(|session| session.without_verification_fields())
             .collect();
     }
-    Ok(Json(SessionHistoryListResponse {
+    SessionHistoryListResponse {
         sessions: page.sessions,
         next_cursor: page.next_cursor,
-    }))
+    }
 }
 
 pub async fn create_session(

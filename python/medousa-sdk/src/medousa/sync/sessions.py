@@ -25,10 +25,24 @@ class SessionsApiSync:
     def __init__(self, client: MedousaClientSync) -> None:
         self._client = client
 
-    def list(self, limit: int = 50) -> SessionHistoryListResponse:
+    def list(
+        self,
+        limit: int = 50,
+        *,
+        include_sidebar: bool = False,
+        q: str | None = None,
+        cursor: str | None = None,
+    ) -> SessionHistoryListResponse:
+        params = [("limit", str(limit))]
+        if include_sidebar:
+            params.append(("include_sidebar", "true"))
+        if q:
+            params.append(("q", q))
+        if cursor:
+            params.append(("cursor", cursor))
         value = self._client._transport.get_json(
             self._client.base_url,
-            op_path_query("sessions.get", [("limit", str(limit))]),
+            op_path_query("sessions.get", params),
         )
         return decode(SessionHistoryListResponse, value)
 

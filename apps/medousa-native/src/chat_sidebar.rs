@@ -6,6 +6,7 @@ use medousa_types::SessionHistorySummary;
 use std::collections::HashSet;
 
 const SECTION: u64 = 80;
+const FAMILY: u64 = 1 << 48;
 const LABELS: [&str; 5] = ["Today", "Yesterday", "Previous 7 days", "Older", "Pinned"];
 type Pins = HashMap<String, HashSet<String>>;
 use rndr_ui::menu::{MenuAt, MenuHandle, MenuItem, MenuPicked, open_menu};
@@ -454,6 +455,11 @@ fn set_pin(world: &mut World, session: &str, value: bool) {
 #[derive(Default)]
 pub(super) struct State {
     summaries: HashMap<String, SessionHistorySummary>,
+    parent_titles: HashMap<String, String>,
+    families: HashMap<String, crate::backend::SessionFamily>,
+    expanded: HashSet<String>,
+    revealed: Option<(String, String)>,
+    header_chip: Option<(Entity, Entity)>,
     collapsed: HashSet<usize>,
     initialized: bool,
     sections: [Option<Entity>; 5],
@@ -471,6 +477,10 @@ pub(super) fn receive(world: &mut World, summaries: Vec<SessionHistorySummary>, 
         s.summaries.clear();
     }
     for row in summaries {
+        if let Some(title) = &row.display_name {
+            s.parent_titles
+                .insert(row.session_id.clone(), title.clone());
+        }
         s.summaries.insert(row.session_id.clone(), row);
     }
     s.revision += 1;
@@ -490,6 +500,21 @@ pub(super) fn action(world: &mut World, id: u64) -> bool {
         {
             set_pin(world, &session, id == PIN);
         }
+        return true;
+    }
+    if let Some(index) = id.checked_sub(FAMILY)
+        && let Some((session, _)) = world
+            .resource::<Model>()
+            .unwrap()
+            .sessions
+            .get(index as usize)
+    {
+        let session = session.clone();
+        let state = world.resource_mut::<State>().unwrap();
+        if !state.expanded.remove(&session) {
+            state.expanded.insert(session);
+        }
+        state.revision += 1;
         return true;
     }
     if !(SECTION..SECTION + 5).contains(&id) {
@@ -518,6 +543,461 @@ fn bucket(timestamp: Option<DateTime<Utc>>, today: NaiveDate) -> usize {
         _ => 3,
     }
 }
+pub(crate) fn receive_family(world: &mut World, family: crate::backend::SessionFamily) {
+    ensure(world);
+    let state = world.resource_mut::<State>().unwrap();
+    if state.families.get(&family.parent) == Some(&family) {
+        return;
+    }
+    if family.children.is_empty() {
+        if state.families.remove(&family.parent).is_none() {
+            return;
+        }
+    } else {
+        state.families.insert(family.parent.clone(), family);
+    }
+    state.revision += 1;
+}
+
+fn show(w: &mut World, entity: Entity, visible: bool) {
+    if visible {
+        w.remove::<Hidden>(entity);
+    } else {
+        w.insert(entity, Hidden);
+    }
+}
+
+pub(super) fn header(w: &mut World, parent: Entity) {
+    ensure(w);
+    let identity = container(
+        w,
+        Some(parent),
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 7.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        identity,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let title = text(w, identity, "Chats", Typography::Emphasis).unwrap();
+    w.get_mut::<Layout>(title).unwrap().width = Size::Hug;
+    let chip = container(
+        w,
+        Some(identity),
+        Layout {
+            width: Size::Hug,
+            height: Size::Px(22.),
+            gap: 5.,
+            ..Layout::row()
+        },
+    );
+    w.insert(chip, Align::center());
+    w.insert(chip, Padding::symmetric(0., 7.));
+    plane(w, chip, visual::raised());
+    w.insert(chip, Radius(6.));
+    let icon = text(
+        w,
+        chip,
+        &Icon::Cpu.scalar().to_string(),
+        Typography::Caption,
+    )
+    .unwrap();
+    w.insert(icon, visual::IconSize(12.));
+    let label = text(w, chip, "", Typography::Caption).unwrap();
+    w.insert(
+        label,
+        visual::FitLabel {
+            label,
+            extra: 0.,
+            min: 0.,
+            max: 120.,
+        },
+    );
+    w.get_mut::<Label>(label).unwrap().overflow = TextOverflow::Ellipsis;
+    show(w, chip, false);
+    w.resource_mut::<State>().unwrap().header_chip = Some((chip, label));
+}
+
+// Keep both toolbar actions reachable at the minimum sidebar width.
+fn fit_header(w: &mut World, chip: Entity, label: Entity) {
+    let identity = w.get::<Parent>(chip).unwrap().entity;
+    let header = w.get::<Parent>(identity).unwrap().entity;
+    let width = w.get::<Rect>(identity).map_or(200., |r| r.w);
+    let stacked = width < 136. && !w.has::<Hidden>(chip);
+    let layout = w.get_mut::<Layout>(identity).unwrap();
+    layout.axis = if stacked { Axis::Column } else { Axis::Row };
+    layout.gap = if stacked { 2. } else { 7. };
+    w.insert(
+        identity,
+        Align {
+            items: if stacked { Items::Start } else { Items::Center },
+            ..Default::default()
+        },
+    );
+    w.get_mut::<Layout>(header).unwrap().height = Size::Px(if stacked { 46. } else { 32. });
+    w.get_mut::<visual::FitLabel>(label).unwrap().max =
+        (width - if stacked { 32. } else { 79. }).clamp(12., 120.);
+}
+
+fn age(timestamp: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let elapsed = now - timestamp;
+    match elapsed.num_minutes() {
+        ..=0 => "Now".into(),
+        minutes @ 1..60 => format!("{minutes}m"),
+        60..2880 => format!("{}h", elapsed.num_hours()),
+        _ => timestamp.with_timezone(&Local).format("%b %-d").to_string(),
+    }
+}
+
+#[derive(Default)]
+struct FamilyLayout {
+    children: HashMap<usize, Vec<usize>>,
+    roots: HashMap<usize, usize>,
+    titles: HashMap<usize, String>,
+    from: HashMap<usize, String>,
+}
+
+fn family_layout(
+    rows: &[(String, String)],
+    state: &State,
+    bots: &HashSet<&str>,
+    pinned: &HashSet<usize>,
+) -> FamilyLayout {
+    let mut layout = FamilyLayout::default();
+    let loaded: HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| !bots.contains(id.as_str()))
+        .map(|(i, (id, _))| (id.as_str(), i))
+        .collect();
+    // A child with conflicting ownership stays independently reachable.
+    let mut links = HashMap::new();
+    for family in state.families.values() {
+        for (child, title) in &family.children {
+            links
+                .entry(child.as_str())
+                .and_modify(|link: &mut Option<(&str, &str)>| {
+                    if link.is_some_and(|(parent, _)| parent != family.parent) {
+                        *link = None;
+                    }
+                })
+                .or_insert(Some((&family.parent, title)));
+        }
+    }
+    for (child, summary) in &state.summaries {
+        if let Some(facts) = &summary.sidebar {
+            links.insert(
+                child,
+                facts
+                    .parent_session_id
+                    .as_deref()
+                    .map(|parent| (parent, facts.assignment_title.as_deref().unwrap_or(""))),
+            );
+        }
+    }
+    for (&id, &index) in &loaded {
+        let Some(&(parent, task)) = links.get(id).and_then(Option::as_ref) else {
+            continue;
+        };
+        let mut seen = HashSet::from([id]);
+        let mut current = parent;
+        let mut root = None;
+        let cyclic = loop {
+            if !seen.insert(current) {
+                break true;
+            }
+            if let Some(&i) = loaded.get(current) {
+                root = Some(i);
+            } else {
+                break false;
+            }
+            let Some(&(next, _)) = links.get(current).and_then(Option::as_ref) else {
+                break false;
+            };
+            current = next;
+        };
+        if cyclic {
+            continue;
+        }
+        let from = loaded
+            .get(parent)
+            .map(|&i| &rows[i].1)
+            .or_else(|| state.parent_titles.get(parent))
+            .or_else(|| state.families.get(parent).map(|f| &f.title));
+        if let Some(title) = from {
+            layout.from.insert(index, title.clone());
+        }
+        if rows[index].1.eq_ignore_ascii_case("Medousa Coder")
+            || rows[index].1.trim().is_empty()
+            || state.summaries.get(id).is_some_and(|s| {
+                s.display_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+            })
+        {
+            if !task.is_empty() {
+                layout.titles.insert(index, task.to_owned());
+            }
+        }
+        if let Some(root) = root
+            && !pinned.contains(&index)
+        {
+            layout.roots.insert(index, root);
+        }
+    }
+    for i in 0..rows.len() {
+        if let Some(&root) = layout.roots.get(&i) {
+            layout.children.entry(root).or_default().push(i);
+        }
+    }
+    layout
+}
+
+#[derive(Clone, Copy)]
+struct RowFace {
+    meta: Entity,
+    age: Entity,
+    turns: Entity,
+    branch: Entity,
+    arm: Entity,
+    toggle: Option<Entity>,
+}
+impl Component for RowFace {}
+
+fn style_row(
+    w: &mut World,
+    h: controls::ControlHandle,
+    index: usize,
+    title: &str,
+    metadata: Option<(String, usize)>,
+    status: Option<&medousa_app_core::session_sidebar::Status>,
+    nested: bool,
+    compact: bool,
+    expanded: Option<bool>,
+) {
+    let face = w.get::<Parent>(h.label).unwrap().entity;
+    w.insert(
+        face,
+        Padding {
+            left: if nested { 33. } else { 18. },
+            right: if metadata.is_some() && !compact {
+                status.map_or(86., |status| {
+                    (status.label.len() as f32 * 7. + 18.).max(60.)
+                })
+            } else {
+                4.
+            },
+            bottom: if metadata.is_some() && compact {
+                16.
+            } else {
+                0.
+            },
+            ..Default::default()
+        },
+    );
+    w.insert(
+        face,
+        Align {
+            justify: Justify::Center,
+            items: Items::Start,
+        },
+    );
+    let mut parts = if let Some(parts) = w.get::<RowFace>(h.root) {
+        *parts
+    } else {
+        let meta = container(
+            w,
+            Some(h.root),
+            Layout {
+                width: Size::Hug,
+                height: Size::Fill,
+                gap: 5.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            meta,
+            Align {
+                justify: Justify::End,
+                items: Items::Center,
+            },
+        );
+        w.insert(meta, IgnorePointer);
+        let age = text(w, meta, "", Typography::Caption).unwrap();
+        w.get_mut::<Layout>(age).unwrap().width = Size::Hug;
+        let count = container(
+            w,
+            Some(meta),
+            Layout {
+                width: Size::Px(35.),
+                height: Size::Hug,
+                gap: 3.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            count,
+            Align {
+                justify: Justify::End,
+                items: Items::Center,
+            },
+        );
+        let glyph = text(
+            w,
+            count,
+            &Icon::MessageCircle.scalar().to_string(),
+            Typography::Caption,
+        )
+        .unwrap();
+        w.insert(glyph, visual::IconSize(11.));
+        let turns = text(w, count, "", Typography::Caption).unwrap();
+        w.get_mut::<Layout>(turns).unwrap().width = Size::Hug;
+        let branch = container(
+            w,
+            Some(h.root),
+            Layout {
+                width: Size::Px(1.),
+                height: Size::Px(18.),
+                ..Layout::column()
+            },
+        );
+        w.insert(
+            branch,
+            Absolute {
+                left: Some(16.),
+                top: Some(0.),
+                ..Default::default()
+            },
+        );
+        plane(w, branch, visual::stroke());
+        let arm = container(
+            w,
+            Some(h.root),
+            Layout {
+                width: Size::Px(9.),
+                height: Size::Px(1.),
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            arm,
+            Absolute {
+                top: Some(17.),
+                left: Some(16.),
+                ..Default::default()
+            },
+        );
+        plane(w, arm, visual::stroke());
+        w.insert(arm, IgnorePointer);
+        w.insert(branch, IgnorePointer);
+        RowFace {
+            meta,
+            age,
+            turns,
+            branch,
+            arm,
+            toggle: None,
+        }
+    };
+    let position = if compact {
+        Absolute {
+            left: Some(if nested { 42. } else { 27. }),
+            bottom: Some(5.),
+            ..Default::default()
+        }
+    } else {
+        Absolute {
+            right: Some(9.),
+            top: Some(0.),
+            bottom: Some(0.),
+            ..Default::default()
+        }
+    };
+    w.get_mut::<Layout>(parts.meta).unwrap().height =
+        if compact { Size::Px(15.) } else { Size::Fill };
+    w.insert(parts.meta, position);
+    show(w, parts.meta, metadata.is_some());
+    if let Some((age, count)) = metadata {
+        w.get_mut::<Label>(parts.age).unwrap().text =
+            status.map(|s| s.label.clone()).unwrap_or(age);
+        use medousa_app_core::session_sidebar::StatusTone;
+        let ink = match status.map(|s| s.tone) {
+            Some(StatusTone::Attention) => Token::WarningText,
+            Some(StatusTone::Review) => Token::InfoText,
+            Some(StatusTone::Running) => Token::Accent,
+            _ => Token::Secondary,
+        };
+        w.insert(
+            parts.age,
+            UiStyle {
+                typography: Some(Typography::Caption),
+                foreground: Some(ink.into()),
+                ..Default::default()
+            },
+        );
+        let count_group = w.get::<Parent>(parts.turns).unwrap().entity;
+        show(w, count_group, status.is_none());
+        w.get_mut::<Label>(parts.turns).unwrap().text = count.to_string();
+    }
+    show(w, parts.branch, nested);
+    show(w, parts.arm, nested);
+    if let Some(open) = expanded {
+        let icon = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let verb = if open { "Collapse" } else { "Expand" };
+        let name = format!("{verb} related chats for {title}");
+        let mut props = ButtonProps::new(&name, HostIntent::Command(FAMILY + index as u64));
+        props.variant = controls::ButtonVariant::Quiet;
+        let toggle =
+            controls::IconButton::icon(w, h.root, UiId(FAMILY + index as u64), icon, &name, props)
+                .unwrap();
+        // Let the row's selection show through the icon button. Its outer
+        // keyboard focus ring and independent hit target still belong to RNDR.
+        let icon_face = w.get::<Parent>(toggle.label).unwrap().entity;
+        let icon_border = w.get::<Parent>(icon_face).unwrap().entity;
+        for layer in [icon_face, icon_border] {
+            w.insert(
+                layer,
+                UiStyle {
+                    background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
+                    ..Default::default()
+                },
+            );
+        }
+        *w.get_mut::<Layout>(toggle.root).unwrap() = Layout {
+            width: Size::Px(21.),
+            height: Size::Px(26.),
+            ..Layout::column()
+        };
+        w.insert(
+            toggle.root,
+            Absolute {
+                left: Some(1.),
+                top: Some(4.),
+                ..Default::default()
+            },
+        );
+        w.insert(toggle.label, visual::IconSize(12.));
+        parts.toggle = Some(toggle.root);
+    }
+    if let Some(toggle) = parts.toggle {
+        show(w, toggle, expanded.is_some());
+    }
+    w.insert(h.root, parts);
+}
+
 pub(super) fn render(
     world: &mut World,
     parent: Entity,
@@ -532,39 +1012,111 @@ pub(super) fn render(
         s.initialized = true;
     }
     let revision = s.revision;
-    let today = Local::now().date_naive();
-    let bot_sessions: Vec<_> = rows.iter().filter(|(id, _)| crate::bots::is_bot_session(world, id)).map(|(id, _)| id.as_str()).collect();
+    let now = Utc::now();
+    let today = now.with_timezone(&Local).date_naive();
+    let bots: HashSet<_> = rows
+        .iter()
+        .filter(|(id, _)| crate::bots::is_bot_session(world, id))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let owners: Vec<_> = rows
+        .iter()
+        .map(|(id, _)| {
+            crate::routing::SessionKey::parse(id)
+                .map(|k| k.authority)
+                .or_else(|| authority.clone())
+        })
+        .collect();
+    let unique: HashSet<_> = owners.iter().flatten().collect();
+    let mixed = unique.len() > 1;
+    let workshop = if mixed {
+        None
+    } else {
+        unique
+            .iter()
+            .next()
+            .map(|owner| crate::workshops::source_label(world, owner))
+    };
+    let compact = world
+        .get::<Rect>(parent)
+        .is_some_and(|rect| rect.w > 0. && rect.w < 245.);
+    let query = world.resource::<Model>().unwrap().search_query.clone();
+    let bot_indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| bots.contains(id.as_str()))
+        .map(|(i, _)| i)
+        .collect();
     let key = format!(
-        "{rows:?}{selected:?}{today}{revision}{authority:?}{bot_sessions:?}{}",
-        world.resource::<Model>().unwrap().search_query
+        "{rows:?}{selected:?}{}{revision}{compact}{workshop:?}{authority:?}{bot_indices:?}{query}",
+        now.timestamp() / 60
     );
+    if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
+        fit_header(world, chip, label);
+    }
     if world.resource::<Model>().unwrap().sidebar_key == key {
         return;
     }
     world.resource_mut::<Model>().unwrap().sidebar_key = key;
-    let searching = !world.resource::<Model>().unwrap().search_query.is_empty();
+    let searching = !query.trim().is_empty();
+    if let Some((chip, label)) = world.resource::<State>().unwrap().header_chip {
+        show(world, chip, workshop.is_some());
+        world.get_mut::<Label>(label).unwrap().text = workshop.unwrap_or_default();
+    }
     let s = world.resource::<State>().unwrap();
-    let groups: Vec<Vec<usize>> = (0..5)
-        .map(|g| {
-            rows.iter()
-                .enumerate()
-                .filter_map(|(i, (id, _))| {
-                    if bot_sessions.contains(&id.as_str()) { return None; }
-                    let group = if authority
-                        .as_ref()
-                        .and_then(|a| s.pins.get(a))
-                        .is_some_and(|pins| pins.contains(id))
-                    {
-                        4
-                    } else {
-                        bucket(s.summaries.get(id).and_then(|s| s.last_timestamp), today)
-                    };
-                    (group == g).then_some(i)
-                })
-                .collect()
+    let pins: HashSet<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, (id, _))| {
+            owners[*i]
+                .as_ref()
+                .and_then(|owner| s.pins.get(owner))
+                .is_some_and(|pins| pins.contains(id))
         })
+        .map(|(i, _)| i)
         .collect();
+    let families = family_layout(rows, s, &bots, &pins);
+    let group_for = |i: usize| {
+        if pins.contains(&i) {
+            4
+        } else {
+            bucket(
+                s.summaries.get(&rows[i].0).and_then(|s| s.last_timestamp),
+                today,
+            )
+        }
+    };
+    let mut groups: [Vec<usize>; 5] = Default::default();
+    for (i, (id, _)) in rows.iter().enumerate() {
+        if !bots.contains(id.as_str()) && (searching || !families.roots.contains_key(&i)) {
+            groups[group_for(i)].push(i);
+        }
+    }
+    let reveal = rows
+        .iter()
+        .position(|(id, _)| Some(id.as_str()) == selected)
+        .and_then(|i| {
+            families
+                .roots
+                .get(&i)
+                .map(|&root| (rows[i].0.clone(), rows[root].0.clone(), group_for(root)))
+        });
+    let s = world.resource_mut::<State>().unwrap();
+    if let Some((child, root, group)) = reveal {
+        if !searching
+            && s.revealed
+                .as_ref()
+                .is_none_or(|(c, r)| c != &child || r != &root)
+        {
+            s.expanded.insert(root.clone());
+            s.collapsed.remove(&group);
+            s.revealed = Some((child, root));
+        }
+    } else {
+        s.revealed = None;
+    }
     let collapsed = s.collapsed.clone();
+    let expanded = s.expanded.clone();
     // Mount sections in canonical order even when the first catalog omits a bucket.
     for g in 0..5 {
         if world.resource::<State>().unwrap().sections[g].is_none() {
@@ -607,25 +1159,10 @@ pub(super) fn render(
     }
     for (g, indices) in groups.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
         // A retained section survives selection/search/collapse without rebuilding controls.
-        let section = if let Some(e) = world.resource::<State>().unwrap().sections[g] {
-            e
-        } else {
-            let e = container(
-                world,
-                Some(parent),
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Hug,
-                    gap: 2.,
-                    ..Layout::column()
-                },
-            );
-            world.resource_mut::<State>().unwrap().sections[g] = Some(e);
-            e
-        };
+        let section = world.resource::<State>().unwrap().sections[g].unwrap();
         world.remove::<Hidden>(section);
         let hidden = !searching && collapsed.contains(&g);
-        // Sentence case and no count: a quiet label, not a shouted header.
+
         let mut props = ButtonProps::new(LABELS[g], HostIntent::Command(SECTION + g as u64));
         props.enabled = !searching;
         props.variant = controls::ButtonVariant::Quiet;
@@ -634,7 +1171,10 @@ pub(super) fn render(
             section,
             UiId(SECTION + g as u64),
             props,
-            NavigationMeta::default(),
+            NavigationMeta {
+                secondary: Some(indices.len().to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
         *world.get_mut::<Layout>(h.root).unwrap() = Layout {
@@ -662,63 +1202,121 @@ pub(super) fn render(
                 ..Default::default()
             },
         );
-        world.remove::<Hidden>(h.root);
+        visual::trailing_meta(world, h);
+        show(world, h.root, !searching);
         if hidden {
             continue;
         }
-        for &i in indices {
-            let (id, title) = &rows[i];
-            let props = ButtonProps::new(
-                if title.trim().is_empty() {
+        let mut ordered = vec![h.root];
+        for &root in indices {
+            let children = families.children.get(&root);
+            let open = expanded.contains(&rows[root].0);
+            let nested = children
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|_| !searching && open);
+            for i in std::iter::once(root).chain(nested) {
+                let (id, title) = &rows[i];
+                let title = families.titles.get(&i).unwrap_or(title);
+                let title = if title.trim().is_empty() {
                     "Untitled chat"
                 } else {
-                    title
-                },
-                HostIntent::Command(SESSION + i as u64),
-            );
-            // Titles get the whole row; turn counts were noise beside them.
-            let h = controls::NavigationRow::mount(
-                world,
-                section,
-                UiId(SESSION + i as u64),
-                props,
-                NavigationMeta {
-                    selected: selected == Some(id),
-                    secondary: crate::workshops::provenance(world, id),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-            world.get_mut::<Layout>(h.root).unwrap().height =
-                Size::Px(if crate::workshops::provenance(world, id).is_some() {
-                    52.
+                    title.as_str()
+                };
+                let source = if mixed && (i == root || searching) {
+                    owners[i]
+                        .as_ref()
+                        .map(|o| crate::workshops::source_label(world, o))
                 } else {
-                    40.
+                    None
+                };
+                let secondary = match (source, families.from.get(&i).filter(|_| searching)) {
+                    (Some(source), Some(parent)) => Some(format!("{source} · From {parent}")),
+                    (None, Some(parent)) => Some(format!("From {parent}")),
+                    (source, None) => source,
+                };
+                let summary = world.resource::<State>().unwrap().summaries.get(id);
+                let facts = summary.and_then(|s| s.sidebar.as_ref());
+                let context = facts.and_then(medousa_app_core::session_sidebar::context);
+                let secondary = match (context, secondary) {
+                    (Some(context), Some(source)) => Some(format!("{context} · {source}")),
+                    (context, source) => context.or(source),
+                };
+                let status = facts.and_then(|f| {
+                    medousa_app_core::session_sidebar::status(f, !open && i == root && !searching)
                 });
-            world.insert(h.root, Radius(visual::CONTROL_RADIUS));
-            // The selected fill is enough; the edge bar read as a second cue.
-            world.insert(h.root, controls::QuietSelection);
-            let row_authority = crate::routing::SessionKey::parse(id)
-                .map(|k| k.authority)
-                .or_else(|| authority.clone());
-            if let Some(authority) = &row_authority {
-                world.insert(h.root, ContextTarget);
-                world.insert(
-                    h.root,
-                    RowTarget {
-                        session: id.clone(),
-                        authority: authority.clone(),
+                let metadata = summary.map(|s| {
+                    (
+                        s.last_timestamp.map(|ts| age(ts, now)).unwrap_or_default(),
+                        s.turns,
+                    )
+                });
+                let mut props = ButtonProps::new(title, HostIntent::Command(SESSION + i as u64));
+                props.description = metadata
+                    .as_ref()
+                    .map(|(age, n)| format!("{age} · {n} turns"))
+                    .unwrap_or_default();
+                if let Some(status) = &status {
+                    props.description = format!("{} · {}", status.label, props.description);
+                }
+                if let Some(tree) = facts.and_then(|f| f.worktree.as_ref()) {
+                    props.description.push_str(&format!(" · Worktree {tree}"));
+                }
+                let has_subtitle = secondary.is_some();
+                let stacked_meta = compact && metadata.is_some();
+                let h = controls::NavigationRow::mount(
+                    world,
+                    section,
+                    UiId(SESSION + i as u64),
+                    props,
+                    NavigationMeta {
+                        selected: selected == Some(id),
+                        secondary,
+                        ..Default::default()
                     },
+                )
+                .unwrap();
+                world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(
+                    (if has_subtitle { 46. } else { 34. }) + if stacked_meta { 16. } else { 0. },
                 );
-            } else {
-                world.remove::<ContextTarget>(h.root);
-                world.remove::<RowTarget>(h.root);
+                world.insert(h.root, Radius(visual::CONTROL_RADIUS));
+                world.insert(h.root, controls::QuietSelection);
+                style_row(
+                    world,
+                    h,
+                    i,
+                    title,
+                    metadata,
+                    status.as_ref(),
+                    i != root,
+                    compact,
+                    (i == root && children.is_some() && !searching).then_some(open),
+                );
+                if let Some(authority) = &owners[i] {
+                    world.insert(h.root, ContextTarget);
+                    world.insert(
+                        h.root,
+                        RowTarget {
+                            session: id.clone(),
+                            authority: authority.clone(),
+                        },
+                    );
+                } else {
+                    world.remove::<ContextTarget>(h.root);
+                    world.remove::<RowTarget>(h.root);
+                }
+                show(world, h.root, true);
+                ordered.push(h.root);
             }
-            world.remove::<Hidden>(h.root);
         }
+        // Retained controls can change position when links arrive or a catalog page changes.
+        let visible: HashSet<_> = ordered.iter().copied().collect();
+        let list = &mut world.get_mut::<Children>(section).unwrap().list;
+        ordered.extend(list.iter().copied().filter(|e| !visible.contains(e)));
+        *list = ordered;
     }
-    if rows.is_empty() {
+    if groups.iter().all(Vec::is_empty) {
         // The empty state uses the same keyed controls as every other row.
         let h = controls::NavigationRow::mount(
             world,
@@ -818,19 +1416,36 @@ mod tests {
         set_pin(app.world_mut(), "today", true);
         app.update();
         let w = app.world();
-        assert!(w.resource::<State>().unwrap().sections.iter().flatten().all(|section| {
-            children_of(w, *section).into_iter().all(|entity| {
-                rndr_ui::identity(w, entity) != Some(UiId(SESSION)) || !visible(w, entity)
-            })
-        }));
-        app.world_mut().resource_mut::<Model>().unwrap().search_query = "bot".into();
+        assert!(
+            w.resource::<State>()
+                .unwrap()
+                .sections
+                .iter()
+                .flatten()
+                .all(|section| {
+                    children_of(w, *section).into_iter().all(|entity| {
+                        rndr_ui::identity(w, entity) != Some(UiId(SESSION)) || !visible(w, entity)
+                    })
+                })
+        );
+        app.world_mut()
+            .resource_mut::<Model>()
+            .unwrap()
+            .search_query = "bot".into();
         app.update();
         let w = app.world();
-        assert!(w.resource::<State>().unwrap().sections.iter().flatten().all(|section| {
-            children_of(w, *section).into_iter().all(|entity| {
-                rndr_ui::identity(w, entity) != Some(UiId(SESSION)) || !visible(w, entity)
-            })
-        }));
+        assert!(
+            w.resource::<State>()
+                .unwrap()
+                .sections
+                .iter()
+                .flatten()
+                .all(|section| {
+                    children_of(w, *section).into_iter().all(|entity| {
+                        rndr_ui::identity(w, entity) != Some(UiId(SESSION)) || !visible(w, entity)
+                    })
+                })
+        );
         assert_eq!(w.resource::<Model>().unwrap().sessions[0].0, "today");
     }
     #[test]
@@ -1147,10 +1762,190 @@ mod tests {
             app.update();
         }
     }
+    fn family(
+        parent: &str,
+        title: &str,
+        children: &[(&str, &str)],
+    ) -> crate::backend::SessionFamily {
+        crate::backend::SessionFamily {
+            parent: parent.into(),
+            title: title.into(),
+            children: children
+                .iter()
+                .map(|(id, s)| (id.to_string(), s.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn disclosure_is_independent_and_search_keeps_a_child_without_its_parent() {
+        let mut app = fixture();
+        hydrate(&mut app, "today", "authority-a");
+        receive_family(
+            app.world_mut(),
+            family("today", "today conversation", &[("week", "A task")]),
+        );
+        app.update();
+        let root = row(app.world(), 0, 0);
+        let toggle = app.world().get::<RowFace>(root).unwrap().toggle.unwrap();
+        assert_eq!(
+            try_activate(app.world_mut(), toggle),
+            ActivationResult::Accepted
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<Model>().unwrap().chat.session(),
+            Some("today")
+        );
+        assert!(visible(app.world(), row(app.world(), 0, 2)));
+        let rows = app.world().resource::<Model>().unwrap().sessions.clone();
+        let m = app.world_mut().resource_mut::<Model>().unwrap();
+        m.sessions = vec![rows[2].clone()];
+        m.search_query = "week".into();
+        app.update();
+        let result = row(app.world(), 2, 0);
+        assert!(visible(app.world(), result));
+        assert!(
+            app.world()
+                .get::<Semantics>(result)
+                .unwrap()
+                .name
+                .as_deref()
+                .unwrap()
+                .contains("From today conversation")
+        );
+        let m = app.world_mut().resource_mut::<Model>().unwrap();
+        m.sessions = rows;
+        m.search_query.clear();
+        action(app.world_mut(), FAMILY);
+        hydrate(&mut app, "week", "authority-a");
+        assert!(visible(app.world(), row(app.world(), 0, 2)));
+        set_pin(app.world_mut(), "week", true);
+        app.update();
+        assert!(visible(app.world(), row(app.world(), 4, 2)));
+        assert!(!visible(app.world(), row(app.world(), 0, 2)));
+    }
+
+    #[test]
+    fn ambiguous_cyclic_and_missing_parents_keep_sessions_reachable() {
+        let rows: Vec<_> = ["a", "b", "c", "d", "e"]
+            .map(|s| (s.to_owned(), "Medousa Coder".to_owned()))
+            .to_vec();
+        let mut state = State::default();
+        for (parent, children) in [
+            ("a", vec![("b", "one"), ("d", "two")]),
+            ("b", vec![("a", "cycle")]),
+            ("missing", vec![("c", "offline"), ("d", "conflict")]),
+        ] {
+            state
+                .families
+                .insert(parent.to_owned(), family(parent, parent, &children));
+        }
+        let layout = family_layout(&rows, &state, &HashSet::new(), &HashSet::new());
+        assert!(layout.roots.is_empty());
+        assert_eq!(layout.from.get(&2).map(String::as_str), Some("missing"));
+        assert!(!layout.from.contains_key(&3));
+    }
+
+    fn visual_family_fixture() -> (App, tempfile::TempDir) {
+        let mut app = crate::ui::app();
+        let dir = tempfile::tempdir().unwrap();
+        crate::workshops::install_fixture(
+            app.world_mut(),
+            dir.path().join("sources.json"),
+            &[("studio", "Mac mini")],
+        );
+        app.world_mut().insert_resource(Viewport::new(1200., 850.));
+        app.update();
+        let now = Utc::now();
+        let sample = [
+            ("rndr", "Rndr-glass", 96, 93),
+            ("eos", "EOS", 14, 14),
+            ("linux", "linux-mini", 16, 170),
+            ("grpc", "Dispositor P10 — gRPC", 16, 24),
+            ("rabbit", "Dispositor P10 — RabbitMQ", 17, 18),
+            ("tcp", "Dispositor P10 — TCP/MLLP", 18, 12),
+            ("native", "Native shell redesign", 60, 42),
+            ("graph", "Grapheme adapters", 80, 26),
+        ];
+        let key = |id| crate::routing::qualify("studio", id);
+        let mut summaries: Vec<SessionHistorySummary> = sample.iter().map(|(id,title,h,n)| serde_json::from_value(serde_json::json!({
+            "session_id":key(id),"display_name":title,"turns":n,"verification_runs":0,"last_timestamp":now-chrono::Duration::hours(*h),"preview":""
+        })).unwrap()).collect();
+        use medousa_types::{AgentModeId, SessionSidebar, SessionSidebarActivity};
+        for (summary, (id, ..)) in summaries.iter_mut().zip(sample) {
+            let mut f = SessionSidebar::default();
+            match id {
+                "linux" => {
+                    f.runtime = Some("medousa".into());
+                    f.mode = Some(AgentModeId::Assistant);
+                    f.project = Some("Dispositor".into());
+                    f.running_children = 1;
+                    f.review_children = 1;
+                }
+                "grpc" | "rabbit" | "tcp" => {
+                    f.parent_session_id = Some(key("linux"));
+                    f.project = Some("Dispositor".into());
+                    f.runtime = Some(
+                        if id == "grpc" {
+                            "codex"
+                        } else if id == "rabbit" {
+                            "claude"
+                        } else {
+                            "medousa"
+                        }
+                        .into(),
+                    );
+                    f.mode = (id == "tcp").then_some(AgentModeId::Coder);
+                    f.activity = match id {
+                        "grpc" => Some(SessionSidebarActivity::Running),
+                        "rabbit" => Some(SessionSidebarActivity::AwaitingReview),
+                        _ => None,
+                    };
+                }
+                _ => continue,
+            }
+            summary.sidebar = Some(f);
+        }
+        let rows = summaries
+            .iter()
+            .map(|s| (s.session_id.clone(), s.display_name.clone().unwrap()))
+            .collect();
+        apply_reply(
+            app.world_mut(),
+            Reply {
+                generation: u64::MAX,
+                update: Update::SessionsPage {
+                    query: String::new(),
+                    rows,
+                    summaries,
+                    cursor: None,
+                    append: false,
+                },
+            },
+        );
+        receive_family(
+            app.world_mut(),
+            family(
+                &key("linux"),
+                "linux-mini",
+                &[
+                    (&key("grpc"), "gRPC"),
+                    (&key("rabbit"), "RabbitMQ"),
+                    (&key("tcp"), "TCP"),
+                ],
+            ),
+        );
+        set_pin(app.world_mut(), &key("rndr"), true);
+        hydrate(&mut app, &key("linux"), "studio");
+        action(app.world_mut(), FAMILY + 2);
+        app.update();
+        (app, dir)
+    }
     #[test]
     #[ignore = "Synthetic history grouping GPU visual acceptance"]
     fn chat_sidebar_visual_acceptance() {
-        let mut app = fixture();
+        let (mut app, _dir) = visual_family_fixture();
         // Capture settled fills rather than RNDR's appearance ease mid-way.
         app.world_mut()
             .insert_resource(rndr_ui::InteractionMotion::snap());

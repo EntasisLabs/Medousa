@@ -236,11 +236,9 @@ impl Component for RowBody {}
 /// speaker adds [`SPEAKER_BREAK`] on top, so a reply reads as one group.
 const GAP: f32 = 8.;
 const SPEAKER_BREAK: f32 = 16.;
-/// User bubble insets, as medousa-home's `px-4 py-2.5`. MarkdownView
-/// already insets its text by [`MARKDOWN_INSET`], so the bubble adds the rest.
+/// User bubble insets, including MarkdownView's own text origin.
 const BUBBLE_TEXT_X: f32 = 16.;
-const MARKDOWN_INSET: f32 = 12.;
-const BUBBLE_X: f32 = BUBBLE_TEXT_X - MARKDOWN_INSET;
+const BUBBLE_X: f32 = BUBBLE_TEXT_X - TEXT_ORIGIN_X;
 const BUBBLE_Y: f32 = 10.;
 const BUBBLE_RADIUS: f32 = 16.;
 
@@ -306,8 +304,7 @@ fn bubble_width(world: &World, item: &ChatItem, lane: f32) -> f32 {
     let natural = text_engine(world)
         .measure(item.content.trim(), &style, &[], f32::INFINITY)
         .width;
-    // Markdown can lay a run out a few points wider than plain shaping.
-    (natural.ceil() + 2. * BUBBLE_TEXT_X + 8.).clamp(48., max)
+    (natural.ceil() + 2. * BUBBLE_TEXT_X).clamp(48_f32.min(max), max)
 }
 
 fn ensure_body(world: &mut World, row: &mut Row) -> Entity {
@@ -550,6 +547,9 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     let available = if reading { rect.w } else { rect.w + 28. };
     let lane = visual::column_width(available);
     let inset = ((available - lane) / 2.).max(0.);
+    // Keep the composer's trailing alignment wherever it fits. In a split
+    // view the navigation rail can occupy part of the composer's gutter.
+    let user_lane = lane.min((rect.w - inset - 4.).max(0.));
     world.insert(
         root,
         Padding {
@@ -699,7 +699,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         let frame = world.get_mut::<Layout>(row.entity).unwrap();
         frame.axis = if user { Axis::Row } else { Axis::Column };
         frame.gap = 4.;
-        frame.width = Size::Px(if user { lane } else { lane.min(760.) });
+        frame.width = Size::Px(if user { user_lane } else { lane.min(760.) });
         world.insert(
             row.entity,
             Align {
@@ -709,23 +709,10 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         );
         world.insert(row.entity, AlignSelf(Items::Start));
         world.get_mut::<Layout>(body).unwrap().width = if user {
-            Size::Px(bubble_width(world, item, lane))
+            Size::Px(bubble_width(world, item, user_lane))
         } else {
             Size::Fill
         };
-        world.insert(
-            body,
-            if user {
-                Padding {
-                    top: BUBBLE_Y,
-                    bottom: BUBBLE_Y,
-                    left: BUBBLE_X,
-                    right: BUBBLE_X,
-                }
-            } else {
-                Padding::default()
-            },
-        );
         world.insert(body, Radius(if user { BUBBLE_RADIUS } else { 0. }));
         world.insert(
             body,
@@ -905,6 +892,27 @@ fn sync_row(
         row.copy = item.content.clone();
     }
     world.insert(copy, CopyText(row.copy.clone()));
+    let padding = if item.role == ChatItemRole::User {
+        // RNDR prose puts its vertical inset above the first line. Count that
+        // inset once; a leading attachment supplies no text inset of its own.
+        let starts_with_text = row
+            .parts
+            .first()
+            .is_some_and(|p| world.has::<MarkdownView>(p.entity));
+        Padding {
+            top: if starts_with_text {
+                BUBBLE_Y - TEXT_ORIGIN_Y
+            } else {
+                BUBBLE_Y
+            },
+            bottom: BUBBLE_Y,
+            left: BUBBLE_X,
+            right: BUBBLE_X,
+        }
+    } else {
+        Padding::default()
+    };
+    world.insert(body, padding);
     if let Some(children) = world.get_mut::<Children>(body) {
         children.list = row.parts.iter().map(|p| p.entity).collect();
     }

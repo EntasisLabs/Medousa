@@ -569,6 +569,11 @@ impl Forge {
         self.load_with_snapshot_repair(work_id, true)
     }
 
+    /// Read an item without repairing or publishing a snapshot.
+    pub fn inspect(&self, work_id: &WorkId) -> Result<WorkItem> {
+        self.load_with_snapshot_repair(work_id, false)
+    }
+
     fn load_with_snapshot_repair(&self, work_id: &WorkId, repair: bool) -> Result<WorkItem> {
         if !self.store.item_exists(work_id) {
             return Err(ForgeError::WorkNotFound(work_id.clone()));
@@ -1820,7 +1825,7 @@ impl Forge {
     /// Validate an execution lease without refreshing liveness or writing metadata.
     /// Recovery controls must remain available when the snapshot cannot be written.
     pub fn verify_execution_lease(&self, lease: &ExecutionLease) -> Result<()> {
-        let item = self.load_with_snapshot_repair(&lease.work_id, false)?;
+        let item = self.inspect(&lease.work_id)?;
         self.fence(&item, lease)
     }
 

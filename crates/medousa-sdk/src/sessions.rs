@@ -47,7 +47,18 @@ impl SessionsApi<'_> {
     }
 
     pub async fn list(&self, limit: usize) -> Result<SessionHistoryListResponse, crate::SdkError> {
-        let path = op_path_query(&ops::SESSIONS_GET, &[], &[("limit", limit.to_string())])?;
+        self.list_page(&medousa_types::SessionHistoryListRequest {
+            limit: Some(limit),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn list_page(
+        &self,
+        request: &medousa_types::SessionHistoryListRequest,
+    ) -> Result<SessionHistoryListResponse, crate::SdkError> {
+        let path = crate::op::session_list_path(request)?;
         let value = self
             .client
             .transport()

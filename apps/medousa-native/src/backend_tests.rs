@@ -206,6 +206,54 @@ use std::{
 };
 
 #[tokio::test]
+async fn catalog_family_discovery_pages_bindings_and_qualifies_each_session() {
+    let row = crate::ui::collaboration::peers::tests::row();
+    let owner = row.proposal.request.owner_session.authority_id.to_string();
+    let (client, server) = fixture(vec![
+        json_wire(
+            "GET",
+            "/v1/coordination/proposals?session_id=parent",
+            json!({"proposals":[],"next_cursor":"next"}),
+        ),
+        json_wire(
+            "GET",
+            "/v1/coordination/proposals?session_id=parent&after=next",
+            json!({"proposals":[row],"next_cursor":null}),
+        ),
+    ]);
+    let mut app = App::new();
+    let (_feed, tx) = feed::open::<Reply>(app.world_mut(), FeedConfig::queue(8));
+    let sink = Sink::new(tx, owner.clone(), 99);
+    let (pages, incoming) = mpsc::unbounded_channel();
+    let page = Update::SessionsPage {
+        rows: vec![("parent".into(), "linux-mini".into())],
+        query: String::new(),
+        summaries: vec![],
+        cursor: None,
+        append: false,
+    };
+    discover_page(&page, &pages);
+    discover_page(&page, &pages);
+    drop(pages);
+    discover_families(client, sink, incoming).await;
+    server.join().unwrap();
+    app.update();
+    let replies = rndr_core::events::<Reply>(app.world());
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].generation, 99);
+    let Update::SessionFamily(family) = &replies[0].update else {
+        panic!("missing catalog bindings")
+    };
+    assert_eq!(family.parent, crate::routing::qualify(&owner, "parent"));
+    assert_eq!(
+        family.children,
+        vec![(
+            crate::routing::qualify(&owner, "execution"),
+            "Native layout review".into()
+        )]
+    );
+}
+#[tokio::test]
 async fn linked_execution_transport_uses_binding_not_requested_or_agent_session() {
     use crate::ui::collaboration::peers;
     let row = peers::tests::row();
@@ -914,14 +962,18 @@ fn streams_cannot_escape_local_api_origin() {
 }
 
 fn list_wire() -> Wire {
-    json_wire("GET", "/v1/sessions?limit=100", json!({"sessions":[]}))
+    json_wire(
+        "GET",
+        "/v1/sessions?limit=100&include_sidebar=true",
+        json!({"sessions":[]}),
+    )
 }
 
 #[tokio::test]
 async fn catalog_search_and_cursor_use_encoded_query_and_preserve_request_identity() {
     let (client, server) = fixture(vec![json_wire(
         "GET",
-        "/v1/sessions?limit=100&q=hello%20world&cursor=opaque%2B%2F%3D",
+        "/v1/sessions?limit=100&include_sidebar=true&q=hello%20world&cursor=opaque%2B%2F%3D",
         json!({"sessions":[
             {"session_id":"s", "display_name":"Named chat", "preview":"prose", "turns":1,"verification_runs":0}
         ], "next_cursor":"next"}),
@@ -1058,7 +1110,7 @@ async fn lower_session_route_is_not_rejected_after_a_higher_route() {
 async fn list_uses_canonical_titles_and_preview_fallback() {
     let (client, server) = fixture(vec![json_wire(
         "GET",
-        "/v1/sessions?limit=100",
+        "/v1/sessions?limit=100&include_sidebar=true",
         json!({"sessions":[
             {"session_id":"s", "display_name":"Title", "preview":"prose", "turns":1, "verification_runs":0},
             {"session_id":"t", "preview":"Fallback", "turns":1, "verification_runs":0},
@@ -1118,7 +1170,7 @@ async fn rename_delete_and_search_preserve_routes_and_do_not_replay_mutations() 
         rename,
         json_wire(
             "GET",
-            "/v1/sessions?limit=100&q=other",
+            "/v1/sessions?limit=100&include_sidebar=true&q=other",
             json!({"sessions":[]}),
         ),
         delete,
@@ -1312,17 +1364,17 @@ async fn paging_keeps_search_query_even_with_same_view_generation() {
         registry_wire(),
         json_wire(
             "GET",
-            "/v1/sessions?limit=100&q=first",
+            "/v1/sessions?limit=100&include_sidebar=true&q=first",
             json!({"sessions":[],"next_cursor":"page2"}),
         ),
         json_wire(
             "GET",
-            "/v1/sessions?limit=100&q=second",
+            "/v1/sessions?limit=100&include_sidebar=true&q=second",
             json!({"sessions":[]}),
         ),
         json_wire(
             "GET",
-            "/v1/sessions?limit=100&q=first&cursor=page2",
+            "/v1/sessions?limit=100&include_sidebar=true&q=first&cursor=page2",
             json!({"sessions":[]}),
         ),
     ]);

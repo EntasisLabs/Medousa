@@ -27,7 +27,113 @@ pub fn proposal_identity(proposal: &PeerAssignmentProposal) -> Result<String> {
     Ok(format!("peer_proposal_{:x}", digest.finalize()))
 }
 
+pub struct SidebarAssignment {
+    pub binding: ExternalPeerAssignmentBinding,
+    pub parent: String,
+    pub title: String,
+    pub work: String,
+    pub source_sequence: Option<u64>,
+    pub state: medousa_types::work_handoff::PeerHandoffState,
+}
+
 impl CoordinationStore {
+    /// Visit compact, authenticated bindings in a single index pass. Never return
+    /// proposal payloads, grants, or receipts to the session catalog.
+    pub fn sidebar_bindings(
+        &self,
+        owner: &str,
+        authority: &medousa_types::AuthorityId,
+        runtime_id: &str,
+        sessions: &std::collections::HashSet<String>,
+    ) -> Result<Vec<SidebarAssignment>> {
+        let mut rows = Vec::new();
+        for entry in self
+            .root
+            .list_root_utf8()?
+            .into_iter()
+            .filter(|e| e.name.starts_with("p1-"))
+        {
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+            if index.owner != owner
+                || &index.owner_session.authority_id != authority
+                || &index.channel.authority_id != authority
+            {
+                continue;
+            }
+            if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
+                != entry.name
+            {
+                bail!("proposal index identity mismatch");
+            }
+            self.require_owner(&index.channel, owner)?;
+            let proposal = self.proposal(&index.channel, &index.proposal_id)?;
+            let req = &proposal.request;
+            if req.owner_session != index.owner_session
+                || req.owner_principal_id != owner
+                || req.channel != index.channel
+                || &req.target.authority_id != authority
+                || req.target.execution_runtime_id != runtime_id
+            {
+                continue;
+            }
+            if !sessions.contains(req.owner_session.session_id.as_str())
+                && !sessions.contains(req.execution_session.session_id.as_str())
+            {
+                continue;
+            }
+            let receipt = self.receipt_if_recorded(&req.channel, &req.assignment_id)?;
+            let Some(binding) = self
+                .peer_if_recorded(&req.channel, &req.assignment_id)?
+                .or_else(|| receipt.as_ref().map(|r| r.binding.clone()))
+            else {
+                continue;
+            };
+            if receipt.as_ref().is_some_and(|r| r.binding != binding) {
+                continue;
+            }
+            if binding.execution_session != req.execution_session
+                || binding.execution_session == req.owner_session
+                || &binding.execution_session.authority_id != authority
+                || binding.target != req.target
+                || binding.owner_principal_id != owner
+                || binding.channel != req.channel
+                || binding.assignment_id != req.assignment_id
+            {
+                continue;
+            }
+            let handoff = self.handoff(&req.channel, &req.assignment_id)?;
+            if handoff
+                .as_ref()
+                .is_some_and(|h| h.request != *req || h.source.session != req.owner_session)
+            {
+                continue;
+            }
+            let review = self
+                .assignment_reviews(&req.channel, &req.assignment_id)?
+                .pop();
+            let title = handoff
+                .as_ref()
+                .and_then(|h| h.session_title.as_deref())
+                .unwrap_or(&req.instructions)
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect();
+            rows.push(SidebarAssignment {
+                binding,
+                parent: req.owner_session.session_id.to_string(),
+                title,
+                work: req.forge_work_id.clone(),
+                source_sequence: handoff.map(|h| h.source.entry_seq),
+                state: super::handoff::review_state(receipt.as_ref(), review.as_ref(), true),
+            });
+        }
+        Ok(rows)
+    }
+
     /// Exact selected-assignment projection, including a terminal receipt.
     /// Source shadows use their immutable source association, never a caller
     /// supplied execution session or channel.

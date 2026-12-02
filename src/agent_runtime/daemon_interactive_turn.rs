@@ -2123,6 +2123,18 @@ async fn run_agent_turn_inner(
         super::coder_turn_checkpoint::CoderTurnCheckpointController::initial_resume_state(
             coder_resume_checkpoint.clone(),
         );
+    if let Some(state) = &project_state {
+        crate::agent_mode_state::observe_runtime(
+            state,
+            session_id.to_string(),
+            crate::agent_mode_state::ObservedRuntime {
+                runtime: "medousa".into(),
+                mode: Some(agent_mode.id),
+                work_id: None,
+            },
+        )
+        .await;
+    }
     let event_log = if let Some(state) = project_state.as_ref() {
         state
             .interactive_turn_streams

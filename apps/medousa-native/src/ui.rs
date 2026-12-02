@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 #[path = "chat_sidebar.rs"]
 mod chat_sidebar;
+pub(crate) use chat_sidebar::receive_family as receive_session_family;
 #[path = "window_chrome.rs"]
 pub(crate) mod chrome;
 #[path = "collaboration.rs"]
@@ -402,8 +403,7 @@ fn setup(world: &mut World) {
             ..Default::default()
         },
     );
-    let title = text(world, sidebar_header, "Chats", Typography::Label).unwrap();
-    world.get_mut::<Layout>(title).unwrap().width = Size::Fill;
+    chat_sidebar::header(world, sidebar_header);
     button(world, sidebar_header, NEW, "New chat", true);
     button(world, sidebar_header, TOGGLE_SEARCH, "Search", true);
     let search = world.spawn((
@@ -1945,6 +1945,11 @@ pub(crate) fn workshop_catalog(
     conversations::catalog(world, owner, models, modes, rows, cursor);
     chat_sidebar::receive(world, summaries, false);
 }
+pub(crate) fn chat_list_visible(world: &World) -> bool {
+    world.resource::<Model>().is_some_and(|m| m.sidebar_open)
+        && crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Chat
+}
+
 pub(crate) fn rebind_workshop_view(world: &mut World, surface: crate::surfaces::SurfaceId) -> bool {
     crate::surfaces::rebind(world, surface)
 }
@@ -2036,6 +2041,7 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
         Update::Collaboration { session, result } => {
             collaboration::receive(world, &session, result);
         }
+        Update::SessionFamily(_) | Update::SidebarSnapshot { .. } => {} // Applied only on the owning workshop catalog route.
         Update::SessionsPage {
             query,
             rows,
@@ -2709,6 +2715,13 @@ mod tests {
     #[test]
     fn idle_refresh_is_read_only_single_flight_and_skips_uncertain_text() {
         let (mut app, mut rx) = idle_fixture();
+        // Mounting the chat requests collaboration metadata before the measured idle tick.
+        while let Ok(request) = rx.try_recv() {
+            assert!(matches!(
+                request.command,
+                Command::PeerCollaboration { .. } | Command::Collaboration { .. }
+            ));
+        }
         let m = app.world_mut().resource_mut::<Model>().unwrap();
         m.idle_refresh = std::time::Instant::now() - std::time::Duration::from_secs(3);
         refresh_idle_chat(app.world_mut());
@@ -3976,7 +3989,7 @@ mod tests {
         app.update();
         for i in 1..=10 {
             let input = app.world_mut().resource_mut::<Input>().unwrap();
-            input.pointer.position = [at[0] + i as f32 * 5., at[1]];
+            input.pointer.position = [at[0] - i as f32 * 5., at[1]];
             input.pointer.press_at = None;
             input.pointer.pressed = false;
             input.pointer.down = true;
@@ -3989,7 +4002,7 @@ mod tests {
             .down = false;
         app.update();
         let after = app.world().get::<Rect>(ui.sidebar).unwrap().w;
-        assert!((after - before - 50.).abs() < 2., "{before} -> {after}");
+        assert!((before - after - 50.).abs() < 2., "{before} -> {after}");
     }
     #[test]
     fn workspace_details_dock_fits_beside_the_composer() {

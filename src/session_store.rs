@@ -1927,6 +1927,7 @@ impl SessionStore for SurrealSessionStore {
                     .preview_for_session(&agg.session_id)
                     .unwrap_or_else(|| "(empty session)".to_string());
                 SessionHistorySummary {
+                    sidebar: None,
                     session_id: agg.session_id,
                     display_name: None,
                     turns: agg.turns,

@@ -136,6 +136,7 @@ async fn list_history_sessions_handler() {
     }
 
     let query = Query(SessionHistoryListRequest {
+        include_sidebar: None,
         limit: Some(10),
         include_verification: None,
         q: None,
@@ -147,6 +148,7 @@ async fn list_history_sessions_handler() {
     assert!(list.sessions.len() >= 2);
 
     let slim_query = Query(SessionHistoryListRequest {
+        include_sidebar: None,
         limit: Some(10),
         include_verification: Some(false),
         q: None,
@@ -181,6 +183,7 @@ async fn list_history_sessions_search_via_handlers() {
         .unwrap();
 
     let search = Query(SessionHistoryListRequest {
+        include_sidebar: None,
         limit: Some(10),
         include_verification: None,
         q: Some("budget".to_string()),

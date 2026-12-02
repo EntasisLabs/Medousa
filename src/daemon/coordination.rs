@@ -44,8 +44,8 @@ pub use owner_intake::OwnerIntakeResult;
 #[derive(Clone)]
 pub struct LocalPeerDispatcher {
     state: AppState,
-    local_runtime_id: String,
-    store: Arc<CoordinationStore>,
+    pub(super) local_runtime_id: String,
+    pub(super) store: Arc<CoordinationStore>,
     wake: Arc<tokio::sync::Notify>,
     native_executions: Arc<std::sync::Mutex<std::collections::HashMap<String, std::fs::File>>>,
 }
@@ -93,7 +93,7 @@ impl PeerReceiptSink {
     }
 }
 
-fn actor(principal: &RequestPrincipal) -> Result<String> {
+pub(super) fn actor(principal: &RequestPrincipal) -> Result<String> {
     actor_in_mode(principal, crate::shared_mode::is_shared_mode())
 }
 

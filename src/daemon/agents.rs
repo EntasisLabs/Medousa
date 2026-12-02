@@ -150,6 +150,46 @@ static AGENT_SESSIONS: once_cell::sync::Lazy<RwLock<AgentSessionRegistry>> =
 static ACP_CLIENT: once_cell::sync::Lazy<ExternalAcpClient> =
     once_cell::sync::Lazy::new(ExternalAcpClient::new);
 
+pub(super) struct SidebarAgent {
+    pub handle: String,
+    pub runtime: String,
+    pub activity: Option<medousa_types::SessionSidebarActivity>,
+    pub work: Option<WorkId>,
+}
+
+/// A retained adapter only runs while it has an in-flight prompt.
+pub(super) async fn sidebar_sessions() -> HashMap<String, SidebarAgent> {
+    use medousa_types::SessionSidebarActivity;
+    let pending = agent_permission_request_store().pending_handles();
+    let registry = AGENT_SESSIONS.read().await;
+    registry
+        .by_chat_session
+        .iter()
+        .filter_map(|(id, handle)| {
+            let agent = registry.by_agent_session.get(handle)?;
+            let activity = if pending.contains(&(handle.clone(), id.clone())) {
+                Some(SessionSidebarActivity::NeedsDecision)
+            } else if agent
+                .prompt_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Some(SessionSidebarActivity::Running)
+            } else {
+                None
+            };
+            Some((
+                id.clone(),
+                SidebarAgent {
+                    handle: handle.clone(),
+                    runtime: agent.runtime.clone(),
+                    activity,
+                    work: agent.forge_work_id.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Inspect exact assignment custody without discovering unrelated sessions or
 /// dispatching work. The coordinator authenticates the proposal before calling.
 pub(crate) async fn peer_execution_state(
@@ -833,6 +873,17 @@ async fn create_agent_session_service_with_contract(
             ));
         }
     }
+
+    crate::agent_mode_state::observe_runtime(
+        &state,
+        session_id.clone(),
+        crate::agent_mode_state::ObservedRuntime {
+            runtime: live.runtime.clone(),
+            mode: None,
+            work_id: live.forge_work_id.as_ref().map(ToString::to_string),
+        },
+    )
+    .await;
 
     let accepted_at_utc = Utc::now();
     let stream_url = format!("/v1/agents/sessions/{agent_session_id}/stream");

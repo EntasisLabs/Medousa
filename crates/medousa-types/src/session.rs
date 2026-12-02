@@ -473,9 +473,53 @@ pub struct TuiDefaults {
     pub shell_writable_roots: Option<Vec<String>>,
 }
 
+/// Presentation metadata scoped to one workshop and the requesting operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct SessionSidebar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::AgentModeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<SessionSidebarActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_state: Option<crate::work_unit::WorkUnitState>,
+    #[serde(default)]
+    pub running_children: usize,
+    #[serde(default)]
+    pub review_children: usize,
+    #[serde(default)]
+    pub decision_children: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSidebarActivity {
+    Running,
+    Waiting,
+    Blocked,
+    NeedsDecision,
+    AwaitingReview,
+    ChangesRequested,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct SessionHistorySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<SessionSidebar>,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,

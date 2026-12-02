@@ -37,6 +37,7 @@ pub mod route_policy;
 pub mod router;
 pub mod runtime_tui_defaults;
 pub mod shared_mode;
+pub(crate) mod session_sidebar;
 pub mod shell_session_host;
 pub mod ssh;
 pub mod state;

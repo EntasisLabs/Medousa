@@ -285,6 +285,15 @@ impl WorkUnitHost {
         })
         .await
     }
+    pub(crate) async fn sidebar_states(
+        &self,
+        domain: UserDomainRef,
+        ids: std::collections::HashSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, WorkUnitState>> {
+        self.with_store(move |store| Ok(store.session_states(&domain, &ids)?))
+            .await
+    }
+
     async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&WorkGraphStore) -> Result<T> + Send + 'static,

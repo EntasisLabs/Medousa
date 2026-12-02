@@ -762,6 +762,10 @@ fn short_user_turns_hug_their_text_and_long_ones_wrap_at_a_measure() {
     let lane = visual::column_width(828.);
     assert!(width(&rows[0]) < 120., "{}", width(&rows[0]));
     assert_eq!(width(&rows[1]), (lane * 0.75).min(560.));
+    for row in &rows[..2] {
+        let padding = world.get::<Padding>(row.body.unwrap()).unwrap();
+        assert_eq!(padding.top + TEXT_ORIGIN_Y, padding.bottom);
+    }
     // Same speaker twice: no extra break between them.
     assert_eq!(world.get::<Padding>(rows[1].entity).unwrap().top, 0.);
 }

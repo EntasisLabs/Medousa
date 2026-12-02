@@ -148,6 +148,7 @@ for the protocol and surface-scoping rules.
 | POST | `/v1/sessions` | `CreateSessionRequest` → `CreateSessionResponse` | `sessions().create` / `MedousaClient.createSession` (TypeScript) |
 | GET | `/v1/sessions` | `SessionHistoryListResponse` (`origin_surface`, `has_code_work` on each summary) | `sessions().list` |
 | GET | `/v1/sessions/search?q=&limit=` | Profile-scoped transcript matches with role, timestamp, and excerpt | `sessions().search_transcripts` |
+| GET | `/v1/sessions?include_sidebar=true` | Optional operator-scoped runtime, role, governed project/branch/worktree, parent session, observed activity, child counts and Work Unit state. Supports the same search and cursor as the ordinary catalog. | `sessions().list_page` |
 | POST | `/v1/sessions/derive` | `DeriveSessionRequest` → `DeriveSessionResponse` | `sessions().derive` |
 | GET | `/v1/sessions/{session_id}/history?limit=&cursor=` | `SessionHistoryResponse` | `sessions().history` / `sessions().history_page` |
 | PUT | `/v1/sessions/{session_id}/name` | `SessionSetDisplayNameRequest` | `sessions().set_display_name` |
