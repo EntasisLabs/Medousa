@@ -373,12 +373,9 @@ pub enum Surface {
     /// A panel docked beside content (tool activity, details): the
     /// navigation fill, overlay corners, a hairline, lifted further.
     Panel,
-    /// Chrome floating over content: the overlay fill, overlay corners, a
-    /// hairline, lifted highest.
-    ///
-    /// Opaque for now: RNDR's quiet buttons rest on the canvas fill, which
-    /// shows as dark capsules on frosted glass. Glass returns here once quiet
-    /// controls rest clear.
+    /// Chrome floating over content: overlay corners, a hairline, lifted
+    /// highest. Its material follows the shell look: the overlay fill when
+    /// solid, clear frosted or lensing glass otherwise.
     Floating,
 }
 
@@ -423,6 +420,15 @@ pub fn surface_filled(world: &mut World, entity: Entity, role: Surface, fill: To
     };
     plane(world, entity, fill);
     world.insert(entity, Radius(radius));
+    // Floating chrome takes the look's floating material from the shell pass.
+    if role == Surface::Floating {
+        world.insert(entity, crate::shell_appearance::FloatingSurface);
+    } else if world
+        .remove::<crate::shell_appearance::FloatingSurface>(entity)
+        .is_some()
+    {
+        world.remove::<rndr_ui::SurfaceAppearance>(entity);
+    }
     if matches!(role, Surface::Content | Surface::Navigation) {
         // Only a hairline a role gave it: a control's own border stays.
         if world.remove::<SemanticBorder>(entity).is_some() {
@@ -1217,17 +1223,32 @@ pub fn landing_tile(
             ..Default::default()
         },
     );
-    let mut props = ButtonProps::new(label, HostIntent::Command(id));
-    props.variant = ButtonVariant::Secondary;
-    props.enabled = enabled;
-    let h = IconButton::icon(world, tile, rndr_ui::UiId(id), icon, label, props).unwrap();
-    world.insert(h.label, LabelBox::CONTENT);
-    // Larger than the 32pt action square on purpose: a destination's first move.
-    *world.get_mut::<Layout>(h.root).unwrap() = Layout {
+    // Larger than the 32pt action square on purpose: a destination's first
+    // move. The tile is an inset well, so it takes the look's inset material
+    // like the composer and code cards; the button rests clear inside it.
+    let square = Layout {
         width: Size::Px(52.),
         height: Size::Px(52.),
         ..Layout::row()
     };
+    let well = node(world, tile, square);
+    plane(world, well, raised());
+    world.insert(well, Radius(14.));
+    let line = color(world, stroke());
+    world.insert(
+        well,
+        Border {
+            color: line,
+            width: 1.,
+        },
+    );
+    world.insert(well, SemanticBorder(stroke()));
+    let mut props = ButtonProps::new(label, HostIntent::Command(id));
+    props.variant = ButtonVariant::Quiet;
+    props.enabled = enabled;
+    let h = IconButton::icon(world, well, rndr_ui::UiId(id), icon, label, props).unwrap();
+    world.insert(h.label, LabelBox::CONTENT);
+    *world.get_mut::<Layout>(h.root).unwrap() = square;
     world.insert(h.root, Radius(14.));
     let caption = rndr_ui::text(world, tile, label, Typography::Caption).unwrap();
     world.get_mut::<Label>(caption).unwrap().overflow = TextOverflow::Ellipsis;
@@ -1392,6 +1413,18 @@ mod surface_tests {
         assert!(world.get::<light::Elevation>(e).is_none(), "on the window");
         surface(&mut world, e, Surface::Navigation);
         assert_eq!(fill(&world, e), Some(navigation()));
+    }
+
+    #[test]
+    fn floating_chrome_takes_the_look_material_until_its_role_changes() {
+        use crate::shell_appearance::FloatingSurface;
+        let (mut world, e) = world();
+        surface(&mut world, e, Surface::Floating);
+        assert!(world.has::<FloatingSurface>(e));
+        world.insert(e, rndr_ui::SurfaceAppearance::Solid(Token::Overlay.into()));
+        surface(&mut world, e, Surface::Card);
+        assert!(!world.has::<FloatingSurface>(e));
+        assert!(world.get::<rndr_ui::SurfaceAppearance>(e).is_none());
     }
 
     #[test]

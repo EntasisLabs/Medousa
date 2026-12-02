@@ -954,7 +954,9 @@ fn mount_composer(world: &mut World, parent: Entity, document: DocumentId) -> Ed
     world.insert(
         h.editor,
         UiStyle {
-            background: Some(composer_color().into()),
+            // Clear, so the composer card's fill (translucent under a glass
+            // look) is drawn once rather than stacked inside itself.
+            background: Some(UiColor::Explicit(Color::TRANSPARENT)),
             typography: Some(Typography::Label),
             ..Default::default()
         },
@@ -962,7 +964,7 @@ fn mount_composer(world: &mut World, parent: Entity, document: DocumentId) -> Ed
     for child in children_of(world, h.root) {
         if world.has::<Scrollbar>(child) {
             world.get_mut::<Layout>(child).unwrap().width = Size::Px(8.);
-            plane(world, child, composer_color());
+            visual::transparent_plane(world, child);
         }
     }
     // Core editor paint otherwise supplies its own gray input background.
@@ -3703,7 +3705,7 @@ mod tests {
             assert!(w.has::<ResolvedColor>(ui.composer.editor));
             assert_eq!(
                 w.get::<Color>(ui.composer.editor),
-                Some(&visual::color(w, composer_color()))
+                Some(&Color::TRANSPARENT)
             );
             assert!(w.has::<Hidden>(ui.behavior));
         }

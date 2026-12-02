@@ -48,7 +48,8 @@ fn retained_composer_follows_live_appearance_without_pinning_mount_color() {
         app.update();
         let w = app.world();
         let expected = visual::color(w, visual::raised());
-        assert_eq!(w.get::<Color>(ui.composer.editor), Some(&expected));
+        // The editor stays clear so the card's fill is drawn once.
+        assert_eq!(w.get::<Color>(ui.composer.editor), Some(&Color::TRANSPARENT));
         // `compose` is the unpainted column wrapper, not the Raised surface.
         assert!(
             children_of(w, ui.compose)
@@ -764,7 +765,7 @@ fn composer_scrollbar_is_narrow_and_keeps_the_native_target() {
     assert!(w.has::<Focusable>(bar));
     assert_eq!(
         w.get::<Color>(bar),
-        Some(&visual::color(w, composer_color()))
+        Some(&Color::TRANSPARENT)
     );
 }
 

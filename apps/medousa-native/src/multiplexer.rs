@@ -1625,6 +1625,13 @@ fn launcher(w: &mut World, s: &mut State, card: Entity) -> Entity {
     )
     .unwrap();
     w.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
+    // The hint fills the pane so it can wrap; center its lines under the title.
+    let mut style = w
+        .resource::<rndr_ui::UiTheme>()
+        .unwrap()
+        .typography(Typography::Secondary);
+    style.align = TextAlign::Center;
+    w.insert(hint, style);
     // Two rows of three: fits a narrow split pane without wrapping support.
     for kinds in picker::KINDS.chunks(3) {
         let row = panel(

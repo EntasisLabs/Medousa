@@ -3,7 +3,7 @@
 use image::ImageDecoder;
 use rndr_core::*;
 use rndr_ui::{
-    Contrast, Token, UiColor, UiId, UiStyle, UiTheme,
+    Contrast, SurfaceAppearance, Token, Transparency, UiColor, UiId, UiStyle, UiTheme,
     inputs::{Slider, SliderChange, SliderProps},
 };
 use serde::{Deserialize, Serialize};
@@ -344,32 +344,84 @@ fn cover(size: (u32, u32), rect: Rect) -> [f32; 4] {
     let dy = (1. - ratio.recip().min(1.)) * 0.5;
     [dx, dy, 1. - dx, 1. - dy]
 }
+/// How every surface role draws under the current look. One place decides
+/// the material for the whole app, so the shell, the planes on it, the insets
+/// on those (composer, bubbles, code, terminal) and chrome floating above all
+/// agree, and each tier stays a little denser than the one beneath it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Recipes {
+    /// Navigation behind the rail and sidebars.
+    pub shell: Finish,
+    /// Reading planes and split panes. Solid without a wallpaper to show.
+    pub content: Finish,
+    /// `0..=1` from the strength slider.
+    pub strength: f32,
+    /// Fill alpha of insets resting on content; 1 is opaque.
+    pub inset: f32,
+    /// Toolbars and chrome floating over content.
+    pub floating: Finish,
+}
+
+impl Recipes {
+    pub(crate) fn resolve(prefs: &Preferences, wallpaper: bool, solid_only: bool) -> Self {
+        let finish = if solid_only {
+            Finish::Solid
+        } else {
+            prefs.finish
+        };
+        let content = if wallpaper { finish } else { Finish::Solid };
+        let strength = f32::from(prefs.strength) / 100.;
+        let inset = match content {
+            Finish::Solid => 1.,
+            // Denser than the plane under it at every strength.
+            _ => 0.55 + 0.35 * plane_alpha(content, strength),
+        };
+        Self {
+            shell: finish,
+            content,
+            strength,
+            inset,
+            floating: finish,
+        }
+    }
+}
+
+/// Fill alpha of a shell plane under `finish`.
+fn plane_alpha(finish: Finish, strength: f32) -> f32 {
+    match finish {
+        Finish::Solid => 1.,
+        Finish::Frosted => 0.68,
+        Finish::Glass => 0.72 - 0.34 * strength,
+    }
+}
+
+/// Marks a surface that floats over content (canvas toolbars and the like);
+/// it takes the look's floating material.
+pub(crate) struct FloatingSurface;
+impl Component for FloatingSurface {}
+
 pub fn paint(w: &mut World, main: Entity, nav: Entity, tint: Color) {
     let state = w.resource::<Appearance>().unwrap();
     let theme = w.resource::<UiTheme>().unwrap();
-    let high = theme.contrast == Contrast::High;
-    let finish = if high {
-        Finish::Solid
-    } else {
-        state.prefs.finish
-    };
-    let strength = f32::from(state.prefs.strength) / 100.;
+    let reduced = w.resource::<Transparency>() == Some(&Transparency::Reduced);
+    let solid_only = theme.contrast == Contrast::High || reduced;
     let fade = f32::from(state.prefs.fade) / 100.;
     let texture = TEXTURE + state.generation;
-    let size = state.size.filter(|_| !high);
+    let size = state.size.filter(|_| theme.contrast != Contrast::High);
+    let recipes = Recipes::resolve(&state.prefs, size.is_some(), solid_only);
     let filters = size
         .map(|_| state.prefs.effect.filters(theme))
         .unwrap_or_default();
     let base = theme.color(Token::Content);
-    let content_finish = if size.is_some() {
-        finish
-    } else {
-        Finish::Solid
-    };
-    apply_finish(w, nav, finish, strength, tint);
-    apply_finish(w, main, content_finish, strength, base);
+    apply_finish(w, nav, recipes.shell, recipes.strength, tint);
+    apply_finish(w, main, recipes.content, recipes.strength, base);
     for pane in w.entities_with::<ContentPanel>() {
-        apply_finish(w, pane, content_finish, strength, base);
+        apply_finish(w, pane, recipes.content, recipes.strength, base);
+    }
+    apply_insets(w, recipes.inset);
+    paint_terminals(w, recipes.inset);
+    for e in w.entities_with::<FloatingSurface>() {
+        apply_floating(w, e, recipes.floating, recipes.strength);
     }
     for e in w.entities_with::<Artwork>() {
         if let Some(size) = size {
@@ -393,14 +445,16 @@ pub fn paint(w: &mut World, main: Entity, nav: Entity, tint: Color) {
     }
 }
 
+fn set_background(w: &mut World, e: Entity, color: UiColor) {
+    let style = w.get_mut::<UiStyle>(e).unwrap();
+    if style.background != Some(color) {
+        style.background = Some(color);
+    }
+}
+
 fn apply_finish(w: &mut World, panel: Entity, finish: Finish, strength: f32, tint: Color) {
-    let alpha = match finish {
-        Finish::Solid => 1.,
-        Finish::Frosted => 0.68,
-        Finish::Glass => 0.72 - 0.34 * strength,
-    };
-    w.get_mut::<UiStyle>(panel).unwrap().background =
-        Some(UiColor::Explicit(tint.with_alpha(alpha * tint.a)));
+    let alpha = plane_alpha(finish, strength);
+    set_background(w, panel, UiColor::Explicit(tint.with_alpha(alpha * tint.a)));
     match finish {
         Finish::Solid => {
             w.remove::<Material>(panel);
@@ -408,18 +462,85 @@ fn apply_finish(w: &mut World, panel: Entity, finish: Finish, strength: f32, tin
         }
         Finish::Frosted => {
             w.remove::<Material>(panel);
-            w.insert(panel, BackdropBlur(24. * strength));
+            if w.get::<BackdropBlur>(panel).map(|b| b.0) != Some(24. * strength) {
+                w.insert(panel, BackdropBlur(24. * strength));
+            }
         }
         Finish::Glass => {
             w.remove::<BackdropBlur>(panel);
-            w.insert(
-                panel,
-                Material::glass()
-                    .bevel(6.)
-                    .roughness(0.15)
-                    .presence(strength),
-            );
+            let material = Material::glass()
+                .bevel(6.)
+                .roughness(0.15)
+                .presence(strength);
+            if w.get::<Material>(panel) != Some(&material) {
+                w.insert(panel, material);
+            }
         }
+    }
+}
+
+/// Insets (the composer, user bubbles, code cards, chips, landing tiles) all
+/// read the theme's Raised fill, so the look sets that token's alpha once
+/// instead of every surface carrying its own material. Changing the theme
+/// re-runs the appearance bridge, which restyles them on the next frame.
+fn apply_insets(w: &mut World, alpha: f32) {
+    let Some(theme) = w.resource::<UiTheme>() else {
+        return;
+    };
+    let stale = [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light]
+        .into_iter()
+        .any(|a| (theme.palette.color(a, Token::Raised).a - alpha).abs() > 0.001);
+    if !stale {
+        return;
+    }
+    let theme = w.resource_mut::<UiTheme>().unwrap();
+    for a in [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light] {
+        let color = theme.palette.color(a, Token::Raised).with_alpha(alpha);
+        theme.palette.set(a, Token::Raised, color);
+    }
+}
+
+/// The terminal's ink is light in every appearance, so its plane is the
+/// active theme's dark canvas: tinted like the rest of the app, and as
+/// translucent as any other inset under the look.
+pub(crate) fn terminal_fill(theme: &UiTheme, alpha: f32) -> Color {
+    if theme.contrast == Contrast::High {
+        return rndr_core::tokens::MONO_SURFACE;
+    }
+    theme
+        .palette
+        .color(rndr_ui::Appearance::Dark, Token::Canvas)
+        .with_alpha(alpha)
+}
+
+fn paint_terminals(w: &mut World, alpha: f32) {
+    let fill = terminal_fill(w.resource::<UiTheme>().unwrap(), alpha);
+    for e in w.entities_with::<rndr_term::Terminal>() {
+        if w.get::<Color>(e) != Some(&fill) {
+            w.insert(e, fill);
+        }
+    }
+}
+
+/// Floating chrome is clear glass: frosted scatters what is behind it, glass
+/// lenses it. RNDR falls back to the overlay fill for high contrast and
+/// reduced transparency, and quiet controls rest clear on it.
+fn apply_floating(w: &mut World, e: Entity, finish: Finish, strength: f32) {
+    let appearance = match finish {
+        Finish::Solid => SurfaceAppearance::Solid(Token::Overlay.into()),
+        Finish::Frosted | Finish::Glass => {
+            let roughness = if finish == Finish::Frosted { 0.85 } else { 0.2 };
+            SurfaceAppearance::glass(
+                Material::glass()
+                    .bevel(8.)
+                    .roughness(roughness)
+                    .presence(0.6 + 0.4 * strength),
+                Token::Overlay,
+            )
+        }
+    };
+    if w.get::<SurfaceAppearance>(e) != Some(&appearance) {
+        w.insert(e, appearance);
     }
 }
 
@@ -493,6 +614,86 @@ pub(crate) mod tests {
         assert!(prefs.wallpaper.is_none());
         assert_eq!(prefs.finish, Finish::Glass);
     }
+    #[test]
+    fn every_tier_is_denser_than_the_one_beneath_it() {
+        for finish in [Finish::Solid, Finish::Frosted, Finish::Glass] {
+            for strength in [0, 55, 100] {
+                let prefs = Preferences {
+                    finish,
+                    strength,
+                    ..Preferences::default()
+                };
+                let r = Recipes::resolve(&prefs, true, false);
+                let plane = plane_alpha(r.content, r.strength);
+                assert!(r.inset > plane || r.inset == 1., "{finish:?} {strength}");
+                assert!(r.inset <= 1.);
+                assert_eq!(r.floating, finish);
+                // Nothing behind content to show: content and insets stay solid.
+                let bare = Recipes::resolve(&prefs, false, false);
+                assert_eq!((bare.content, bare.inset), (Finish::Solid, 1.));
+                assert_eq!(bare.shell, finish);
+                // High contrast and reduced transparency are solid throughout.
+                let solid = Recipes::resolve(&prefs, true, true);
+                assert_eq!(
+                    (solid.shell, solid.content, solid.inset, solid.floating),
+                    (Finish::Solid, Finish::Solid, 1., Finish::Solid)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_ink_reads_on_every_themes_tinted_plane() {
+        let lum = |c: Color| {
+            let l = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            l(c.r) * 0.2126 + l(c.g) * 0.7152 + l(c.b) * 0.0722
+        };
+        for swatch in crate::theme::swatches() {
+            let theme = UiTheme {
+                palette: crate::theme::resolve(&swatch.id).palette,
+                ..UiTheme::default()
+            };
+            let fill = terminal_fill(&theme, 1.);
+            let ink = rndr_core::tokens::MONO_TEXT;
+            let ratio = (lum(ink) + 0.05) / (lum(fill) + 0.05);
+            assert!(ratio >= 7., "{} terminal {ratio:.2}", swatch.id);
+            assert_eq!(terminal_fill(&theme, 0.7).a, 0.7);
+        }
+        let high = UiTheme {
+            contrast: Contrast::High,
+            ..UiTheme::default()
+        };
+        assert_eq!(terminal_fill(&high, 0.5), rndr_core::tokens::MONO_SURFACE);
+    }
+
+    #[test]
+    fn insets_and_terminals_follow_the_look_and_return_to_solid() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        let terminal = w.spawn((rndr_term::Terminal { id: 0 },));
+        let raised = |w: &World| {
+            let p = &w.resource::<UiTheme>().unwrap().palette;
+            [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light]
+                .map(|a| p.color(a, Token::Raised).a)
+        };
+        apply_insets(w, 0.75);
+        paint_terminals(w, 0.75);
+        assert_eq!(raised(w), [0.75, 0.75]);
+        assert_eq!(w.get::<Color>(terminal).unwrap().a, 0.75);
+        apply_insets(w, 1.);
+        paint_terminals(w, 1.);
+        assert_eq!(raised(w), [1., 1.]);
+        let theme = w.resource::<UiTheme>().unwrap().clone();
+        assert_eq!(w.get::<Color>(terminal), Some(&terminal_fill(&theme, 1.)));
+    }
+
     #[test]
     #[ignore = "GPU wallpaper and material acceptance"]
     fn workspace_wallpaper_visual_acceptance() {
