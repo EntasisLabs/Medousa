@@ -81,6 +81,23 @@ pub(super) fn name(row: &PeerProposalReviewRecord) -> String {
         .take(80)
         .collect()
 }
+pub(super) fn display_title(
+    row: &PeerProposalReviewRecord,
+    sessions: &[(String, String)],
+    snapshot: &ChatSnapshot,
+) -> String {
+    row.binding
+        .as_ref()
+        .or_else(|| row.receipt.as_ref().map(|r| &r.binding))
+        .and_then(|b| {
+            let raw = b.execution_session.session_id.as_str();
+            let handle = crate::routing::qualify(&snapshot.authority_id, raw);
+            sessions.iter().find(|(id, _)| id == &handle || id == raw)
+        })
+        .map(|(_, s)| s.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| peers::name(row))
+}
 fn status(row: &PeerProposalReviewRecord) -> &'static str {
     if let Some(receipt) = &row.receipt {
         return match receipt.outcome {
@@ -203,7 +220,7 @@ pub(super) fn markers(world: &mut World, ui: Ui, snapshot: &ChatSnapshot, state:
 fn project(row: &PeerProposalReviewRecord, history: Option<&ChatSnapshot>) -> ChatSnapshot {
     let id = key(row);
     let mut items = vec![
-        serde_json::json!({"id":format!("{id}:assignment"),"role":"system","content":format!("Assignment\n{}",row.proposal.request.instructions)}),
+        serde_json::json!({"id":format!("{id}:assignment"),"role":"system","content":format!("**Assignment**\n\n{}",row.proposal.request.instructions)}),
     ];
     if let Some(history) = history {
         items.extend(history.items.iter().map(|item| {
@@ -240,6 +257,7 @@ fn project(row: &PeerProposalReviewRecord, history: Option<&ChatSnapshot>) -> Ch
 }
 pub(super) fn render(world: &mut World, ui: Ui, state: &State, id: &str, snapshot: &ChatSnapshot) {
     let Some(row) = state.rows.iter().find(|row| key(row) == id) else {
+        timeline::sync(world, ui.exchange.timeline, None);
         set_label(
             world,
             ui.exchange.status,
@@ -257,21 +275,16 @@ pub(super) fn render(world: &mut World, ui: Ui, state: &State, id: &str, snapsho
         .and_then(|(_, chat)| chat.snapshot());
     let available = bound(row, &snapshot.session_id, &snapshot.authority_id).is_some();
     visible(world, ui.exchange.execution, available);
-    set_label(world, ui.exchange.title, format!("Medousa ↔ {}", name(row)));
-    let notice = state
-        .error
-        .as_deref()
-        .or(state.history_error.as_deref())
-        .unwrap_or(if history.is_some() {
-            "Read-only exchange · Live execution history"
-        } else {
-            "Read-only exchange · Loading recorded execution history…"
-        });
-    set_label(
-        world,
-        ui.exchange.status,
-        format!("{} · {notice}", board::peer_phase(row).1),
-    );
+    let title = display_title(row, &world.resource::<Model>().unwrap().sessions, snapshot);
+    set_label(world, ui.exchange.title, title);
+    let phase = board::peer_phase(row).1;
+    let notice = state.error.as_deref().or(state.history_error.as_deref());
+    let status = match notice {
+        Some(error) => format!("{phase} · {error}"),
+        None if available && history.is_none() => format!("{phase} · Loading history…"),
+        None => phase.to_owned(),
+    };
+    set_label(world, ui.exchange.status, status);
     world.insert(
         ui.exchange.timeline,
         timeline::ReadingIdentity {

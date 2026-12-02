@@ -105,7 +105,7 @@ fn exchange_back_retains_parent_draft_document_scroll_and_focus() {
     assert!(!app.world().has::<Hidden>(ui.exchange.root));
     assert_eq!(
         app.world().resource::<Focus>().unwrap().entity,
-        Some(ui.exchange.back)
+        Some(ui.exchange.list_back)
     );
     assert_eq!(
         app.world().resource::<Model>().unwrap().chat.session(),
@@ -330,6 +330,8 @@ fn live_branch_keeps_its_place_when_its_parent_turn_is_loaded() {
         "1 running · 1 with Medousa"
     );
     activate(&mut app, earlier);
+    assert!(app.world().has::<Hidden>(ui.exchange.branches));
+    activate(&mut app, ui.exchange.list_back);
     assert!(!app.world().has::<Hidden>(ui.exchange.branches));
     let sibling = app
         .world()

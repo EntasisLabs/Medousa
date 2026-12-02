@@ -24,6 +24,24 @@ pub struct ReadingIdentity {
 }
 impl Component for ReadingIdentity {}
 
+/// Reading threads expose an explicit catch-up action when their transcript
+/// changes below a reader who has scrolled away from the end.
+struct NewActivity(Entity);
+impl Component for NewActivity {}
+pub(super) fn mount_new_activity(world: &mut World, root: Entity, parent: Entity) {
+    let mut props = rndr_ui::controls::ButtonProps::new(
+        "New activity ↓",
+        rndr_ui::controls::HostIntent::Command(LATEST),
+    );
+    props.variant = rndr_ui::controls::ButtonVariant::Quiet;
+    let h = rndr_ui::controls::Button::mount(world, parent, rndr_ui::UiId(LATEST), props).unwrap();
+    world.insert(h.root, NavigationTarget(root, LATEST));
+    world.insert(h.root, AlignSelf(Items::Center));
+    world.get_mut::<Layout>(h.root).unwrap().width = Size::Px(115.);
+    world.insert(h.root, Hidden);
+    world.insert(root, NewActivity(h.root));
+}
+
 /// Returns only mounted rows; offscreen collaboration markers are mounted with
 /// their parent when it enters the viewport, not moved to a different turn.
 pub fn mounted_row(world: &World, root: Entity, item_id: &str) -> Option<Entity> {
@@ -526,15 +544,23 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     }
     state.last_view = Some(view);
     // Center in the whole pane, including the native navigation/scroll rail.
-    let lane = visual::column_width(rect.w + 28.);
-    let inset = ((rect.w + 28. - lane) / 2.).max(0.);
+    // A detail panel's scrollbar takes a substantial share of its narrow lane.
+    // Fit the reading column inside its actual scrollport, including both insets.
+    let reading = world.has::<ReadingIdentity>(root);
+    let available = if reading { rect.w } else { rect.w + 28. };
+    let lane = visual::column_width(available);
+    let inset = ((available - lane) / 2.).max(0.);
     world.insert(
         root,
         Padding {
             top: visual::INSET,
             bottom: visual::INSET,
             left: inset,
-            right: (inset - 28.).max(0.),
+            right: if reading {
+                inset
+            } else {
+                (inset - 28.).max(0.)
+            },
         },
     );
     let switched = snapshot.map(|s| s.session_id.as_str()).unwrap_or("") != state.session;
@@ -561,6 +587,16 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         .map(|s| present_chat_items(&s.items, &[]))
         .unwrap_or_default();
     let changed = switched || snapshot.map(|s| s.revision) != state.revision;
+    if let Some(button) = world.get::<NewActivity>(root).map(|n| n.0) {
+        let away = scroll.content[1] - rect.h + scroll.offset[1] > 2.;
+        if switched || state.following || !away {
+            if !world.has::<Hidden>(button) {
+                world.insert(button, Hidden);
+            }
+        } else if changed && state.revision.is_some() {
+            world.remove::<Hidden>(button);
+        }
+    }
     let mut old: HashMap<_, _> = state.rows.drain(..).map(|r| (r.id.clone(), r)).collect();
     for item in &items {
         let row = old.remove(&item.id).unwrap_or_else(|| {
@@ -631,7 +667,9 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     };
     let overscan = rect.h.max(500.);
     let mut y = visual::INSET;
+    let mut previous_role = None;
     for (row, item) in state.rows.iter_mut().zip(items) {
+        let speaker_changed = previous_role.replace(item.role.clone()).as_ref() != Some(&item.role);
         let visible = y + row.height >= top - overscan && y <= top + rect.h + overscan;
         y += row.height + GAP;
         if !visible {
@@ -701,7 +739,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
             },
         );
         if fresh || changed {
-            sync_row(world, row, item, &state.session);
+            sync_row(world, row, item, &state.session, speaker_changed);
         }
         for part in &row.parts {
             if part.part.details.is_some() {
@@ -725,20 +763,28 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     sync_navigation(world, root);
 }
 
-fn sync_row(world: &mut World, row: &mut Row, item: &ChatItem, session: &str) {
+fn sync_row(
+    world: &mut World,
+    row: &mut Row,
+    item: &ChatItem,
+    session: &str,
+    speaker_changed: bool,
+) {
     let mut parts = project(item);
     // A two-party chat needs no speaker labels: alignment and the bubble say
     // who is talking. A collaboration exchange names both sides.
     if let Some(root) = world.get::<Parent>(row.entity).map(|p| p.entity) {
         if let Some(identity) = world.get::<ReadingIdentity>(root) {
-            let name = literal(match item.role {
-                ChatItemRole::User => &identity.sender,
-                ChatItemRole::Assistant => &identity.recipient,
-                ChatItemRole::System => "Recorded activity",
-            });
-            match parts.first_mut().filter(|p| p.id == "header") {
-                Some(header) => header.text = name,
-                None => parts.insert(0, plain("header", name)),
+            if parts.first().is_some_and(|p| p.id == "header") {
+                parts.remove(0);
+            }
+            if speaker_changed {
+                let name = match item.role {
+                    ChatItemRole::User => &identity.sender,
+                    ChatItemRole::Assistant => &identity.recipient,
+                    ChatItemRole::System => "Recorded activity",
+                };
+                parts.insert(0, plain("header", literal(name)));
             }
         }
     }

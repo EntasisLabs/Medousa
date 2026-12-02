@@ -527,8 +527,53 @@ fn crowded_reviews_fold_by_title_and_open_the_exact_assignment() {
         .find(|(_, t)| t.0 == id)
         .unwrap()
         .0;
+    app.world_mut().insert_resource(Viewport::new(1200., 400.));
+    for _ in 0..6 {
+        app.update();
+    }
+    app.world_mut()
+        .get_mut::<Scroll>(ui.exchange.branches)
+        .unwrap()
+        .offset[1] = -60.;
+    for _ in 0..4 {
+        app.update();
+    }
+    let offset = app
+        .world()
+        .get::<Scroll>(ui.exchange.branches)
+        .unwrap()
+        .offset[1];
+    assert!(offset < -10., "exercise a scrolled list: {offset}");
     activate(&mut app, assignment);
     assert_eq!(super::super::selected(app.world()), Some(id.as_str()));
+    assert!(app.world().has::<Hidden>(ui.exchange.branches));
+    assert!(!app.world().has::<Hidden>(ui.exchange.detail));
+    assert!(app.world().has::<Hidden>(ui.exchange.reply));
+    assert_eq!(
+        app.world().resource::<Focus>().unwrap().entity,
+        Some(ui.exchange.list_back)
+    );
+    activate(&mut app, ui.exchange.list_back);
+    assert!(!app.world().has::<Hidden>(ui.exchange.branches));
+    assert!(app.world().has::<Hidden>(ui.exchange.detail));
+    assert!(
+        (app.world()
+            .get::<Scroll>(ui.exchange.branches)
+            .unwrap()
+            .offset[1]
+            - offset)
+            .abs()
+            < 1.
+    );
+
+    assert_eq!(
+        app.world().resource::<Focus>().unwrap().entity,
+        Some(assignment)
+    );
+    assert_eq!(
+        app.world().get::<SelectionAccess>(topic).unwrap().expanded,
+        Some(true)
+    );
 }
 
 #[test]

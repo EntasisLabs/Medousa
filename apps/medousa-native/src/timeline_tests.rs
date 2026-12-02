@@ -249,6 +249,45 @@ fn native_layout_follows_tail_but_preserves_readers_scroll_during_append() {
 }
 
 #[test]
+fn a_reading_thread_offers_new_activity_without_moving_its_reader() {
+    let (mut w, root) = fixture();
+    w.insert(
+        root,
+        ReadingIdentity {
+            sender: "Medousa".into(),
+            recipient: "Worker".into(),
+        },
+    );
+    let parent = w.get::<Parent>(root).unwrap().entity;
+    mount_new_activity(&mut w, root, parent);
+    let jump = w.get::<NewActivity>(root).unwrap().0;
+    let mut history = snapshot(
+        vec![
+            item("one", "assistant", "First"),
+            item("two", "assistant", "Second"),
+        ],
+        1,
+    );
+    sync(&mut w, root, Some(&history));
+    let state = w.get::<Timeline>(root).unwrap();
+    assert!(state.rows[0].parts.iter().any(|p| p.id == "header"));
+    assert!(state.rows[1].parts.iter().all(|p| p.id != "header"));
+    assert!(w.has::<Hidden>(jump));
+    let scroll = w.get_mut::<Scroll>(root).unwrap();
+    scroll.content[1] = 1800.;
+    scroll.offset[1] = -40.;
+    history.items[1].content.push_str(" update");
+    history.revision = ChatRevision(2);
+    sync(&mut w, root, Some(&history));
+    assert!(!w.has::<Hidden>(jump));
+    assert_eq!(w.get::<Scroll>(root).unwrap().offset[1], -40.);
+    assert!(activate(&mut w, jump));
+    sync(&mut w, root, Some(&history));
+    assert!(w.has::<Hidden>(jump));
+    assert!(w.get::<Timeline>(root).unwrap().following);
+}
+
+#[test]
 fn core_filters_empty_handoff_shells_and_renders_failures() {
     let (mut world, root) = fixture();
     let mut shell = item("shell", "assistant", "");

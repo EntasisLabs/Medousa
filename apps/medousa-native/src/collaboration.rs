@@ -20,6 +20,7 @@ const OPEN: u64 = 0x636f6c01;
 const BACK: u64 = 0x636f6c02;
 const RETRY: u64 = 0x636f6c03;
 const BOARD: u64 = 0x636f6c04;
+const TO_LIST: u64 = 0x636f6c0e;
 const FEEDBACK: u64 = 0x636f6c0d;
 const TOGGLE_TOPIC: u64 = 0x636f6c0c;
 const HISTORY: u64 = 0x636f6c0b;
@@ -98,6 +99,8 @@ pub(super) struct State {
     refreshed: Option<Instant>,
     error: Option<String>,
     return_focus: Option<Entity>,
+    list_origin: Option<(Entity, [f32; 2])>,
+    restore_list: bool,
     projection: Option<ChatSnapshot>,
     board_open: bool,
     history_open: bool,
@@ -123,6 +126,11 @@ impl State {
 #[derive(Clone, Copy)]
 pub(super) struct View {
     root: Entity,
+    heading: Entity,
+    identity: Entity,
+    list_back: Entity,
+    detail: Entity,
+    board_notice: Entity,
     title: Entity,
     status: Entity,
     timeline: Entity,
@@ -219,7 +227,14 @@ pub(crate) fn selected(world: &World) -> Option<&str> {
 
 pub(crate) fn open(world: &mut World, id: String, origin: Entity) {
     let ui = *world.resource::<Ui>().unwrap();
+    let list_origin = crate::surfaces::descendant(world, origin, ui.exchange.branches).then(|| {
+        (
+            origin,
+            world.get::<Scroll>(ui.exchange.branches).unwrap().offset,
+        )
+    });
     let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
+    state.list_origin = list_origin;
     state.selected = Some(id);
     state.projection = None;
     state.force_selected = true;
@@ -231,12 +246,11 @@ pub(crate) fn open(world: &mut World, id: String, origin: Entity) {
     state.reply_notice = None;
     close_popup(world, ui.behavior, false);
     visible(world, ui.exchange.root, true);
-    let focus = if crate::surfaces::descendant(world, origin, ui.exchange.branches) {
-        origin
-    } else {
-        ui.exchange.back
-    };
-    world.resource_mut::<Focus>().unwrap().entity = Some(focus);
+    visible(world, ui.exchange.list_back, true);
+    set_label(world, ui.exchange.title, "Assignment".into());
+    rndr_core::motion::set(world, ui.exchange.detail, rndr_core::motion::Prop::X, 14.);
+    visual::ease(world, ui.exchange.detail, rndr_core::motion::Prop::X, 0.);
+    world.resource_mut::<Focus>().unwrap().entity = Some(ui.exchange.list_back);
 }
 
 pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) -> View {
@@ -331,6 +345,54 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     );
     let heading = text(world, header, "Collaborations", Typography::Heading).unwrap();
     world.get_mut::<Layout>(heading).unwrap().width = Size::Fill;
+    let mut props = ButtonProps::new("Back to collaborations", HostIntent::Command(TO_LIST));
+    props.variant = controls::ButtonVariant::Quiet;
+    let list_back = controls::IconButton::icon(
+        world,
+        header,
+        UiId(TO_LIST),
+        Icon::ChevronLeft,
+        "Back to collaborations",
+        props,
+    )
+    .unwrap()
+    .root;
+    world.get_mut::<Layout>(list_back).unwrap().width = Size::Px(30.);
+    let identity = container(
+        world,
+        Some(header),
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        identity,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    crate::bot_assets::mount(world, identity, crate::bot_assets::DEFAULT_KEY, 26.);
+    let titles = container(
+        world,
+        Some(identity),
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 2.,
+            ..Layout::column()
+        },
+    );
+    let title = text(world, titles, "Assignment", Typography::Emphasis).unwrap();
+    world.get_mut::<Layout>(title).unwrap().width = Size::Fill;
+    world.get_mut::<Label>(title).unwrap().overflow = TextOverflow::Ellipsis;
+    world.insert(title, LabelBox::CONTENT);
+    let status = label(world, titles, "");
+    world.insert(status, LabelBox::CONTENT);
+    world.get_mut::<Label>(status).unwrap().overflow = TextOverflow::Wrap;
     let mut refresh_props = ButtonProps::new("Refresh collaborations", HostIntent::Command(RETRY));
     refresh_props.variant = controls::ButtonVariant::Quiet;
     let refresh = controls::IconButton::icon(
@@ -376,32 +438,21 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     );
     world.insert(branches, Scroll::default());
     world.insert(branches, Hidden);
-    let title = label(world, root, "Medousa ↔ Agent");
-    world.insert(
-        title,
-        Padding {
-            left: 12.,
-            right: 12.,
-            ..Default::default()
-        },
-    );
-    world.get_mut::<Label>(title).unwrap().overflow = TextOverflow::Ellipsis;
-    let status = label(world, root, "Read-only exchange");
-    world.get_mut::<Label>(status).unwrap().overflow = TextOverflow::Wrap;
-    world.insert(
-        status,
-        Padding {
-            left: 12.,
-            right: 12.,
-            top: 0.,
-            bottom: 0.,
+    let board_notice = label(world, root, "");
+    let detail = container(
+        world,
+        Some(root),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::column()
         },
     );
     // The exchange shares the workspace surface with its conversation.
     visual::surface(world, root, visual::Surface::Content);
     let approvals = container(
         world,
-        Some(root),
+        Some(detail),
         Layout {
             width: Size::Fill,
             height: Size::Fill,
@@ -412,7 +463,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     );
     world.insert(approvals, Scroll::default());
     world.insert(approvals, Hidden);
-    let timeline = timeline::setup(world, root);
+    let timeline = timeline::setup(world, detail);
     world.insert(
         timeline,
         timeline::ReadingIdentity {
@@ -420,9 +471,10 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
             recipient: "Agent".into(),
         },
     );
+    timeline::mount_new_activity(world, timeline, detail);
     let reply = container(
         world,
-        Some(root),
+        Some(detail),
         Layout {
             width: Size::Fill,
             height: Size::Hug,
@@ -451,7 +503,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     .root;
     let footer = container(
         world,
-        Some(root),
+        Some(detail),
         Layout {
             width: Size::Fill,
             height: Size::Hug,
@@ -460,11 +512,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
             ..Layout::row()
         },
     );
-    let note = label(
-        world,
-        footer,
-        "Read-only · Returned results are not automatically approved or applied.",
-    );
+    let note = label(world, footer, "Read-only");
     world.get_mut::<Label>(note).unwrap().overflow = TextOverflow::Wrap;
     let execution = controls::Button::mount(
         world,
@@ -478,6 +526,11 @@ pub(super) fn mount(world: &mut World, parent: Entity, thread_parent: Entity) ->
     world.insert(execution, Hidden);
     View {
         root,
+        heading,
+        identity,
+        list_back,
+        detail,
+        board_notice,
         title,
         status,
         timeline,
@@ -569,6 +622,7 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
     if ![
         OPEN,
         BACK,
+        TO_LIST,
         RETRY,
         BOARD,
         HISTORY,
@@ -583,20 +637,32 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         return false;
     }
     let ui = *world.resource::<Ui>().unwrap();
-    if command == BOARD {
+    if command == TO_LIST || command == BOARD {
         let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
-        if !state.board_open {
-            state.return_focus = Some(intent.entity);
-        } else {
-            state.selected = None;
+        if command == BOARD && state.board_open && state.selected.is_none() {
+            state.board_open = false;
+            state.return_focus = None;
+            world.resource_mut::<Focus>().unwrap().entity = Some(intent.entity);
+            return true;
         }
-        state.board_open = !state.board_open;
-        let focus = if state.board_open {
-            ui.exchange.back
-        } else {
-            intent.entity
-        };
-        world.resource_mut::<Focus>().unwrap().entity = Some(focus);
+        if command == BOARD && !state.board_open && state.selected.is_none() {
+            state.return_focus = Some(intent.entity);
+        }
+        state.selected = None;
+        state.projection = None;
+        state.board_open = true;
+        state.restore_list = true;
+        visible(world, ui.exchange.branches, true);
+        if command == TO_LIST {
+            rndr_core::motion::set(
+                world,
+                ui.exchange.branches,
+                rndr_core::motion::Prop::X,
+                -12.,
+            );
+            visual::ease(world, ui.exchange.branches, rndr_core::motion::Prop::X, 0.);
+        }
+
         return true;
     }
     if command == TOGGLE_TOPIC {
@@ -659,17 +725,12 @@ pub(super) fn action(world: &mut World, intent: &ActionIntent) -> bool {
         let Some(id) = world.get::<Target>(intent.entity).map(|t| t.0.clone()) else {
             return true;
         };
-        let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
-        if state.board_open && state.selected.as_deref() == Some(&id) {
-            state.selected = None;
-            state.projection = None;
-        } else {
-            open(world, id, intent.entity);
-        }
+        open(world, id, intent.entity);
     } else if command == BACK {
         let state = &mut world.resource_mut::<Model>().unwrap().collaboration;
         state.selected = None;
         state.board_open = false;
+        state.list_origin = None;
         state.peers.refreshed = None;
         let focus = state.return_focus.take();
         visible(world, ui.exchange.root, false);
@@ -872,21 +933,16 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
     if let Some(frame) = world.get::<Parent>(ui.exchange.timeline).map(|p| p.entity) {
         visible(world, frame, selected.is_some() && !approval);
     }
-    visible(world, ui.exchange.reply, selected.is_some() && !approval);
-    visible(world, ui.exchange.title, selected.is_some());
-    visible(world, ui.exchange.footer, selected.is_some());
-    visible(world, ui.exchange.branches, state.board_open);
-    let board_height = if selected.is_some() {
-        Size::Px(
-            (world.get::<Rect>(ui.exchange.root).map_or(800., |r| r.h) * 0.24).clamp(82., 190.),
-        )
-    } else {
-        Size::Fill
-    };
-    world
-        .get_mut::<Layout>(ui.exchange.branches)
-        .unwrap()
-        .height = board_height;
+    let reading = selected.is_some();
+    visible(world, ui.exchange.detail, reading);
+    visible(world, ui.exchange.heading, !reading);
+    visible(world, ui.exchange.identity, reading);
+    visible(world, ui.exchange.list_back, reading);
+    if !reading || approval {
+        visible(world, ui.exchange.reply, false);
+        visible(world, ui.exchange.footer, false);
+    }
+    visible(world, ui.exchange.branches, state.board_open && !reading);
     for row in rows {
         if let Some(parent) =
             anchor(snapshot, row).and_then(|id| timeline::mounted_row(world, ui.timeline, id))
@@ -896,17 +952,30 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
     }
     peers::markers(world, ui, snapshot, &state.peers);
     let summary_text = board::sync(world, ui, snapshot, &mut state, &dismissed, show_dismissed);
+    if std::mem::take(&mut state.restore_list) {
+        let mut focus = ui.exchange.back;
+        if let Some((origin, offset)) = state.list_origin.take() {
+            world
+                .get_mut::<Scroll>(ui.exchange.branches)
+                .unwrap()
+                .offset = offset;
+            if world.is_alive(origin)
+                && crate::surfaces::descendant(world, origin, ui.exchange.branches)
+            {
+                focus = origin;
+            }
+        }
+        world.resource_mut::<Focus>().unwrap().entity = Some(focus);
+    }
     let rows = &state.rows;
     let notice = state.error.as_ref().or(state.peers.error.as_ref());
     visible(
         world,
-        ui.exchange.status,
-        selected.is_some() || notice.is_some(),
+        ui.exchange.board_notice,
+        !reading && notice.is_some(),
     );
-    if selected.is_none() {
-        if let Some(notice) = notice {
-            set_label(world, ui.exchange.status, notice.clone());
-        }
+    if let Some(notice) = notice {
+        set_label(world, ui.exchange.board_notice, notice.clone());
     }
     // RNDR republishes a button's label from its props, so update through
     // the control rather than its Label.
@@ -927,30 +996,28 @@ pub(super) fn sync(world: &mut World, ui: Ui, snapshot: Option<&ChatSnapshot>) {
         } else if id.starts_with("peer:") {
             peers::render(world, ui, &state.peers, &id, snapshot);
         } else if let Some(row) = rows.iter().find(|row| work_id(row) == id) {
-            set_label(world, ui.exchange.title, title(row).to_owned());
+            set_label(world, ui.exchange.title, row.card.title.clone());
             set_label(
                 world,
                 ui.exchange.status,
-                error.unwrap_or_else(|| {
-                    format!(
-                        "{} · Medousa + {}",
-                        lifecycle(row),
-                        row.execution_runtime_id.as_deref().unwrap_or("Worker")
-                    )
-                }),
+                error.unwrap_or_else(|| lifecycle(row).into()),
             );
             if state.projection.is_none() {
                 world.insert(
                     ui.exchange.timeline,
                     timeline::ReadingIdentity {
                         sender: "Medousa".into(),
-                        recipient: title(row).into(),
+                        recipient: row
+                            .execution_runtime_id
+                            .clone()
+                            .unwrap_or_else(|| "Worker".into()),
                     },
                 );
                 state.projection = Some(project(row));
             }
             timeline::sync(world, ui.exchange.timeline, state.projection.as_ref());
         } else {
+            timeline::sync(world, ui.exchange.timeline, None);
             set_label(
                 world,
                 ui.exchange.status,
@@ -974,6 +1041,15 @@ fn sync_reply(world: &mut World, ui: Ui, state: &mut State) {
         .rows
         .iter()
         .any(|row| work_id(row) == id && !row.terminal);
+    visible(
+        world,
+        ui.exchange.reply,
+        enabled || state.reply_notice.is_some(),
+    );
+    visible(world, ui.exchange.footer, !enabled);
+    if !enabled && state.reply_notice.is_none() {
+        return;
+    }
     let document = *state
         .drafts
         .entry(id.clone())
@@ -1004,10 +1080,12 @@ fn sync_reply(world: &mut World, ui: Ui, state: &mut State) {
         enabled && state.reply_pending.is_none(),
     );
     let notice = state.reply_notice.clone().unwrap_or_else(|| {
-        if state.reply_pending.is_some() { "Sending reply… Do not resend while delivery is unresolved." }
-        else if enabled { "Reply to this thread · Sent to this worker only" }
-        else if id.starts_with("peer:") { "Read-only thread · Use Open execution chat for supported agent controls. Opening does not grant permission." }
-        else { "Work finished · This thread is read-only." }.into()
+        if state.reply_pending.is_some() {
+            "Sending reply…"
+        } else {
+            "Reply to worker"
+        }
+        .into()
     });
     set_label(world, ui.exchange.reply_note, notice);
 }

@@ -170,18 +170,7 @@ fn collect(
     let sessions = &world.resource::<Model>().unwrap().sessions;
     for row in &state.peers.rows {
         let (phase, status) = peer_phase(row);
-        let name = row
-            .binding
-            .as_ref()
-            .or_else(|| row.receipt.as_ref().map(|r| &r.binding))
-            .and_then(|b| {
-                let raw = b.execution_session.session_id.as_str();
-                let handle = crate::routing::qualify(&snapshot.authority_id, raw);
-                sessions.iter().find(|(id, _)| id == &handle || id == raw)
-            })
-            .map(|(_, s)| s.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| peers::name(row));
+        let name = peers::display_title(row, sessions, snapshot);
         let live_activity = row
             .progress
             .as_ref()
@@ -799,7 +788,7 @@ pub(super) fn sync(
         return text;
     }
     state.board.painted = Some(settings);
-    if !state.board_open {
+    if !state.board_open || state.selected.is_some() {
         return text;
     }
     let host = ui.exchange.branches;

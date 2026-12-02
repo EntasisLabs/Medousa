@@ -253,8 +253,9 @@ inspect each check’s recorded arguments and result.
 
 The summary below the composer counts running assignments, results with Medousa,
 and decisions that need you. Select it to open **Collaborations**. Each branch
-shows its assignment, status and available activity. Select a branch to inspect
-its exchange and select a sibling to switch. **Changes requested** holds review feedback on returned assignments.
+shows its assignment, status and available activity. Select an assignment to fill the panel with its conversation.
+Use **Back to collaborations** to return to the expanded group and choose a sibling.
+**New activity ↓** catches up with incoming messages while you are reading earlier ones. **Changes requested** holds review feedback on returned assignments.
 **Past exchanges** holds other recorded outcomes. Both start collapsed. Open a repeated title within a section to
 inspect its individual assignments. A returned result stays active
 when its handoff explicitly awaits sender review.
