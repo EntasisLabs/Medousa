@@ -32,6 +32,11 @@ are running or in review. “Needs you” means the workshop has a pending appro
 While the list is open it refreshes about every 20 seconds. Older workshops
 still show the usual history rows.
 
+In a chat reply, **Copy code** copies the entire fenced block, including lines
+inside a folded preview. Blocks longer than 12 lines have a **Show all** control.
+When a line exceeds the available width, use **Wrap lines** or **Unwrap** to
+switch between reading the line in place and scrolling horizontally.
+
 Switching to Notes, Code, or Reviews keeps chat tabs, split panes, unsent drafts, undo history and
 background streams in this window. Returning restores the chat workspace. Chat
 send shortcuts do not send a message while another workspace is active.

@@ -5,6 +5,8 @@ use medousa_app_core::contract::{ChatSegment, ToolRunState};
 use medousa_app_core::{ChatItem, ChatItemRole, ChatSnapshot, present_chat_items};
 use rndr_core::*;
 use std::collections::{HashMap, HashSet};
+#[path = "chat_code_blocks.rs"]
+pub(super) mod code_blocks;
 #[path = "tool_activity.rs"]
 mod tool_activity;
 pub use tool_activity::ToolDock;
@@ -549,7 +551,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
     let inset = ((available - lane) / 2.).max(0.);
     // Keep the composer's trailing alignment wherever it fits. In a split
     // view the navigation rail can occupy part of the composer's gutter.
-    let user_lane = lane.min((rect.w - inset - 4.).max(0.));
+    let visible_lane = lane.min((rect.w - inset - 4.).max(0.));
     world.insert(
         root,
         Padding {
@@ -699,7 +701,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         let frame = world.get_mut::<Layout>(row.entity).unwrap();
         frame.axis = if user { Axis::Row } else { Axis::Column };
         frame.gap = 4.;
-        frame.width = Size::Px(if user { user_lane } else { lane.min(760.) });
+        frame.width = Size::Px(visible_lane);
         world.insert(
             row.entity,
             Align {
@@ -709,7 +711,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
         );
         world.insert(row.entity, AlignSelf(Items::Start));
         world.get_mut::<Layout>(body).unwrap().width = if user {
-            Size::Px(bubble_width(world, item, user_lane))
+            Size::Px(bubble_width(world, item, visible_lane))
         } else {
             Size::Fill
         };
@@ -801,7 +803,9 @@ fn sync_row(
                             view.push_str(suffix);
                         } else {
                             view.set_markdown(&part.text);
+                            code_blocks::reset_anchors(world, mounted.entity);
                         }
+                        code_blocks::changed(world, mounted.entity);
                     }
                     mounted.part = part;
                 }
@@ -837,6 +841,7 @@ fn sync_row(
                     node
                 } else {
                     let view = markdown_view(world, &part.text);
+                    code_blocks::changed(world, view);
                     world.insert(
                         view,
                         rndr_ui::UiStyle {
@@ -928,7 +933,7 @@ fn sync_row(
 /// Host routes native button intents here before domain actions. Markdown's own
 /// text selection/copy remains handled by MarkdownPlugin.
 pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
-    if tool_activity::action(world, intent) {
+    if code_blocks::action(world, intent) || tool_activity::action(world, intent) {
         return true;
     }
     let command = rndr_ui::controls::host_intent(world, intent);

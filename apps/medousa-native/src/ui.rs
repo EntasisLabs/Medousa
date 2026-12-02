@@ -191,6 +191,8 @@ pub fn app() -> App {
     app.world_mut()
         .insert_resource(model_picker::State::default());
     app.add_plugin(MarkdownPlugin);
+    app.add_plugin(SelectablePlugin);
+    app.add_system(Schedule::PostUpdate, timeline::code_blocks::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
     app.add_plugin(rndr_markdown_ui::MarkdownPlugin);
     app.add_plugin(rndr_term::TerminalPlugin);

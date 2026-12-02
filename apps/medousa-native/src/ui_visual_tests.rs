@@ -1726,3 +1726,46 @@ pub(crate) fn render_dark(app: &mut App, name: &str) {
     )
     .unwrap();
 }
+
+#[test]
+#[ignore = "Chat code cards GPU acceptance"]
+fn chat_code_cards_visual_acceptance() {
+    let (mut app, _rx) = fixture();
+    let markdown = "The workshop returned this error.\n\n```text\nport failure: daemon 403 Forbidden: session host returned 403 Forbidden: environment drifted after seal: shell cwd requires an open attached-checkout project.\n```\n\nPackage the native app from the repository.\n\n```bash\ncd /Users/theelevators/medousa/Medousa\nsh scripts/package-native-macos.sh\n```\n\nCurrent assignments\n\n```\nlinux-mini                     2 running\n├─ Fix RabbitMQ redelivery     Running\n│  Codex · p10-rabbitmq\n└─ Verify gRPC recovery        In review\n   Medousa Coder · p10-grpc\n```";
+    app.world_mut().resource_mut::<Model>().unwrap().chat.hydrate("cards".into(),"a".into(),vec![serde_json::json!({"entry_id":"examples","entry_seq":1,"role":"assistant","content":markdown})],None).unwrap();
+    render_dark(&mut app, "native-chat-code-cards");
+    app.world_mut().insert_resource(Viewport::new(760., 700.));
+    publish_system_appearance(
+        app.world_mut(),
+        SystemAppearance {
+            dark: Some(false),
+            ..Default::default()
+        },
+    );
+    for _ in 0..10 {
+        rndr_paint::frame(&mut app);
+    }
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |w, f| {
+        exporter.render_frame(Some(w), f, 760, 700, 1.).unwrap()
+    });
+    image::save_buffer(
+        "verification/native-chat-code-cards-narrow.png",
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    let w = app.world();
+    let viewport = w.get::<Rect>(w.resource::<Ui>().unwrap().timeline).unwrap();
+    let mut count = 0;
+    for (entity, _) in w.query::<Selectable>().iter() {
+        let body = w.get::<Parent>(*entity).unwrap().entity;
+        let panel = w.get::<Parent>(body).unwrap().entity;
+        let rect = w.get::<Rect>(panel).unwrap();
+        assert!(rect.x + rect.w <= viewport.x + viewport.w + 1.);
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
