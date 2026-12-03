@@ -644,7 +644,8 @@ fn read_tail(path: &Path) -> String {
     };
     const MAX: usize = 2000;
     if raw.len() > MAX {
-        raw.replace_range(..raw.len() - MAX, "");
+        let start = raw.ceil_char_boundary(raw.len() - MAX);
+        return raw.split_off(start);
     }
     raw
 }
@@ -878,6 +879,9 @@ mod tests {
         let now = Utc::now();
         let dead_handle = "proc_dead".to_string();
         let live_handle = "proc_live".to_string();
+        // The nominal 2,000-byte tail starts inside the three-byte symbol.
+        let suffix = "x".repeat(1998);
+        fs::write(dir.path().join("proc_dead.log"), format!("⌘{suffix}")).unwrap();
         {
             let mut guard = store().lock().unwrap_or_else(|err| err.into_inner());
             guard.records.push(seed_record(
@@ -898,6 +902,12 @@ mod tests {
             ));
         }
         reconcile();
+        let recovered = load_records()
+            .into_iter()
+            .find(|record| record.handle == dead_handle)
+            .expect("persisted recovered process");
+        assert_eq!(recovered.status, ProcessStatus::Completed);
+        assert_eq!(recovered.tail, suffix);
         let completed = pending_wakes()
             .into_iter()
             .find(|wake| wake.handle == dead_handle)
