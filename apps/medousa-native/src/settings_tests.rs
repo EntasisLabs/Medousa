@@ -36,8 +36,12 @@ fn click(app: &mut App, name: &str) {
     let mut r = None;
     for _ in 0..4 {
         let e = named(app.world(), name).unwrap_or_else(|| panic!("{name} shown"));
-        r = app.world().get::<Rect>(e).copied();
-        if r.is_some() {
+        if app.world().get::<Rect>(e).is_some() {
+            // Scroll it into view as a person would before pressing.
+            rndr_core::reveal_entity(app.world_mut(), e);
+            app.update();
+            let e = named(app.world(), name).unwrap_or_else(|| panic!("{name} shown"));
+            r = app.world().get::<Rect>(e).copied();
             break;
         }
         app.update();
@@ -121,6 +125,48 @@ fn picking_a_theme_applies_it_now_and_saves_it_for_medousa_home() {
         app.world().get::<Semantics>(tile).unwrap().description,
         "Selected"
     );
+}
+
+#[test]
+fn a_look_sets_theme_effect_and_material_in_one_press() {
+    use crate::shell_appearance::{Appearance, Effect, Finish};
+    let mut app = app();
+    take_commands(app.world_mut());
+    // Without a wallpaper there is nothing to match.
+    assert!(named(app.world(), "Match wallpaper").is_none());
+    click(&mut app, "Arcade");
+    assert_eq!(state(app.world()).unwrap().theme, "dracula");
+    let prefs = app.world().resource::<Appearance>().unwrap().prefs.clone();
+    assert_eq!((prefs.effect, prefs.finish), (Effect::Crt, Finish::Glass));
+    // The material retunes overlay alphas, so compare a plain token.
+    let accent = |palette: &rndr_ui::ColorPalette| {
+        rndr_ui::UiTheme {
+            palette: palette.clone(),
+            ..Default::default()
+        }
+        .color(rndr_ui::Token::Accent)
+    };
+    assert_eq!(
+        accent(&app.world().resource::<rndr_ui::UiTheme>().unwrap().palette),
+        accent(&crate::theme::resolve("dracula").palette)
+    );
+    assert!(state(app.world()).unwrap().saving.is_some(), "theme saved");
+    let card = named(app.world(), "Arcade").unwrap();
+    assert!(
+        app.world()
+            .get::<Semantics>(card)
+            .unwrap()
+            .description
+            .starts_with("Selected"),
+    );
+    // Changing a part of the look leaves it: no card claims the result.
+    click(&mut app, "Wallpaper & material: Theme background");
+    click(&mut app, "Solid");
+    for look in &crate::looks::LOOKS {
+        let card = named(app.world(), look.label).unwrap();
+        let sem = app.world().get::<Semantics>(card).unwrap();
+        assert!(!sem.description.starts_with("Selected"), "{}", look.label);
+    }
 }
 
 #[test]
@@ -2927,4 +2973,37 @@ fn chatgpt_account_visual_acceptance() {
             .unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "GPU acceptance; writes verification/looks-{gallery,chosen,effects}.png"]
+fn looks_visual_acceptance() {
+    use crate::shell_appearance::{Finish, tests::load_test_wallpaper};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app();
+    load_test_wallpaper(&mut app, dir.path());
+    crate::shell_appearance::edit(
+        app.world_mut(),
+        crate::shell_appearance::Edit::Finish(Finish::Glass),
+    );
+    with_state(app.world_mut(), |_, s| s.redraw = true);
+    crate::ui::visual_tests::render_dark(&mut app, "looks-gallery");
+    // The wallpaper's own colour gets a card once an image is loaded.
+    assert!(named(app.world(), "Match wallpaper").is_some());
+    // Orange and blue squares match one of the two, never purple between.
+    let hue = crate::shell_appearance::wallpaper_hue(app.world());
+    let theme = crate::looks::from_wallpaper(hue).theme;
+    assert!(["ember", "github"].contains(&theme.as_ref()), "{theme}");
+    click(&mut app, "Print");
+    crate::ui::visual_tests::render_dark(&mut app, "looks-chosen");
+    assert_eq!(state(app.world()).unwrap().theme, "ember");
+    // Capture only: the disclosure's own click is covered above.
+    with_state(app.world_mut(), |_, s| {
+        s.open.insert("shell-appearance");
+        s.redraw = true;
+    });
+    app.update();
+    let tile = named(app.world(), "Halftone").unwrap();
+    rndr_core::reveal_entity(app.world_mut(), tile);
+    crate::ui::visual_tests::render_dark(&mut app, "looks-effects");
 }

@@ -167,6 +167,7 @@ struct Picture {
     path: PathBuf,
     pixels: image::RgbaImage,
     tones: Tones,
+    hue: Option<Color>,
 }
 type Load = Result<Option<Picture>, String>;
 #[derive(Default)]
@@ -176,6 +177,8 @@ pub struct Appearance {
     pending: Option<Mutex<mpsc::Receiver<Load>>>,
     size: Option<(u32, u32)>,
     tones: Option<Tones>,
+    /// The image's dominant colour, when it has one.
+    hue: Option<Color>,
     generation: u64,
     pub notice: String,
     dirty: bool,
@@ -238,10 +241,12 @@ fn decode(path: PathBuf) -> Result<Picture, String> {
     }
     .into_rgba8();
     let tones = Tones::measure(&pixels);
+    let hue = dominant_hue(&pixels);
     Ok(Picture {
         path,
         pixels,
         tones,
+        hue,
     })
 }
 fn load(w: &mut World, path: Option<PathBuf>) {
@@ -283,6 +288,7 @@ pub fn edit(w: &mut World, edit: Edit) {
             state.prefs.wallpaper = None;
             state.size = None;
             state.tones = None;
+            state.hue = None;
             state.pending = None;
         }
         Edit::Effect(value) => state.prefs.effect = value,
@@ -364,6 +370,7 @@ pub fn update(w: &mut World) -> bool {
                 let state = w.resource_mut::<Appearance>().unwrap();
                 state.size = Some((width, height));
                 state.tones = Some(image.tones);
+                state.hue = image.hue;
                 state.dirty |= state.prefs.wallpaper.as_ref() != Some(&image.path);
                 state.prefs.wallpaper = Some(image.path);
             }
@@ -687,15 +694,27 @@ impl Recipes {
 pub(crate) fn recipes(w: &World, shell_tint: Color) -> Recipes {
     let state = w.resource::<Appearance>().unwrap();
     let theme = w.resource::<UiTheme>().unwrap();
+    recipes_for(w, theme, &state.prefs, shell_tint)
+}
+
+/// The recipes `prefs` would draw with under `theme`, over the loaded
+/// wallpaper: what a look preview shows before it is chosen.
+pub(crate) fn recipes_for(
+    w: &World,
+    theme: &UiTheme,
+    prefs: &Preferences,
+    shell_tint: Color,
+) -> Recipes {
+    let state = w.resource::<Appearance>().unwrap();
     let reduced = w.resource::<Transparency>() == Some(&Transparency::Reduced);
     let high = theme.contrast == Contrast::High;
     let wallpaper = state.size.is_some() && !high;
-    let recipes = Recipes::resolve(&state.prefs, wallpaper, high || reduced);
+    let recipes = Recipes::resolve(prefs, wallpaper, high || reduced);
     match state.tones.filter(|_| wallpaper) {
         Some(tones) => recipes.legible(
             theme,
-            tones.through(state.prefs.effect, theme),
-            1. - f32::from(state.prefs.fade) / 100.,
+            tones.through(prefs.effect, theme),
+            1. - f32::from(prefs.fade) / 100.,
             shell_tint,
         ),
         None => recipes,
@@ -709,6 +728,139 @@ pub fn legibility_boosted(w: &World) -> bool {
         |c| c.panel,
     );
     recipes(w, tint).boosted
+}
+
+/// Whether a wallpaper is loaded and drawing.
+pub fn has_wallpaper(w: &World) -> bool {
+    w.resource::<Appearance>().is_some_and(|s| s.size.is_some())
+}
+
+/// The loaded wallpaper's dominant colour; `None` for a grey image or no
+/// wallpaper.
+pub fn wallpaper_hue(w: &World) -> Option<Color> {
+    w.resource::<Appearance>()
+        .filter(|s| s.size.is_some())
+        .and_then(|s| s.hue)
+}
+
+/// Takes a whole look at once: the image effect, panel finish and sliders.
+/// The wallpaper itself stays.
+pub fn set_look(w: &mut World, effect: Effect, finish: Finish, strength: u8, fade: u8) {
+    let state = w.resource_mut::<Appearance>().unwrap();
+    let prefs = &mut state.prefs;
+    (prefs.effect, prefs.finish) = (effect, finish);
+    (prefs.strength, prefs.fade) = (strength.min(100), fade.min(100));
+    state.dirty = true;
+}
+
+/// A small still of the wallpaper under `effect` in `theme`'s colours,
+/// cropped to `size` like the shell's. `None` without a wallpaper.
+pub fn preview(
+    w: &mut World,
+    parent: Entity,
+    size: (f32, f32),
+    effect: Effect,
+    theme: &UiTheme,
+    fade: u8,
+    radius: f32,
+) -> Option<Entity> {
+    let state = w.resource::<Appearance>()?;
+    let picture = state.size?;
+    let texture = TEXTURE + state.generation;
+    let high = theme.contrast == Contrast::High;
+    let rect = Rect {
+        x: 0.,
+        y: 0.,
+        w: size.0,
+        h: size.1,
+    };
+    let mut view = ImageView::new(texture).with_radius(radius);
+    view.uv = cover(picture, rect);
+    let e = w.spawn((
+        view,
+        IgnorePointer,
+        Absolute::fill(0.),
+        Opacity(1. - f32::from(fade.min(100)) / 100.),
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::column()
+        },
+    ));
+    let filters = if high { vec![] } else { effect.filters(theme) };
+    if !filters.is_empty() {
+        w.insert(e, Filters(filters));
+    }
+    set_parent(w, e, parent);
+    Some(e)
+}
+
+/// The hue an image is most made of, from a grid of samples: hues fall
+/// into twelve bins weighted by chroma squared, so vivid areas outweigh a
+/// grey field, and the strongest bin (with its neighbours) gives the hue.
+/// Two opposite colours give the stronger one, never the hue between them.
+/// `None` when the image is close to grey.
+fn dominant_hue(pixels: &image::RgbaImage) -> Option<Color> {
+    const BINS: usize = 12;
+    let sector = std::f32::consts::TAU / BINS as f32;
+    // Sampled, not averaged: averaging blends neighbouring colours into a
+    // hue the image never shows (orange beside blue reads as purple).
+    let grid = image::imageops::resize(pixels, 64, 64, image::imageops::FilterType::Nearest);
+    let mut bins = [(0f32, 0f32, 0f32); BINS];
+    let (mut chroma_sum, mut n) = (0f32, 0f32);
+    for p in grid.pixels() {
+        let [r, g, b, a] = p.0.map(|v| f32::from(v) / 255.);
+        let (h, chroma) = hue_chroma(Color::rgb(r, g, b));
+        let k = chroma * chroma * a;
+        let bin = &mut bins[((h / sector) as usize).min(BINS - 1)];
+        bin.0 += h.cos() * k;
+        bin.1 += h.sin() * k;
+        bin.2 += k;
+        chroma_sum += chroma * a;
+        n += 1.;
+    }
+    if chroma_sum / n.max(1.) < 0.08 {
+        return None;
+    }
+    let around = |i: usize| [(i + BINS - 1) % BINS, i, (i + 1) % BINS];
+    let peak = (0..BINS)
+        .max_by(|&a, &b| {
+            let weight = |i| around(i).iter().map(|&j| bins[j].2).sum::<f32>();
+            weight(a).total_cmp(&weight(b))
+        })
+        .unwrap();
+    let (x, y) = around(peak)
+        .iter()
+        .fold((0., 0.), |(x, y), &j| (x + bins[j].0, y + bins[j].1));
+    Some(from_hue(f32::atan2(y, x), 0.65, 0.85))
+}
+
+/// Hue in radians and chroma (`max - min`) of an sRGB colour.
+pub(crate) fn hue_chroma(c: Color) -> (f32, f32) {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return (0., 0.);
+    }
+    let sector = if max == c.r {
+        ((c.g - c.b) / d).rem_euclid(6.)
+    } else if max == c.g {
+        (c.b - c.r) / d + 2.
+    } else {
+        (c.r - c.g) / d + 4.
+    };
+    (sector * std::f32::consts::FRAC_PI_3, d)
+}
+
+/// A colour at hue `h` (radians), HSV saturation `s` and value `v`.
+fn from_hue(h: f32, s: f32, v: f32) -> Color {
+    let sector = h.rem_euclid(std::f32::consts::TAU) / std::f32::consts::FRAC_PI_3;
+    let f = |n: f32| {
+        let k = (n + sector).rem_euclid(6.);
+        v - v * s * k.min(4. - k).clamp(0., 1.)
+    };
+    Color::rgb(f(5.), f(3.), f(1.))
 }
 
 /// Fill alpha of a shell plane under `finish`.
@@ -780,7 +932,7 @@ fn set_background(w: &mut World, e: Entity, color: UiColor) {
     }
 }
 
-fn apply_finish(
+pub(crate) fn apply_finish(
     w: &mut World,
     panel: Entity,
     (finish, alpha): (Finish, f32),
@@ -1133,6 +1285,41 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_dominant_hue_is_one_the_image_has() {
+        let image = |f: &dyn Fn(u32) -> [u8; 3]| {
+            image::RgbaImage::from_fn(96, 96, |x, _| {
+                let [r, g, b] = f(x);
+                image::Rgba([r, g, b, 255])
+            })
+        };
+        let hue = |c: Option<Color>| hue_chroma(c.unwrap()).0.to_degrees();
+        // Mostly orange with some blue: orange, not the purple between.
+        let mixed = image(&|x| {
+            if x < 60 {
+                [215, 100, 62]
+            } else {
+                [30, 105, 190]
+            }
+        });
+        let h = hue(dominant_hue(&mixed));
+        assert!((5. ..30.).contains(&h), "{h}");
+        // A fine checker of the two never blends into purple.
+        let checker = image(&|x| {
+            if x % 4 < 2 {
+                [215, 100, 62]
+            } else {
+                [30, 105, 190]
+            }
+        });
+        let h = hue(dominant_hue(&checker));
+        assert!(!(240. ..320.).contains(&h), "{h}");
+        let teal = image(&|_| [20, 150, 140]);
+        let h = hue(dominant_hue(&teal));
+        assert!((165. ..185.).contains(&h), "{h}");
+        assert_eq!(dominant_hue(&image(&|x| [x as u8; 3])), None);
     }
 
     #[test]

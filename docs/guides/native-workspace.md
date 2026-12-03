@@ -46,6 +46,29 @@ Switching to Notes, Code, or Reviews keeps chat tabs, split panes, unsent drafts
 background streams in this window. Returning restores the chat workspace. Chat
 send shortcuts do not send a message while another workspace is active.
 
+## Looks
+
+**Settings → Preferences** opens with a row of looks. Each look sets a theme,
+an image effect and a panel material together, and its card is a small preview
+of the app in that look over your own wallpaper. Press one to use it, then fine-tune
+the theme, effect or material underneath. Changing a part leaves the look,
+but changing only the strength or fade does not.
+
+| Look | Theme | Effect | Material |
+|------|-------|--------|----------|
+| Studio | Obsidian | Original | Solid |
+| Mist | Cupertino | Theme tint | Frosted |
+| Night glass | Tokyo Night | Original | Glass |
+| Arcade | Dracula | CRT | Glass |
+| Print | Ember | Halftone | Frosted |
+| Ink | Ink Black | Theme duotone | Glass |
+
+With a wallpaper set, **Match wallpaper** picks the theme whose accent is
+closest to the strongest color in your image (Monochrome for a grey image)
+and tints the image to it under frosted panels. A look never changes your
+wallpaper, and the theme it picks is saved for every Medousa app, like a theme
+chosen by hand.
+
 ## Wallpaper and panel material
 
 Open **Settings → Preferences → Wallpaper & material**. Choose a PNG, JPEG, WebP,
@@ -54,8 +77,9 @@ there or choose it again after moving it. The image fills the window behind a sh
 content panel. Workspace uses the same panel as Chat, including when panes
 are empty or split. **Remove wallpaper** restores the theme background.
 
-Preview **Theme tint**, **Theme duotone**, **CRT**, **Dither**, **Halftone**,
-**Pixelate**, or **Grayscale**, and adjust **Wallpaper fade** to reveal more of
+Each **Image effect** tile previews your wallpaper with that effect: **Theme tint**,
+**Theme duotone**, **CRT**, **Dither**, **Halftone**, **Pixelate**, or
+**Grayscale**. Adjust **Wallpaper fade** to reveal more of
 the theme color. Theme tint, Theme duotone, CRT, Dither and Halftone draw the
 image in your theme's accent, so switching themes recolors the wallpaper too.
 **Panel material** applies to navigation and to content panels over the wallpaper.

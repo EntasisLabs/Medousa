@@ -7,6 +7,13 @@ use rndr_ui::{Token, Typography, UiColor, UiStyle, text};
 
 const TILE_W: f32 = 148.;
 const TILE_H: f32 = 76.;
+/// A look card and the miniature window inside it.
+const LOOK_W: f32 = 212.;
+const LOOK_H: f32 = 152.;
+const SCENE_H: f32 = 100.;
+/// An image effect tile and its thumbnail.
+const EFFECT_W: f32 = 100.;
+const EFFECT_H: f32 = 84.;
 /// Package progress bar length.
 const BAR: f32 = 320.;
 
@@ -507,6 +514,7 @@ fn look(w: &mut World, s: &mut State, body: Entity) {
     } else {
         "25 themes, shared with every Medousa app"
     };
+    looks(w, s, body);
     if summary(w, body, s, "theme", "Theme", &title, meta, colors, true) {
         let grid = panel(
             w,
@@ -538,6 +546,323 @@ fn look(w: &mut World, s: &mut State, body: Entity) {
             "Code, task activity, proofreading and everyday options are coming to this app soon. Until then, change them in the original Medousa app.",
         );
     }
+}
+
+/// Looks: each card is a live miniature of the app in that look, over the
+/// person's own wallpaper when one is set, so choosing is seeing.
+fn looks(w: &mut World, s: &mut State, body: Entity) {
+    use crate::looks::{self, LOOKS};
+    use crate::shell_appearance as shell;
+    let Some(prefs) = w.resource::<shell::Appearance>().map(|a| a.prefs.clone()) else {
+        return;
+    };
+    quiet(
+        w,
+        body,
+        "Each look sets a theme, image effect and panel material together. Pick one, then tune it below.",
+    );
+    let grid = panel(
+        w,
+        body,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            ..Layout::row()
+        },
+    );
+    w.insert(grid, Wrap { line_gap: 8. });
+    let mut chosen = false;
+    let mut cards: Vec<(looks::Look, Option<usize>)> = LOOKS
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, l)| (l, Some(i)))
+        .collect();
+    if shell::has_wallpaper(w) {
+        cards.push((looks::from_wallpaper(shell::wallpaper_hue(w)), None));
+    }
+    for (look, choice) in cards {
+        let selected = !chosen && look.is(&s.theme, &prefs);
+        chosen |= selected;
+        look_card(w, grid, s, &look, &prefs, choice, selected);
+    }
+}
+
+/// One look as a card: a miniature window (wallpaper under the look's
+/// effect, navigation and content panels in its material and theme) over
+/// the look's name.
+fn look_card(
+    w: &mut World,
+    p: Entity,
+    s: &mut State,
+    look: &crate::looks::Look,
+    prefs: &crate::shell_appearance::Preferences,
+    choice: Option<usize>,
+    selected: bool,
+) {
+    let h = button(w, p, s, look.label, Action::Look(choice), true);
+    w.remove::<visual::FitLabel>(h.root);
+    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
+        width: Size::Px(LOOK_W),
+        height: Size::Px(LOOK_H),
+        ..Layout::column()
+    };
+    hide_label(w, h.label);
+    fill_layers(w, h.root);
+    if selected {
+        mark(w, h.root);
+    }
+    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+        let state = if selected { "Selected. " } else { "" };
+        sem.description = format!("{state}{}", look.blurb);
+    }
+    let now = w.resource::<rndr_ui::UiTheme>().unwrap();
+    let theme = crate::looks::theme(&look.theme, now.appearance, now.contrast);
+    let width = LOOK_W - 16.;
+    let scene = scene(w, h.root, &theme, (8., 8.), (width, SCENE_H), 7.);
+    crate::shell_appearance::preview(
+        w,
+        scene,
+        (width, SCENE_H),
+        look.effect,
+        &theme,
+        look.fade,
+        7.,
+    );
+    miniature(w, scene, &theme, &look.prefs(prefs));
+    pinned(
+        w,
+        h.root,
+        look.label,
+        Typography::Label,
+        Some(10.),
+        None,
+        SCENE_H + 14.,
+        Some(LOOK_W - 20.),
+        false,
+    );
+    pinned(
+        w,
+        h.root,
+        look.blurb,
+        Typography::Secondary,
+        Some(10.),
+        None,
+        SCENE_H + 32.,
+        Some(LOOK_W - 20.),
+        true,
+    );
+}
+
+/// A rounded window-shaped frame in `theme`'s canvas colour.
+fn scene(
+    w: &mut World,
+    root: Entity,
+    theme: &rndr_ui::UiTheme,
+    (left, top): (f32, f32),
+    (width, height): (f32, f32),
+    radius: f32,
+) -> Entity {
+    let e = w.spawn((
+        Layout {
+            width: Size::Px(width),
+            height: Size::Px(height),
+            ..Layout::column()
+        },
+        Absolute {
+            left: Some(left),
+            top: Some(top),
+            ..Default::default()
+        },
+        theme.color(Token::Canvas).with_alpha(1.),
+        Radius(radius),
+        ClipRounded {
+            corners: [radius; 4],
+            feather: 0.,
+        },
+        Border {
+            color: Color::rgba(0., 0., 0., 0.18),
+            width: 1.,
+        },
+    ));
+    w.insert(e, rndr_core::IgnorePointer);
+    set_parent(w, e, root);
+    e
+}
+
+/// Navigation and content panels in `prefs`' material, drawn as the shell
+/// would over the loaded wallpaper, with lines of text in the theme's inks.
+fn miniature(
+    w: &mut World,
+    scene: Entity,
+    theme: &rndr_ui::UiTheme,
+    prefs: &crate::shell_appearance::Preferences,
+) {
+    use crate::shell_appearance as shell;
+    let tint = theme.color(Token::Navigation);
+    let recipes = shell::recipes_for(w, theme, prefs, tint);
+    let pane = |w: &mut World, absolute: Absolute, width: Size| {
+        let e = w.spawn((
+            Layout {
+                width,
+                height: Size::Fill,
+                padding: 7.,
+                gap: 5.,
+                ..Layout::column()
+            },
+            absolute,
+            Radius(5.),
+            UiStyle::default(),
+        ));
+        set_parent(w, e, scene);
+        e
+    };
+    let nav = pane(
+        w,
+        Absolute {
+            left: Some(6.),
+            top: Some(6.),
+            bottom: Some(6.),
+            ..Default::default()
+        },
+        Size::Px(40.),
+    );
+    shell::apply_finish(
+        w,
+        nav,
+        (recipes.shell, recipes.shell_alpha),
+        recipes.strength,
+        tint,
+    );
+    let content = pane(
+        w,
+        Absolute {
+            left: Some(52.),
+            top: Some(6.),
+            right: Some(6.),
+            bottom: Some(6.),
+        },
+        Size::Fill,
+    );
+    shell::apply_finish(
+        w,
+        content,
+        (recipes.content, recipes.content_alpha),
+        recipes.strength,
+        theme.color(Token::Content),
+    );
+    let bar = |w: &mut World, parent: Entity, width: Size, color: Color| {
+        let e = w.spawn((
+            Layout {
+                width,
+                height: Size::Px(4.),
+                ..Layout::row()
+            },
+            color,
+            Radius(2.),
+        ));
+        set_parent(w, e, parent);
+    };
+    bar(w, nav, Size::Fill, theme.color(Token::Accent));
+    for _ in 0..3 {
+        bar(w, nav, Size::Fill, theme.color(Token::Quiet));
+    }
+    bar(w, content, Size::Px(64.), theme.color(Token::Text));
+    bar(w, content, Size::Fill, theme.color(Token::Secondary));
+    bar(w, content, Size::Px(90.), theme.color(Token::Secondary));
+    // The composer: an inset resting on content, with the send action.
+    let inset = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(16.),
+            padding: 4.,
+            ..Layout::row()
+        },
+        Absolute {
+            left: Some(7.),
+            right: Some(7.),
+            bottom: Some(7.),
+            ..Default::default()
+        },
+        theme.color(Token::Raised).with_alpha(recipes.inset),
+        Radius(5.),
+    ));
+    set_parent(w, inset, content);
+    w.insert(
+        inset,
+        Align {
+            items: Items::Center,
+            justify: Justify::End,
+        },
+    );
+    let send = w.spawn((
+        Layout {
+            width: Size::Px(14.),
+            height: Size::Px(8.),
+            ..Layout::row()
+        },
+        theme.color(Token::Accent),
+        Radius(4.),
+    ));
+    set_parent(w, send, inset);
+}
+
+/// An image effect as a thumbnail of the wallpaper under it, in the
+/// current theme.
+fn effect_tile(
+    w: &mut World,
+    p: Entity,
+    s: &mut State,
+    effect: crate::shell_appearance::Effect,
+    selected: bool,
+) {
+    use crate::shell_appearance::Edit;
+    let h = button(
+        w,
+        p,
+        s,
+        effect.label(),
+        Action::Appearance(Edit::Effect(effect)),
+        true,
+    );
+    w.remove::<visual::FitLabel>(h.root);
+    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
+        width: Size::Px(EFFECT_W),
+        height: Size::Px(EFFECT_H),
+        ..Layout::column()
+    };
+    hide_label(w, h.label);
+    fill_layers(w, h.root);
+    if selected {
+        mark(w, h.root);
+    }
+    let theme = w.resource::<rndr_ui::UiTheme>().unwrap().clone();
+    let size = (EFFECT_W - 12., 50.);
+    let frame = scene(w, h.root, &theme, (6., 6.), size, 6.);
+    crate::shell_appearance::preview(w, frame, size, effect, &theme, 0, 6.);
+    pinned(
+        w,
+        h.root,
+        effect.label(),
+        Typography::Secondary,
+        Some(8.),
+        None,
+        62.,
+        Some(EFFECT_W - 16.),
+        false,
+    );
+}
+
+/// The control keeps its accessible name; the face draws its own text.
+fn hide_label(w: &mut World, label: Entity) {
+    w.insert(
+        label,
+        UiStyle {
+            foreground: Some(UiColor::Explicit(Color::rgba(0., 0., 0., 0.))),
+            ..Default::default()
+        },
+    );
 }
 
 fn shell_look(w: &mut World, s: &mut State, body: Entity) {
@@ -608,17 +933,7 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
         label(w, body, "Image effect", Typography::Emphasis);
         let row = appearance_row(w, body);
         for effect in Effect::ALL {
-            let h = button(
-                w,
-                row,
-                s,
-                effect.label(),
-                Action::Appearance(Edit::Effect(effect)),
-                true,
-            );
-            if effect == prefs.effect {
-                mark(w, h.root);
-            }
+            effect_tile(w, row, s, effect, effect == prefs.effect);
         }
         shell::slider(w, body, Adjustment::Fade);
     }
