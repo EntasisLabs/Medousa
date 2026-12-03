@@ -202,6 +202,7 @@ pub fn app() -> App {
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
     app.add_plugin(rndr_markdown_ui::MarkdownPlugin);
     crate::terminal::install(&mut app);
+    crate::text_menu::install(&mut app);
     for stroke in [
         Keystroke::named(NamedKey::Enter),
         Keystroke::named(NamedKey::Enter).primary(),
@@ -371,7 +372,7 @@ fn setup(world: &mut World) {
     workshop_status::mount(world, crate::surfaces::rail(world).expect("rail"));
     crate::surfaces::settings_to_foot(world);
     crate::bots::mount(world, root);
-    command_palette::mount(world, chrome::band(world).expect("window band"));
+    command_palette::mount(world, root);
     let (navigation_split, details_split) = workspace::mount(world, chat_root);
     let prefs = world.resource::<workspace::Workspace>().unwrap().prefs;
     let model = world.resource_mut::<Model>().unwrap();

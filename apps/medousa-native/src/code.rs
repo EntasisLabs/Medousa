@@ -898,7 +898,8 @@ fn ensure_view(w: &mut World, c: &mut Code, key: &Key) {
             ..Layout::row()
         },
     );
-    w.insert(handle.editor, ContextTarget);
+    let of = key.clone();
+    crate::text_menu::extend(w, handle.editor, move |w, menu| editor_menu(w, &of, menu));
     c.views.insert(
         key.clone(),
         View {
@@ -1828,7 +1829,8 @@ pub fn sync(w: &mut World) {
     let menu_open = c
         .context_menu
         .as_ref()
-        .is_some_and(|(menu, _, _)| menu.is_open(w));
+        .is_some_and(|(menu, _, _)| menu.is_open(w))
+        || crate::menus::is_open(w);
     if c.redraw && !menu_open {
         c.redraw = false;
         render(w, &mut c);
@@ -1905,6 +1907,53 @@ fn language(path: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+/// What the open file's own text offers, below cut, copy and paste.
+fn editor_menu(w: &mut World, key: &Key, mut menu: crate::menus::Menu) -> crate::menus::Menu {
+    let Some(c) = w.resource::<Code>() else {
+        return menu;
+    };
+    if c.key().as_ref() != Some(key) || composing(w, c) {
+        return menu;
+    }
+    use folders::{Action as Plain, LanguageAction};
+    let rows = if key.0.work().is_some() {
+        let language = |feature| Action::Workbench(workbench::Action::Language(feature));
+        vec![
+            ("Go to Definition", language(workbench::Feature::Definition)),
+            ("Find Uses", language(workbench::Feature::References)),
+            ("Copy Relative Path", Action::CopyRelative(key.clone())),
+            ("Reveal in Explorer", Action::Reveal(key.clone())),
+        ]
+    } else {
+        vec![
+            (
+                "Go to Definition",
+                Action::Plain(Plain::Language(LanguageAction::Definition)),
+            ),
+            (
+                "Copy Relative Path",
+                Action::Plain(Plain::CopyPath(key.clone())),
+            ),
+        ]
+    };
+    let platform = platform_of(w);
+    for (label, chosen) in rows {
+        let hint = shortcut_hint(&chosen, platform);
+        let key = key.clone();
+        menu = menu.item(label, move |w| {
+            let Some(c) = w.resource_mut::<Code>().filter(|c| c.key() == Some(key)) else {
+                return;
+            };
+            let id = next();
+            c.actions.insert(id, chosen);
+            action(w, &HostIntent::Command(id));
+        });
+        if let Some(hint) = hint {
+            menu = menu.keys(hint);
+        }
+    }
+    menu
+}
 fn context_events(w: &mut World, c: &mut Code) {
     use rndr_ui::menu::{MenuAt, MenuItem, MenuPicked, open_menu};
     for event in events::<MenuPicked>(w).to_vec() {
@@ -1937,17 +1986,8 @@ fn context_events(w: &mut World, c: &mut Code) {
         }
     }
     for event in events::<SecondaryPress>(w).to_vec() {
-        let key = c.context_targets.get(&event.entity).cloned().or_else(|| {
-            c.views
-                .iter()
-                .find(|(_, v)| v.handle.editor == event.entity)
-                .map(|(key, _)| key.clone())
-        });
-        // A folder file's editor has no menu of its own; its explorer row does.
-        let listed = c.context_targets.contains_key(&event.entity);
-        let Some(key) = key.filter(|key| {
-            (key.0.work().is_some() || listed) && c.origin().as_ref() == Some(&key.0)
-        }) else {
+        let key = c.context_targets.get(&event.entity).cloned();
+        let Some(key) = key.filter(|key| c.origin().as_ref() == Some(&key.0)) else {
             continue;
         };
         if composing(w, c) {

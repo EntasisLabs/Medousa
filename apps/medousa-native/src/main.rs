@@ -35,6 +35,7 @@ mod sidebars;
 mod source_preferences;
 mod surfaces;
 mod terminal;
+mod text_menu;
 mod looks;
 mod shell_appearance;
 mod theme;

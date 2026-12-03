@@ -384,32 +384,9 @@ pub(super) fn stroke(mac: bool, name: &str) -> Keystroke {
         stroke
     }
 }
-/// A copy or paste chord for the focused emulator's next frame.
-#[derive(Default)]
-struct Typed(Vec<KeyEvent>);
-pub(super) fn type_chord(w: &mut World, letter: char) {
-    let modifiers = if mac(w) {
-        Modifiers {
-            super_key: true,
-            ..Default::default()
-        }
-    } else {
-        Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Default::default()
-        }
-    };
-    w.insert_resource(Typed(vec![KeyEvent::character(letter, modifiers)]));
-    frame_wake(w).wake();
-}
 #[derive(Default)]
 struct Lifted(Vec<KeyEvent>);
 fn lift_chords(w: &mut World) {
-    let typed = w
-        .resource_mut::<Typed>()
-        .map(|t| std::mem::take(&mut t.0))
-        .unwrap_or_default();
     if !focused(w) {
         return;
     }
@@ -430,7 +407,6 @@ fn lift_chords(w: &mut World) {
     };
     let (lifted, kept) = std::mem::take(&mut input.keys).into_iter().partition(ours);
     input.keys = kept;
-    input.keys.extend(typed);
     w.insert_resource(Lifted(lifted));
 }
 fn return_chords(w: &mut World) {

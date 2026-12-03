@@ -2376,3 +2376,50 @@ fn problems_and_outline_list_places_to_go() {
             .contains("Querying")
     );
 }
+
+fn editor_scene() -> (App, [f32; 2]) {
+    let mut app = crate::ui::app();
+    app.world_mut().insert_resource(Viewport::new(1200., 800.));
+    app.update();
+    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Code);
+    load(app.world_mut(), "one", "a.rs", "fn main() {}", "v1");
+    for _ in 0..4 {
+        app.update();
+    }
+    let w = app.world();
+    let editor = w.resource::<Code>().unwrap().views[&key("one", "a.rs")]
+        .handle
+        .editor;
+    let at = crate::menus::tests::middle(w, editor);
+    (app, at)
+}
+#[test]
+fn an_open_file_offers_text_and_language_actions() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let (mut app, at) = editor_scene();
+    right_click(&mut app, at);
+    assert_eq!(
+        labels(app.world()),
+        [
+            "Cut",
+            "Copy",
+            "Paste",
+            "Select all",
+            "Go to Definition",
+            "Find Uses",
+            "Copy Relative Path",
+            "Reveal in Explorer"
+        ]
+    );
+    pick(&mut app, "Copy Relative Path");
+    assert_eq!(app.world().resource::<Clipboard>().unwrap().text, "a.rs");
+}
+#[test]
+#[ignore = "writes local visual acceptance PNGs"]
+fn text_menu_visual_acceptance() {
+    let (mut app, _) = editor_scene();
+    crate::ui::visual_tests::render_dark(&mut app, "text-menu-none");
+    crate::menus::tests::right_click(&mut app, [600., 300.]);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crate::ui::visual_tests::render_dark(&mut app, "text-menu-code");
+}

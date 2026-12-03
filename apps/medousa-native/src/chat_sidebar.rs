@@ -1534,6 +1534,33 @@ mod tests {
         );
     }
     #[test]
+    fn rename_dialog_survives_its_fields_text_menu() {
+        use crate::menus::tests::{middle, pick, right_click};
+        let mut app = fixture();
+        app.world_mut().insert_resource(Viewport::new(1200., 800.));
+        hydrate(&mut app, "week", "authority-a");
+        let anchor = row(app.world(), 0, 0);
+        let target = app.world().get::<RowTarget>(anchor).cloned().unwrap();
+        dialog(app.world_mut(), anchor, target, true);
+        for _ in 0..3 {
+            app.update();
+        }
+        let open = |app: &App| app.world().resource::<State>().unwrap().dialog.is_some();
+        let field = app.world().resource::<State>().unwrap().dialog.as_ref();
+        let field = field.unwrap().field.unwrap();
+        crate::menus::copy(app.world_mut(), "Pasted title".into());
+        for label in ["Select all", "Paste"] {
+            let at = middle(app.world(), field);
+            right_click(&mut app, at);
+            assert!(open(&app));
+            pick(&mut app, label);
+            app.update();
+            assert!(open(&app));
+        }
+        let text = &app.world().get::<Label>(field).unwrap().text;
+        assert_eq!(text, "Pasted title");
+    }
+    #[test]
     fn row_menu_mutates_its_captured_identity_without_switching_the_composer() {
         let mut app = fixture();
         hydrate(&mut app, "week", "authority-a");

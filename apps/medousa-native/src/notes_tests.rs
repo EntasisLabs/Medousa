@@ -1966,3 +1966,25 @@ fn notes_menus_visual_acceptance() {
     pick(&mut app, "Rename or move…");
     crate::ui::visual_tests::render_dark(&mut app, "notes-menu-rename");
 }
+
+#[test]
+fn writing_a_note_has_the_text_menu() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let mut app = menu_scene();
+    click(app.world_mut(), Action::Write);
+    for _ in 0..3 {
+        app.update();
+    }
+    let rich = app.world().resource::<Notes>().unwrap().views["three.md"]
+        .rich
+        .root;
+    let at = middle(app.world(), rich);
+    right_click(&mut app, at);
+    pick(&mut app, "Select all");
+    app.update();
+    right_click(&mut app, at);
+    pick(&mut app, "Copy");
+    app.update();
+    let copied = &app.world().resource::<Clipboard>().unwrap().text;
+    assert_eq!(copied.trim(), "saved");
+}

@@ -43,10 +43,8 @@ fn press(w: &mut World, pane: u64, letter: char) {
     let Some(entity) = view(w).and_then(|d| d.panes.get(&pane)).map(|p| p.entity) else {
         return;
     };
-    if let Some(focus) = w.resource_mut::<Focus>() {
-        focus.entity = Some(entity);
-    }
-    panes::type_chord(w, letter);
+    let shift = !panes::mac(w);
+    crate::text_menu::press(w, entity, letter, shift);
 }
 fn copy_folder(menu: Menu, folder: Option<String>) -> Menu {
     match folder.filter(|f| !f.is_empty()) {

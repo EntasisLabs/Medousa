@@ -83,8 +83,10 @@ fn open(w: &mut World, anchors: Vec<Entity>, at: [f32; 2], mut menu: Menu) {
     if matches!(menu.entries.last(), Some(MenuEntry::Separator)) {
         menu.entries.pop();
     }
-    // The row itself may have been redrawn since; what holds it has not.
-    let Some(anchor) = anchors.iter().copied().find(|e| w.is_alive(*e)) else {
+    // The row itself may have been redrawn since; what holds it has not. RNDR
+    // closes whatever hangs from something read-only.
+    let holds = |e: &Entity| w.is_alive(*e) && !access_details(w, *e).readonly;
+    let Some(anchor) = anchors.iter().copied().find(holds) else {
         return;
     };
     if let Ok(handle) = open_menu(w, anchor, MenuAt::Point(at), &menu.entries) {
@@ -165,6 +167,7 @@ fn fit(w: &mut World) {
 
 pub fn tick(w: &mut World) {
     fit(w);
+    crate::text_menu::keep(w);
     for event in events::<MenuPicked>(w).to_vec() {
         let run = w
             .resource_mut::<State>()
@@ -182,6 +185,7 @@ pub fn tick(w: &mut World) {
         };
         let menu = list(w);
         open_at(w, event.entity, event.at, menu);
+        crate::text_menu::keep(w);
     }
 }
 

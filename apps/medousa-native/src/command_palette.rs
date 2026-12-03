@@ -43,9 +43,11 @@ struct Palette {
 }
 
 /// Mount a closed palette under the window band and bind ⌘K.
-pub(super) fn mount(world: &mut World, band: Entity) {
+pub(super) fn mount(world: &mut World, window: Entity) {
     // An invisible, unfocusable-by-Tab strip the popup hangs from, centered
-    // under the band each frame so the palette opens where the eye is.
+    // under the band each frame so the palette opens where the eye is. It is
+    // not in the band, which shrinks: RNDR closes a popup whose anchor is
+    // clipped away.
     let anchor = world.spawn((
         Layout {
             width: Size::Px(WIDTH),
@@ -60,7 +62,7 @@ pub(super) fn mount(world: &mut World, band: Entity) {
         Focusable,
         TabStop(false),
     ));
-    set_parent(world, anchor, band);
+    set_parent(world, anchor, window);
     let mut props = PaletteProps::new("Commands");
     props.placeholder = "Search commands and conversations".into();
     props.empty = "Nothing matches".into();
@@ -163,13 +165,8 @@ pub(super) fn update(world: &mut World) {
     let Some(handle) = world.resource::<Palette>().map(|p| p.handle) else {
         return;
     };
-    if let Some(band) = world.get::<Rect>(world.get::<Parent>(handle.anchor).unwrap().entity) {
-        // Centred on the window, though the band now starts past the
-        // navigation column: offset from wherever the band begins.
-        let window = world
-            .resource::<Viewport>()
-            .map_or(band.x + band.w, |v| v.width);
-        let left = ((window - WIDTH) / 2.).max(0.) - band.x;
+    if let Some(window) = world.resource::<Viewport>() {
+        let left = ((window.width - WIDTH) / 2.).max(0.);
         let absolute = world.get_mut::<Absolute>(handle.anchor).unwrap();
         if absolute.left != Some(left) {
             absolute.left = Some(left);
@@ -331,14 +328,30 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_stays_open_while_its_query_is_pasted() {
+        use crate::menus::tests::{middle, pick, right_click};
+        let mut app = app();
+        press(&mut app);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(handle(app.world()).is_open(app.world()));
+        let field = handle(app.world()).field;
+        crate::menus::copy(app.world_mut(), "notes".into());
+        let at = middle(app.world(), field);
+        right_click(&mut app, at);
+        pick(&mut app, "Paste");
+        app.update();
+        assert!(handle(app.world()).is_open(app.world()));
+        assert_eq!(app.world().get::<Label>(field).unwrap().text, "notes");
+    }
+
+    #[test]
     fn the_palette_hangs_centered_under_the_window_band() {
         let mut app = app();
         update(app.world_mut());
         let anchor = handle(app.world()).anchor;
         let left = app.world().get::<Absolute>(anchor).unwrap().left.unwrap();
-        // Centred on the window, wherever the band itself begins.
-        let band = app.world().get::<Parent>(anchor).unwrap().entity;
-        let band_x = app.world().get::<Rect>(band).unwrap().x;
-        assert_eq!(band_x + left, (1200. - WIDTH) / 2.);
+        assert_eq!(left, (1200. - WIDTH) / 2.);
     }
 }
