@@ -1111,6 +1111,12 @@ async fn start_daemon() -> Result<()> {
         ))
         .merge(medousa::daemon::agents::permission_surface())
         .merge(medousa::vault_handlers::vault_surface())
+        .merge(medousa::folders_handlers::surface().with_state(
+            medousa::folders_handlers::FolderState::for_daemon(
+                medousa::paths::medousa_data_dir(),
+                medousa::daemon::forge_host::forge_root(),
+            ),
+        ))
         .merge(
             medousa::mcp_daemon_handlers::gateway_status_surface().with_state(
                 medousa::mcp_daemon_handlers::CapabilityApiState {

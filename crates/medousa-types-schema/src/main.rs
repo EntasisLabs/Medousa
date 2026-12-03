@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use medousa_types::folders::*;
 use medousa_types::*;
 use schemars::schema::RootSchema;
 use schemars::schema_for;
@@ -656,6 +657,19 @@ fn main() {
         DisconnectMcpOAuthResponse,
         "DisconnectMcpOAuthResponse"
     );
+
+    // Plain folders
+    export_type!(schemas, FolderRoot, "FolderRoot");
+    export_type!(schemas, FolderRootsResponse, "FolderRootsResponse");
+    export_type!(schemas, FolderRegisterRequest, "FolderRegisterRequest");
+    export_type!(schemas, FolderBrowseResponse, "FolderBrowseResponse");
+    export_type!(schemas, FolderTreeResponse, "FolderTreeResponse");
+    export_type!(schemas, FolderFileResponse, "FolderFileResponse");
+    export_type!(schemas, FolderWriteRequest, "FolderWriteRequest");
+    export_type!(schemas, FolderWriteResponse, "FolderWriteResponse");
+    export_type!(schemas, FolderCreateRequest, "FolderCreateRequest");
+    export_type!(schemas, FolderMoveRequest, "FolderMoveRequest");
+    export_type!(schemas, FolderPathResponse, "FolderPathResponse");
 
     // Vault
     export_type!(schemas, VaultRootsResponse, "VaultRootsResponse");

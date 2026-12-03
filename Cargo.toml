@@ -149,6 +149,7 @@ libc = { version = "0.2", optional = true }
 sha2 = "0.10"
 hmac = { version = "0.12", optional = true }
 regex = { version = "1", optional = true }
+ignore = { version = "0.4", optional = true }
 base64 = { version = "0.22", optional = true }
 ed25519-dalek = { version = "2", features = ["rand_core"], optional = true }
 rand = { version = "0.8", optional = true }
@@ -305,6 +306,7 @@ full-daemon = [
     "dep:libc",
     "dep:hmac",
     "dep:regex",
+    "dep:ignore",
     "dep:base64",
     "dep:ed25519-dalek",
     "dep:rand",

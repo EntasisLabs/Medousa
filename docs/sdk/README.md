@@ -125,6 +125,11 @@ reuse Medousa's private first-party local credentials.
 
 Full method table: [api-reference.md](api-reference.md) · contract: [`../../sdk-contract/openapi.json`](../../sdk-contract/openapi.json)
 
+Plain folders use the generated `folders.*` operation metadata and the
+`medousa_types::folders` DTOs, not `vault()` or Forge. See the [plain folders
+API](../engine/folders.md) for the operation IDs, bearer capabilities, boundary
+rules, and handling of bodyless `204` responses and digest conflicts.
+
 Vault search accepts `VaultSearchQuery.root_id` in Rust and `root_id=` in the
 async and sync Python clients. An explicit root searches its titles/paths without
 changing the active editing vault; check `VaultSearchResponse.root_id` against

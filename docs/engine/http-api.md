@@ -10,9 +10,16 @@ SDK: [`docs/sdk/api-reference.md`](../sdk/api-reference.md).
 Generated publication: [`sdk-contract/openapi.json`](../../sdk-contract/openapi.json) (operation IDs from the declared router; regenerate with `UPDATE_API_CONTRACT=1 cargo test -p medousa --lib daemon::contract::tests::checked_in_contract_artifacts_match_generation`). Rust/Python helpers and Home transports expand those generated operation tables. Endpoint-shaped Tauri command names remain shims; their paths come from generated ops.  
 Component notes: [component-daemon.md](../../architecture/component-daemon.md).
 
-Subsystem guides: [interactive-streaming](interactive-streaming.md) · [artifacts](artifacts.md) · [vault](vault.md) · [calendar](calendar.md) · [workspace](workspace.md) · [forge](forge.md) · [coordination](coordination.md) · [external conversations](external-conversations.md) · [agent-tools](agent-tools.md) · [runtime-config](runtime-config.md) · [extensions](extensions.md)
+Subsystem guides: [interactive-streaming](interactive-streaming.md) · [artifacts](artifacts.md) · [vault](vault.md) · [plain folders](folders.md) · [calendar](calendar.md) · [workspace](workspace.md) · [forge](forge.md) · [coordination](coordination.md) · [external conversations](external-conversations.md) · [agent-tools](agent-tools.md) · [runtime-config](runtime-config.md) · [extensions](extensions.md)
 
 ---
+
+## Plain folders
+
+See the [plain folders API](folders.md#routes-and-permissions) for the
+`/v1/folders` route table and the root, directory browse, tree, and file
+operations. These endpoints edit the daemon's filesystem without a Forge
+undertaking or vault indexing.
 
 ## Authentication
 

@@ -103,6 +103,9 @@ pub fn build_declared_route_inventory(pairing_enabled: bool) -> RouteInventory {
         .extend(crate::vault_handlers::vault_surface().inventory())
         .expect("duplicate vault route policy");
     inventory
+        .extend(crate::folders_handlers::surface().inventory())
+        .expect("duplicate folders route policy");
+    inventory
         .extend(crate::daemon::agents::permission_surface().inventory())
         .expect("duplicate agent permission route policy");
     inventory

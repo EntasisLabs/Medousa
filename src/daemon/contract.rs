@@ -196,8 +196,51 @@ pub fn operation_from_policy(policy: &RoutePolicy, profile: FeatureProfile) -> O
             },
         ]);
     }
-    spec = spec.with_path_parameters();
-    spec
+    apply_folder_wire_metadata(&mut spec);
+    spec.with_path_parameters()
+}
+
+fn apply_folder_wire_metadata(spec: &mut OperationSpec) {
+    type QueryParameter = (&'static str, &'static str, bool);
+    let (status, query, errors): (u16, &[QueryParameter], &[u16]) = match spec.operation_id.as_str() {
+        "folders.post" => (200, &[], &[400]),
+        "folders.by_id.delete" => (204, &[], &[404]),
+        "folders.browse.get" => (200, &[("path", "string", false)], &[400, 404]),
+        "folders.by_id.tree.get" => (
+            200,
+            &[("path", "string", false), ("depth", "integer", false)],
+            &[400, 404],
+        ),
+        "folders.by_id.file.get" => (200, &[("path", "string", true)], &[400, 404]),
+        "folders.by_id.file.put" => (200, &[], &[400, 404, 409, 413, 415]),
+        "folders.by_id.file.post" => (201, &[], &[400, 404, 409, 413]),
+        "folders.by_id.file.patch" => (200, &[], &[400, 404, 409]),
+        "folders.by_id.file.delete" => (
+            204,
+            &[("path", "string", true), ("expected_digest", "string", true)],
+            &[400, 404, 409, 501],
+        ),
+        _ => return,
+    };
+    spec.responses[0].status = status;
+    spec.parameters
+        .extend(query.iter().map(|&(name, kind, required)| ParameterSpec {
+            name: name.into(),
+            location: ParameterLocation::Query,
+            required,
+            schema: SchemaRef::named(kind),
+        }));
+    if errors.contains(&409) {
+        spec.error_codes.push("conflict".into());
+    }
+    if errors.contains(&501) {
+        spec.error_codes.push("unavailable_feature".into());
+    }
+    spec.responses.extend(errors.iter().map(|&status| ResponseSpec {
+        status,
+        media_type: "application/json".into(),
+        schema: SchemaRef::named("ApiErrorEnvelope"),
+    }));
 }
 
 pub fn registry_from_inventory(
@@ -431,12 +474,12 @@ mod tests {
     fn production_profiles_match_declared_counts() {
         let without_pairing = production_registry(false);
         let with_pairing = production_registry(true);
-        assert_eq!(without_pairing.len(), 503);
-        assert_eq!(with_pairing.len(), 522);
+        assert_eq!(without_pairing.len(), 513);
+        assert_eq!(with_pairing.len(), 532);
         let artifacts = artifacts(&with_pairing);
         let inventory: serde_json::Value =
             serde_json::from_str(&artifacts.route_inventory_json).unwrap();
-        assert_eq!(inventory["operations"].as_array().unwrap().len(), 522);
+        assert_eq!(inventory["operations"].as_array().unwrap().len(), 532);
         assert!(artifacts.openapi_json.contains("\"openapi\": \"3.2.0\""));
     }
 
@@ -810,6 +853,20 @@ mod tests {
         let generated_inventory: serde_json::Value =
             serde_json::from_str(&artifacts.route_inventory_json).unwrap();
         assert_eq!(checked_inventory, generated_inventory);
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (path, generated) in [
+            ("crates/medousa-sdk/src/generated/ops.rs", artifacts.rust_ops),
+            ("python/medousa-sdk/src/medousa/_generated/ops.py", artifacts.python_ops),
+            ("apps/medousa-home/src/lib/daemon/generatedOps.ts", artifacts.typescript_ops),
+            ("apps/medousa-home/src-tauri/src/daemon/generated_ops.rs", artifacts.tauri_enum),
+        ] {
+            let checked_in = std::fs::read_to_string(workspace.join(path)).unwrap();
+            assert!(
+                checked_in == generated,
+                "stale generated operations in {path}; run with UPDATE_API_CONTRACT=1"
+            );
+        }
     }
 
     #[test]

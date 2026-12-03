@@ -286,6 +286,38 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
             request: Some("CreateTurnTicketRequest"),
             response: "TurnTicketResponse",
         },
+        "folders.get" => WireBinding {
+            request: None,
+            response: "FolderRootsResponse",
+        },
+        "folders.post" => WireBinding {
+            request: Some("FolderRegisterRequest"),
+            response: "FolderRoot",
+        },
+        "folders.browse.get" => WireBinding {
+            request: None,
+            response: "FolderBrowseResponse",
+        },
+        "folders.by_id.tree.get" => WireBinding {
+            request: None,
+            response: "FolderTreeResponse",
+        },
+        "folders.by_id.file.get" => WireBinding {
+            request: None,
+            response: "FolderFileResponse",
+        },
+        "folders.by_id.file.put" => WireBinding {
+            request: Some("FolderWriteRequest"),
+            response: "FolderWriteResponse",
+        },
+        "folders.by_id.file.post" => WireBinding {
+            request: Some("FolderCreateRequest"),
+            response: "FolderPathResponse",
+        },
+        "folders.by_id.file.patch" => WireBinding {
+            request: Some("FolderMoveRequest"),
+            response: "FolderPathResponse",
+        },
         "vault.roots.get" => WireBinding {
             request: None,
             response: "VaultRootsResponse",
