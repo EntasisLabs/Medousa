@@ -1,6 +1,6 @@
 //! Workshop-owned HTML library. Only metadata lives in this retained surface;
 //! guest HTML goes through the isolated preview and bounded fetch contract.
-use crate::{native_style as visual, surfaces::SurfaceId};
+use crate::{menus::Menu, native_style as visual, surfaces::SurfaceId};
 use medousa_sdk::MedousaClient;
 use medousa_types::{ArtifactListUiResponse, ArtifactSummary};
 use rndr_core::*;
@@ -354,39 +354,61 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
             s.query.clear();
             request(s);
         }
-        Action::Select(sid, id) => {
-            let s = w.resource_mut::<State>().unwrap();
-            s.selected = Some((sid, id));
-            s.notice.clear();
-            s.dirty = true;
-        }
+        Action::Select(sid, id) => select(w, sid, id),
         Action::Preview => {
             crate::artifact_preview::close_inline(w);
             w.resource_mut::<State>().unwrap().dirty = true;
         }
         Action::Source => {
             if let Some(row) = row {
-                let sid = session(w, &row.session_id);
-                crate::ui::open_conversation(w, sid);
+                open_source(w, &row);
             }
         }
         Action::Export => {
             if let Some(row) = row {
-                let s = w.resource_mut::<State>().unwrap();
-                if s.exporting.is_none() {
-                    let serial = next();
-                    s.exporting = Some(serial);
-                    s.notice = "Preparing HTML for Save As…".into();
-                    s.commands.push(Command {
-                        serial,
-                        kind: Kind::Export(row),
-                    });
-                    s.dirty = true;
-                }
+                save_copy(w, row);
             }
         }
     }
     true
+}
+fn select(w: &mut World, session: String, artifact: String) {
+    let s = w.resource_mut::<State>().unwrap();
+    s.selected = Some((session, artifact));
+    s.notice.clear();
+    s.dirty = true;
+}
+fn open_source(w: &mut World, row: &ArtifactSummary) {
+    let sid = session(w, &row.session_id);
+    crate::ui::open_conversation(w, sid);
+}
+fn save_copy(w: &mut World, row: ArtifactSummary) {
+    let s = w.resource_mut::<State>().unwrap();
+    if s.exporting.is_none() {
+        let serial = next();
+        s.exporting = Some(serial);
+        s.notice = "Preparing HTML for Save As…".into();
+        s.commands.push(Command {
+            serial,
+            kind: Kind::Export(row),
+        });
+        s.dirty = true;
+    }
+}
+fn attach_menu(w: &mut World, e: Entity, row: &ArtifactSummary) {
+    let row = row.clone();
+    crate::menus::attach(w, e, move |w| {
+        let s = w.resource::<State>().unwrap();
+        let (open, source, copy) = (row.clone(), row.clone(), row.clone());
+        Menu::default()
+            .item("Open", move |w| {
+                select(w, open.session_id, open.artifact_id)
+            })
+            .item("Open chat", move |w| open_source(w, &source))
+            .separator()
+            .item("Export HTML…", move |w| save_copy(w, copy))
+            .enabled(s.connected && s.exporting.is_none())
+    });
 }
 fn matches(row: &ArtifactSummary, query: &str) -> bool {
     let q = query.trim().to_lowercase();
@@ -444,7 +466,7 @@ pub fn sync(w: &mut World) {
         crate::artifact_preview::close_inline(w);
     }
     let s = w.resource::<State>().unwrap();
-    if !s.dirty || !w.entities_with::<Modal>().is_empty() {
+    if !s.dirty || !w.entities_with::<Modal>().is_empty() || crate::menus::is_open(w) {
         return;
     }
     let mut s = w.resource::<State>().unwrap().clone();
@@ -553,6 +575,7 @@ pub fn sync(w: &mut World) {
         );
         let action = Action::Select(r.session_id.clone(), r.artifact_id.clone());
         w.insert(h.root, ActionTarget(action.clone()));
+        attach_menu(w, h.root, r);
         s.actions.insert(id, action);
         let meta = caption(
             w,
@@ -710,30 +733,22 @@ pub fn sync(w: &mut World) {
         let browsing = s.query.trim().is_empty();
         let mut recent: Vec<_> = s.rows.iter().filter(|_| browsing).collect();
         recent.sort_by_key(|r| std::cmp::Reverse(r.stored_at_utc));
-        let recent: Vec<_> = recent
-            .into_iter()
-            .take(6)
-            .map(|r| {
-                (
-                    r.session_id.clone(),
-                    r.artifact_id.clone(),
-                    r.label.clone(),
-                    visual::relative_day(r.stored_at_utc),
-                )
-            })
-            .collect();
+        let recent: Vec<_> = recent.into_iter().take(6).cloned().collect();
         if !recent.is_empty() {
             visual::landing_section(w, l.list, "Recent");
         }
-        for (session, artifact, label, when) in recent {
+        for r in recent {
             let id = next();
-            let title = if label.trim().is_empty() {
-                "Untitled artifact".into()
+            let title = if r.label.trim().is_empty() {
+                "Untitled artifact"
             } else {
-                label
+                &r.label
             };
-            visual::landing_row(w, l.list, id, &title, Some(when));
-            s.actions.insert(id, Action::Select(session, artifact));
+            let when = visual::relative_day(r.stored_at_utc);
+            let h = visual::landing_row(w, l.list, id, title, Some(when));
+            attach_menu(w, h.root, &r);
+            s.actions
+                .insert(id, Action::Select(r.session_id, r.artifact_id));
         }
     }
     if !s.notice.is_empty() {

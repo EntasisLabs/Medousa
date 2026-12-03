@@ -2,6 +2,7 @@
 //! resumes the daemon's primary conversation; it never creates a parallel chat.
 use crate::{
     bot_backend as api,
+    menus::Menu,
     routing::Binding,
     surfaces::{NAV_RADIUS, NAV_TARGET, SurfaceId},
 };
@@ -461,6 +462,7 @@ fn render(w: &mut World, s: &mut State) {
             ready,
         );
         let e = h.root;
+        attach_menu(w, e, bot.bot_id.as_str());
         // Hide the canonical glyph without changing its accessible name.
         w.insert(h.label, Hidden);
         for entity in descendants(w, e) {
@@ -515,6 +517,7 @@ fn render(w: &mut World, s: &mut State) {
     if let Some(bot) = bot.as_ref().filter(|_| !s.open || s.profile.is_some()) {
         w.remove::<Hidden>(s.badge);
         let pill = profile_view::pill(w, s, bot);
+        attach_menu(w, pill, bot.bot_id.as_str());
         if restore_pill_focus {
             request_focus(w, pill);
         }
@@ -764,6 +767,7 @@ fn render(w: &mut World, s: &mut State) {
         for bot in s.bots.clone() {
             let id = bot.bot_id.to_string();
             let row = editor_row(w, body);
+            attach_menu(w, row, &id);
             avatar(
                 w,
                 row,
@@ -1016,7 +1020,7 @@ pub fn sync(w: &mut World) {
             w.insert_resource(BadgeKey(key));
             s.dirty = true;
         }
-        if s.dirty && !composing(w, s) {
+        if s.dirty && !composing(w, s) && !crate::menus::is_open(w) {
             capture(w, s);
             render(w, s);
             s.dirty = false;
@@ -1242,6 +1246,60 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
         s.dirty = true;
     });
     true
+}
+/// For a bot's shortcut, its row in the editor and its name above its chat.
+fn attach_menu(w: &mut World, e: Entity, id: &str) {
+    let id = id.to_owned();
+    crate::menus::attach(w, e, move |w| menu(w, &id));
+}
+fn menu(w: &mut World, id: &str) -> Menu {
+    let mut menu = Menu::default();
+    let Some(s) = w.resource::<Slot>().and_then(|slot| slot.0.as_ref()) else {
+        return menu;
+    };
+    let item = |action: Action| {
+        move |w: &mut World| {
+            let mut command = 0;
+            with(w, |_, s| {
+                s.next += 1;
+                command = s.next;
+                s.actions.insert(command, action);
+            });
+            self::action(w, &HostIntent::Command(command));
+        }
+    };
+    let ready = s.binding.is_some() && !s.pending;
+    let open = active_bot(w, s).is_some_and(|b| b.bot_id.as_str() == id)
+        && crate::surfaces::active(w) == SurfaceId::Bots;
+    if !open {
+        menu = menu
+            .item("Open chat", item(Action::Open(id.into())))
+            .enabled(ready);
+    }
+    // An edit under way is never swapped for another.
+    let edited = s.draft.as_ref();
+    let same = edited.is_some_and(|d| d.bot.as_ref().is_some_and(|b| b.bot_id.as_str() == id));
+    let start = item(Action::Edit(id.into()));
+    let pin = pinned(s, id);
+    let label = if pin {
+        "Unpin from sidebar"
+    } else {
+        "Pin to sidebar"
+    };
+    menu.item("Edit", move |w| {
+        with(w, |w, s| {
+            capture(w, s);
+            s.profile = None;
+            (s.open, s.dirty) = (true, true);
+        });
+        if !same {
+            start(w);
+        }
+    })
+    .enabled(ready && (same || edited.is_none()))
+    .separator()
+    .item(label, item(Action::Pin(id.into(), !pin)))
+    .enabled(!s.nav_pending && s.snapshot.is_some())
 }
 fn edit(s: &mut State, b: BotProfile) {
     let manuscript_id = b.primary_manuscript_id.clone();
@@ -1730,6 +1788,59 @@ mod tests {
         assert!(
             matches!(&commands[0].command,api::Command::CreatePersonalized{display_name,instructions,..} if display_name=="Personal bot"&&instructions=="Be concise and kind")
         );
+    }
+    #[test]
+    fn bot_menu_opens_edits_and_unpins() {
+        use crate::menus::tests::{labels, middle, pick, right_click};
+        let (mut app, _dir) = profile_fixture();
+        let state = |app: &App| -> (Entity, Entity, bool, bool) {
+            let s = app.world().resource::<Slot>().unwrap().0.as_ref().unwrap();
+            let shortcut = *children_of(app.world(), s.shortcuts).last().unwrap();
+            (shortcut, s.badge, s.open, s.draft.is_some())
+        };
+        // Its chat is already open, so only the rest is offered.
+        let pill = children_of(app.world(), state(&app).1)[0];
+        let at = middle(app.world(), pill);
+        right_click(&mut app, at);
+        assert_eq!(labels(app.world()), ["Edit", "Unpin from sidebar"]);
+        pick(&mut app, "Unpin from sidebar");
+        // The fixture is offline, so what was sent comes back as a notice.
+        let notice = |app: &App| {
+            let slot = app.world().resource::<Slot>().unwrap();
+            slot.0.as_ref().unwrap().notice.clone()
+        };
+        assert!(notice(&app).ends_with("refresh navigation."));
+
+        crate::surfaces::select(app.world_mut(), SurfaceId::Artifacts);
+        for _ in 0..4 {
+            app.update();
+        }
+        let at = middle(app.world(), state(&app).0);
+        right_click(&mut app, at);
+        let items = ["Open chat", "Edit", "Unpin from sidebar"];
+        assert_eq!(labels(app.world()), items);
+        pick(&mut app, "Edit");
+        app.update();
+        let (_, _, open, editing) = state(&app);
+        assert!(open && editing);
+        assert!(notice(&app).ends_with("refresh Bots."));
+    }
+    #[test]
+    #[ignore = "GPU capture of the bot menu"]
+    fn bot_menu_visual_acceptance() {
+        use crate::menus::tests::{middle, right_click};
+        let (mut app, _dir) = profile_fixture();
+        crate::surfaces::select(app.world_mut(), SurfaceId::Artifacts);
+        for _ in 0..4 {
+            app.update();
+        }
+        let s = app.world().resource::<Slot>().unwrap().0.as_ref().unwrap();
+        let shortcut = *children_of(app.world(), s.shortcuts).last().unwrap();
+        let at = middle(app.world(), shortcut);
+        right_click(&mut app, at);
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::ui::visual_tests::render_dark(&mut app, "bot-menu");
     }
     #[test]
     fn bot_shortcut_queues_open_not_new_and_unpin_does_not_delete() {

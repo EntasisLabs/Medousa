@@ -269,6 +269,49 @@ fn source_chat_opens_selected_conversation_not_current_chat() {
     assert_eq!(crate::surfaces::active(a.world()), SurfaceId::Chat);
 }
 #[test]
+fn each_artifact_has_its_own_menu_without_being_selected() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut a = app();
+    crate::surfaces::select(a.world_mut(), SurfaceId::Artifacts);
+    let command = take_commands(a.world_mut()).pop().unwrap();
+    let rows = vec![row("one", "a", "First"), row("two", "b", "Second")];
+    apply(
+        a.world_mut(),
+        Update {
+            command,
+            result: Ok(Response::Listed(rows)),
+        },
+    );
+    for _ in 0..4 {
+        a.update();
+    }
+    let list = a.world().resource::<State>().unwrap().list;
+    let second = children_of(a.world(), list)[1];
+    let at = middle(a.world(), second);
+    right_click(&mut a, at);
+    assert_eq!(labels(a.world()), ["Open", "Open chat", "Export HTML…"]);
+    // A refresh that lands meanwhile leaves the menu up.
+    a.world_mut().resource_mut::<State>().unwrap().dirty = true;
+    a.update();
+    pick(&mut a, "Open");
+    let key = Some(("two".into(), "b".into()));
+    assert_eq!(a.world().resource::<State>().unwrap().selected, key);
+
+    a.world_mut().resource_mut::<State>().unwrap().connected = true;
+    for _ in 0..4 {
+        a.update();
+    }
+    let first = children_of(a.world(), list)[0];
+    let at = middle(a.world(), first);
+    right_click(&mut a, at);
+    pick(&mut a, "Open chat");
+    assert_eq!(crate::surfaces::active(a.world()), SurfaceId::Chat);
+    // Only the row it was opened on is exported, whatever is selected.
+    save_copy(a.world_mut(), row("one", "a", "First"));
+    let sent = take_commands(a.world_mut()).pop().unwrap();
+    assert!(matches!(sent.kind, Kind::Export(r) if r.artifact_id == "a"));
+}
+#[test]
 #[ignore = "manual GPU visual evidence"]
 fn export_library_visuals() {
     let mut a = app();
@@ -335,6 +378,21 @@ fn export_library_visuals() {
         )
         .unwrap();
     }
+    a.world_mut().insert_resource(Viewport::new(1200., 800.));
+    if !crate::sidebars::open(a.world(), SurfaceId::Artifacts) {
+        crate::sidebars::toggle(a.world_mut());
+    }
+    for _ in 0..12 {
+        a.update();
+    }
+    let list = a.world().resource::<State>().unwrap().list;
+    let row = children_of(a.world(), list)[1];
+    let at = crate::menus::tests::middle(a.world(), row);
+    crate::menus::tests::right_click(&mut a, at);
+    a.update();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crate::ui::visual_tests::render_dark(&mut a, "artifact-menu");
+    crate::menus::tests::pick(&mut a, "Open");
     for (name, error) in [
         ("empty", None),
         (
