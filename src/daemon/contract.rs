@@ -101,7 +101,7 @@ pub fn operation_from_policy(policy: &RoutePolicy, profile: FeatureProfile) -> O
         stream: stream.map(|(transport, name)| {
             let mut spec = stream_spec(transport, name);
             if matches!(
-                operation_id,
+                operation_id.as_str(),
                 "browser.worlds.isolated.by_world_id.presentation.get" | "folders.by_id.stream.get"
             ) {
                 // Presentation is a live projection. Reconnect uses the
