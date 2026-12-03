@@ -32,6 +32,8 @@ filesystem publication and journal confirmation are not one transaction.
 | `DELETE /v1/folders/{id}` | `folders.by_id.delete` | `AdminRuntime` | `204` — no body; files untouched |
 | `GET /v1/folders/browse` | `folders.browse.get` | `AdminRuntime` | `200` — `{path, parent, entries, truncated}` |
 | `GET /v1/folders/{id}/tree` | `folders.by_id.tree.get` | `ContentRead` | `200` — `{entries, truncated}` |
+| `GET /v1/folders/{id}/index` | `folders.by_id.index.get` | `ContentRead` | `200` — Quick Open paths |
+| `GET /v1/folders/{id}/search` | `folders.by_id.search.get` | `ContentRead` | `200` — matching lines |
 | `GET /v1/folders/{id}/stream` | `folders.by_id.stream.get` | `ContentRead` | `200` — SSE folder change batches |
 | `GET /v1/folders/{id}/file` | `folders.by_id.file.get` | `ContentRead` | `200` — text or a refusal marker |
 | `PUT /v1/folders/{id}/file` | `folders.by_id.file.put` | `ContentWrite` | `200` — `{digest}` |
@@ -114,3 +116,15 @@ Re-read advertised paths instead of reconstructing file state from events.
 On `reset` or reconnect, reconcile open files with the authoritative GET.
 Streams expire after 20 seconds and there are eight daemon-wide slots;
 retry with backoff when slots are busy. There is no replay cursor.
+
+### Finding files and text
+
+`index` returns `{paths, truncated}` and is separate from the lazy tree.
+It excludes ignored paths and returns at most 200,000 paths per folder.
+`search?q=…` scans the folder independently of that index, defaulting to
+case-insensitive literal matches. Optional `glob`, `case=true`, and
+`regex=true` narrow the search. Results contain a relative `path`, one-based
+`line` and Unicode scalar `column`, and a bounded `preview` per matching line.
+Search returns at most 500 rows; both endpoints report when traversal is limited.
+Neither follows symlinks or reads protected storage. Scans have independent
+visit, duration, and payload/byte budgets.

@@ -100,6 +100,7 @@ impl Section {
 enum Action {
     Section(Section),
     Theme(String),
+    Autosave(crate::code::folders::Autosave),
     Appearance(crate::shell_appearance::Edit),
     /// A look by its index in `looks::LOOKS`; `None` matches the wallpaper.
     Look(Option<usize>),
@@ -1492,6 +1493,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
             Action::Appearance(edit) => crate::shell_appearance::edit(w, edit),
             Action::Theme(id) => choose_theme(w, s, id),
+            Action::Autosave(mode) => crate::shell_appearance::set_folder_autosave(w, mode),
             Action::Look(choice) => {
                 let look = choice.map_or_else(
                     || crate::looks::from_wallpaper(crate::shell_appearance::wallpaper_hue(w)),

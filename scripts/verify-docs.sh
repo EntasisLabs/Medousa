@@ -70,6 +70,8 @@ expected = {
     ("DELETE", base + "/{id}"): ("folders.by_id.delete", "AdminRuntime", "204"),
     ("GET", base + "/browse"): ("folders.browse.get", "AdminRuntime", "200"),
     ("GET", base + "/{id}/tree"): ("folders.by_id.tree.get", "ContentRead", "200"),
+    ("GET", base + "/{id}/index"): ("folders.by_id.index.get", "ContentRead", "200"),
+    ("GET", base + "/{id}/search"): ("folders.by_id.search.get", "ContentRead", "200"),
     ("GET", base + "/{id}/stream"): ("folders.by_id.stream.get", "ContentRead", "200"),
     ("GET", file): ("folders.by_id.file.get", "ContentRead", "200"),
     ("PUT", file): ("folders.by_id.file.put", "ContentWrite", "200"),
@@ -78,6 +80,8 @@ expected = {
     ("DELETE", file): ("folders.by_id.file.delete", "ContentWrite", "204"),
 }
 schemas = {
+    "folders.by_id.index.get": (None, "FolderIndexResponse"),
+    "folders.by_id.search.get": (None, "FolderSearchResponse"),
     "folders.get": (None, "FolderRootsResponse"),
     "folders.post": ("FolderRegisterRequest", "FolderRoot"),
     "folders.browse.get": (None, "FolderBrowseResponse"),

@@ -495,6 +495,16 @@ fn more(
 }
 
 fn look(w: &mut World, s: &mut State, body: Entity) {
+    heading(w, body, "Plain folder autosave");
+    use crate::code::folders::Autosave;
+    let current = crate::shell_appearance::folder_autosave(w);
+    for (mode, name) in [
+        (Autosave::Off, "Off"),
+        (Autosave::Delay, "After a delay"),
+        (Autosave::Focus, "When focus leaves"),
+    ] {
+        button(w, body, s, name, Action::Autosave(mode), mode != current);
+    }
     heading(w, body, "Look");
     quiet(
         w,

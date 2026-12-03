@@ -147,6 +147,7 @@ impl Finish {
 #[serde(default)]
 pub struct Preferences {
     pub wallpaper: Option<PathBuf>,
+    pub folder_autosave: crate::code::folders::Autosave,
     pub effect: Effect,
     pub finish: Finish,
     pub fade: u8,
@@ -162,6 +163,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             wallpaper: None,
+            folder_autosave: Default::default(),
             effect: Effect::Original,
             finish: Finish::Solid,
             fade: 35,
@@ -1982,5 +1984,17 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+    }
+}
+
+pub fn folder_autosave(w: &World) -> crate::code::folders::Autosave {
+    w.resource::<Appearance>()
+        .map(|s| s.prefs.folder_autosave)
+        .unwrap_or_default()
+}
+pub fn set_folder_autosave(w: &mut World, mode: crate::code::folders::Autosave) {
+    if let Some(s) = w.resource_mut::<Appearance>() {
+        s.prefs.folder_autosave = mode;
+        s.dirty = true;
     }
 }

@@ -808,3 +808,6 @@ fn same_save_metadata(current: &Metadata, original: &Metadata) -> bool {
     }
     current.permissions() == original.permissions()
 }
+
+#[path = "folders_find.rs"]
+mod find;

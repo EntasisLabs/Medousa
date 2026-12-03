@@ -171,6 +171,8 @@ OPERATIONS: dict[str, Operation] = {
     "folders.by_id.file.patch": Operation("folders.by_id.file.patch", "PATCH", "/v1/folders/{id}/file", False),
     "folders.by_id.file.post": Operation("folders.by_id.file.post", "POST", "/v1/folders/{id}/file", False),
     "folders.by_id.file.put": Operation("folders.by_id.file.put", "PUT", "/v1/folders/{id}/file", False),
+    "folders.by_id.index.get": Operation("folders.by_id.index.get", "GET", "/v1/folders/{id}/index", False),
+    "folders.by_id.search.get": Operation("folders.by_id.search.get", "GET", "/v1/folders/{id}/search", False),
     "folders.by_id.stream.get": Operation("folders.by_id.stream.get", "GET", "/v1/folders/{id}/stream", True),
     "folders.by_id.tree.get": Operation("folders.by_id.tree.get", "GET", "/v1/folders/{id}/tree", False),
     "folders.get": Operation("folders.get", "GET", "/v1/folders", False),

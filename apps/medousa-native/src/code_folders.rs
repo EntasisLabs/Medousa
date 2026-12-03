@@ -21,6 +21,16 @@ pub(super) struct State {
     watch_due: HashMap<String, Instant>,
     watch_wake: Option<(Instant, TimerHandle)>,
     compare: Option<Key>,
+    indexes: HashMap<String, FolderIndexResponse>,
+    searches: HashMap<String, FolderSearchResponse>,
+    finder: Option<bool>,
+    query: String,
+    query_field: Option<Entity>,
+    first_hit: Option<(Key, usize)>,
+    metadata: HashMap<Key, (String, String)>,
+    autosaves: HashMap<Key, Instant>,
+    autosave_wake: Option<(Instant, TimerHandle)>,
+    focused: Option<Key>,
 }
 #[derive(Default)]
 struct Browser {
@@ -43,6 +53,8 @@ pub(super) enum Request {
     Tree(String, String),
     Read(Key),
     Watch(String),
+    Index(String),
+    Search(String, String),
     Write(Key, String, String),
     Create {
         draft: Key,
@@ -57,6 +69,8 @@ impl Request {
             Self::Browse(_) => "plain:browse".into(),
             Self::PickLocal | Self::Register(_) => "plain:register".into(),
             Self::Tree(root, path) => format!("plain:tree:{root:?}:{path:?}"),
+            Self::Index(id) => format!("plain:index:{id:?}"),
+            Self::Search(id, q) => format!("plain:search:{id:?}:{q:?}"),
             Self::Watch(id) => format!("plain:stream:{id:?}"),
             Self::Read(key) => file_tag("load", key),
             Self::Write(key, ..) | Self::Create { draft: key, .. } => file_tag("save", key),
@@ -81,6 +95,10 @@ pub(super) enum Action {
     Discard(Key),
     Reload(Key),
     Compare(Key),
+    Finder(bool),
+    Search,
+    CloseFinder,
+    Hit(Key, usize),
 }
 
 fn folder_id(key: &Key) -> Result<&str, medousa_sdk::SdkError> {
@@ -137,6 +155,14 @@ pub(super) async fn execute(
             http.get_query(
                 &route(ops::FOLDERS_BY_ID_TREE_GET, id),
                 &[("path", path.clone()), ("depth", "1".into())],
+            )
+            .await
+        }
+        Request::Index(id) => http.get(&route(ops::FOLDERS_BY_ID_INDEX_GET, id)).await,
+        Request::Search(id, q) => {
+            http.get_query(
+                &route(ops::FOLDERS_BY_ID_SEARCH_GET, id),
+                &[("q", q.clone())],
             )
             .await
         }
@@ -236,6 +262,8 @@ pub(super) fn open(w: &mut World, c: &mut Code, key: Key) {
 
 pub(super) fn closed(c: &mut Code, key: &Key) {
     c.plain.invalidated.remove(key);
+    c.plain.autosaves.remove(key);
+    c.plain.metadata.remove(key);
     if c.plain.compare.as_ref() == Some(key) {
         c.plain.compare = None;
     }
@@ -343,6 +371,22 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
             Err(e) => c.plain.notice = format!("Could not load folder: {e}"),
         },
+        Request::Index(id) => match parse::<FolderIndexResponse>(result) {
+            Ok(index) => {
+                c.plain.indexes.insert(id, index);
+            }
+            Err(err) => c.plain.notice = err,
+        },
+        Request::Search(id, q) => {
+            if c.plain.finder == Some(true) && c.plain.query == q {
+                match parse::<FolderSearchResponse>(result) {
+                    Ok(results) => {
+                        c.plain.searches.insert(id, results);
+                    }
+                    Err(err) => c.plain.notice = err,
+                }
+            }
+        }
         Request::Watch(id) => {
             let batch = parse::<FolderChangeBatch>(result);
             let delay = if batch.is_ok() { 1 } else { 5 };
@@ -353,6 +397,12 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                 reset: true,
                 changes: Vec::new(),
             });
+            if !batch.changes.is_empty() {
+                c.plain.indexes.remove(&id);
+                if c.plain.finder == Some(false) {
+                    send(c, Request::Index(id.clone()));
+                }
+            }
             let origin = Origin::Folder(id.clone());
             let affects = |path: &str, changed: &str| {
                 path == changed
@@ -398,25 +448,35 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                 send(c, Request::Tree(root, dir));
             }
         }
-        Request::Read(key) => match source(result) {
-            Ok(incoming) => {
-                if let Some(b) = c.buffers.get_mut(&key) {
-                    reconcile(b, incoming);
-                } else {
-                    c.buffers.insert(key.clone(), new_buffer(incoming));
-                }
-                ensure_view(w, c, &key);
+        Request::Read(key) => {
+            if let Ok(v) = &result
+                && let (Some(encoding), Some(ending)) =
+                    (v["encoding"].as_str(), v["line_ending"].as_str())
+            {
+                c.plain
+                    .metadata
+                    .insert(key.clone(), (encoding.to_owned(), ending.to_owned()));
             }
-            Err(e) => {
-                if let Some(b) = c.buffers.get_mut(&key) {
-                    b.remote = None;
-                    b.uncertain = true;
-                    b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
-                } else {
-                    c.plain.notice = format!("Read failed: {e}");
+            match source(result) {
+                Ok(incoming) => {
+                    if let Some(b) = c.buffers.get_mut(&key) {
+                        reconcile(b, incoming);
+                    } else {
+                        c.buffers.insert(key.clone(), new_buffer(incoming));
+                    }
+                    ensure_view(w, c, &key);
+                }
+                Err(e) => {
+                    if let Some(b) = c.buffers.get_mut(&key) {
+                        b.remote = None;
+                        b.uncertain = true;
+                        b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
+                    } else {
+                        c.plain.notice = format!("Read failed: {e}");
+                    }
                 }
             }
-        },
+        }
         Request::Write(key, sent, _) => {
             if let Some(b) = c.buffers.get_mut(&key) {
                 match parse::<FolderWriteResponse>(result) {
@@ -507,6 +567,7 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
 }
 
 pub(super) fn tick(w: &mut World, c: &mut Code) {
+    autosave(w, c);
     let now = Instant::now();
     let ready = c
         .plain
@@ -674,6 +735,15 @@ fn field(w: &mut World, p: Entity, name: &str, value: &str) -> Entity {
     e
 }
 pub(super) fn capture_fields(w: &World, c: &mut Code) {
+    if let Some(label) = c.plain.query_field.and_then(|e| w.get::<Label>(e))
+        && label.text != c.plain.query
+    {
+        c.plain.query = label.text.clone();
+        c.plain.searches.clear();
+        if c.plain.finder == Some(false) {
+            c.redraw = true;
+        }
+    }
     if let Some(browser) = &mut c.plain.browser
         && let Some(label) = browser.field.and_then(|e| w.get::<Label>(e))
     {
@@ -795,6 +865,22 @@ fn tree(
     }
 }
 pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
+    if let Some((Origin::Folder(id), path)) = c.key() {
+        notice(
+            w,
+            p,
+            &format!(
+                "{} › {}",
+                c.plain
+                    .roots
+                    .iter()
+                    .find(|root| root.id == id)
+                    .map_or(id.as_str(), |root| &root.label),
+                path.replace('/', " › ")
+            ),
+        );
+    }
+    finder(w, p, c);
     if let Some(key) = c.key()
         && let Some(b) = c.buffers.get(&key)
     {
@@ -916,6 +1002,35 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     }
     c.plain.notice.clear();
     match action {
+        Action::Finder(search) => {
+            c.plain.finder = Some(search);
+            c.plain.query.clear();
+            c.plain.searches.clear();
+            let ids = c
+                .plain
+                .watched
+                .iter()
+                .filter(|id| !c.plain.indexes.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !search {
+                for id in ids {
+                    send(c, Request::Index(id));
+                }
+            }
+        }
+        Action::CloseFinder => {
+            c.plain.finder = None;
+            c.plain.query_field = None;
+        }
+        Action::Search => submit(c),
+        Action::Hit(key, line) => {
+            c.plain.finder = None;
+            c.plain.query_field = None;
+            open(w, c, key.clone());
+            workbench::queue_jump(c, key, line);
+            workbench::apply_jump(w, c);
+        }
         Action::Reload(key) => {
             if !c.busy("save", &key)
                 && !c.busy("load", &key)
@@ -1040,4 +1155,212 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
             }
         }
     }
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Autosave {
+    #[default]
+    Off,
+    Delay,
+    Focus,
+}
+
+pub(super) fn edited(c: &mut Code, key: &Key) {
+    if matches!(key.0, Origin::Folder(_)) {
+        c.plain
+            .autosaves
+            .insert(key.clone(), Instant::now() + Duration::from_secs(1));
+    }
+}
+
+fn autosave(w: &mut World, c: &mut Code) {
+    let mode = crate::shell_appearance::folder_autosave(w);
+    let now = Instant::now();
+    let focused = if rndr_core::window::is_focused(w)
+        && crate::surfaces::effective(w) == crate::surfaces::SurfaceId::Code
+    {
+        let entity = w.resource::<Focus>().and_then(|focus| focus.entity);
+        c.key().filter(|key| {
+            matches!(key.0, Origin::Folder(_))
+                && c.views
+                    .get(key)
+                    .is_some_and(|v| Some(v.handle.editor) == entity)
+        })
+    } else {
+        None
+    };
+    let previous = std::mem::replace(&mut c.plain.focused, focused.clone());
+    let mut next = None;
+    if mode == Autosave::Delay {
+        let ready = c
+            .plain
+            .autosaves
+            .iter()
+            .filter(|(key, _)| {
+                c.buffers.get(*key).is_some_and(Buffer::saveable)
+                    && !c.busy("save", key)
+                    && !c.busy("load", key)
+                    && !c.plain.invalidated.contains(*key)
+            })
+            .filter_map(|(key, at)| {
+                if *at <= now {
+                    Some(key.clone())
+                } else {
+                    next = Some(next.map_or(*at, |old: Instant| old.min(*at)));
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if !composing(w, c) {
+            for key in ready {
+                c.plain.autosaves.remove(&key);
+                save(c, key);
+            }
+        }
+    } else if mode == Autosave::Focus
+        && previous != focused
+        && !composing(w, c)
+        && let Some(key) = previous
+        && !c.busy("save", &key)
+        && !c.busy("load", &key)
+        && !c.plain.invalidated.contains(&key)
+    {
+        save(c, key);
+    }
+    if c.plain.autosave_wake.as_ref().map(|(at, _)| *at) != next {
+        c.plain.autosave_wake = next.map(|at| {
+            (
+                at,
+                after(
+                    w,
+                    at.saturating_duration_since(now)
+                        .max(Duration::from_millis(1)),
+                    LeaseWake,
+                ),
+            )
+        });
+    }
+}
+
+pub(super) fn has_open(c: &Code) -> bool {
+    !c.plain.watched.is_empty()
+}
+pub(super) fn status(c: &Code, key: &Key) -> Option<String> {
+    c.plain
+        .metadata
+        .get(key)
+        .map(|(enc, ending)| format!("{} · {}", ending.to_uppercase(), enc.to_uppercase()))
+}
+
+fn submit(c: &mut Code) {
+    let q = c.plain.query.trim().to_owned();
+    if q.is_empty() || q.len() > 1024 {
+        return;
+    }
+    c.plain.query = q.clone();
+    c.plain.searches.clear();
+    for id in c.plain.watched.iter().cloned().collect::<Vec<_>>() {
+        send(c, Request::Search(id, q.clone()));
+    }
+}
+
+fn matches_path(path: &str, needle: &str) -> bool {
+    let mut path = path.chars().flat_map(char::to_lowercase);
+    needle
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|wanted| path.any(|ch| ch == wanted))
+}
+
+fn finder(w: &mut World, p: Entity, c: &mut Code) {
+    let Some(search) = c.plain.finder else { return };
+    c.plain.first_hit = None;
+    let initial = c.plain.query_field.is_none()
+        || c.plain
+            .query_field
+            .is_some_and(|e| w.resource::<Focus>().is_some_and(|f| f.entity == Some(e)));
+    let input = field(
+        w,
+        p,
+        if search {
+            "Find in files"
+        } else {
+            "Quick Open"
+        },
+        &c.plain.query,
+    );
+    c.plain.query_field = Some(input);
+    if initial && let Some(f) = w.resource_mut::<Focus>() {
+        f.entity = Some(input);
+    }
+    if search {
+        button(w, p, c, "Search", Action::Search, true);
+    }
+    button(w, p, c, "Close", Action::CloseFinder, true);
+    let mut hits = Vec::new();
+    let mut ids = c.plain.watched.iter().cloned().collect::<Vec<_>>();
+    ids.sort();
+    for id in ids {
+        let label = c
+            .plain
+            .roots
+            .iter()
+            .find(|root| root.id == id)
+            .map_or(id.clone(), |root| root.label.clone());
+        if search {
+            if let Some(results) = c.plain.searches.get(&id) {
+                if results.truncated {
+                    notice(w, p, &format!("Search results limited in {label}"));
+                }
+                hits.extend(results.matches.iter().take(30).map(|r| {
+                    (
+                        (Origin::Folder(id.clone()), r.path.clone()),
+                        r.line,
+                        format!("{label}/{}:{} · {}", r.path, r.line, r.preview),
+                    )
+                }));
+            }
+        } else if let Some(index) = c.plain.indexes.get(&id) {
+            if index.truncated {
+                notice(
+                    w,
+                    p,
+                    &format!("Showing the first {} files in {label}", index.paths.len()),
+                );
+            }
+            hits.extend(
+                index
+                    .paths
+                    .iter()
+                    .filter(|path| matches_path(path, &c.plain.query))
+                    .take(30)
+                    .map(|path| {
+                        (
+                            (Origin::Folder(id.clone()), path.clone()),
+                            1,
+                            format!("{label}/{path}"),
+                        )
+                    }),
+            );
+        }
+    }
+    c.plain.first_hit = hits.first().map(|(key, line, _)| (key.clone(), *line));
+    for (key, line, label) in hits.into_iter().take(60) {
+        button(w, p, c, &label, Action::Hit(key, line), true);
+    }
+}
+
+pub(super) fn finder_key(w: &World, c: &Code, enter: bool) -> Option<super::Action> {
+    let search = c.plain.finder?;
+    if !enter {
+        return Some(super::Action::Plain(Action::CloseFinder));
+    }
+    if w.resource::<Focus>().and_then(|focus| focus.entity) != c.plain.query_field {
+        return None;
+    }
+    if let Some((key, line)) = &c.plain.first_hit {
+        return Some(super::Action::Plain(Action::Hit(key.clone(), *line)));
+    }
+    search.then_some(super::Action::Plain(Action::Search))
 }

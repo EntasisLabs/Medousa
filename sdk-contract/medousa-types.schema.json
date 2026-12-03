@@ -28626,6 +28626,26 @@
       }
     }
   },
+  "FolderIndexResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderIndexResponse",
+    "type": "object",
+    "required": [
+      "paths",
+      "truncated"
+    ],
+    "properties": {
+      "paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    }
+  },
   "FolderMoveRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "FolderMoveRequest",
@@ -28737,6 +28757,55 @@
             "type": "string"
           },
           "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "FolderSearchResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderSearchResponse",
+    "type": "object",
+    "required": [
+      "matches",
+      "truncated"
+    ],
+    "properties": {
+      "matches": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderSearchMatch"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderSearchMatch": {
+        "type": "object",
+        "required": [
+          "column",
+          "line",
+          "path",
+          "preview"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "line": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "path": {
+            "type": "string"
+          },
+          "preview": {
             "type": "string"
           }
         }

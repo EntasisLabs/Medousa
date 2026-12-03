@@ -168,6 +168,8 @@ export const OPERATIONS = {
   "folders.by_id.file.patch": { id: "folders.by_id.file.patch", method: "PATCH", path: "/v1/folders/{id}/file", streaming: false },
   "folders.by_id.file.post": { id: "folders.by_id.file.post", method: "POST", path: "/v1/folders/{id}/file", streaming: false },
   "folders.by_id.file.put": { id: "folders.by_id.file.put", method: "PUT", path: "/v1/folders/{id}/file", streaming: false },
+  "folders.by_id.index.get": { id: "folders.by_id.index.get", method: "GET", path: "/v1/folders/{id}/index", streaming: false },
+  "folders.by_id.search.get": { id: "folders.by_id.search.get", method: "GET", path: "/v1/folders/{id}/search", streaming: false },
   "folders.by_id.stream.get": { id: "folders.by_id.stream.get", method: "GET", path: "/v1/folders/{id}/stream", streaming: true },
   "folders.by_id.tree.get": { id: "folders.by_id.tree.get", method: "GET", path: "/v1/folders/{id}/tree", streaming: false },
   "folders.get": { id: "folders.get", method: "GET", path: "/v1/folders", streaming: false },

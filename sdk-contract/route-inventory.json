@@ -2847,6 +2847,38 @@
       ],
       "feature_profile": "core",
       "method": "GET",
+      "operation_id": "folders.by_id.index.get",
+      "path": "/v1/folders/{id}/index",
+      "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
+      "body_limit": 1024,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "content.read"
+      ],
+      "feature_profile": "core",
+      "method": "GET",
+      "operation_id": "folders.by_id.search.get",
+      "path": "/v1/folders/{id}/search",
+      "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
+      "body_limit": 1024,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "content.read"
+      ],
+      "feature_profile": "core",
+      "method": "GET",
       "operation_id": "folders.by_id.stream.get",
       "path": "/v1/folders/{id}/stream",
       "rate_limit_class": "stream",

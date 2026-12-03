@@ -28,6 +28,8 @@ const ROOT: &str = "/v1/folders/{id}";
 const BROWSE: &str = "/v1/folders/browse";
 const TREE: &str = "/v1/folders/{id}/tree";
 const FILE: &str = "/v1/folders/{id}/file";
+const INDEX: &str = "/v1/folders/{id}/index";
+const SEARCH: &str = "/v1/folders/{id}/search";
 const STREAM: &str = "/v1/folders/{id}/stream";
 #[path = "folders_stream.rs"]
 mod stream;
@@ -91,6 +93,8 @@ pub fn surface() -> DeclaredRouter<FolderState> {
         .route(admin_policy(Method::DELETE, ROOT, 1024), delete(forget))
         .route(admin_policy(Method::GET, BROWSE, 1024), get(browse))
         .route(read_policy(TREE), get(tree))
+        .route(read_policy(INDEX), get(index))
+        .route(read_policy(SEARCH), get(search))
         .route(
             crate::daemon::route_policy::RoutePolicy {
                 rate_limit_class: crate::daemon::route_policy::RateLimitClass::Stream,
@@ -464,3 +468,40 @@ async fn trash(
 #[cfg(test)]
 #[path = "folders_tests.rs"]
 mod tests;
+
+async fn index(
+    State(state): State<FolderState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<FolderIndexResponse>, DeclaredApiError> {
+    run(state, headers, VaultIoClass::Scan, move |s| {
+        with_root(s, &id, |folder| folder.index())
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct FindQuery {
+    q: String,
+    glob: Option<String>,
+    #[serde(default)]
+    case: bool,
+    #[serde(default)]
+    regex: bool,
+}
+
+async fn search(
+    State(state): State<FolderState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<FindQuery>,
+) -> std::result::Result<Json<FolderSearchResponse>, DeclaredApiError> {
+    run(state, headers, VaultIoClass::Scan, move |s| {
+        with_root(s, &id, |folder| {
+            folder.find_text(&query.q, query.glob.as_deref(), query.case, query.regex)
+        })
+    })
+    .await
+    .map(Json)
+}

@@ -72,6 +72,23 @@ export interface FolderChangeBatch {
   reset: boolean;
 }
 
+export interface FolderIndexResponse {
+  paths: string[];
+  truncated: boolean;
+}
+
+export interface FolderSearchMatch {
+  column: number;
+  line: number;
+  path: string;
+  preview: string;
+}
+
+export interface FolderSearchResponse {
+  matches: FolderSearchMatch[];
+  truncated: boolean;
+}
+
 export interface FolderTreeResponse {
   entries: FolderEntry[];
   truncated: boolean;

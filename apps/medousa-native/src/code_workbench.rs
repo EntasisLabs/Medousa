@@ -552,6 +552,9 @@ pub(super) fn navigate_to(w: &mut World, c: &mut Code, key: Key, line: usize) {
     c.workbench.jump = Some((key, line.saturating_sub(1), 0));
     apply_jump(w, c);
 }
+pub(super) fn queue_jump(c: &mut Code, key: Key, line: usize) {
+    c.workbench.jump = Some((key, line.saturating_sub(1), 0));
+}
 pub(super) fn apply_jump(w: &mut World, c: &mut Code) {
     let Some((key, line, character)) = c.workbench.jump.clone() else {
         return;

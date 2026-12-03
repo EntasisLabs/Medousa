@@ -45,7 +45,7 @@ fn undertaking(work: &str, path: &str) -> Key {
     (Origin::Undertaking(work.into()), path.into())
 }
 #[path = "code_folders.rs"]
-mod folders;
+pub(crate) mod folders;
 #[path = "code_workbench.rs"]
 mod workbench;
 #[derive(Clone, Debug)]
@@ -788,13 +788,14 @@ fn capture(w: &mut World, c: &mut Code) {
             if !b.baseline.readonly && b.content != d.text() {
                 let before = b.dirty();
                 b.content = d.text().into();
-                changed.push((v.handle.editor, b.content.clone()));
+                changed.push((key.clone(), v.handle.editor, b.content.clone()));
                 c.redraw |= before != b.dirty();
             }
             d.drain_events().for_each(drop);
         }
     }
-    for (editor, content) in changed {
+    for (key, editor, content) in changed {
+        folders::edited(c, &key);
         highlight(w, editor, &content);
     }
 }
@@ -1788,10 +1789,14 @@ fn sync_status_line(w: &mut World, c: &Code) {
         let before = source.get(..head)?;
         let row = before.matches('\n').count() + 1;
         let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-        Some(match language(&key.1) {
+        let mut status = match language(&key.1) {
             Some(language) => format!("Ln {row}, Col {col} · {language}"),
             None => format!("Ln {row}, Col {col}"),
-        })
+        };
+        if let Some(meta) = folders::status(c, &key) {
+            status.push_str(&format!(" · {meta}"));
+        }
+        Some(status)
     });
     match text {
         Some(text) => {
@@ -1936,6 +1941,21 @@ pub fn keyboard(w: &mut World) {
     for (index, event) in keys.into_iter().enumerate() {
         let command = (!event.released && !event.repeat && !event.synthetic)
             .then(|| {
+                for (key, name) in [
+                    (NamedKey::Enter, "folder-enter"),
+                    (NamedKey::Escape, "folder-escape"),
+                ] {
+                    if Keystroke::named(key).matches(&event, platform) {
+                        return Some(name);
+                    }
+                }
+                if Keystroke::character('f')
+                    .primary()
+                    .shift()
+                    .matches(&event, platform)
+                {
+                    return Some("find-in-files");
+                }
                 [
                     ('f', "find"),
                     ('p', "quick-open"),
@@ -1978,6 +1998,16 @@ pub fn shortcut(w: &mut World, command: &str) -> bool {
     }
     let requested = match command {
         "find" if c.key().is_some_and(|key| c.views.contains_key(&key)) => Action::Find,
+        "folder-enter" | "folder-escape" => {
+            match folders::finder_key(w, c, command == "folder-enter") {
+                Some(action) => action,
+                None => return false,
+            }
+        }
+        "quick-open" if folders::has_open(c) && c.selected.is_none() => {
+            Action::Plain(folders::Action::Finder(false))
+        }
+        "find-in-files" if folders::has_open(c) => Action::Plain(folders::Action::Finder(true)),
         "quick-open" if c.selected.is_some() => Action::Workbench(workbench::Action::QuickOpen),
         "save" if c.key().is_some() => Action::Save,
         "new-file" => Action::Plain(folders::Action::New),

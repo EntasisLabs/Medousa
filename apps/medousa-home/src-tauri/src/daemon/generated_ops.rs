@@ -322,6 +322,10 @@ pub enum DaemonOperation {
     FoldersByIdFilePost,
     #[serde(rename = "folders.by_id.file.put")]
     FoldersByIdFilePut,
+    #[serde(rename = "folders.by_id.index.get")]
+    FoldersByIdIndexGet,
+    #[serde(rename = "folders.by_id.search.get")]
+    FoldersByIdSearchGet,
     #[serde(rename = "folders.by_id.stream.get")]
     FoldersByIdStreamGet,
     #[serde(rename = "folders.by_id.tree.get")]
@@ -1254,6 +1258,8 @@ impl DaemonOperation {
             Self::FoldersByIdFilePatch => "folders.by_id.file.patch",
             Self::FoldersByIdFilePost => "folders.by_id.file.post",
             Self::FoldersByIdFilePut => "folders.by_id.file.put",
+            Self::FoldersByIdIndexGet => "folders.by_id.index.get",
+            Self::FoldersByIdSearchGet => "folders.by_id.search.get",
             Self::FoldersByIdStreamGet => "folders.by_id.stream.get",
             Self::FoldersByIdTreeGet => "folders.by_id.tree.get",
             Self::FoldersGet => "folders.get",

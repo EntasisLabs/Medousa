@@ -299,6 +299,14 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
             request: None,
             response: "FolderBrowseResponse",
         },
+        "folders.by_id.index.get" => WireBinding {
+            request: None,
+            response: "FolderIndexResponse",
+        },
+        "folders.by_id.search.get" => WireBinding {
+            request: None,
+            response: "FolderSearchResponse",
+        },
         "folders.by_id.tree.get" => WireBinding {
             request: None,
             response: "FolderTreeResponse",

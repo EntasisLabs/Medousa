@@ -217,6 +217,17 @@ fn apply_folder_wire_metadata(spec: &mut OperationSpec) {
             &[400, 404],
         ),
         "folders.by_id.stream.get" => (200, &[], &[404, 429]),
+        "folders.by_id.index.get" => (200, &[], &[404]),
+        "folders.by_id.search.get" => (
+            200,
+            &[
+                ("q", "string", true),
+                ("glob", "string", false),
+                ("case", "boolean", false),
+                ("regex", "boolean", false),
+            ],
+            &[400, 404],
+        ),
         "folders.by_id.file.get" => (200, &[("path", "string", true)], &[400, 404]),
         "folders.by_id.file.put" => (200, &[], &[400, 404, 409, 413, 415, 422]),
         "folders.by_id.file.post" => (201, &[], &[400, 404, 409, 413, 415, 422, 501]),

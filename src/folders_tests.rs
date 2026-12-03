@@ -563,3 +563,48 @@ async fn folder_stream_reports_external_write_with_disk_digest() {
     .await
     .expect("external write notification timed out");
 }
+
+#[tokio::test]
+async fn folder_index_and_search_ignore_excluded_tree_and_return_lines() {
+    let f = Fixtures::new();
+    let state = f.state();
+    let id = register_path(&state, &f.root).await;
+    fs::write(f.root.join(".gitignore"), "ignored/\n").unwrap();
+    fs::create_dir(f.root.join("ignored")).unwrap();
+    fs::write(f.root.join("ignored/private.txt"), "Needle").unwrap();
+    fs::write(f.root.join("visible.txt"), "zero\nUnicode é Needle\n").unwrap();
+    let (status, index) = request(
+        &state,
+        reader(),
+        Method::GET,
+        &format!("/v1/folders/{id}/index"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, Status::OK, "{index}");
+    assert!(
+        index["paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("visible.txt"))
+    );
+    assert!(
+        !index["paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ignored/private.txt"))
+    );
+    let (status, search) = request(
+        &state,
+        reader(),
+        Method::GET,
+        &format!("/v1/folders/{id}/search?q=needle&glob=*.txt"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, Status::OK, "{search}");
+    assert_eq!(
+        search["matches"],
+        json!([{"path":"visible.txt","line":2,"column":11,"preview":"Needle"}])
+    );
+}

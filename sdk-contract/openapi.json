@@ -6453,10 +6453,60 @@
         "title": "FolderBrowseResponse",
         "type": "object"
       },
+      "FolderChange": {
+        "properties": {
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FolderChangeKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "path"
+        ],
+        "type": "object"
+      },
       "FolderChangeBatch": {
-        "description": "Wire type FolderChangeBatch",
-        "type": "object",
-        "x-medousa-unresolved": true
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/FolderChange"
+            },
+            "type": "array"
+          },
+          "reset": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changes",
+          "reset"
+        ],
+        "title": "FolderChangeBatch",
+        "type": "object"
+      },
+      "FolderChangeKind": {
+        "enum": [
+          "changed",
+          "created",
+          "removed",
+          "renamed"
+        ],
+        "type": "string"
       },
       "FolderCreateKind": {
         "enum": [
@@ -6595,6 +6645,25 @@
         ],
         "title": "FolderFileResponse"
       },
+      "FolderIndexResponse": {
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paths",
+          "truncated"
+        ],
+        "title": "FolderIndexResponse",
+        "type": "object"
+      },
       "FolderLineEnding": {
         "enum": [
           "none",
@@ -6689,6 +6758,52 @@
           "roots"
         ],
         "title": "FolderRootsResponse",
+        "type": "object"
+      },
+      "FolderSearchMatch": {
+        "properties": {
+          "column": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "line": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "column",
+          "line",
+          "path",
+          "preview"
+        ],
+        "type": "object"
+      },
+      "FolderSearchResponse": {
+        "properties": {
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/FolderSearchMatch"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "matches",
+          "truncated"
+        ],
+        "title": "FolderSearchResponse",
         "type": "object"
       },
       "FolderTreeResponse": {
@@ -28776,6 +28891,226 @@
         }
       }
     },
+    "/v1/folders/{id}/index": {
+      "get": {
+        "operationId": "folders.by_id.index.get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FolderIndexResponse"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.index.get"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "content.read"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
+          "trust_group": "portal"
+        }
+      }
+    },
+    "/v1/folders/{id}/search": {
+      "get": {
+        "operationId": "folders.by_id.search.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "glob",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "case",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "regex",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FolderSearchResponse"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.search.get"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "content.read"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
+          "trust_group": "portal"
+        }
+      }
+    },
     "/v1/folders/{id}/stream": {
       "get": {
         "operationId": "folders.by_id.stream.get",
@@ -28822,6 +29157,46 @@
               }
             },
             "description": "folders.by_id.stream.get"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
           }
         },
         "x-medousa-policy": {
@@ -28841,8 +29216,8 @@
           "itemSchema": {
             "$ref": "#/components/schemas/FolderChangeBatch"
           },
-          "lastEventId": true,
-          "replay": true,
+          "lastEventId": false,
+          "replay": false,
           "transport": "sse"
         }
       }
