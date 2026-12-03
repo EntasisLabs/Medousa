@@ -1780,6 +1780,40 @@ fn folder_bridge_selects_separate_origin_without_touching_the_draft() {
     assert_eq!(code.buffers[&key].content, "not yet saved");
     assert_eq!(code.buffers[&key].baseline.content, "saved");
     assert!(code.open_tabs.contains(&key));
+    let target = undertaking("new-work", &key.1);
+    folders::action(w, &mut code, folders::Action::CopyDrafts);
+    assert!(!code.busy("load", &target));
+    code.sessions.insert(
+        "new-work".into(),
+        Session {
+            lease: Lease {
+                id: "lease".into(),
+                generation: 1,
+            },
+            checked: Instant::now(),
+        },
+    );
+    folders::action(w, &mut code, folders::Action::CopyDrafts);
+    assert!(code.busy("load", &target));
+    *w.resource_mut::<Code>().unwrap() = code;
+    let command = take_commands(w).into_iter().find(|cmd| matches!(&cmd.operation, Operation::CopyFolderDraft { key, .. } if key == &target)).unwrap();
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(
+                json!({"work_id":"new-work","path":"file.rs","content":"saved","digest":"forge-base","encoding":"utf-8"}),
+            ),
+        },
+    );
+    let code = w.resource::<Code>().unwrap();
+    assert_eq!(code.buffers[&target].content, "not yet saved");
+    assert!(code.buffers[&target].dirty());
+    assert_eq!(code.buffers[&target].baseline.digest, "forge-base");
+    assert_eq!(code.buffers[&key].baseline.digest, "base");
+    assert_eq!(code.buffers[&key].content, "not yet saved");
+    assert!(!code.busy("save", &target));
+    assert!(!code.busy("save", &key));
 }
 
 #[test]
@@ -1793,13 +1827,13 @@ fn folder_stream_reset_replaces_in_flight_quick_open_index() {
     c.enqueue(Operation::Plain(watch));
     click(w, Action::Plain(folders::Action::Finder(false)));
     let commands = take_commands(w);
-    let mut commands = commands.into_iter();
-    let stream = commands.next().unwrap();
-    assert!(matches!(
-        stream.operation,
-        Operation::Plain(folders::Request::Watch(_))
-    ));
+    let stream = commands
+        .iter()
+        .find(|cmd| matches!(cmd.operation, Operation::Plain(folders::Request::Watch(_))))
+        .unwrap()
+        .clone();
     let old = commands
+        .into_iter()
         .find(|cmd| matches!(cmd.operation, Operation::Plain(folders::Request::Index(_))))
         .unwrap();
     apply(

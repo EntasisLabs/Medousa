@@ -60,6 +60,11 @@ enum Operation {
     Projects,
     Tree(String),
     Load(Key),
+    CopyFolderDraft {
+        key: Key,
+        draft: folders::DraftCopy,
+        lease: Lease,
+    },
     Begin {
         work: String,
         resume: bool,
@@ -261,7 +266,7 @@ fn tag(op: &Operation) -> String {
         Operation::Workbench(c) => format!("workbench:{}", c.work),
         Operation::Projects => "projects".into(),
         Operation::Tree(w) => format!("tree:{w}"),
-        Operation::Load(key) => file_tag("load", key),
+        Operation::Load(key) | Operation::CopyFolderDraft { key, .. } => file_tag("load", key),
         Operation::Begin { work, .. } => format!("begin:{work}"),
         Operation::Heartbeat { work, .. } => format!("heartbeat:{work}"),
         Operation::Save { key, .. } => file_tag("save", key),
@@ -1377,6 +1382,7 @@ fn render(w: &mut World, c: &mut Code) {
         folders::toolbar(w, header, toolbar, c);
     }
     folders::forms(w, toolbar, c);
+    folders::transfer_toolbar(w, toolbar, c);
     if let Some(key) = c.key()
         && let Some(work) = key.0.work()
         && buffer.is_some()
@@ -2379,11 +2385,11 @@ pub async fn execute(client: &MedousaClient, command: CodeCommand) -> CodeUpdate
         Operation::Workbench(c)=>workbench::execute(client,c).await,
         Operation::Projects=>list_projects(client).await,
         Operation::Tree(work)=>http.get(&route(ops::FORGE_ITEMS_BY_WORK_ID_TREE_GET,work)).await,
-        Operation::Load((Origin::Undertaking(work),path))=>http.get_query(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_GET,work),&[("path",path.clone())]).await,
+        Operation::Load((Origin::Undertaking(work),path)) | Operation::CopyFolderDraft { key: (Origin::Undertaking(work),path), .. }=>http.get_query(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_GET,work),&[("path",path.clone())]).await,
         Operation::Begin{work,resume}=>http.post(&route(if *resume {ops::FORGE_ITEMS_BY_WORK_ID_REVIEW_CONTINUE_EDITING_POST}else{ops::FORGE_ITEMS_BY_WORK_ID_ATTEMPTS_POST},work),&if *resume{json!({})}else{json!({"executor":{"kind":"human","detail":{}}})}).await,
         Operation::Heartbeat{lease,..}=>http.post(&ops::FORGE_LEASES_BY_LEASE_ID_HEARTBEAT_POST.path.replace("{lease_id}",&urlencoding::encode(&lease.id)),&json!({"generation":lease.generation})).await,
         Operation::Save{key:(Origin::Undertaking(work),path),content,digest,lease}=>http.put(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_PUT,work),&json!({"path":path,"content":content,"expected_digest":digest,"lease_id":lease.id,"generation":lease.generation})).await,
-        Operation::Load(_) | Operation::Save { .. } => Err(medousa_sdk::SdkError::Compatibility("Not an undertaking document".into())),
+        Operation::Load(_) | Operation::CopyFolderDraft { .. } | Operation::Save { .. } => Err(medousa_sdk::SdkError::Compatibility("Not an undertaking document".into())),
     };
     CodeUpdate {
         command,
@@ -2436,7 +2442,10 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
     folders::capture_fields(w, &mut c);
     if matches!(
         &u.command.operation,
-        Operation::Load(_) | Operation::Save { .. } | Operation::Plain(_)
+        Operation::Load(_)
+            | Operation::CopyFolderDraft { .. }
+            | Operation::Save { .. }
+            | Operation::Plain(_)
     ) && composing(w, &c)
     {
         c.deferred.push(u);
@@ -2530,6 +2539,9 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
             }
             Err(e) => c.status = format!("Could not load source tree: {e}"),
         },
+        Operation::CopyFolderDraft { key, draft, lease } => {
+            folders::apply_copy(w, &mut c, key, draft, lease, u.result);
+        }
         Operation::Load(key) => match u.result.and_then(|v| source(&v, &key)) {
             Ok(s) => {
                 if let Some(b) = c.buffers.get_mut(&key) {

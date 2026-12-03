@@ -1567,7 +1567,7 @@ async fn run_agent_turn_inner(
 ) {
     let session_id = request.session_id.trim().to_string();
     let prompt = request.prompt.trim().to_string();
-    let host_context = request
+    let mut host_context = request
         .host_context
         .as_ref()
         .map(crate::agent_runtime::host_context::bound_host_context);
@@ -1586,6 +1586,15 @@ async fn run_agent_turn_inner(
     );
 
     let active_execution = super::execution_context::active_turn_execution_context();
+    if let Some(context) = host_context.as_mut() {
+        crate::agent_runtime::host_context::resolve_folder_references(
+            context,
+            active_execution
+                .as_deref()
+                .map(|execution| execution.principal()),
+        )
+        .await;
+    }
     let bot_default_mode = active_execution
         .as_deref()
         .and_then(super::execution_context::TurnExecutionContext::bot_identity)

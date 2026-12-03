@@ -49,6 +49,7 @@ const MODEL_SEARCH: u64 = 31;
 const RUNTIME: u64 = 35;
 const CONVERSATION_MENU: u64 = 36;
 const SURFACE_SIDEBAR: u64 = 37;
+const CLEAR_FOLDER_REFS: u64 = 38;
 const SIDEBAR: u64 = 32;
 const NEW: u64 = 1;
 const SEARCH: u64 = 2;
@@ -85,6 +86,7 @@ pub struct Model {
     depth: usize,
     search_query: String,
     session_cursor: Option<String>,
+    folder_refs: std::collections::HashMap<DocumentId, Vec<medousa_types::TurnResourceReference>>,
     pending_media: Vec<medousa_types::MediaRef>,
     drafts: HashMap<String, DocumentId>,
     external_drafts: HashMap<String, (DocumentId, rndr_core::editing::Revision)>,
@@ -137,6 +139,7 @@ impl Model {
             depth: 1,
             search_query: String::new(),
             session_cursor: None,
+            folder_refs: Default::default(),
             pending_media: vec![],
             drafts: HashMap::new(),
             external_drafts: HashMap::new(),
@@ -1683,6 +1686,10 @@ fn action(world: &mut World, id: u64) {
         NEW | RELOAD | SESSION.. => {
             conversations::navigate(world, id);
         }
+        CLEAR_FOLDER_REFS => {
+            let m = world.resource_mut::<Model>().unwrap();
+            m.folder_refs.remove(&m.document);
+        }
         SEND => {
             if world.has::<Hidden>(ui.exchange.main) {
                 return;
@@ -1845,41 +1852,25 @@ fn create_initial_conversation(world: &mut World, runtime_picker: bool) {
     };
     dispatch(world, command);
 }
-pub(crate) fn append_folder_reference(
-    world: &mut World,
-    name: &str,
-    excerpt: &str,
-    truncated: bool,
-) -> bool {
-    let Some(id) = world.resource::<Model>().map(|model| model.document) else {
+pub(crate) fn append_folder_reference(world: &mut World, folder_id: &str, path: &str) -> bool {
+    let Some(model) = world.resource_mut::<Model>() else {
         return false;
     };
-    let Some(doc) = world
-        .resource_mut::<SourceDocuments>()
-        .and_then(|docs| docs.get_mut(id))
-    else {
-        return false;
-    };
-    if doc.is_composing() || doc.text().len() > 128 * 1024 {
+    if model.loading || model.chat.busy() || model.chat.uncertain {
         return false;
     }
-    let name = name.escape_debug().to_string();
-    let marker = if truncated { " (excerpt)" } else { "" };
-    let lines = excerpt
-        .split('\n')
-        .map(|line| format!("    {line}\n"))
-        .collect::<String>();
-    let end = doc.text().len();
-    doc.commit(rndr_core::editing::SourceBatch {
-        document: id,
-        base: doc.revision(),
-        origin: rndr_core::editing::EditOrigin::Host(0x464f4c44),
-        changes: vec![rndr_core::editing::SourceChange {
-            range: end..end,
-            replacement: format!("\n\nRead-only saved file: {name}{marker}\n\n{lines}"),
-        }],
-    })
-    .is_ok()
+    let refs = model.folder_refs.entry(model.document).or_default();
+    let reference = medousa_types::TurnResourceReference::FolderFile {
+        folder_id: folder_id.into(),
+        path: path.into(),
+    };
+    if !refs.contains(&reference) {
+        if refs.len() == 4 {
+            return false;
+        }
+        refs.push(reference);
+    }
+    true
 }
 
 fn send_native(world: &mut World) {
@@ -1929,6 +1920,27 @@ fn send_native(world: &mut World) {
     };
     if doc.text().trim().is_empty() && refs.is_empty() {
         return;
+    }
+    if let Some(references) = m
+        .folder_refs
+        .get(&m.document)
+        .filter(|refs| !refs.is_empty())
+    {
+        request.host_context = Some(medousa_types::HostTurnContext {
+            source: "native_code".into(),
+            references: references.clone(),
+            workspace: None,
+            resource_kind: None,
+            resource_path: None,
+            resource_title: None,
+            resource_url: None,
+            language: None,
+            cursor: None,
+            selection: None,
+            document_excerpt: None,
+            diagnostics: vec![],
+            related_resources: vec![],
+        });
     }
     request.media_refs = refs.clone();
     request.response_depth_mode = ["concise", "standard", "deep"][m.depth].into();
@@ -2217,6 +2229,9 @@ fn apply_current_reply(world: &mut World, reply: Reply) {
             let session = m.chat.session().map(str::to_owned);
             let media = std::mem::take(&mut m.pending_media);
             let pending = m.pending_draft.take();
+            if let Some((doc, _)) = pending {
+                m.folder_refs.remove(&doc);
+            }
             if let Some(session) = session {
                 attachments::clear_admitted(world, &session, &media);
             }
@@ -2439,10 +2454,46 @@ fn sync(world: &mut World) {
         document,
         connected,
     };
-    world.get_mut::<Label>(ui.status).unwrap().text = m.chat.status.clone();
+    let refs = world
+        .resource::<Model>()
+        .unwrap()
+        .folder_refs
+        .get(&m.document)
+        .map(|refs| {
+            refs.iter()
+                .filter_map(|r| match r {
+                    medousa_types::TurnResourceReference::FolderFile { path, .. } => {
+                        Some(path.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    world.get_mut::<Label>(ui.status).unwrap().text =
+        if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
+            format!("{} · Saved file references: {refs}", m.chat.status)
+        } else {
+            m.chat.status.clone()
+        };
     // A healthy connection needs no standing announcement; problems and
     // transient outcomes still appear in the footer.
-    if m.chat.status == "Connected" {
+    let has_folder_refs = world
+        .resource::<Model>()
+        .unwrap()
+        .folder_refs
+        .get(&m.document)
+        .is_some_and(|refs| !refs.is_empty());
+    if has_folder_refs {
+        button(
+            world,
+            ui.controls,
+            CLEAR_FOLDER_REFS,
+            "Remove file references",
+            !m.loading && !m.chat.busy(),
+        );
+    }
+    if m.chat.status == "Connected" && !has_folder_refs {
         world.insert(ui.status, Hidden);
     } else {
         world.remove::<Hidden>(ui.status);

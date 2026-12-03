@@ -33,6 +33,8 @@ pub(super) struct State {
     focused: Option<Key>,
     language_status: String,
     undertaking_confirm: Option<String>,
+    // Only newly created isolated undertakings have a folder bridge.
+    transfer_sources: HashMap<String, String>,
 }
 #[derive(Default)]
 struct Browser {
@@ -45,6 +47,16 @@ struct SaveAs {
     root: Option<String>,
     path: String,
     field: Option<Entity>,
+}
+#[derive(Clone)]
+pub(super) struct DraftCopy {
+    base: String,
+    content: String,
+}
+impl std::fmt::Debug for DraftCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftCopy").finish_non_exhaustive()
+    }
 }
 #[derive(Clone, Debug)]
 pub(super) enum Request {
@@ -104,6 +116,7 @@ pub(super) enum Action {
     Finder(bool),
     Terminal(String),
     Undertake(String, bool),
+    CopyDrafts,
     Reference(Key),
     Language(LanguageAction),
     Search,
@@ -178,6 +191,11 @@ pub(super) async fn execute(
             let repo = inspected["path"].as_str().ok_or_else(|| {
                 medousa_sdk::SdkError::Serde("Repository identity missing".into())
             })?;
+            if std::path::Path::new(repo) != std::path::Path::new(&root.path) {
+                return Err(medousa_sdk::SdkError::Compatibility(
+                    "Start an undertaking from the repository root.".into(),
+                ));
+            }
             let base = inspected["suggested_base_ref"].as_str().unwrap_or("HEAD");
             http.post(ops::FORGE_ITEMS_POST.path, &json!({"repo_path":repo,"base_ref":base,"title":root.label,"brief":"Work in a governed checkout. Plain-folder drafts are not included.","workspace_mode":"isolated"})).await
         }
@@ -422,13 +440,14 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
         Request::Undertake(root) => match result {
             Ok(project) if project["id"].as_str().is_some() => {
                 let work = project["id"].as_str().unwrap().to_owned();
+                c.plain.transfer_sources.insert(work.clone(), root.id);
                 c.selected = Some(work.clone());
                 c.enqueue(Operation::Projects);
                 c.enqueue(Operation::Tree(work));
                 reset_explorer_query(w, c);
                 clear_focus(w, c);
                 c.status = format!(
-                    "Undertaking opened separately. Unsaved work stays in {} under Folders.",
+                    "Undertaking opened separately. Unsaved work stays in {} under Folders. Begin editing to enable copying drafts.",
                     root.label
                 );
             }
@@ -978,7 +997,7 @@ pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
                 notice(
                     w,
                     p,
-                    "Create a separate governed checkout from Git? Unsaved folder drafts stay here and are not copied.",
+                    "Create a separate governed checkout from Git? Unsaved drafts stay here. After beginning an editing session, you can copy them into the undertaking editor without saving.",
                 );
             }
             button(
@@ -1186,9 +1205,10 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                 c.plain.undertaking_confirm = Some(id);
             }
         }
+        Action::CopyDrafts => copy_drafts(w, c),
         Action::Reference(key) => {
             if let Origin::Folder(id) = &key.0
-                && let Some(buffer) = c.buffers.get(&key).filter(|b| !b.uncertain)
+                && c.buffers.get(&key).is_some_and(|b| !b.uncertain)
             {
                 // Snapshot the saved copy. No path outside the folder or write authority is attached.
                 let owner = crate::workshops::binding(w, crate::surfaces::SurfaceId::Code);
@@ -1199,22 +1219,7 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                         &b.authority,
                     )
                 }) {
-                    let label = c
-                        .plain
-                        .roots
-                        .iter()
-                        .find(|r| &r.id == id)
-                        .map_or(id.as_str(), |r| r.label.as_str());
-                    let excerpt = &buffer.baseline.content[..buffer
-                        .baseline
-                        .content
-                        .floor_char_boundary(buffer.baseline.content.len().min(24 * 1024))];
-                    if crate::ui::append_folder_reference(
-                        w,
-                        &format!("{label}/{}", key.1),
-                        excerpt,
-                        excerpt.len() < buffer.baseline.content.len(),
-                    ) {
+                    if crate::ui::append_folder_reference(w, id, &key.1) {
                         crate::surfaces::select(w, crate::surfaces::SurfaceId::Chat);
                     }
                 }
@@ -1680,4 +1685,141 @@ fn show_language(w: &mut World, c: &mut Code, key: Key, action: LanguageAction, 
             };
         }
     }
+}
+
+fn current_lease<'a>(c: &'a Code, work: &str) -> Option<&'a Lease> {
+    c.sessions
+        .get(work)
+        .filter(|s| s.checked.elapsed() < Duration::from_secs(45))
+        .map(|s| &s.lease)
+}
+
+pub(super) fn transfer_toolbar(w: &mut World, parent: Entity, c: &mut Code) {
+    if let Some(work) = &c.selected
+        && let Some(id) = c.plain.transfer_sources.get(work)
+        && c.open_tabs.iter().any(|key| {
+            matches!(&key.0, Origin::Folder(root) if root == id)
+                && c.buffers.get(key).is_some_and(Buffer::saveable)
+        })
+    {
+        let enabled = current_lease(c, work).is_some();
+        button(
+            w,
+            parent,
+            c,
+            "Copy unsaved folder drafts into editor",
+            Action::CopyDrafts,
+            enabled,
+        );
+    }
+}
+
+fn copy_drafts(w: &World, c: &mut Code) {
+    if composing(w, c) {
+        return;
+    }
+    let Some(work) = c.selected.clone() else {
+        return;
+    };
+    let Some(id) = c.plain.transfer_sources.get(&work) else {
+        return;
+    };
+    let Some(lease) = current_lease(c, &work).cloned() else {
+        return;
+    };
+    let mut total = 0usize;
+    let mut drafts = Vec::new();
+    for from in &c.open_tabs {
+        if !matches!(&from.0, Origin::Folder(root) if root == id) {
+            continue;
+        }
+        let key = undertaking(&work, &from.1);
+        let Some(buffer) = c.buffers.get(from).filter(|b| b.saveable()) else {
+            continue;
+        };
+        if c.buffers
+            .get(&key)
+            .is_some_and(|b| b.dirty() || b.uncertain || b.remote.is_some())
+            || c.busy("load", &key)
+            || c.busy("save", &key)
+        {
+            continue;
+        }
+        total = total
+            .saturating_add(buffer.baseline.content.len())
+            .saturating_add(buffer.content.len());
+        if drafts.len() == 32 || total > 16 * 1024 * 1024 {
+            c.status = "Draft transfer is limited to 32 files and 16 MiB. Close other drafts after saving or copy smaller drafts first.".into();
+            return;
+        }
+        drafts.push((
+            key,
+            DraftCopy {
+                base: buffer.baseline.content.clone(),
+                content: buffer.content.clone(),
+            },
+        ));
+    }
+    if drafts.is_empty() {
+        c.status =
+            "No eligible drafts to copy. Resolve conflicts and wait for pending reads or saves."
+                .into();
+        return;
+    }
+    for (key, draft) in drafts {
+        c.enqueue(Operation::CopyFolderDraft {
+            key,
+            draft,
+            lease: lease.clone(),
+        });
+    }
+}
+
+pub(super) fn apply_copy(
+    w: &mut World,
+    c: &mut Code,
+    key: Key,
+    draft: DraftCopy,
+    lease: Lease,
+    result: Result<Value, String>,
+) {
+    let Some(work) = key.0.work() else {
+        return;
+    };
+    if current_lease(c, work) != Some(&lease) {
+        c.status = "Editing ownership changed. Folder drafts remain unchanged.".into();
+        return;
+    }
+    if c.buffers
+        .get(&key)
+        .is_some_and(|b| b.dirty() || b.uncertain || b.remote.is_some())
+    {
+        c.status = format!(
+            "{} already has a draft in the undertaking; neither draft was changed.",
+            key.1
+        );
+        return;
+    }
+    let source = match result.and_then(|value| super::source(&value, &key)) {
+        Ok(source) if !source.readonly && source.content == draft.base => source,
+        _ => {
+            c.status = format!(
+                "Could not copy {}: the undertaking must have a writable file matching the folder draft's base. Folder draft retained.",
+                key.1
+            );
+            return;
+        }
+    };
+    let mut target = new_buffer(source);
+    target.content = draft.content;
+    c.buffers.insert(key.clone(), target);
+    c.open_tab(&key);
+    if c.selected.as_deref() == Some(work) && c.key().is_none() {
+        c.select_key(&key);
+    }
+    ensure_view(w, c, &key);
+    c.status = format!(
+        "Copied {} into the undertaking editor. Nothing was saved.",
+        key.1
+    );
 }

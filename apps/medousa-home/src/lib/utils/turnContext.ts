@@ -16,5 +16,6 @@ export function composerContext(source: string, references: TurnResourceReferenc
   return resourceContext(source, [...references, ...(note ? [noteResource(note, workshopId)] : [])]);
 }
 export function referenceKey(ref: TurnResourceReference): string {
+  if (ref.kind === "folder_file") return JSON.stringify(["folder", ref.folder_id, ref.path]);
   return ref.kind === "vault_note" ? `note:${ref.root_id}:${ref.path}` : ref.kind === "code_project" ? `code:${ref.work_id}` : `create:${ref.document_id}:${ref.snapshot_id ?? ""}:${(ref.selected_ids ?? []).join(",")}`;
 }

@@ -520,3 +520,27 @@ pub(crate) async fn language_document(
     })
     .await
 }
+
+pub(crate) fn valid_reference_path(path: &str) -> bool {
+    crate::folders_fs::validate_file_path(path).is_ok()
+}
+
+pub(crate) async fn read_reference(
+    id: String,
+    path: String,
+) -> std::result::Result<String, DeclaredApiError> {
+    let state = FolderState::for_daemon(
+        crate::paths::medousa_data_dir(),
+        crate::daemon::forge_host::forge_root(),
+    );
+    run(state, HeaderMap::new(), VaultIoClass::Scan, move |s| {
+        with_root(s, &id, |f| match f.read(&path, false)? {
+            FolderFileResponse::Text { content, .. } => Ok(content),
+            _ => Err(FolderError::new(
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Folder reference is not bounded text",
+            )),
+        })
+    })
+    .await
+}

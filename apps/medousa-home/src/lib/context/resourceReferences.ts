@@ -13,5 +13,6 @@ export function removeReferenceToken(value: string, token: ReferenceToken): { va
   return { value: value.slice(0, token.start) + value.slice(token.end), cursor: token.start };
 }
 export function referenceLabel(reference: TurnResourceReference): string {
+  if (reference.kind === "folder_file") return reference.path;
   return reference.title || (reference.kind === "vault_note" ? reference.path : reference.kind === "code_project" ? reference.work_id : reference.document_id);
 }

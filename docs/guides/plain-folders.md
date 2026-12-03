@@ -15,8 +15,12 @@ For supported languages, install workshop language packages and use the folder
 editor’s Hover, Definition, Symbols and Diagnostics actions. These actions
 currently query the saved copy. **Open in Terminal** uses the native co-located
 shell. For Git folders, **Start undertaking here** asks before registering an
-isolated undertaking. It leaves folder drafts intact. **Reference saved file in
-Chat** adds a bounded read-only excerpt to the composer for review before send.
+isolated undertaking. After **Begin editing**, explicitly copy eligible drafts
+into its editor; copying never saves to either checkout. A draft whose saved
+base does not match the undertaking file stays in the folder. **Reference saved
+file in Chat** adds a removable read-only reference to the composer. The daemon
+reads a bounded excerpt of the saved file at send time with the sender's content
+read permission. It never attaches unsaved text or grants access to the folder.
 
 ## Disposable post-F5 dry run (owner, not yet run)
 
@@ -44,15 +48,19 @@ roots. Do not deploy or use production credentials.
 4. **F4 — Rust and TS.** Give each root a minimal Rust workspace and a minimal
    `tsconfig.json` project with same-named symbols but distinct definitions.
    With workshop language packages installed, verify diagnostics for an
-   intentional type error, hover, `⌘⇧O` symbols and `F12` navigation in each.
-   Check overlap between parent and nested root registrations and verify no
+   intentional unsaved type error, hover, `⌘⇧O` symbols and `F12` navigation in each.
+   Confirm the draft does not land on disk. Check overlap between parent and nested root registrations and verify no
    cross-root result opens. Repeat an existing undertaking lookup unchanged.
 5. **F5 — bridges.** In A run `pwd` in the new terminal tab; verify no Forge
    attempt. In a disposable committed Git root dirty a buffer, confirm Start
-   undertaking here, verify its separate group shows committed content, then
-   return to the original folder and confirm the unsaved edit remains. Attach
-   the saved file to a disposable chat; review the excerpt before sending and
-   confirm the reference grants no editor, terminal or filesystem authority.
+   undertaking here, and verify its separate group starts from committed content.
+   Begin editing the undertaking, then explicitly choose **Copy unsaved folder
+   drafts into editor**. Verify the new tab is dirty but neither checkout was
+   written; the original tab and its draft are unchanged. Save in the
+   undertaking only if intended, through its usual edit and Review flow.
+   Attach a folder file to a disposable chat. Confirm the composer lists a
+   saved-file reference (not pasted text), it can be removed before sending,
+   and the resolved content excludes the draft and grants no filesystem access.
 
 After testing, close disposable shells, forget the folders and remove only the
 explicitly disposable workshop and fixtures.

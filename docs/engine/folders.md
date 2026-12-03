@@ -137,5 +137,11 @@ and root-relative `path` instead of a Forge `work_id`, attempt, or file URI on
 `/v1/code/symbols`, and `/v1/code/lsp`. The daemon chooses the root and URI;
 folder sessions are separate from Forge sessions, and the socket is scoped to
 its authorized document. Language servers are optional workshop packages.
-Native toolbar queries use saved content; generic Code RPC/agent writes are
-not authorized by a folder grant.
+Native toolbar queries additionally use `POST /v1/code/request` with
+`folder_id`, relative `path`, `action` (`hover`, `definition`, `symbols`, or
+`diagnostics`), zero-based `line` and UTF-16 `character`, and `text` (up to 512
+KiB). These requests require the existing native Code and content-read
+permissions. The buffer is opened only in memory in a private editor session;
+definition responses identify authorized targets by relative `path` and
+zero-based `line`. A folder reference never grants generic Code RPC or agent
+write access.

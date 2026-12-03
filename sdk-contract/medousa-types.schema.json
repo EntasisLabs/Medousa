@@ -9310,6 +9310,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -20807,6 +20829,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -30219,6 +30263,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -39579,6 +39645,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -41566,6 +41654,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -43242,6 +43352,28 @@
                 ]
               },
               "title": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
                 "type": "string"
               }
             }
