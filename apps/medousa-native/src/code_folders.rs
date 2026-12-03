@@ -55,7 +55,7 @@ pub(super) enum Request {
     Tree(String, String),
     Read(Key),
     Watch(String),
-    Language(Key, LanguageAction, usize, usize),
+    Language(Key, LanguageAction, usize, usize, DraftQuery),
     Index(String),
     Undertake(FolderRoot),
     Search(String, String),
@@ -76,7 +76,7 @@ impl Request {
             Self::Undertake(root) => format!("plain:undertake:{:?}", root.id),
             Self::Index(id) => format!("plain:index:{id:?}"),
             Self::Search(id, q) => format!("plain:search:{id:?}:{q:?}"),
-            Self::Language(k, action, _, _) => format!("plain:language:{k:?}:{action:?}"),
+            Self::Language(k, action, _, _, _) => format!("plain:language:{k:?}:{action:?}"),
             Self::Watch(id) => format!("plain:stream:{id:?}"),
             Self::Read(key) => file_tag("load", key),
             Self::Write(key, ..) | Self::Create { draft: key, .. } => file_tag("save", key),
@@ -189,21 +189,11 @@ pub(super) async fn execute(
             )
             .await
         }
-        Request::Language((Origin::Folder(id), path), action, line, character) => {
-            let op = match action {
-                LanguageAction::Hover => ops::CODE_HOVER_GET,
-                LanguageAction::Definition => ops::CODE_DEFINITION_GET,
-                LanguageAction::Symbols => ops::CODE_SYMBOLS_GET,
-                LanguageAction::Diagnostics => ops::CODE_DIAGNOSTICS_GET,
-            };
-            http.get_query(
-                op.path,
-                &[
-                    ("folder_id", id.clone()),
-                    ("path", path.clone()),
-                    ("line", line.to_string()),
-                    ("character", character.to_string()),
-                ],
+        Request::Language((Origin::Folder(id), path), action, line, character, draft) => {
+            http.post(
+                ops::CODE_REQUEST_POST.path,
+                &json!({"folder_id":id,"path":path,
+                "action":action,"line":line,"character":character,"text":draft.0}),
             )
             .await
         }
@@ -413,8 +403,16 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
             Err(e) => c.plain.notice = format!("Could not load folder: {e}"),
         },
-        Request::Language(key, action, _, _) => {
-            if c.key().as_ref() == Some(&key) {
+        Request::Language(key, action, _, _, draft) => {
+            if c.key().as_ref() == Some(&key)
+                && c.buffers
+                    .get(&key)
+                    .is_some_and(|buffer| buffer.content == draft.0)
+                && c.views
+                    .get(&key)
+                    .and_then(|view| w.resource::<SourceDocuments>()?.get(view.document))
+                    .is_none_or(|doc| !doc.is_composing() && doc.text() == draft.0)
+            {
                 match result {
                     Ok(value) => show_language(w, c, key, action, value),
                     Err(error) => c.plain.language_status = error,
@@ -1145,12 +1143,14 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                     })
                     .unwrap_or(0);
                 let (line, character) = workbench::position(&b.content, head);
-                c.plain.language_status = if b.dirty() {
-                    "Language results use the saved copy.".into()
-                } else {
-                    String::new()
-                };
-                send(c, Request::Language(key, action, line, character));
+                if b.content.len() > 512 * 1024 || b.baseline.readonly {
+                    c.plain.language_status =
+                        "Language queries require a complete text buffer up to 512 KiB.".into();
+                    return;
+                }
+                let draft = DraftQuery(b.content.clone());
+                c.plain.language_status = "Querying language server…".into();
+                send(c, Request::Language(key, action, line, character, draft));
             }
         }
         Action::Terminal(id) => {
@@ -1615,7 +1615,15 @@ pub(super) fn finder_key(w: &World, c: &Code, enter: bool) -> Option<super::Acti
     search.then_some(super::Action::Plain(Action::Search))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
+pub(super) struct DraftQuery(String);
+impl std::fmt::Debug for DraftQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftQuery").finish_non_exhaustive()
+    }
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum LanguageAction {
     Hover,
     Definition,
@@ -1634,24 +1642,9 @@ fn show_language(w: &mut World, c: &mut Code, key: Key, action: LanguageAction, 
                 .as_array()
                 .and_then(|rows| rows.first())
                 .unwrap_or(rows);
-            let uri = row
-                .get("targetUri")
-                .or_else(|| row.get("uri"))
-                .and_then(Value::as_str);
-            let root = c
-                .plain
-                .roots
-                .iter()
-                .find(|root| matches!(&key.0, Origin::Folder(id) if *id == root.id));
-            if let Some(path) = uri
-                .zip(root)
-                .and_then(|(uri, root)| workbench::location_path(uri, &root.path))
-            {
-                let line = row
-                    .pointer("/targetSelectionRange/start/line")
-                    .or_else(|| row.pointer("/range/start/line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+            if let Some(path) = row["path"].as_str().map(str::to_owned) {
+                let line = row["line"].as_u64().unwrap_or(0) as usize;
+                c.plain.language_status.clear();
                 let target = (key.0, path);
                 open(w, c, target.clone());
                 workbench::queue_jump(c, target, line + 1);
