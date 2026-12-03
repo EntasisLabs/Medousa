@@ -31,10 +31,26 @@ pub(super) struct State {
     autosaves: HashMap<Key, Instant>,
     autosave_wake: Option<(Instant, TimerHandle)>,
     focused: Option<Key>,
+    // Files left under "When focus leaves" that still need their save.
+    leaving: HashSet<Key>,
+    // Quick Open lists to rebuild, and the earliest time to do it.
+    stale: HashSet<String>,
+    index_due: HashMap<String, Instant>,
+    // Text fields outlive redraws, which keeps their focus and caret.
+    fields: HashMap<String, Entity>,
+    parked: Option<Entity>,
+    naming: Option<Naming>,
+    trash: Option<Key>,
     language_status: String,
     undertaking_confirm: Option<String>,
     // Only newly created isolated undertakings have a folder bridge.
     transfer_sources: HashMap<String, String>,
+}
+#[cfg(test)]
+impl State {
+    pub fn left(&mut self, key: &Key) {
+        self.leaving.insert(key.clone());
+    }
 }
 #[derive(Default)]
 struct Browser {
@@ -46,6 +62,19 @@ struct SaveAs {
     key: Key,
     root: Option<String>,
     path: String,
+    field: Option<Entity>,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Name {
+    File,
+    Folder,
+    Rename,
+}
+struct Naming {
+    kind: Name,
+    /// The folder to create in, or the entry to rename.
+    key: Key,
+    name: String,
     field: Option<Entity>,
 }
 #[derive(Clone)]
@@ -64,6 +93,11 @@ pub(super) enum Request {
     Browse(String),
     PickLocal,
     Register(String),
+    /// Register a recent folder again: it may be on a remounted disk.
+    Reopen(FolderRoot),
+    Make(Key, FolderCreateKind),
+    Rename(Key, String),
+    Trash(Key, Option<String>),
     Tree(String, String),
     Read(Key),
     Watch(String),
@@ -84,6 +118,10 @@ impl Request {
             Self::List => "plain:list".into(),
             Self::Browse(_) => "plain:browse".into(),
             Self::PickLocal | Self::Register(_) => "plain:register".into(),
+            Self::Reopen(root) => format!("plain:reopen:{:?}", root.id),
+            Self::Make(key, _) | Self::Rename(key, _) | Self::Trash(key, _) => {
+                format!("plain:manage:{key:?}")
+            }
             Self::Tree(root, path) => format!("plain:tree:{root:?}:{path:?}"),
             Self::Undertake(root) => format!("plain:undertake:{:?}", root.id),
             Self::Index(id) => format!("plain:index:{id:?}"),
@@ -122,6 +160,12 @@ pub(super) enum Action {
     Search,
     CloseFinder,
     Hit(Key, usize),
+    StartName(Name, Key),
+    FinishName,
+    CancelName,
+    Trash(Key, bool),
+    CancelTrash,
+    CopyPath(Key),
 }
 
 fn folder_id(key: &Key) -> Result<&str, medousa_sdk::SdkError> {
@@ -148,9 +192,42 @@ pub(super) async fn execute(
             http.get_query(ops::FOLDERS_BROWSE_GET.path, &[("path", path.clone())])
                 .await
         }
-        Request::PickLocal | Request::Register(_) => {
+        Request::Make(key, kind) => {
+            http.post(
+                &route(ops::FOLDERS_BY_ID_FILE_POST, folder_id(key)?),
+                &FolderCreateRequest {
+                    path: key.1.clone(),
+                    kind: *kind,
+                    content: None,
+                },
+            )
+            .await
+        }
+        Request::Rename(key, destination) => {
+            http.patch(
+                &route(ops::FOLDERS_BY_ID_FILE_PATCH, folder_id(key)?),
+                &FolderMoveRequest {
+                    path: key.1.clone(),
+                    destination: destination.clone(),
+                },
+            )
+            .await
+        }
+        Request::Trash(key, digest) => {
+            let mut path = format!(
+                "{}?path={}",
+                route(ops::FOLDERS_BY_ID_FILE_DELETE, folder_id(key)?),
+                urlencoding::encode(&key.1)
+            );
+            if let Some(digest) = digest {
+                path += &format!("&expected_digest={}", urlencoding::encode(digest));
+            }
+            http.delete(&path).await
+        }
+        Request::PickLocal | Request::Register(_) | Request::Reopen(_) => {
             let path = match request {
                 Request::Register(path) => path.clone(),
+                Request::Reopen(root) => root.path.clone(),
                 _ => {
                     let Some(handle) = rfd::AsyncFileDialog::new()
                         .set_title("Open Folder")
@@ -216,26 +293,7 @@ pub(super) async fn execute(
             .await
         }
         Request::Language(..) => unreachable!("folder language request without a folder"),
-        Request::Watch(id) => {
-            use futures_util::StreamExt as _;
-            use medousa_sdk::streaming::{SseLineStream, decode_sse_json};
-            let path = route(ops::FOLDERS_BY_ID_STREAM_GET, id);
-            let mut stream =
-                SseLineStream::new(client.transport().stream_sse(client.base_url(), path));
-            tokio::time::timeout(Duration::from_secs(24), async {
-                while let Some(frame) = stream.next().await {
-                    let batch: FolderChangeBatch = decode_sse_json(&frame?)?;
-                    if batch.reset || !batch.changes.is_empty() {
-                        return Ok(serde_json::to_value(batch)?);
-                    }
-                }
-                Err(medousa_sdk::SdkError::Transport(
-                    "Folder stream closed".into(),
-                ))
-            })
-            .await
-            .map_err(|_| medousa_sdk::SdkError::Transport("Folder stream timed out".into()))?
-        }
+        Request::Watch(_) => unreachable!("folder changes are streamed"),
         Request::Read(key) => {
             http.get_query(
                 &route(ops::FOLDERS_BY_ID_FILE_GET, folder_id(key)?),
@@ -268,7 +326,35 @@ pub(super) async fn execute(
     }
 }
 
+/// Deliver change batches while the stream stays open. `Ok(())` is its normal
+/// end; the next stream opens with a reset, so nothing is missed in between.
+pub(super) async fn watch(
+    client: &MedousaClient,
+    id: &str,
+    mut deliver: impl FnMut(Value) -> bool,
+) -> Result<(), medousa_sdk::SdkError> {
+    use futures_util::StreamExt as _;
+    use medousa_sdk::streaming::{SseLineStream, decode_sse_json};
+    let path = route(ops::FOLDERS_BY_ID_STREAM_GET, id);
+    let mut stream = SseLineStream::new(client.transport().stream_sse(client.base_url(), path));
+    // The daemon ends a stream after five minutes. Past that it is a dead link.
+    let end = tokio::time::Instant::now() + Duration::from_secs(330);
+    while let Ok(Some(frame)) = tokio::time::timeout_at(end, stream.next()).await {
+        let batch: FolderChangeBatch = decode_sse_json(&frame?)?;
+        if (batch.reset || !batch.changes.is_empty()) && !deliver(serde_json::to_value(batch)?) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn send(c: &mut Code, request: Request) {
+    if let Request::Index(id) = &request {
+        c.plain.stale.remove(id);
+        c.plain
+            .index_due
+            .insert(id.clone(), Instant::now() + Duration::from_secs(10));
+    }
     c.enqueue(Operation::Plain(request));
 }
 fn pending(c: &Code, request: &Request) -> bool {
@@ -311,6 +397,7 @@ pub(super) fn open(w: &mut World, c: &mut Code, key: Key) {
 }
 
 pub(super) fn closed(c: &mut Code, key: &Key) {
+    c.plain.leaving.remove(key);
     c.plain.invalidated.remove(key);
     c.plain.autosaves.remove(key);
     c.plain.metadata.remove(key);
@@ -339,7 +426,15 @@ pub(super) fn save(c: &mut Code, key: Key) {
             c.redraw = true;
         }
     } else if let Some(b) = c.buffers.get(&key).filter(|b| b.saveable()) {
-        let request = Request::Write(key, b.content.clone(), b.baseline.digest.clone());
+        let request = Request::Write(key.clone(), b.content.clone(), b.baseline.digest.clone());
+        // A read that started first may answer with the older file. Read again
+        // after the save instead; the digest still guards the write.
+        if c.pending
+            .remove(&Request::Read(key.clone()).tag())
+            .is_some()
+        {
+            c.plain.invalidated.insert(key);
+        }
         send(c, request);
     }
 }
@@ -415,6 +510,58 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                 Err(e) => c.plain.notice = format!("Could not open folder: {e}"),
             }
         }
+        Request::Reopen(old) => {
+            // Without permission to register, the existing grant still works.
+            if let Ok(root) = parse::<FolderRoot>(result) {
+                c.plain.roots.retain(|r| r.id != root.id);
+                let tree = (root.id.clone(), String::new());
+                if !c.plain.trees.contains_key(&tree) {
+                    c.plain.notice.clear();
+                    c.pending
+                        .remove(&Request::Tree(tree.0.clone(), tree.1.clone()).tag());
+                    send(c, Request::Tree(tree.0, tree.1));
+                }
+                c.plain.watch_due.remove(&old.id);
+                c.plain.roots.insert(0, root);
+            }
+        }
+        Request::Make(key, kind) => match result {
+            Ok(_) => {
+                refresh_parent(c, &key);
+                if kind == FolderCreateKind::File {
+                    open(w, c, key);
+                }
+            }
+            Err(e) => c.plain.notice = manage_error("create", &key.1, &e),
+        },
+        Request::Rename(from, to) => match result {
+            Ok(_) => {
+                let target = (from.0.clone(), to);
+                let moved = affected(c, &from);
+                for key in moved {
+                    let path = format!("{}{}", target.1, &key.1[from.1.len()..]);
+                    rekey(w, c, &key, &(key.0.clone(), path));
+                }
+                forget_tree(c, &from);
+                refresh_parent(c, &from);
+                refresh_parent(c, &target);
+            }
+            Err(e) => c.plain.notice = manage_error("rename", &from.1, &e),
+        },
+        Request::Trash(key, _) => match result {
+            Ok(_) => {
+                for open in affected(c, &key) {
+                    // Typing can resume while the request runs; keep that draft.
+                    if c.buffers.get(&open).is_some_and(|b| !b.dirty()) {
+                        c.pending.remove(&file_tag("load", &open));
+                        close_tab(w, c, &open, true);
+                    }
+                }
+                forget_tree(c, &key);
+                refresh_parent(c, &key);
+            }
+            Err(e) => c.plain.notice = manage_error("delete", &key.1, &e),
+        },
         Request::Tree(id, path) => match parse(result) {
             Ok(tree) => {
                 c.plain.trees.insert((id, path), tree);
@@ -471,23 +618,27 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
         }
         Request::Watch(id) => {
-            let batch = parse::<FolderChangeBatch>(result);
-            let delay = if batch.is_ok() { 1 } else { 5 };
-            c.plain
-                .watch_due
-                .insert(id.clone(), Instant::now() + Duration::from_secs(delay));
-            let batch = batch.unwrap_or(FolderChangeBatch {
-                reset: true,
-                changes: Vec::new(),
-            });
-            if batch.reset || !batch.changes.is_empty() {
-                c.plain.indexes.remove(&id);
+            let ended = result.as_ref().is_ok_and(Value::is_null);
+            let Ok(batch) = parse::<FolderChangeBatch>(result) else {
+                let delay = Duration::from_secs(if ended { 1 } else { 5 });
+                c.plain.watch_due.insert(id, Instant::now() + delay);
+                return;
+            };
+            // The list on screen stays usable until its replacement arrives.
+            if batch.reset {
                 let index = Request::Index(id.clone());
                 // The old listing may predate a missed or coalesced event.
                 c.pending.remove(&index.tag());
+                c.plain.stale.insert(id.clone());
                 if c.plain.finder == Some(false) {
                     send(c, index);
                 }
+            } else if batch
+                .changes
+                .iter()
+                .any(|change| change.kind != FolderChangeKind::Changed)
+            {
+                c.plain.stale.insert(id.clone());
             }
             let origin = Origin::Folder(id.clone());
             let affects = |path: &str, changed: &str| {
@@ -608,36 +759,12 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                         content: text,
                         readonly: false,
                     };
-                    if let Some(mut b) = c.buffers.remove(&draft) {
+                    if let Some(b) = c.buffers.get_mut(&draft) {
                         b.baseline = baseline;
-                        c.buffers.insert(target.clone(), b);
                     }
-                    if let Some(view) = c.views.remove(&draft) {
-                        c.views.insert(target.clone(), view);
-                    }
-                    for key in &mut c.open_tabs {
-                        if *key == draft {
-                            *key = target.clone();
-                        }
-                    }
-                    if c.find_open.remove(&draft) {
-                        c.find_open.insert(target.clone());
-                    }
-                    if c.workspace_visible.remove(&draft) {
-                        c.workspace_visible.insert(target.clone());
-                    }
-                    if c.key().as_ref() == Some(&draft) {
-                        c.clear_key(&draft.0);
-                        c.select_key(&target);
-                    } else if c.plain.current.get(&draft.0) == Some(&draft.1) {
-                        c.clear_key(&draft.0);
-                    }
+                    rekey(w, c, &draft, &target);
                     c.plain.save_as = None;
-                    if let Origin::Folder(id) = &target.0 {
-                        let parent = target.1.rsplit_once('/').map_or("", |(p, _)| p);
-                        send(c, Request::Tree(id.clone(), parent.into()));
-                    }
-                    sync_view(w, c, &target);
+                    refresh_parent(c, &target);
                 }
                 outcome => {
                     let e = outcome
@@ -652,9 +779,100 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
     }
 }
 
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+fn refresh_parent(c: &mut Code, key: &Key) {
+    if let Origin::Folder(id) = &key.0 {
+        let request = Request::Tree(id.clone(), parent_of(&key.1).into());
+        // A listing already under way may predate the change.
+        c.pending.remove(&request.tag());
+        send(c, request);
+        c.plain.stale.insert(id.clone());
+    }
+}
+/// `key` itself or anything inside it.
+fn within(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+fn affected(c: &Code, key: &Key) -> Vec<Key> {
+    c.buffers
+        .keys()
+        .filter(|open| open.0 == key.0 && within(&open.1, &key.1))
+        .cloned()
+        .collect()
+}
+fn forget_tree(c: &mut Code, key: &Key) {
+    let Origin::Folder(id) = &key.0 else { return };
+    let gone = |(root, path): &(String, String)| root == id && within(path, &key.1);
+    c.plain.trees.retain(|scope, _| !gone(scope));
+    c.plain.expanded.retain(|scope| !gone(scope));
+}
+fn manage_error(verb: &str, path: &str, error: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if error.contains("409") {
+        format!("Could not {verb} {name}: that name is taken, or the file changed on disk.")
+    } else {
+        format!("Could not {verb} {name}: {error}")
+    }
+}
+/// Keep an open file's draft, undo history and tab under its new name.
+fn rekey(w: &mut World, c: &mut Code, from: &Key, to: &Key) {
+    if c.pending.remove(&file_tag("load", from)).is_some() || c.plain.invalidated.remove(from) {
+        c.plain.invalidated.insert(to.clone());
+    }
+    if let Some(buffer) = c.buffers.remove(from) {
+        c.buffers.insert(to.clone(), buffer);
+    }
+    if let Some(view) = c.views.remove(from) {
+        c.views.insert(to.clone(), view);
+    }
+    if let Some(metadata) = c.plain.metadata.remove(from) {
+        c.plain.metadata.insert(to.clone(), metadata);
+    }
+    if let Some(due) = c.plain.autosaves.remove(from) {
+        c.plain.autosaves.insert(to.clone(), due);
+    }
+    for key in &mut c.open_tabs {
+        if key == from {
+            *key = to.clone();
+        }
+    }
+    if c.find_open.remove(from) {
+        c.find_open.insert(to.clone());
+    }
+    if c.workspace_visible.remove(from) {
+        c.workspace_visible.insert(to.clone());
+    }
+    if c.key().as_ref() == Some(from) {
+        c.clear_key(&from.0);
+        c.select_key(to);
+    } else if c.plain.current.get(&from.0) == Some(&from.1) {
+        c.clear_key(&from.0);
+        if from.0 == to.0 {
+            c.plain.current.insert(to.0.clone(), to.1.clone());
+        }
+    }
+    if c.views.contains_key(to) {
+        sync_view(w, c, to);
+    }
+}
+
 pub(super) fn tick(w: &mut World, c: &mut Code) {
     autosave(w, c);
     let now = Instant::now();
+    let mut deadline = None;
+    if c.plain.finder == Some(false) {
+        for id in c.plain.stale.clone() {
+            let due = c.plain.index_due.get(&id).copied().unwrap_or(now);
+            if due > now {
+                deadline = Some(deadline.map_or(due, |at: Instant| at.min(due)));
+            } else if !pending(c, &Request::Index(id.clone())) {
+                send(c, Request::Index(id));
+            }
+        }
+    }
     let ready = c
         .plain
         .invalidated
@@ -685,12 +903,11 @@ pub(super) fn tick(w: &mut World, c: &mut Code) {
         .keys()
         .filter(|tag| tag.starts_with("plain:stream:"))
         .count();
-    let mut deadline = None;
-    for (due, id) in roots.into_iter().take(4usize.saturating_sub(in_flight)) {
+    for (due, id) in roots.into_iter().take(16usize.saturating_sub(in_flight)) {
         if due <= now {
             send(c, Request::Watch(id));
         } else {
-            deadline.get_or_insert(due);
+            deadline = Some(deadline.map_or(due, |at: Instant| at.min(due)));
         }
     }
     if c.plain.watch_wake.as_ref().map(|(at, _)| *at) != deadline {
@@ -798,7 +1015,39 @@ fn comparison(disk: &str, draft: &str) -> (Value, bool) {
 fn button(w: &mut World, p: Entity, c: &mut Code, label: &str, action: Action, enabled: bool) {
     super::button(w, p, c, label, super::Action::Plain(action), enabled);
 }
-fn field(w: &mut World, p: Entity, name: &str, value: &str) -> Entity {
+/// Set fields aside while a redraw rebuilds everything around them.
+pub(super) fn park_fields(w: &mut World, c: &mut Code) {
+    let parked = *c
+        .plain
+        .parked
+        .get_or_insert_with(|| w.spawn((Layout::row(),)));
+    w.insert(parked, Hidden);
+    for field in c.plain.fields.values() {
+        set_parent(w, *field, parked);
+    }
+}
+/// Drop the fields the redraw no longer shows.
+pub(super) fn drop_unused_fields(w: &mut World, c: &mut Code) {
+    for unused in c.plain.parked.map_or(Vec::new(), |p| children_of(w, p)) {
+        c.plain.fields.retain(|_, field| *field != unused);
+        despawn(w, unused);
+    }
+}
+fn focus(w: &mut World, e: Entity) {
+    if let Some(focus) = w.resource_mut::<Focus>() {
+        focus.entity = Some(e);
+    }
+}
+/// The field called `name`, kept from the last redraw unless its text was set
+/// to something else. `grab` focuses a field the first time it appears.
+fn field(w: &mut World, p: Entity, c: &mut Code, name: &str, value: &str, grab: bool) -> Entity {
+    let old = c.plain.fields.get(name).copied();
+    if let Some(e) = old
+        && w.get::<Label>(e).is_some_and(|label| label.text == value)
+    {
+        set_parent(w, e, p);
+        return e;
+    }
     let e = w.spawn((
         Layout {
             width: Size::Fill,
@@ -818,6 +1067,11 @@ fn field(w: &mut World, p: Entity, name: &str, value: &str) -> Entity {
         },
     ));
     set_parent(w, e, p);
+    let focused = w.resource::<Focus>().and_then(|f| f.entity);
+    if old.map_or(grab, |old| focused == Some(old)) {
+        focus(w, e);
+    }
+    c.plain.fields.insert(name.into(), e);
     e
 }
 pub(super) fn capture_fields(w: &World, c: &mut Code) {
@@ -826,9 +1080,13 @@ pub(super) fn capture_fields(w: &World, c: &mut Code) {
     {
         c.plain.query = label.text.clone();
         c.plain.searches.clear();
-        if c.plain.finder == Some(false) {
-            c.redraw = true;
-        }
+        c.plain.first_hit = None;
+        c.redraw = true;
+    }
+    if let Some(form) = &mut c.plain.naming
+        && let Some(label) = form.field.and_then(|e| w.get::<Label>(e))
+    {
+        form.name.clone_from(&label.text);
     }
     if let Some(browser) = &mut c.plain.browser
         && let Some(label) = browser.field.and_then(|e| w.get::<Label>(e))
@@ -875,6 +1133,14 @@ pub(super) fn explorer(w: &mut World, p: Entity, c: &mut Code) {
             .map(|r| r.label.clone())
             .unwrap_or_else(|| "Folder".into());
         caption(w, p, &label);
+        button(
+            w,
+            p,
+            c,
+            "New Folder…",
+            Action::StartName(Name::Folder, (Origin::Folder(id.clone()), String::new())),
+            true,
+        );
         tree(w, p, c, &id, "", 0, &mut 500);
     }
     if c.selected.is_none() {
@@ -1024,7 +1290,6 @@ pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
             );
         }
     }
-    finder(w, p, c);
     if let Some(key) = c.key()
         && let Some(b) = c.buffers.get(&key)
     {
@@ -1037,7 +1302,7 @@ pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
             id,
             Icon::Save,
             if untitled { "Save As…" } else { "Save" },
-            !busy && (untitled || b.saveable()),
+            !c.busy("save", &key) && (untitled || b.saveable()),
         );
         c.actions.insert(id, super::Action::Save);
         if !untitled {
@@ -1055,7 +1320,7 @@ pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
         let busy =
             c.pending.contains_key("plain:browse") || c.pending.contains_key("plain:register");
         caption(w, p, "Open a folder on this workshop");
-        let input = field(w, p, "Workshop folder path", &path);
+        let input = field(w, p, c, "Workshop folder path", &path, true);
         c.plain.browser.as_mut().unwrap().field = Some(input);
         button(w, p, c, "Go to path", Action::BrowseField, !busy);
         button(
@@ -1091,6 +1356,7 @@ pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
             }
         }
     }
+    naming_form(w, p, c);
     if let Some(form) = &mut c.plain.save_as {
         form.field = None;
     }
@@ -1114,7 +1380,7 @@ pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
             );
             button(w, p, c, &label, Action::Destination(folder.id), !busy);
         }
-        let input = field(w, p, "Relative path (e.g. src/file.txt)", &path);
+        let input = field(w, p, c, "Relative path (e.g. src/file.txt)", &path, true);
         c.plain.save_as.as_mut().unwrap().field = Some(input);
         button(
             w,
@@ -1139,6 +1405,97 @@ pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
         );
     }
 }
+fn naming_form(w: &mut World, p: Entity, c: &mut Code) {
+    if let Some(form) = &c.plain.naming {
+        let (kind, name) = (form.kind, form.name.clone());
+        let (title, hint, confirm) = match kind {
+            Name::File => ("New file", "File name", "Create file"),
+            Name::Folder => ("New folder", "Folder name", "Create folder"),
+            Name::Rename => ("Rename", "New name", "Rename"),
+        };
+        let place = if form.key.1.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} · {}", form.key.1)
+        };
+        caption(w, p, &place);
+        let input = field(w, p, c, hint, &name, true);
+        c.plain.naming.as_mut().unwrap().field = Some(input);
+        button(w, p, c, confirm, Action::FinishName, true);
+        button(w, p, c, "Cancel", Action::CancelName, true);
+    }
+    if let Some(key) = c.plain.trash.clone() {
+        caption(w, p, &format!("Move {} to the Trash?", key.1));
+        button(w, p, c, "Move to Trash", Action::Trash(key, true), true);
+        button(w, p, c, "Cancel", Action::CancelTrash, true);
+    }
+}
+/// Explorer menu for one file or folder.
+pub(super) fn menu(c: &Code, key: &Key) -> Vec<(&'static str, super::Action, bool)> {
+    let Origin::Folder(id) = &key.0 else {
+        return Vec::new();
+    };
+    let directory = c
+        .plain
+        .trees
+        .get(&(id.clone(), parent_of(&key.1).to_owned()))
+        .is_some_and(|tree| {
+            tree.entries
+                .iter()
+                .any(|e| e.path == key.1 && e.kind == FolderEntryKind::Directory)
+        });
+    let named = |kind| Action::StartName(kind, key.clone());
+    let mut rows = if directory {
+        vec![
+            ("New File…", named(Name::File)),
+            ("New Folder…", named(Name::Folder)),
+        ]
+    } else {
+        vec![("Open", Action::Open(key.clone()))]
+    };
+    rows.extend([
+        ("Rename…", named(Name::Rename)),
+        ("Copy Relative Path", Action::CopyPath(key.clone())),
+        ("Delete…", Action::Trash(key.clone(), false)),
+    ]);
+    rows.into_iter()
+        .map(|(label, action)| (label, super::Action::Plain(action), true))
+        .collect()
+}
+fn finish_name(c: &mut Code) {
+    let Some(form) = &c.plain.naming else { return };
+    let name = form.name.trim().to_owned();
+    if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', '\0']) {
+        c.plain.notice = "Enter a name without slashes.".into();
+        return;
+    }
+    let (kind, key) = (form.kind, form.key.clone());
+    let folder = match kind {
+        Name::Rename => parent_of(&key.1),
+        _ => &key.1,
+    };
+    let path = if folder.is_empty() {
+        name
+    } else {
+        format!("{folder}/{name}")
+    };
+    let request = match kind {
+        Name::File => Request::Make((key.0, path), FolderCreateKind::File),
+        Name::Folder => Request::Make((key.0, path), FolderCreateKind::Directory),
+        Name::Rename if path == key.1 => {
+            c.plain.naming = None;
+            return;
+        }
+        Name::Rename if affected(c, &key).iter().any(|k| c.busy("save", k)) => {
+            c.plain.notice = "Wait for the save to finish, then rename.".into();
+            return;
+        }
+        Name::Rename => Request::Rename(key, path),
+    };
+    c.plain.naming = None;
+    send(c, request);
+}
+
 pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     capture_fields(w, c);
     if composing(w, c) {
@@ -1162,9 +1519,9 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                     })
                     .unwrap_or(0);
                 let (line, character) = workbench::position(&b.content, head);
-                if b.content.len() > 512 * 1024 || b.baseline.readonly {
+                if b.content.len() > 512 * 1024 {
                     c.plain.language_status =
-                        "Language queries require a complete text buffer up to 512 KiB.".into();
+                        "Language queries work on files up to 512 KiB.".into();
                     return;
                 }
                 let draft = DraftQuery(b.content.clone());
@@ -1227,13 +1584,15 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
         }
         Action::Finder(search) => {
             c.plain.finder = Some(search);
+            c.plain.first_hit = None;
+            c.plain.query_field = None;
             c.plain.query.clear();
             c.plain.searches.clear();
             let ids = c
                 .plain
                 .watched
                 .iter()
-                .filter(|id| !c.plain.indexes.contains_key(*id))
+                .filter(|id| !c.plain.indexes.contains_key(*id) || c.plain.stale.contains(*id))
                 .cloned()
                 .collect::<Vec<_>>();
             if !search {
@@ -1279,7 +1638,50 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                 send(c, Request::Browse(String::new()));
             }
         }
-        Action::Select(id) => select_folder(w, c, id),
+        Action::Select(id) => {
+            select_folder(w, c, id.clone());
+            if let Some(root) = c.plain.roots.iter().find(|root| root.id == id).cloned() {
+                send(c, Request::Reopen(root));
+            }
+        }
+        Action::StartName(kind, key) => {
+            let name = match kind {
+                Name::Rename => key.1.rsplit('/').next().unwrap_or("").to_owned(),
+                _ => String::new(),
+            };
+            c.plain.trash = None;
+            c.plain.naming = Some(Naming {
+                kind,
+                key,
+                name,
+                field: None,
+            });
+        }
+        Action::FinishName => finish_name(c),
+        Action::CancelName => c.plain.naming = None,
+        Action::Trash(key, confirmed) => {
+            c.plain.naming = None;
+            c.plain.trash = None;
+            let open = affected(c, &key);
+            if open
+                .iter()
+                .any(|k| c.buffers[k].dirty() || c.busy("save", k))
+            {
+                c.plain.notice = format!("Save or close the unsaved files in {} first.", key.1);
+            } else if confirmed {
+                let digest = c.buffers.get(&key).map(|b| b.baseline.digest.clone());
+                send(c, Request::Trash(key, digest));
+            } else {
+                c.plain.trash = Some(key);
+            }
+        }
+        Action::CancelTrash => c.plain.trash = None,
+        Action::CopyPath(key) => {
+            if let Some(clipboard) = w.resource_mut::<Clipboard>() {
+                clipboard.text = key.1;
+                clipboard.html.clear();
+            }
+        }
         Action::BrowseField => {
             if let Some(b) = &c.plain.browser {
                 send(c, Request::Browse(b.path.clone()));
@@ -1421,10 +1823,7 @@ fn autosave(w: &mut World, c: &mut Code) {
             .autosaves
             .iter()
             .filter(|(key, _)| {
-                c.buffers.get(*key).is_some_and(Buffer::saveable)
-                    && !c.busy("save", key)
-                    && !c.busy("load", key)
-                    && !c.plain.invalidated.contains(*key)
+                c.buffers.get(*key).is_some_and(Buffer::saveable) && !c.busy("save", key)
             })
             .filter_map(|(key, at)| {
                 if *at <= now {
@@ -1441,15 +1840,22 @@ fn autosave(w: &mut World, c: &mut Code) {
                 save(c, key);
             }
         }
-    } else if mode == Autosave::Focus
-        && previous != focused
-        && !composing(w, c)
-        && let Some(key) = previous
-        && !c.busy("save", &key)
-        && !c.busy("load", &key)
-        && !c.plain.invalidated.contains(&key)
-    {
-        save(c, key);
+    } else if mode == Autosave::Focus {
+        if previous != focused {
+            c.plain.leaving.extend(previous);
+        }
+        if !composing(w, c) {
+            // A save already under way is followed by one for the newer text.
+            for key in std::mem::take(&mut c.plain.leaving) {
+                if c.busy("save", &key) {
+                    c.plain.leaving.insert(key);
+                } else {
+                    save(c, key);
+                }
+            }
+        }
+    } else {
+        c.plain.leaving.clear();
     }
     if c.plain.autosave_wake.as_ref().map(|(at, _)| *at) != next {
         c.plain.autosave_wake = next.map(|at| {
@@ -1505,27 +1911,20 @@ fn group_search_hits(
     rows
 }
 
-fn finder(w: &mut World, p: Entity, c: &mut Code) {
+pub(super) fn finder(w: &mut World, p: Entity, c: &mut Code) {
     let Some(search) = c.plain.finder else { return };
     c.plain.first_hit = None;
-    let initial = c.plain.query_field.is_none()
-        || c.plain
-            .query_field
-            .is_some_and(|e| w.resource::<Focus>().is_some_and(|f| f.entity == Some(e)));
-    let input = field(
-        w,
-        p,
-        if search {
-            "Find in files"
-        } else {
-            "Quick Open"
-        },
-        &c.plain.query,
-    );
-    c.plain.query_field = Some(input);
-    if initial && let Some(f) = w.resource_mut::<Focus>() {
-        f.entity = Some(input);
+    let name = if search {
+        "Find in files"
+    } else {
+        "Quick Open"
+    };
+    let query = c.plain.query.clone();
+    let input = field(w, p, c, name, &query, true);
+    if c.plain.query_field.is_none() {
+        focus(w, input);
     }
+    c.plain.query_field = Some(input);
     if search {
         button(w, p, c, "Search", Action::Search, true);
     }
@@ -1606,7 +2005,20 @@ fn finder(w: &mut World, p: Entity, c: &mut Code) {
     }
 }
 
+/// Enter confirms and Escape cancels the form being typed in, or the finder.
 pub(super) fn finder_key(w: &World, c: &Code, enter: bool) -> Option<super::Action> {
+    let focused = w.resource::<Focus>().and_then(|focus| focus.entity);
+    let typing = |field: Option<Entity>| field.is_some() && field == focused;
+    let form = if typing(c.plain.naming.as_ref().and_then(|f| f.field)) {
+        Some((Action::FinishName, Action::CancelName))
+    } else if typing(c.plain.save_as.as_ref().and_then(|f| f.field)) {
+        Some((Action::Create, Action::CancelSaveAs))
+    } else {
+        None
+    };
+    if let Some((confirm, cancel)) = form {
+        return Some(super::Action::Plain(if enter { confirm } else { cancel }));
+    }
     let search = c.plain.finder?;
     if !enter {
         return Some(super::Action::Plain(Action::CloseFinder));

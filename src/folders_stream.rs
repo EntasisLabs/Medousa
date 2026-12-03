@@ -1,5 +1,6 @@
 //! Bounded, lossy invalidation stream. The filesystem remains authoritative;
-//! a reset or reconnect requires re-reading open files, not replaying events.
+//! a reset requires re-reading open files, not replaying events. Every stream
+//! opens with one, which covers changes made while a client was reconnecting.
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::{Stream, stream};
@@ -17,6 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 const BATCH: usize = 32;
 const QUEUE: usize = 64;
+const SESSION: Duration = Duration::from_secs(300);
 
 struct Watch {
     _watcher: notify::RecommendedWatcher,
@@ -24,6 +26,7 @@ struct Watch {
     receiver: mpsc::Receiver<notify::Result<notify::Event>>,
     overflow: Arc<AtomicBool>,
     root: PathBuf,
+    opened: bool,
 }
 
 pub(super) async fn changes(
@@ -58,7 +61,15 @@ pub(super) async fn changes(
                 let lost = overflow.clone();
                 let failed =
                     |_| FolderError::new(Status::SERVICE_UNAVAILABLE, "folder watch unavailable");
+                let mut noise = super::super::folders_fs::Noise::new(root.clone());
                 let mut watcher = notify::recommended_watcher(move |event| {
+                    let event = match event {
+                        Ok(event) => match relevant(event, &mut noise) {
+                            Some(event) => Ok(event),
+                            None => return,
+                        },
+                        error => error,
+                    };
                     if sender.try_send(event).is_err() {
                         lost.store(true, Ordering::Release);
                     }
@@ -73,27 +84,29 @@ pub(super) async fn changes(
                     receiver,
                     overflow,
                     root,
+                    opened: false,
                 })
             })
         }
     })
     .await?;
-    let end = tokio::time::Instant::now() + Duration::from_secs(20);
-    // Expire sessions to bound resource use and periodically reconcile changes
-    // lost during reconnect or coalesced by an OS watcher.
+    // Expire sessions to bound resource use; the next one opens with a reset.
+    let end = tokio::time::Instant::now() + SESSION;
     Ok(Sse::new(stream::unfold(Some(watch), move |watch| {
         let (state, id, headers) = (state.clone(), id.clone(), headers.clone());
         async move {
             let mut watch = watch?;
-            let first = tokio::time::timeout_at(end, watch.receiver.recv())
-                .await
-                .ok()
-                .flatten();
-            if first.is_some() {
+            let mut raw = Vec::new();
+            let opening = !std::mem::replace(&mut watch.opened, true);
+            if !opening {
+                // The end of a session or watcher closes the stream.
+                let first = tokio::time::timeout_at(end, watch.receiver.recv())
+                    .await
+                    .ok()
+                    .flatten()?;
+                raw.push(first);
                 tokio::time::sleep(Duration::from_millis(125)).await;
             }
-            let mut raw = Vec::new();
-            raw.extend(first);
             while raw.len() < BATCH {
                 match watch.receiver.try_recv() {
                     Ok(event) => raw.push(event),
@@ -101,9 +114,8 @@ pub(super) async fn changes(
                 }
             }
             let root = watch.root.clone();
-            let reset = raw.is_empty()
-                || raw.len() == BATCH
-                || watch.overflow.swap(false, Ordering::AcqRel);
+            let reset =
+                opening || raw.len() == BATCH || watch.overflow.swap(false, Ordering::AcqRel);
             let result = run(state, headers, VaultIoClass::Scan, move |s| {
                 with_root(s, &id, |folder| {
                     if folder.watch_root() != root {
@@ -114,7 +126,7 @@ pub(super) async fn changes(
             })
             .await;
             let (event, next) = match result {
-                Ok(value) => (value, (tokio::time::Instant::now() < end).then_some(watch)),
+                Ok(value) => (value, Some(watch)),
                 Err(_) => (
                     FolderChangeBatch {
                         reset: true,
@@ -133,6 +145,21 @@ pub(super) async fn changes(
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
 }
 
+/// Drop reads and changes nobody browsing the folder can see.
+fn relevant(
+    mut event: notify::Event,
+    noise: &mut super::super::folders_fs::Noise,
+) -> Option<notify::Event> {
+    if event.need_rescan() {
+        return Some(event);
+    }
+    if matches!(event.kind, EventKind::Access(_)) {
+        return None;
+    }
+    event.paths.retain(|path| !noise.drops(path));
+    (!event.paths.is_empty()).then_some(event)
+}
+
 fn batch(
     folder: super::super::folders_fs::Folder<'_>,
     raw: Vec<notify::Result<notify::Event>>,
@@ -146,9 +173,6 @@ fn batch(
         };
         if event.need_rescan() {
             reset = true;
-        }
-        if matches!(event.kind, EventKind::Access(_)) {
-            continue;
         }
         if event.paths.len() > BATCH {
             reset = true;
@@ -175,6 +199,15 @@ fn batch(
                     }
                     EventKind::Remove(_)
                     | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                        FolderChangeKind::Removed
+                    }
+                    // macOS does not say which side of a rename this is.
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+                        if folder.exists(&path) =>
+                    {
+                        FolderChangeKind::Created
+                    }
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => {
                         FolderChangeKind::Removed
                     }
                     _ => FolderChangeKind::Changed,

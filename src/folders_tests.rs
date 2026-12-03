@@ -402,7 +402,7 @@ fn stale_trash_does_not_invoke_os_trash() {
     let protect = Protection::new([f.data.clone()]).unwrap();
     let grant = protect.admit(f.root.to_str().unwrap(), None).unwrap();
     let folder = protect.open(&grant).unwrap();
-    let error = folder.trash("text", &digest(b"older")).unwrap_err();
+    let error = folder.trash("text", Some(&digest(b"older"))).unwrap_err();
     assert_eq!(error.status, Status::CONFLICT);
     assert_eq!(error.current_digest.unwrap(), digest(b"newer"));
     assert_eq!(fs::read(&path).unwrap(), b"newer");
@@ -606,5 +606,104 @@ async fn folder_index_and_search_ignore_excluded_tree_and_return_lines() {
     assert_eq!(
         search["matches"],
         json!([{"path":"visible.txt","line":2,"column":11,"preview":"Needle"}])
+    );
+}
+
+#[tokio::test]
+async fn ignore_rules_hold_past_many_folders() {
+    let f = Fixtures::new();
+    let state = f.state();
+    let id = register_path(&state, &f.root).await;
+    for i in 0..100 {
+        let package = f.root.join(format!("package{i}"));
+        fs::create_dir_all(package.join("node_modules")).unwrap();
+        fs::write(package.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(package.join("node_modules/hidden.js"), "Needle").unwrap();
+        fs::write(package.join("kept.js"), "").unwrap();
+    }
+    let get = |path: String| {
+        let state = &state;
+        async move {
+            request(state, reader(), Method::GET, &path, Value::Null)
+                .await
+                .1
+        }
+    };
+    let index = get(format!("/v1/folders/{id}/index")).await;
+    let paths = index["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 200, "kept.js and .gitignore per package");
+    let search = get(format!("/v1/folders/{id}/search?q=needle")).await;
+    assert_eq!(search["matches"], json!([]));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn reads_do_not_wait_for_folder_mutations() {
+    let f = Fixtures::new();
+    fs::write(f.root.join("a.txt"), "a").unwrap();
+    let state = f.state();
+    let id = register_path(&state, &f.root).await;
+    let _busy = state.0.serial.lock().unwrap();
+    for route in ["file?path=a.txt", "tree", "index", "search?q=a"] {
+        let (status, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request(
+                &state,
+                reader(),
+                Method::GET,
+                &format!("/v1/folders/{id}/{route}"),
+                Value::Null,
+            ),
+        )
+        .await
+        .expect(route);
+        assert_eq!(status, Status::OK);
+    }
+}
+
+#[test]
+fn watch_noise_is_build_output_not_open_files() {
+    let f = Fixtures::new();
+    fs::create_dir_all(f.root.join("app/dist")).unwrap();
+    fs::write(f.root.join(".gitignore"), "target/\n.env\n").unwrap();
+    fs::write(f.root.join("app/.gitignore"), "dist\n").unwrap();
+    let mut noise = crate::folders_fs::Noise::new(f.root.clone());
+    for (path, dropped) in [
+        ("target/debug/a.o", true),
+        ("app/dist/a.js", true),
+        (".git/index", true),
+        ("app/main.rs", false),
+        (".env", false),
+        ("dist/kept.js", false),
+    ] {
+        assert_eq!(noise.drops(&f.root.join(path)), dropped, "{path}");
+    }
+}
+
+#[test]
+fn folders_move_whole_unless_they_hold_a_governed_checkout() {
+    let f = Fixtures::new();
+    fs::create_dir_all(f.root.join("old/.git")).unwrap();
+    fs::write(f.root.join("old/a.png"), b"\0").unwrap();
+    fs::create_dir_all(f.root.join("busy/.medousa-worktree-x")).unwrap();
+    let protect = Protection::new([f.data.clone()]).unwrap();
+    let grant = protect.admit(f.root.to_str().unwrap(), None).unwrap();
+    let folder = protect.open(&grant).unwrap();
+    let rename = |from: &str, to: &str| {
+        folder.move_entry(FolderMoveRequest {
+            path: from.into(),
+            destination: to.into(),
+        })
+    };
+    rename("old", "new").unwrap();
+    assert!(f.root.join("new/a.png").exists());
+    assert!(rename("new", "new/inside").is_err());
+    assert_eq!(
+        rename("busy", "idle").unwrap_err().status,
+        Status::FORBIDDEN
+    );
+    assert_eq!(
+        folder.trash("busy", None).unwrap_err().status,
+        Status::FORBIDDEN
     );
 }

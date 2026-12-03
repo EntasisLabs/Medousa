@@ -87,10 +87,12 @@ registered directory is replaced, it must be explicitly registered again.
   attributes, ACLs, or timestamps.
 - **Create:** send `{path, kind, content?}` with `kind` equal to `file` or
   `directory`. **Move:** send `{path, destination}`; the response `path` is the
-  destination. Only regular files can be moved. Create and move are create-only
+  destination. Files and folders can be moved, except a folder that holds protected
+  storage or a Forge worktree. Create and move are create-only
   at the destination (`409` if it exists).
-- **Trash:** pass `path` and `expected_digest` in the query. This operates on
-  supported UTF-8 text files within the 8 MiB limit. It uses the daemon’s
+- **Trash:** pass `path`, and optionally `expected_digest`, in the query. With a
+  digest, a file that changed on disk is refused with `409`. Folders and binary
+  files have no digest to send. It uses the daemon’s
   recoverable OS trash (`trash` on macOS or `gio trash` on Linux). Restore
   through the OS, not through this API. If the backend is absent, unsupported
   or cannot confirm completion, the daemon returns `501 unavailable_feature`;
@@ -113,8 +115,10 @@ for paired renames and an optional SHA-256 digest of the current file bytes.
 Rename pairing depends on the OS; clients must also handle remove/create.
 The stream includes writes made by Medousa as well as external writers.
 Re-read advertised paths instead of reconstructing file state from events.
-On `reset` or reconnect, reconcile open files with the authoritative GET.
-Streams expire after 20 seconds and there are eight daemon-wide slots;
+Every stream opens with a `reset`, which covers changes made while a client was
+reconnecting. On `reset`, reconcile open files with the authoritative GET.
+Changes inside ignored directories, such as build output, are not reported.
+Streams expire after five minutes and there are 32 daemon-wide slots;
 retry with backoff when slots are busy. There is no replay cursor.
 
 ### Finding files and text
@@ -140,7 +144,9 @@ its authorized document. Language servers are optional workshop packages.
 Native toolbar queries additionally use `POST /v1/code/request` with
 `folder_id`, relative `path`, `action` (`hover`, `definition`, `symbols`, or
 `diagnostics`), zero-based `line` and UTF-16 `character`, and `text` (up to 512
-KiB). These requests require the existing native Code and content-read
+KiB). Drafts use one warm language server per folder, separate from agent
+sessions. While it is still loading the project, the request returns `503`;
+try again in a moment. These requests require the existing native Code and content-read
 permissions. The current editor buffer, including unsaved text, is opened only
 in memory in a private editor session; the query does not save it. Definition
 responses identify authorized targets by relative `path` and zero-based `line`.

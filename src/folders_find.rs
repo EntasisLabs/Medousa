@@ -3,37 +3,46 @@ use super::*;
 
 const FILE_CAP: usize = 200_000;
 const VISIT_CAP: usize = 400_000;
-const BYTE_CAP: usize = 128 * 1024 * 1024;
+const BYTE_CAP: usize = 512 * 1024 * 1024;
 const RESULT_CAP: usize = 500;
 
 impl Folder<'_> {
-    fn find_walk(&self, mut file: impl FnMut(&Rel, u64) -> bool) -> Result<bool> {
+    /// Visit files outside ignored directories. `file` gets the held parent, so
+    /// opening a match never resolves the path from the root again.
+    fn find_walk(&self, mut file: impl FnMut(&StoreRoot, &Rel, u64) -> bool) -> Result<bool> {
         let mut remaining = VISIT_CAP;
-        let mut dirs = vec![Rel(Vec::new())];
+        let mut dirs = vec![(Rel(Vec::new()), Vec::new())];
         let mut truncated = false;
-        let mut ignores = HashMap::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while let Some(relative) = dirs.pop() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Some((relative, mut rules)) = dirs.pop() {
             if remaining == 0 || std::time::Instant::now() >= deadline {
                 return Ok(true);
             }
-            let (entries, visited, capped) = if relative.0.is_empty() {
-                self.held.list_root_utf8_bounded(remaining)?
+            // Verifying each directory covers its files: they are opened
+            // without following links, relative to this handle.
+            let owned = if relative.0.is_empty() {
+                None
             } else {
-                match self
-                    .directory(&relative)
-                    .and_then(|dir| Ok(dir.list_root_utf8_bounded(remaining)?))
-                {
-                    Ok(value) => value,
-                    Err(_) => {
-                        truncated = true;
+                match self.directory(&relative) {
+                    Ok(dir) => Some(dir),
+                    Err(error) => {
+                        truncated |= !matches!(error.status, Status::FORBIDDEN | Status::NOT_FOUND);
                         continue;
                     }
                 }
             };
+            let dir = owned.as_ref().unwrap_or(&self.held);
+            let Ok((entries, visited, capped)) = dir.list_root_utf8_bounded(remaining) else {
+                truncated = true;
+                continue;
+            };
             remaining = remaining.saturating_sub(visited.max(1));
             truncated |= capped;
-            let rules = self.ignore_layers(&relative, &mut ignores);
+            if entries.iter().any(|entry| entry.name == ".gitignore")
+                && let Some(layer) = self.ignore_rules(dir, &relative)
+            {
+                rules.push(std::sync::Arc::new(layer));
+            }
             for entry in entries {
                 if std::time::Instant::now() >= deadline {
                     return Ok(true);
@@ -47,29 +56,16 @@ impl Folder<'_> {
                 child.0.push(entry.name);
                 let is_dir = entry.kind == StoreEntryKind::Directory;
                 let path = child.append_to(self.path);
-                if rules
-                    .iter()
-                    .rev()
-                    .find_map(|rules| {
-                        let m = rules.matched_path_or_any_parents(&path, is_dir);
-                        (!m.is_none()).then(|| m.is_ignore())
-                    })
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if Rel::parse(&child.wire(), false).is_err()
-                    || self.verify_existing(&child, false).is_err()
-                {
+                if is_ignored(&rules, &path, is_dir) || Rel::parse(&child.wire(), false).is_err() {
                     continue;
                 }
                 if is_dir {
-                    if child.0.len() < MAX_IGNORE_LAYERS {
-                        dirs.push(child);
+                    if child.0.len() < MAX_SEGMENTS {
+                        dirs.push((child, rules.clone()));
                     } else {
                         truncated = true;
                     }
-                } else if !file(&child, entry.size) {
+                } else if !file(dir, &child, entry.size) {
                     return Ok(true);
                 }
             }
@@ -80,7 +76,7 @@ impl Folder<'_> {
     pub(in super::super) fn index(&self) -> Result<FolderIndexResponse> {
         let mut paths = Vec::new();
         let mut bytes = 0;
-        let truncated = self.find_walk(|rel, _| {
+        let truncated = self.find_walk(|_, rel, _| {
             let path = rel.wire();
             bytes += path.len();
             if paths.len() == FILE_CAP || bytes > 16 * 1024 * 1024 {
@@ -132,7 +128,7 @@ impl Folder<'_> {
         let mut matches = Vec::new();
         let mut remaining = BYTE_CAP;
         let mut incomplete = false;
-        let truncated = self.find_walk(|rel, size| {
+        let truncated = self.find_walk(|dir, rel, size| {
             if glob
                 .as_ref()
                 .is_some_and(|g| !g.matched(rel.append_to(self.path), false).is_ignore())
@@ -147,7 +143,8 @@ impl Folder<'_> {
             if limit <= size as usize {
                 return false;
             }
-            let Ok(file) = self.held.open_regular_read_file(rel) else {
+            let leaf = Rel(rel.0.last().cloned().into_iter().collect());
+            let Ok(file) = dir.open_regular_read_file(&leaf) else {
                 incomplete = true;
                 return true;
             };

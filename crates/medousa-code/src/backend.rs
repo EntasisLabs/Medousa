@@ -125,7 +125,7 @@ fn data_dir_bin() -> Option<PathBuf> {
     Some(base)
 }
 
-fn resolve_command(command: &str) -> PathBuf {
+pub(crate) fn resolve_command(command: &str) -> PathBuf {
     let as_path = PathBuf::from(command);
     if as_path.is_absolute() && as_path.is_file() {
         return as_path;

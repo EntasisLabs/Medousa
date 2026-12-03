@@ -19,8 +19,8 @@ use super::folders_text::{self as text, MAX_BYTES, TextError};
 pub(super) const MAX_PATH: usize = 4096;
 const MAX_ENTRIES: usize = 1000;
 const MAX_DEPTH: usize = 4;
-const MAX_IGNORE_BYTES: u64 = 32 * 1024;
-const MAX_IGNORE_LAYERS: usize = 64;
+const MAX_IGNORE_BYTES: u64 = 64 * 1024;
+const MAX_SEGMENTS: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct FolderError {
@@ -148,7 +148,7 @@ impl Rel {
             return Err(invalid_path());
         }
         let segments: Vec<_> = path.split('/').collect();
-        if segments.len() > 64 {
+        if segments.len() > MAX_SEGMENTS {
             return Err(invalid_path());
         }
         for name in &segments {
@@ -477,18 +477,7 @@ impl Folder<'_> {
                 continue;
             }
             let is_dir = kind == FolderEntryKind::Directory;
-            let ignored = ignores
-                .iter()
-                .rev()
-                .find_map(|rules| {
-                    let matched = rules.matched_path_or_any_parents(&path, is_dir);
-                    if matched.is_none() {
-                        None
-                    } else {
-                        Some(matched.is_ignore())
-                    }
-                })
-                .unwrap_or(false);
+            let ignored = is_ignored(&ignores, &path, is_dir);
             walk.entries.push(FolderEntry {
                 path: if browse { wire_abs(&path)? } else { wire },
                 name: entry.name,
@@ -502,10 +491,10 @@ impl Folder<'_> {
             if is_dir && depth > 1 {
                 if walk.remaining == 0 {
                     walk.truncated = true;
-                } else if let Err(error) = self.walk(&child, depth - 1, browse, walk) {
-                    if !matches!(error.status, Status::NOT_FOUND | Status::FORBIDDEN) {
-                        return Err(error);
-                    }
+                } else if let Err(error) = self.walk(&child, depth - 1, browse, walk)
+                    && !matches!(error.status, Status::NOT_FOUND | Status::FORBIDDEN)
+                {
+                    return Err(error);
                 }
             }
         }
@@ -520,9 +509,6 @@ impl Folder<'_> {
         (0..=relative.0.len())
             .filter_map(|depth| {
                 let rel = Rel(relative.0[..depth].to_vec());
-                if cache.len() >= MAX_IGNORE_LAYERS && !cache.contains_key(&rel) {
-                    return None;
-                }
                 cache
                     .entry(rel.clone())
                     .or_insert_with(|| self.ignore_layer(&rel).map(std::sync::Arc::new))
@@ -532,13 +518,16 @@ impl Folder<'_> {
     }
 
     fn ignore_layer(&self, rel: &Rel) -> Option<ignore::gitignore::Gitignore> {
-        let name = StorePath::parse(".gitignore").expect("static name");
         let owned = if rel.0.is_empty() {
             None
         } else {
             Some(self.directory(rel).ok()?)
         };
-        let dir = owned.as_ref().unwrap_or(&self.held);
+        self.ignore_rules(owned.as_ref().unwrap_or(&self.held), rel)
+    }
+
+    fn ignore_rules(&self, dir: &StoreRoot, rel: &Rel) -> Option<ignore::gitignore::Gitignore> {
+        let name = StorePath::parse(".gitignore").expect("static name");
         let file = dir.open_regular_read_file(&name).ok()?;
         let mut data = String::new();
         file.take(MAX_IGNORE_BYTES + 1)
@@ -548,7 +537,7 @@ impl Folder<'_> {
             return None;
         }
         let mut rules = ignore::gitignore::GitignoreBuilder::new(rel.append_to(self.path));
-        for line in data.lines().take(256) {
+        for line in data.lines() {
             let _ = rules.add_line(None, line);
         }
         rules.build().ok()
@@ -585,6 +574,10 @@ impl Folder<'_> {
             }
             Err(_) => None,
         }
+    }
+
+    pub(super) fn exists(&self, path: &str) -> bool {
+        Rel::parse(path, false).is_ok_and(|rel| self.held.metadata(&rel).is_ok())
     }
 
     pub(super) fn event_digest(&self, path: &str) -> Option<String> {
@@ -697,32 +690,151 @@ impl Folder<'_> {
         let from = Rel::parse(&req.path, false)?;
         let to = Rel::parse(&req.destination, false)?;
         self.verify_existing(&from, false)?;
-        // Moving a directory can indirectly relocate protected content or
-        // change the meaning of links below it. F0 moves regular files only.
+        self.movable(&from)?;
         let (source, source_leaf) = self.parent(&from)?;
         let (target, target_leaf) = self.parent(&to)?;
         let source = source.as_ref().unwrap_or(&self.held);
         let target = target.as_ref().unwrap_or(&self.held);
         assert_missing(target, &target_leaf)?;
-        source.move_regular_create_only(&source_leaf, target, &target_leaf)?;
+        source.move_create_only(&source_leaf, target, &target_leaf)?;
         Ok(FolderPathResponse {
             path: req.destination,
         })
     }
 
-    pub(super) fn trash(&self, path: &str, expected_digest: &str) -> Result<()> {
+    /// A folder that holds workshop storage or a Forge worktree stays put.
+    fn movable(&self, relative: &Rel) -> Result<()> {
+        fn holds_protected(dir: &StoreRoot, depth: usize) -> Result<bool> {
+            let (entries, _, _) = dir.list_root_utf8_bounded(MAX_ENTRIES)?;
+            for entry in entries {
+                if entry.name != ".git" && reserved(&entry.name) {
+                    return Ok(true);
+                }
+                if depth > 1
+                    && entry.kind == StoreEntryKind::Directory
+                    && let Ok(child) = dir.open_subroot(&Rel(vec![entry.name]))
+                    && holds_protected(&child, depth - 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        self.verify_existing(relative, true)?;
+        if relative.append_to(self.path).is_dir() && holds_protected(&self.directory(relative)?, 3)?
+        {
+            return Err(forbidden());
+        }
+        Ok(())
+    }
+
+    pub(super) fn trash(&self, path: &str, expected_digest: Option<&str>) -> Result<()> {
         let relative = Rel::parse(path, false)?;
-        validate_digest(expected_digest)?;
-        self.verify_existing(&relative, false)?;
+        if let Some(digest) = expected_digest {
+            validate_digest(digest)?;
+        }
+        self.movable(&relative)?;
         let (parent, leaf) = self.parent(&relative)?;
         let parent = parent.as_ref().unwrap_or(&self.held);
-        let (bytes, _) = read_current(parent, &leaf, expected_digest)?;
-        text::decode(&bytes)?;
+        if let Some(digest) = expected_digest {
+            read_current(parent, &leaf, digest)?;
+        }
         super::folders_trash::trash(parent, &leaf.0[0], &relative.append_to(self.path))
     }
 }
 
-type IgnoreCache = HashMap<Rel, Option<std::sync::Arc<ignore::gitignore::Gitignore>>>;
+type IgnoreRules = std::sync::Arc<ignore::gitignore::Gitignore>;
+type IgnoreCache = HashMap<Rel, Option<IgnoreRules>>;
+
+/// Deeper `.gitignore` files win, as in Git.
+fn is_ignored(rules: &[IgnoreRules], path: &Path, is_dir: bool) -> bool {
+    rules
+        .iter()
+        .rev()
+        .find_map(|rules| {
+            let matched = rules.matched_path_or_any_parents(path, is_dir);
+            (!matched.is_none()).then(|| matched.is_ignore())
+        })
+        .unwrap_or(false)
+}
+
+/// Watch events under an ignored directory (build output, dependencies) are
+/// dropped before they reach the bounded queue, so a build cannot force resets.
+/// Ignored files in a visible directory still report: one may be open.
+pub(super) struct Noise {
+    root: PathBuf,
+    ignored: HashMap<PathBuf, bool>,
+    rules: HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
+}
+
+impl Noise {
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            ignored: HashMap::new(),
+            rules: HashMap::new(),
+        }
+    }
+
+    pub(super) fn drops(&mut self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return true;
+        };
+        let names: Vec<_> = relative.iter().map(|name| name.to_owned()).collect();
+        if names.iter().any(|name| name.to_str().is_none_or(reserved)) {
+            return true;
+        }
+        let Some((leaf, parents)) = names.split_last() else {
+            return false;
+        };
+        if leaf == ".gitignore" || self.ignored.len() > 4096 {
+            self.ignored.clear();
+            self.rules.clear();
+        }
+        let mut dir = self.root.clone();
+        for name in parents {
+            dir.push(name);
+            if let Some(ignored) = self.ignored.get(&dir) {
+                if *ignored {
+                    return true;
+                }
+                continue;
+            }
+            let ignored = self.directory_ignored(&dir);
+            self.ignored.insert(dir.clone(), ignored);
+            if ignored {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn directory_ignored(&mut self, dir: &Path) -> bool {
+        let root = self.root.clone();
+        for base in dir.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
+            let rules = self.rules.entry(base.to_owned()).or_insert_with(|| {
+                let file = base.join(".gitignore");
+                // Only a hint for filtering, so a plain bounded read is enough.
+                let meta = std::fs::symlink_metadata(&file).ok()?;
+                if !meta.is_file() || meta.len() > MAX_IGNORE_BYTES {
+                    return None;
+                }
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(base);
+                for line in std::fs::read_to_string(&file).ok()?.lines() {
+                    let _ = builder.add_line(None, line);
+                }
+                builder.build().ok()
+            });
+            if let Some(rules) = rules {
+                let matched = rules.matched(dir, true);
+                if !matched.is_none() {
+                    return matched.is_ignore();
+                }
+            }
+        }
+        false
+    }
+}
 
 struct Walk {
     remaining: usize,

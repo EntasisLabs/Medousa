@@ -647,10 +647,10 @@ impl StoreRoot {
             false,
             "atomic_replace",
             |stage| {
-                if stage == AtomicWriteStage::BeforeRename {
-                    if let Some(check) = before_rename.take() {
-                        check()?;
-                    }
+                if stage == AtomicWriteStage::BeforeRename
+                    && let Some(check) = before_rename.take()
+                {
+                    check()?;
                 }
                 Ok(())
             },
@@ -1056,9 +1056,9 @@ impl StoreRoot {
             .map_err(|error| StoreRootError::io("rename", error))
     }
 
-    /// Atomically move a regular file between exact directory capabilities.
-    /// The destination never replaces an existing entry.
-    pub fn move_regular_create_only(
+    /// Atomically move a regular file or directory between exact directory
+    /// capabilities. The destination never replaces an existing entry.
+    pub fn move_create_only(
         &self,
         from: &impl StoreRootPath,
         target: &Self,
@@ -1067,11 +1067,12 @@ impl StoreRoot {
         let (from_parent, from_leaf) = self.open_parent(from, false, "move_source")?;
         let (to_parent, to_leaf) = target.open_parent(to, false, "move_destination")?;
         reject_symlink(&from_parent, from_leaf, "move_source")?;
-        reject_hard_link(&from_parent, from_leaf, "move_source")?;
         let metadata = from_parent
             .symlink_metadata(from_leaf)
             .map_err(|e| StoreRootError::io("move_source", e))?;
-        if !metadata.is_file() {
+        if metadata.is_file() {
+            reject_hard_link(&from_parent, from_leaf, "move_source")?;
+        } else if !metadata.is_dir() {
             return Err(StoreRootError::InvalidPath("not_regular_file"));
         }
         rename_noreplace(&from_parent, from_leaf, &to_parent, to_leaf)

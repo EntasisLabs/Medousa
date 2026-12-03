@@ -1,5 +1,7 @@
 //! Plain folders on the full workshop daemon. This surface does not create or
 //! mutate Forge items, vault roots, or note journals.
+// Declared API errors carry a whole response, as every route returns them.
+#![allow(clippy::result_large_err)]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -44,7 +46,8 @@ struct Inner {
     registry: Registry,
     workshop_registry_dirs: Vec<PathBuf>,
     protected_paths: Vec<PathBuf>,
-    // Coordinate digest checks, writes, and revocations in this daemon. This
+    // Coordinate digest checks, writes, and revocations in this daemon. Reads
+    // and scans never take it: registry files are replaced atomically. This
     // cannot provide CAS against another process editing the same directory.
     serial: Mutex<()>,
     stream_slots: Arc<tokio::sync::Semaphore>,
@@ -66,7 +69,7 @@ impl FolderState {
             workshop_registry_dirs: vec![default_data, data],
             protected_paths,
             serial: Mutex::new(()),
-            stream_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            stream_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             shared_mode: crate::shared_mode::is_shared_mode,
         }))
     }
@@ -78,7 +81,7 @@ impl FolderState {
             workshop_registry_dirs: vec![data],
             protected_paths,
             serial: Mutex::new(()),
-            stream_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            stream_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             shared_mode: || true,
         }))
     }
@@ -137,14 +140,16 @@ async fn run<T: Send + 'static>(
 ) -> std::result::Result<T, DeclaredApiError> {
     vault_io()
         .run(class, move || {
-            let result = match state.0.serial.lock() {
+            if class != VaultIoClass::Mutation {
+                return Ok(work(&state.0));
+            }
+            Ok(match state.0.serial.lock() {
                 Ok(_guard) => work(&state.0),
                 Err(_) => Err(FolderError::new(
                     Status::SERVICE_UNAVAILABLE,
                     "folder IO lock unavailable",
                 )),
-            };
-            Ok(result)
+            })
         })
         .await
         .map_err(|_| {
@@ -446,7 +451,8 @@ async fn move_entry(
 #[serde(deny_unknown_fields)]
 struct TrashQuery {
     path: String,
-    expected_digest: String,
+    // Optional: folders and binary files have no digest a client could hold.
+    expected_digest: Option<String>,
 }
 
 async fn trash(
@@ -458,7 +464,7 @@ async fn trash(
 ) -> std::result::Result<Status, DeclaredApiError> {
     run(state, headers, VaultIoClass::Mutation, move |s| {
         mutate(s, &principal, &id, "trash", &query.path, None, |f| {
-            f.trash(&query.path, &query.expected_digest)
+            f.trash(&query.path, query.expected_digest.as_deref())
         })?;
         Ok(Status::NO_CONTENT)
     })
@@ -474,7 +480,8 @@ async fn index(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<FolderIndexResponse>, DeclaredApiError> {
-    run(state, headers, VaultIoClass::Scan, move |s| {
+    // Whole-folder walks use their own workers so they cannot hold up reads.
+    run(state, headers, VaultIoClass::SearchRebuild, move |s| {
         with_root(s, &id, |folder| folder.index())
     })
     .await
@@ -497,7 +504,7 @@ async fn search(
     headers: HeaderMap,
     Query(query): Query<FindQuery>,
 ) -> std::result::Result<Json<FolderSearchResponse>, DeclaredApiError> {
-    run(state, headers, VaultIoClass::Scan, move |s| {
+    run(state, headers, VaultIoClass::SearchRebuild, move |s| {
         with_root(s, &id, |folder| {
             folder.find_text(&query.q, query.glob.as_deref(), query.case, query.regex)
         })

@@ -346,16 +346,16 @@ impl Code {
         let Some(key) = self.key() else {
             return;
         };
-        if self.busy("save", &key) || self.busy("load", &key) {
-            return;
-        }
-        if self.busy("load", &key) || self.busy("save", &key) {
+        if self.busy("save", &key) {
             return;
         }
         let Some(work) = key.0.work() else {
             folders::save(self, key);
             return;
         };
+        if self.busy("load", &key) {
+            return;
+        }
         let Some(b) = self.buffers.get(&key).filter(|b| b.saveable()) else {
             return;
         };
@@ -467,6 +467,15 @@ fn tree_row(w: &mut World, p: Entity, c: &mut Code, s: &str, a: Action, selected
     if let (Action::File(path), Some(work)) = (&a, &c.selected) {
         w.insert(h.root, ContextTarget);
         c.context_targets.insert(h.root, undertaking(&work, &path));
+    }
+    if let Action::Plain(folders::Action::Open(key)) = &a {
+        w.insert(h.root, ContextTarget);
+        c.context_targets.insert(h.root, key.clone());
+    }
+    if let Action::Plain(folders::Action::Expand(id, path)) = &a {
+        w.insert(h.root, ContextTarget);
+        c.context_targets
+            .insert(h.root, (Origin::Folder(id.clone()), path.clone()));
     }
     c.actions.insert(id, a);
 }
@@ -1159,6 +1168,7 @@ fn render(w: &mut World, c: &mut Code) {
         return;
     };
     let turns = presented_turns(w);
+    folders::park_fields(w, c);
     for p in [rows, toolbar] {
         for child in children_of(w, p) {
             despawn(w, child);
@@ -1381,7 +1391,9 @@ fn render(w: &mut World, c: &mut Code) {
     if plain {
         folders::toolbar(w, header, toolbar, c);
     }
+    folders::finder(w, toolbar, c);
     folders::forms(w, toolbar, c);
+    folders::drop_unused_fields(w, c);
     folders::transfer_toolbar(w, toolbar, c);
     if let Some(key) = c.key()
         && let Some(work) = key.0.work()
@@ -1881,9 +1893,11 @@ fn context_events(w: &mut World, c: &mut Code) {
                 .find(|(_, v)| v.handle.editor == event.entity)
                 .map(|(key, _)| key.clone())
         });
-        let Some(key) =
-            key.filter(|key| key.0.work().is_some() && c.origin().as_ref() == Some(&key.0))
-        else {
+        // A folder file's editor has no menu of its own; its explorer row does.
+        let listed = c.context_targets.contains_key(&event.entity);
+        let Some(key) = key.filter(|key| {
+            (key.0.work().is_some() || listed) && c.origin().as_ref() == Some(&key.0)
+        }) else {
             continue;
         };
         if composing(w, c) {
@@ -1892,25 +1906,30 @@ fn context_events(w: &mut World, c: &mut Code) {
         let current = c.key().as_ref() == Some(&key);
         let mut actions = HashMap::new();
         let mut entries = Vec::new();
-        for (label, action, enabled) in [
-            ("Open file", Action::File(key.1.clone()), true),
-            (
-                "Copy Relative Path",
-                Action::CopyRelative(key.clone()),
-                true,
-            ),
-            ("Reveal in Explorer", Action::Reveal(key.clone()), true),
-            (
-                "Go to Definition",
-                Action::Workbench(workbench::Action::Language(workbench::Feature::Definition)),
-                current,
-            ),
-            (
-                "Find Uses",
-                Action::Workbench(workbench::Action::Language(workbench::Feature::References)),
-                current,
-            ),
-        ] {
+        let rows = if key.0.work().is_none() {
+            folders::menu(c, &key)
+        } else {
+            vec![
+                ("Open file", Action::File(key.1.clone()), true),
+                (
+                    "Copy Relative Path",
+                    Action::CopyRelative(key.clone()),
+                    true,
+                ),
+                ("Reveal in Explorer", Action::Reveal(key.clone()), true),
+                (
+                    "Go to Definition",
+                    Action::Workbench(workbench::Action::Language(workbench::Feature::Definition)),
+                    current,
+                ),
+                (
+                    "Find Uses",
+                    Action::Workbench(workbench::Action::Language(workbench::Feature::References)),
+                    current,
+                ),
+            ]
+        };
+        for (label, action, enabled) in rows {
             let id = next();
             entries.push(MenuItem::new(id, label).enabled(enabled).into());
             actions.insert(id, action);
@@ -2378,7 +2397,26 @@ pub fn take_commands(w: &mut World) -> Vec<CodeCommand> {
 fn route(op: ops::Operation, work: &str) -> String {
     op.path.replace("{work_id}", &urlencoding::encode(work))
 }
-pub async fn execute(client: &MedousaClient, command: CodeCommand) -> CodeUpdate {
+/// Run one command. A folder watch delivers many updates; the rest deliver one.
+pub async fn run(
+    client: &MedousaClient,
+    command: CodeCommand,
+    mut deliver: impl FnMut(CodeUpdate) -> bool,
+) {
+    let Operation::Plain(folders::Request::Watch(id)) = &command.operation else {
+        deliver(execute(client, command).await);
+        return;
+    };
+    let update = |result| CodeUpdate {
+        command: command.clone(),
+        result,
+    };
+    let ended = folders::watch(client, id, |batch| deliver(update(Ok(batch)))).await;
+    deliver(update(
+        ended.map(|()| Value::Null).map_err(|e| e.to_string()),
+    ));
+}
+async fn execute(client: &MedousaClient, command: CodeCommand) -> CodeUpdate {
     let http = client.http();
     let result:Result<Value,medousa_sdk::SdkError>=match &command.operation {
         Operation::Plain(request)=>folders::execute(client, request).await,
@@ -2458,7 +2496,14 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
         *w.resource_mut::<Code>().unwrap() = c;
         return;
     }
-    c.pending.remove(&pending);
+    // A watch stays pending until its stream ends with an error or null.
+    let streaming = matches!(
+        &command.operation,
+        Operation::Plain(folders::Request::Watch(_))
+    ) && u.result.as_ref().is_ok_and(|batch| !batch.is_null());
+    if !streaming {
+        c.pending.remove(&pending);
+    }
     match command.operation {
         Operation::Plain(request) => folders::apply(w, &mut c, request, u.result),
         Operation::Workbench(command) => workbench::apply(w, &mut c, command, u.result),

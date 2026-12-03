@@ -1860,3 +1860,220 @@ fn folder_stream_reset_replaces_in_flight_quick_open_index() {
         fresh.serial
     );
 }
+
+fn field_named(w: &World, name: &str) -> Option<Entity> {
+    w.query::<Semantics>()
+        .into_iter()
+        .find(|(_, s)| s.name.as_deref() == Some(name))
+        .map(|(e, _)| e)
+}
+fn fill(w: &mut World, name: &str, value: &str) {
+    let field = field_named(w, name).expect(name);
+    w.get_mut::<Label>(field).unwrap().text = value.into();
+    sync(w);
+}
+fn focused(w: &World) -> Option<Entity> {
+    w.resource::<Focus>().and_then(|f| f.entity)
+}
+
+#[test]
+fn enter_searches_again_after_the_query_changes() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    plain_file(w, "r", "file.txt", "original", "d1");
+    click(w, Action::Plain(folders::Action::Finder(true)));
+    fill(w, "Find in files", "first");
+    assert!(shortcut(w, "folder-enter"));
+    let command = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Search(_, q) if q == "first"),
+    );
+    let hit = json!({"matches":[{"path":"old.txt","line":3,"column":1,"preview":"first"}],"truncated":false});
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(hit),
+        },
+    );
+    fill(w, "Find in files", "second");
+    assert!(shortcut(w, "folder-enter"));
+    plain_command(
+        w,
+        |r| matches!(r, folders::Request::Search(_, q) if q == "second"),
+    );
+}
+
+#[test]
+fn form_fields_keep_focus_through_redraws() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    plain_file(w, "r", "file.txt", "original", "d1");
+    click(w, Action::Plain(folders::Action::New));
+    click(w, Action::Save);
+    let name = "Relative path (e.g. src/file.txt)";
+    let field = field_named(w, name).unwrap();
+    assert_eq!(focused(w), Some(field), "the path is ready to type");
+    fill(w, name, "src/a");
+    w.resource_mut::<Code>().unwrap().redraw = true;
+    sync(w);
+    assert_eq!(field_named(w, name), Some(field));
+    assert_eq!(focused(w), Some(field));
+    click(w, Action::Plain(folders::Action::CancelSaveAs));
+    assert_eq!(field_named(w, name), None);
+}
+
+#[test]
+fn find_in_files_shows_over_an_undertaking() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    plain_file(w, "r", "file.txt", "original", "d1");
+    load(w, "work", "a.rs", "x", "d");
+    assert!(shortcut(w, "find-in-files"));
+    sync(w);
+    assert!(field_named(w, "Find in files").is_some());
+}
+
+#[test]
+fn saving_during_a_refresh_ignores_its_older_answer() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let key = plain_file(w, "r", "file.txt", "old", "d1");
+    take_commands(w);
+    click(w, Action::Check);
+    let stale = plain_command(w, |r| matches!(r, folders::Request::Read(_)));
+    edit(w, &key, "new");
+    assert!(shortcut(w, "save"));
+    let write = plain_command(w, |r| matches!(r, folders::Request::Write(..)));
+    apply(
+        w,
+        CodeUpdate {
+            command: write,
+            result: Ok(json!({"digest":"d2"})),
+        },
+    );
+    apply(
+        w,
+        CodeUpdate {
+            command: stale,
+            result: Ok(plain_payload("old", "d1")),
+        },
+    );
+    assert_eq!(w.resource::<Code>().unwrap().buffers[&key].content, "new");
+}
+
+#[test]
+fn a_folder_stream_stays_open_across_batches() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    plain_file(w, "r", "file.txt", "old", "d1");
+    let watch = folders::Request::Watch("r".into());
+    let c = w.resource_mut::<Code>().unwrap();
+    c.pending.remove(&watch.tag());
+    c.enqueue(Operation::Plain(watch.clone()));
+    let command = plain_command(w, |r| matches!(r, folders::Request::Watch(_)));
+    for path in ["a.txt", "file.txt"] {
+        apply(
+            w,
+            CodeUpdate {
+                command: command.clone(),
+                result: Ok(json!({"reset":false,"changes":[{"path":path,"kind":"changed"}]})),
+            },
+        );
+    }
+    plain_command(w, |r| matches!(r, folders::Request::Read(_)));
+    assert!(
+        w.resource::<Code>()
+            .unwrap()
+            .pending
+            .contains_key(&watch.tag())
+    );
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(Value::Null),
+        },
+    );
+    assert!(
+        !w.resource::<Code>()
+            .unwrap()
+            .pending
+            .contains_key(&watch.tag())
+    );
+}
+
+#[test]
+fn renaming_keeps_the_draft_and_deleting_protects_it() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let key = plain_file(w, "r", "src/old.rs", "saved", "d1");
+    edit(w, &key, "draft");
+    let start = |kind, key: &Key| Action::Plain(folders::Action::StartName(kind, key.clone()));
+    let folder = (key.0.clone(), "src".to_owned());
+    click(w, start(folders::Name::Rename, &folder));
+    fill(w, "New name", "lib");
+    assert!(shortcut(w, "folder-enter"));
+    let command = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Rename(_, to) if to == "lib"),
+    );
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"path":"lib"})),
+        },
+    );
+    let moved = (key.0.clone(), "lib/old.rs".to_owned());
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.key().as_ref(), Some(&moved));
+    assert_eq!(c.buffers[&moved].content, "draft");
+    assert!(!c.buffers.contains_key(&key));
+
+    take_commands(w);
+    let trash = |confirmed| Action::Plain(folders::Action::Trash(moved.clone(), confirmed));
+    click(w, trash(true));
+    assert!(
+        take_commands(w)
+            .iter()
+            .all(|c| !matches!(c.operation, Operation::Plain(folders::Request::Trash(..))))
+    );
+    edit(w, &moved, "saved");
+    click(w, trash(true));
+    let command = plain_command(w, |r| matches!(r, folders::Request::Trash(..)));
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(Value::Null),
+        },
+    );
+    assert!(!w.resource::<Code>().unwrap().open_tabs.contains(&moved));
+}
+
+#[test]
+fn focus_autosave_waits_for_the_save_under_way() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let key = plain_file(w, "r", "file.txt", "old", "d1");
+    w.insert_resource(crate::shell_appearance::Appearance::default());
+    crate::shell_appearance::set_folder_autosave(w, folders::Autosave::Focus);
+    edit(w, &key, "one");
+    assert!(shortcut(w, "save"));
+    let first = plain_command(w, |r| matches!(r, folders::Request::Write(..)));
+    edit(w, &key, "two");
+    w.resource_mut::<Code>().unwrap().plain.left(&key);
+    sync(w);
+    apply(
+        w,
+        CodeUpdate {
+            command: first,
+            result: Ok(json!({"digest":"d2"})),
+        },
+    );
+    plain_command(
+        w,
+        |r| matches!(r, folders::Request::Write(_, text, digest) if text == "two" && digest == "d2"),
+    );
+}

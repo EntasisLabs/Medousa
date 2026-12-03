@@ -26,7 +26,8 @@ use crate::document::DocumentStore;
 use crate::language_session::{LanguageSessionIdentity, LanguageSessionKind, LanguageSessionStore};
 use crate::registry::{LanguageId, ServerRegistry};
 use crate::session::{
-    SessionPool, initialization_options, workspace_configuration_response, workspace_settings,
+    EDITOR_SCOPE, SessionPool, initialization_options, workspace_configuration_response,
+    workspace_settings,
 };
 use crate::{ENGINE_API_REVISION, ENGINE_NAME, ENGINE_VERSION};
 use medousa_forge::{
@@ -174,6 +175,7 @@ pub fn app(state: OrchestratorState) -> Router {
         .route("/v1/code/language-sessions", get(language_sessions))
         .route("/v1/code/language-matrix", get(language_matrix))
         .route("/v1/code/request", post(agent_request))
+        .route("/v1/code/folder-draft", post(folder_draft))
         .route("/v1/detamu/snapshot", get(detamu_snapshot))
         .route("/v1/detamu/handles", get(detamu_handles))
         .layer(CorsLayer::permissive())
@@ -540,6 +542,7 @@ async fn send_workspace_configuration(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     socket: WebSocket,
     state: Arc<OrchestratorState>,
@@ -1381,6 +1384,111 @@ pub struct AgentRequest {
     pub diagnostics: Vec<Value>,
     #[serde(default)]
     pub options: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct FolderDraftRequest {
+    folder_id: String,
+    folder_token: String,
+    workspace_root: PathBuf,
+    uri: String,
+    language: String,
+    language_id: String,
+    text: String,
+    /// `hover`, `definition`, `symbols` or `diagnostics`.
+    action: String,
+    line: u32,
+    character: u32,
+}
+
+/// Crates of one Cargo workspace share a server, since each would load all of it.
+async fn cargo_workspace(root: &Path, language: &LanguageId, language_root: PathBuf) -> PathBuf {
+    if language.as_str() != "rust" {
+        return language_root;
+    }
+    let mut command = tokio::process::Command::new(crate::backend::resolve_command("cargo"));
+    command
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(&language_root)
+        .env_remove("MEDOUSA_INTERNAL_FOLDER_LSP")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    medousa_host::hide_tokio_subprocess_window(&mut command);
+    let workspace = match tokio::time::timeout(Duration::from_secs(5), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8(output.stdout).ok(),
+        _ => None,
+    };
+    workspace
+        .and_then(|manifest| Path::new(manifest.trim()).parent().map(Path::to_path_buf))
+        .filter(|workspace| workspace.starts_with(root))
+        .unwrap_or(language_root)
+}
+
+/// Query an unsaved folder buffer. Drafts get their own warm server per folder,
+/// apart from the sessions agents share, and are closed after each answer.
+async fn folder_draft(
+    State(state): State<Arc<OrchestratorState>>,
+    Json(request): Json<FolderDraftRequest>,
+) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let method = match request.action.as_str() {
+        "hover" => Some("textDocument/hover"),
+        "definition" => Some("textDocument/definition"),
+        "symbols" => Some("textDocument/documentSymbol"),
+        "diagnostics" => None,
+        _ => return Err((StatusCode::BAD_REQUEST, "unknown folder query".into())),
+    };
+    let root = scoped_workspace_root(
+        &state,
+        Some(request.workspace_root),
+        None,
+        None,
+        Some(&request.folder_id),
+        Some(&request.folder_token),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let language = LanguageId::new(request.language);
+    // Finish even if the caller gives up, so the draft never stays open.
+    let query = tokio::spawn(async move {
+        let language_root = resolve_language_root(&state, &root, &language, Some(&request.uri))?;
+        let language_root = cargo_workspace(&root, &language, language_root).await;
+        let scope = format!("{EDITOR_SCOPE}{}", request.folder_id);
+        let extensions = state
+            .pool
+            .registry()
+            .get(&language)
+            .map(|spec| spec.extensions.clone())
+            .unwrap_or_default();
+        let session = state
+            .pool
+            .get_or_spawn_scoped(root, language_root.clone(), language, Some(scope))
+            .await?;
+        session
+            .ensure_initialized(&path_to_file_uri(&language_root))
+            .await?;
+        if let Err(error) = session.watch_files(&extensions).await {
+            tracing::warn!(%error, "language server will miss changes on disk");
+        }
+        let mut params = json!({"textDocument":{"uri":request.uri}});
+        if request.action != "symbols" {
+            params["position"] = json!({"line":request.line,"character":request.character});
+        }
+        let draft = crate::session::Draft {
+            uri: request.uri,
+            language_id: request.language_id,
+            text: request.text,
+        };
+        session
+            .query_draft(&draft, method.map(|method| (method, params)))
+            .await
+    });
+    match query.await {
+        Ok(Ok(Some(result))) => Ok(Json(json!({"result":result}))),
+        Ok(Ok(None)) => Ok(Json(json!({"loading":true}))),
+        Ok(Err(error)) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
+        Err(error) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
+    }
 }
 
 async fn agent_request(

@@ -29,7 +29,7 @@ use crate::grapheme_script::store::GraphemeScriptStore;
 use crate::paths::medousa_data_dir;
 
 const DEFAULT_BIND: &str = "127.0.0.1:7861";
-const EXPECTED_API_REVISION: u32 = 3;
+const EXPECTED_API_REVISION: u32 = 4;
 /// Windows Defender / cold start often exceeds the old 1s probe window.
 const HEALTH_WAIT_ATTEMPTS: u32 = 100;
 const HEALTH_WAIT_INTERVAL_MS: u64 = 50;
@@ -557,6 +557,7 @@ pub async fn code_lsp_ws(
     .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_lsp_socket(
     client: WebSocket,
     state: AppState,
@@ -873,7 +874,7 @@ struct FolderEditorQuery {
     character: u32,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum FolderEditorAction {
     Hover,
@@ -955,28 +956,37 @@ pub async fn code_request(
     if !info.available {
         return Err((StatusCode::SERVICE_UNAVAILABLE, info.message));
     }
-    let base = lsp_upstream_url(&info.lsp_url, language, None, None, None, None);
-    let mut url = reqwest::Url::parse(&base).map_err(|_| editor_connection_error())?;
-    url.query_pairs_mut()
-        .append_pair("folder_id", &folder.id)
-        .append_pair("workspace_root", &folder.root.to_string_lossy())
-        .append_pair("document_uri", &folder.uri)
-        .append_pair("folder_token", host.folder_secret());
-    // Use the existing one-client/one-server editor session. Never put a draft
-    // into the pooled agent session, its diagnostics cache, or the filesystem.
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (socket, _) = connect_async(url.as_str())
-            .await
-            .map_err(|_| editor_connection_error())?;
-        run_folder_editor_query(socket, &folder.uri, document_language, &query).await
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            "Language server did not answer in time".into(),
-        )
-    })??;
+    // Drafts go to a warm server of their own: never into the pooled agent
+    // session, its diagnostics cache, or the filesystem.
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/code/folder-draft", info.url))
+        .timeout(std::time::Duration::from_secs(60))
+        .json(&serde_json::json!({
+            "folder_id": folder.id,
+            "folder_token": host.folder_secret(),
+            "workspace_root": folder.root,
+            "uri": folder.uri,
+            "language": language,
+            "language_id": document_language,
+            "text": query.text,
+            "action": query.action,
+            "line": query.line,
+            "character": query.character,
+        }))
+        .send()
+        .await
+        .map_err(|_| editor_connection_error())?;
+    let mut reply = decode_upstream_response(response)
+        .await
+        .map_err(|_| editor_connection_error())?
+        .0;
+    if reply["loading"] == true {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The language server is still loading this project. Try again in a moment.".into(),
+        ));
+    }
+    let result = reply["result"].take();
     if matches!(query.action, FolderEditorAction::Definition) {
         return Ok(Json(
             serde_json::json!({"result": relative_definitions(&folder, result).await}),
@@ -990,108 +1000,6 @@ fn editor_connection_error() -> EditorError {
         axum::http::StatusCode::BAD_GATEWAY,
         "Folder language server unavailable or query failed".into(),
     )
-}
-
-async fn run_folder_editor_query<S>(
-    mut socket: tokio_tungstenite::WebSocketStream<S>,
-    uri: &str,
-    language: &str,
-    query: &FolderEditorQuery,
-) -> Result<serde_json::Value, EditorError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    use serde_json::{Value, json};
-    async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-        socket: &mut tokio_tungstenite::WebSocketStream<S>,
-        value: Value,
-    ) -> Result<(), EditorError> {
-        socket
-            .send(TungsteniteMessage::Text(value.to_string().into()))
-            .await
-            .map_err(|_| editor_connection_error())
-    }
-    send(
-        &mut socket,
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "capabilities":{"textDocument":{"publishDiagnostics":{"versionSupport":true}}}
-        }}),
-    )
-    .await?;
-    let reply = loop {
-        let message = socket
-            .next()
-            .await
-            .ok_or_else(editor_connection_error)?
-            .map_err(|_| editor_connection_error())?;
-        if let TungsteniteMessage::Text(text) = message {
-            let value =
-                serde_json::from_str::<Value>(&text).map_err(|_| editor_connection_error())?;
-            if value["id"] == 1 && value.get("method").is_none() {
-                break value;
-            }
-        }
-    };
-    if reply.get("result").is_none() {
-        return Err(editor_connection_error());
-    }
-    send(
-        &mut socket,
-        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
-    )
-    .await?;
-    send(
-        &mut socket,
-        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
-            "textDocument":{"uri":uri,"languageId":language,"version":1,"text":query.text}
-        }}),
-    )
-    .await?;
-    let method = match query.action {
-        FolderEditorAction::Hover => Some("textDocument/hover"),
-        FolderEditorAction::Definition => Some("textDocument/definition"),
-        FolderEditorAction::Symbols => Some("textDocument/documentSymbol"),
-        FolderEditorAction::Diagnostics => None,
-    };
-    if let Some(method) = method {
-        let mut params = json!({"textDocument":{"uri":uri}});
-        if !matches!(query.action, FolderEditorAction::Symbols) {
-            params["position"] = json!({"line":query.line,"character":query.character});
-        }
-        send(
-            &mut socket,
-            json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
-        )
-        .await?;
-    }
-    let result = loop {
-        let message = socket
-            .next()
-            .await
-            .ok_or_else(editor_connection_error)?
-            .map_err(|_| editor_connection_error())?;
-        if let TungsteniteMessage::Text(text) = message {
-            let value =
-                serde_json::from_str::<Value>(&text).map_err(|_| editor_connection_error())?;
-            if method.is_some() && value["id"] == 2 && value.get("method").is_none() {
-                break value
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(editor_connection_error)?;
-            }
-            if method.is_none()
-                && value["method"] == "textDocument/publishDiagnostics"
-                && value["params"]["uri"] == uri
-                && value["params"]["version"]
-                    .as_i64()
-                    .is_none_or(|version| version == 1)
-            {
-                break value["params"]["diagnostics"].clone();
-            }
-        }
-    };
-    let _ = socket.close(None).await;
-    Ok(result)
 }
 
 async fn relative_definitions(
@@ -1541,66 +1449,5 @@ mod tests {
             .is_none(),
             "an unknown attempt must not fall back to staging or a sibling"
         );
-    }
-}
-
-#[cfg(test)]
-mod folder_editor_test {
-    use super::*;
-    use serde_json::{Value, json};
-    #[tokio::test]
-    async fn draft_diagnostics_ignore_other_documents_and_versions() {
-        use tokio_tungstenite::tungstenite::protocol::Role;
-        let (a, b) = tokio::io::duplex(16 * 1024);
-        let mut server =
-            tokio_tungstenite::WebSocketStream::from_raw_socket(b, Role::Server, None).await;
-        let client =
-            tokio_tungstenite::WebSocketStream::from_raw_socket(a, Role::Client, None).await;
-        let uri = "file:///folder/test.rs";
-        let query = FolderEditorQuery {
-            folder_id: "folder".into(),
-            path: "test.rs".into(),
-            action: FolderEditorAction::Diagnostics,
-            text: "unsaved text".into(),
-            line: 0,
-            character: 0,
-        };
-        let fake = async {
-            let first = server.next().await.unwrap().unwrap();
-            let init: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-            assert_eq!(init["method"], "initialize");
-            server
-                .send(TungsteniteMessage::Text(
-                    json!({"id":1,"result":{}}).to_string().into(),
-                ))
-                .await
-                .unwrap();
-            for expected in ["initialized", "textDocument/didOpen"] {
-                let msg = server.next().await.unwrap().unwrap();
-                let value: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-                assert_eq!(value["method"], expected);
-                if expected.ends_with("didOpen") {
-                    assert_eq!(value["params"]["textDocument"]["text"], "unsaved text");
-                    assert_eq!(value["params"]["textDocument"]["uri"], uri);
-                }
-            }
-            for (document, version, label) in [
-                ("file:///other/test.rs", 1, "other"),
-                (uri, 0, "stale"),
-                (uri, 1, "draft"),
-            ] {
-                server.send(TungsteniteMessage::Text(json!({"method":"textDocument/publishDiagnostics","params":{"uri":document,"version":version,"diagnostics":[{"message":label}]}}).to_string().into())).await.unwrap();
-            }
-            assert!(matches!(
-                server.next().await.unwrap().unwrap(),
-                TungsteniteMessage::Close(_)
-            ));
-        };
-        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(fake, run_folder_editor_query(client, uri, "rust", &query))
-        })
-        .await
-        .unwrap();
-        assert_eq!(result.unwrap(), json!([{"message":"draft"}]));
     }
 }

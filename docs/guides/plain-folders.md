@@ -5,6 +5,10 @@ system picker; remote workshops browse their own disk. A folder save writes
 there directly without creating an undertaking. Keep folder tabs and governed
 work distinct: undertaking edits go through Review.
 
+Right-click a file or folder in the explorer to rename it, delete it or create
+something inside it. Deleting moves it to the Trash on the workshop's machine.
+Renaming keeps any unsaved text; deleting asks you to save or close it first.
+
 Use **Quick Open** (`⌘P`) or **Find in files** (`⌘⇧F`) across opened folders.
 Settings → Look → Plain folder autosave defaults to **Off**. Delay and focus
 modes both use the same stale-save guard as `⌘S`. If the disk and draft diverge,

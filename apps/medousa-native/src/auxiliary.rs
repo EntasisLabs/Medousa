@@ -107,6 +107,10 @@ impl Auxiliary {
                         while let Some(event)=rx.recv().await {let terminal=matches!(&event,Ok(medousa_app_core::ChatCommand::ApplyStreamEvent{envelope,..}) if envelope.event.is_terminal());let failed=event.is_err();let _=updates.send(Update::RuntimeEvent(session.clone(),agent.clone(),event));if terminal||failed{break;}}
                         return;
                     }
+                    if let Command::Code(c)=command {
+                        crate::code::run(&client,c,|update|updates.send(Update::Code(update)).is_ok()).await;
+                        return;
+                    }
                     let result=match command {
                     Command::Bot(c)=>Ok(Update::Bot(crate::bot_backend::execute(&client,c).await)),
                     Command::Navigation(c)=>Ok(Update::Navigation(crate::nav_layout::execute(&client,c).await)),
@@ -121,12 +125,11 @@ impl Auxiliary {
                     Command::Settings(c)=>Ok(Update::Settings(crate::settings::execute(&client,c).await)),
                     Command::Note(c)=>Ok(Update::Note(crate::notes::execute(&client,c).await)),
                     Command::Review(c)=>Ok(Update::Review(crate::reviews::execute(&client,c).await)),
-                    Command::Code(c)=>Ok(Update::Code(crate::code::execute(&client,c).await)),
                     Command::Context(c)=>context::execute(&client,c).await.map(Update::Context),
                     Command::Approval(c)=>approvals::execute(&client,c).await.map(Update::Approval),
                     Command::Attachment(c)=>attachments::execute(&client,c).await.map(Update::Attachment),
                     Command::Runtime(c)=>runtimes::execute(&client,c).await.map(Update::Runtime),
-                    Command::Stream(_)=>unreachable!(),
+                    Command::Stream(_)|Command::Code(_)=>unreachable!(),
                 }; let _=updates.send(result.unwrap_or_else(Update::Error)); });
             }});
         });
