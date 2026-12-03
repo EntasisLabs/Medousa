@@ -23,6 +23,8 @@ EXPORTED_TYPES = [
     "FolderPathResponse",
     "FolderRegisterRequest",
     "FolderRootsResponse",
+    "FolderChangeBatch",
+
     "FolderTreeResponse",
     "FolderWriteRequest",
     "FolderWriteResponse",

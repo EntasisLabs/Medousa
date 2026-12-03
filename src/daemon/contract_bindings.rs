@@ -19,6 +19,7 @@ pub(crate) fn stream_binding(operation_id: &str) -> Option<(StreamTransport, &'s
         "interactive.turn.by_turn_id.stream.get"
         | "agents.sessions.by_agent_session_id.stream.get"
         | "ingest.by_stream_id.stream.get" => Some((StreamTransport::Sse, "TurnStreamEnvelopeV2")),
+        "folders.by_id.stream.get" => Some((StreamTransport::Sse, "FolderChangeBatch")),
         "feeds.stream.get" => Some((StreamTransport::Sse, "FeedStreamEvent")),
         "browser.worlds.isolated.by_world_id.presentation.get" => {
             Some((StreamTransport::Sse, "BrowserPresentationFrame"))

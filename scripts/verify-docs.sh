@@ -43,7 +43,7 @@ if [[ ! -f "$ROOT/sdk-contract/openapi.json" ]]; then
   fail "sdk-contract/openapi.json missing"
 fi
 
-# F0 plain folders: compare the documented surface with the daemon's generated
+# Plain folders: compare the documented surface with the daemon's generated
 # SDK contract. Regenerate the contract on a checkout containing both slices.
 if ! grep -Fq '](engine/folders.md)' "$DOCS/README.md"; then
   fail "docs/README.md missing plain folders link"
@@ -70,6 +70,7 @@ expected = {
     ("DELETE", base + "/{id}"): ("folders.by_id.delete", "AdminRuntime", "204"),
     ("GET", base + "/browse"): ("folders.browse.get", "AdminRuntime", "200"),
     ("GET", base + "/{id}/tree"): ("folders.by_id.tree.get", "ContentRead", "200"),
+    ("GET", base + "/{id}/stream"): ("folders.by_id.stream.get", "ContentRead", "200"),
     ("GET", file): ("folders.by_id.file.get", "ContentRead", "200"),
     ("PUT", file): ("folders.by_id.file.put", "ContentWrite", "200"),
     ("POST", file): ("folders.by_id.file.post", "ContentWrite", "201"),
@@ -125,7 +126,7 @@ inventory_rows = [row for row in inventory["operations"] if is_folder(row["path"
 inventory_ops = {(row["method"], row["path"]): row for row in inventory_rows}
 errors = []
 if documented != expected or len(rows) != len(expected):
-    errors.append("docs/engine/folders.md route table does not match the F0 contract")
+    errors.append("docs/engine/folders.md route table does not match the contract")
 for label, ops in [("OpenAPI", openapi_ops), ("route inventory", inventory_ops)]:
     for method, path in sorted(expected.keys() - ops.keys()):
         errors.append(f"{label} missing {method} {path}")
@@ -133,13 +134,13 @@ for label, ops in [("OpenAPI", openapi_ops), ("route inventory", inventory_ops)]
         errors.append(f"{label} has unexpected {method} {path}")
 if len(inventory_rows) != len(inventory_ops):
     errors.append("route inventory has duplicate plain folders routes")
-def check_schema(owner, name, label):
+def check_schema(owner, name, label, media_type="application/json"):
     content = owner.get("content", {})
     if name is None:
         if content:
             errors.append(f"OpenAPI unexpectedly publishes content for {label}")
         return
-    schema = content.get("application/json", {}).get("schema", {})
+    schema = content.get(media_type, {}).get("schema", {})
     components = openapi["components"]["schemas"]
     component = components.get(name)
     if (schema.get("$ref") != f"#/components/schemas/{name}"
@@ -159,7 +160,14 @@ for key, (op, cap, status) in expected.items():
             errors.append(f"OpenAPI success status mismatch for {op}: expected {status}")
         request, response = schemas.get(op, (None, None))
         check_schema(operation.get("requestBody", {}), request, f"{op} request")
-        check_schema(responses.get(status, {}), response, f"{op} {status} response")
+        if op == "folders.by_id.stream.get":
+            stream = responses[status].get("content", {}).get("text/event-stream", {})
+            if (stream.get("itemSchema", {}).get("$ref") != "#/components/schemas/FolderChangeBatch"
+                    or not openapi["components"]["schemas"].get("FolderChangeBatch")
+                    or operation.get("x-medousa-stream", {}).get("replay") is not False):
+                errors.append(f"OpenAPI must publish non-replayable FolderChangeBatch items for {op}")
+        else:
+            check_schema(responses.get(status, {}), response, f"{op} {status} response")
         if (request is None) != ("requestBody" not in operation):
             errors.append(f"OpenAPI request body presence mismatch for {op}")
         for error in sorted(expected_errors.get(op, set())):

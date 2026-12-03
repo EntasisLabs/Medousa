@@ -1,4 +1,4 @@
-# Plain folders API (F0)
+# Plain folders API
 
 Plain folders are registered directories on the **workshop daemon’s** machine.
 File writes go directly to that directory, not to a Forge worktree. The registry
@@ -32,6 +32,7 @@ filesystem publication and journal confirmation are not one transaction.
 | `DELETE /v1/folders/{id}` | `folders.by_id.delete` | `AdminRuntime` | `204` — no body; files untouched |
 | `GET /v1/folders/browse` | `folders.browse.get` | `AdminRuntime` | `200` — `{path, parent, entries, truncated}` |
 | `GET /v1/folders/{id}/tree` | `folders.by_id.tree.get` | `ContentRead` | `200` — `{entries, truncated}` |
+| `GET /v1/folders/{id}/stream` | `folders.by_id.stream.get` | `ContentRead` | `200` — SSE folder change batches |
 | `GET /v1/folders/{id}/file` | `folders.by_id.file.get` | `ContentRead` | `200` — text or a refusal marker |
 | `PUT /v1/folders/{id}/file` | `folders.by_id.file.put` | `ContentWrite` | `200` — `{digest}` |
 | `POST /v1/folders/{id}/file` | `folders.by_id.file.post` | `ContentWrite` | `201` — `{path}` |
@@ -100,3 +101,16 @@ explicit single-file grant that cannot list, read or mutate siblings. Hiding
 an ordinary parent-folder grant from Recents does not meet that requirement.
 F0 does not expose search, change streams, folder-keyed language features, or
 native editor UI.
+
+### Live disk changes
+
+Connect to `GET /v1/folders/{id}/stream` with `Accept: text/event-stream`.
+Each `data:` frame contains `{ reset, changes }`. Entries have a root-relative
+`path`, a `kind` (`changed`, `created`, `removed`, or `renamed`), optional `from`
+for paired renames and an optional SHA-256 digest of the current file bytes.
+Rename pairing depends on the OS; clients must also handle remove/create.
+The stream includes writes made by Medousa as well as external writers.
+Re-read advertised paths instead of reconstructing file state from events.
+On `reset` or reconnect, reconcile open files with the authoritative GET.
+Streams expire after 20 seconds and there are eight daemon-wide slots;
+retry with backoff when slots are busy. There is no replay cursor.

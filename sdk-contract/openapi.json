@@ -6453,6 +6453,11 @@
         "title": "FolderBrowseResponse",
         "type": "object"
       },
+      "FolderChangeBatch": {
+        "description": "Wire type FolderChangeBatch",
+        "type": "object",
+        "x-medousa-unresolved": true
+      },
       "FolderCreateKind": {
         "enum": [
           "file",
@@ -28768,6 +28773,77 @@
           "feature_profile": "core",
           "rate_limit_class": "mutation",
           "trust_group": "portal"
+        }
+      }
+    },
+    "/v1/folders/{id}/stream": {
+      "get": {
+        "operationId": "folders.by_id.stream.get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "$ref": "#/components/schemas/FolderChangeBatch"
+                },
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "folders.by_id.stream.get"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "content.read"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "stream",
+          "trust_group": "portal"
+        },
+        "x-medousa-stream": {
+          "heartbeatComments": true,
+          "itemSchema": {
+            "$ref": "#/components/schemas/FolderChangeBatch"
+          },
+          "lastEventId": true,
+          "replay": true,
+          "transport": "sse"
         }
       }
     },

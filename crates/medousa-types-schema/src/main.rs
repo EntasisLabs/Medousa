@@ -663,6 +663,7 @@ fn main() {
     export_type!(schemas, FolderRootsResponse, "FolderRootsResponse");
     export_type!(schemas, FolderRegisterRequest, "FolderRegisterRequest");
     export_type!(schemas, FolderBrowseResponse, "FolderBrowseResponse");
+    export_type!(schemas, FolderChangeBatch, "FolderChangeBatch");
     export_type!(schemas, FolderTreeResponse, "FolderTreeResponse");
     export_type!(schemas, FolderFileResponse, "FolderFileResponse");
     export_type!(schemas, FolderWriteRequest, "FolderWriteRequest");

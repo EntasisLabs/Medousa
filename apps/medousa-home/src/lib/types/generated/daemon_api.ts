@@ -58,6 +58,20 @@ export interface FolderRootsResponse {
   roots: FolderRoot[];
 }
 
+export type FolderChangeKind = "changed" | "created" | "removed" | "renamed";
+
+export interface FolderChange {
+  digest?: string | null;
+  from?: string | null;
+  kind: FolderChangeKind;
+  path: string;
+}
+
+export interface FolderChangeBatch {
+  changes: FolderChange[];
+  reset: boolean;
+}
+
 export interface FolderTreeResponse {
   entries: FolderEntry[];
   truncated: boolean;

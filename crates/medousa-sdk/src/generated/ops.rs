@@ -1122,6 +1122,13 @@ pub const FOLDERS_BY_ID_FILE_PUT: Operation = Operation {
     streaming: false,
 };
 
+pub const FOLDERS_BY_ID_STREAM_GET: Operation = Operation {
+    id: "folders.by_id.stream.get",
+    method: "GET",
+    path: "/v1/folders/{id}/stream",
+    streaming: true,
+};
+
 pub const FOLDERS_BY_ID_TREE_GET: Operation = Operation {
     id: "folders.by_id.tree.get",
     method: "GET",
@@ -3963,6 +3970,7 @@ pub static ALL: &[Operation] = &[
     FOLDERS_BY_ID_FILE_PATCH,
     FOLDERS_BY_ID_FILE_POST,
     FOLDERS_BY_ID_FILE_PUT,
+    FOLDERS_BY_ID_STREAM_GET,
     FOLDERS_BY_ID_TREE_GET,
     FOLDERS_GET,
     FOLDERS_POST,

@@ -28,6 +28,10 @@ const ROOT: &str = "/v1/folders/{id}";
 const BROWSE: &str = "/v1/folders/browse";
 const TREE: &str = "/v1/folders/{id}/tree";
 const FILE: &str = "/v1/folders/{id}/file";
+const STREAM: &str = "/v1/folders/{id}/stream";
+#[path = "folders_stream.rs"]
+mod stream;
+
 const SMALL: usize = 64 * 1024;
 const TEXT_JSON: usize = 6 * super::folders_text::MAX_BYTES + SMALL;
 
@@ -41,6 +45,7 @@ struct Inner {
     // Coordinate digest checks, writes, and revocations in this daemon. This
     // cannot provide CAS against another process editing the same directory.
     serial: Mutex<()>,
+    stream_slots: Arc<tokio::sync::Semaphore>,
     shared_mode: fn() -> bool,
 }
 
@@ -59,6 +64,7 @@ impl FolderState {
             workshop_registry_dirs: vec![default_data, data],
             protected_paths,
             serial: Mutex::new(()),
+            stream_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             shared_mode: crate::shared_mode::is_shared_mode,
         }))
     }
@@ -70,6 +76,7 @@ impl FolderState {
             workshop_registry_dirs: vec![data],
             protected_paths,
             serial: Mutex::new(()),
+            stream_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             shared_mode: || true,
         }))
     }
@@ -84,6 +91,13 @@ pub fn surface() -> DeclaredRouter<FolderState> {
         .route(admin_policy(Method::DELETE, ROOT, 1024), delete(forget))
         .route(admin_policy(Method::GET, BROWSE, 1024), get(browse))
         .route(read_policy(TREE), get(tree))
+        .route(
+            crate::daemon::route_policy::RoutePolicy {
+                rate_limit_class: crate::daemon::route_policy::RateLimitClass::Stream,
+                ..read_policy(STREAM)
+            },
+            get(stream::changes),
+        )
         .methods([
             (read_policy(FILE), get(read)),
             (write_policy(Method::PUT, FILE, TEXT_JSON), put(write)),

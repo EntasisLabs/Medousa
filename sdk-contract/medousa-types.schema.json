@@ -28461,6 +28461,64 @@
       }
     }
   },
+  "FolderChangeBatch": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderChangeBatch",
+    "type": "object",
+    "required": [
+      "changes",
+      "reset"
+    ],
+    "properties": {
+      "changes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderChange"
+        }
+      },
+      "reset": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderChange": {
+        "type": "object",
+        "required": [
+          "kind",
+          "path"
+        ],
+        "properties": {
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderChangeKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FolderChangeKind": {
+        "type": "string",
+        "enum": [
+          "changed",
+          "created",
+          "removed",
+          "renamed"
+        ]
+      }
+    }
+  },
   "FolderCreateRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "FolderCreateRequest",

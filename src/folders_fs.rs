@@ -554,6 +554,46 @@ impl Folder<'_> {
         rules.build().ok()
     }
 
+    pub(super) fn watch_root(&self) -> &Path {
+        self.path
+    }
+
+    // For removals, authorize the lexical name against the current protected
+    // roots and validate the surviving parent; never trust a watcher path.
+    pub(super) fn event_path(&self, path: &Path) -> Option<String> {
+        let wire = path
+            .strip_prefix(self.path)
+            .ok()?
+            .to_str()?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let rel = Rel::parse(&wire, false).ok()?;
+        if rel.append_to(self.path) != path {
+            return None;
+        }
+        match self.verify_existing(&rel, false) {
+            Ok(()) => Some(wire),
+            Err(e) if e.status == Status::NOT_FOUND => {
+                self.parent(&rel).ok()?;
+                Some(wire)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn event_digest(&self, path: &str) -> Option<String> {
+        let rel = Rel::parse(path, false).ok()?;
+        let file = self.held.open_regular_read_file(&rel).ok()?;
+        // Large-file changes still invalidate the path. Cap the total amount
+        // hashed per notification batch independently of the editor's limit.
+        let meta = file.metadata().ok()?;
+        if meta.len() > 256 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(256 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 256 * 1024).then(|| text::digest(&bytes))
+    }
+
     pub(super) fn read(&self, path: &str, can_write: bool) -> Result<FolderFileResponse> {
         let relative = Rel::parse(path, false)?;
         self.verify_existing(&relative, false)?;

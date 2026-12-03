@@ -16,6 +16,11 @@ pub(super) struct State {
     creating: HashSet<Key>,
     untitled: u64,
     notice: String,
+    watched: HashSet<String>,
+    invalidated: HashSet<Key>,
+    watch_due: HashMap<String, Instant>,
+    watch_wake: Option<(Instant, TimerHandle)>,
+    compare: Option<Key>,
 }
 #[derive(Default)]
 struct Browser {
@@ -37,6 +42,7 @@ pub(super) enum Request {
     Register(String),
     Tree(String, String),
     Read(Key),
+    Watch(String),
     Write(Key, String, String),
     Create {
         draft: Key,
@@ -51,6 +57,7 @@ impl Request {
             Self::Browse(_) => "plain:browse".into(),
             Self::PickLocal | Self::Register(_) => "plain:register".into(),
             Self::Tree(root, path) => format!("plain:tree:{root:?}:{path:?}"),
+            Self::Watch(id) => format!("plain:stream:{id:?}"),
             Self::Read(key) => file_tag("load", key),
             Self::Write(key, ..) | Self::Create { draft: key, .. } => file_tag("save", key),
         }
@@ -72,6 +79,8 @@ pub(super) enum Action {
     CancelSaveAs,
     CancelClose,
     Discard(Key),
+    Reload(Key),
+    Compare(Key),
 }
 
 fn folder_id(key: &Key) -> Result<&str, medousa_sdk::SdkError> {
@@ -131,6 +140,26 @@ pub(super) async fn execute(
             )
             .await
         }
+        Request::Watch(id) => {
+            use futures_util::StreamExt as _;
+            use medousa_sdk::streaming::{SseLineStream, decode_sse_json};
+            let path = route(ops::FOLDERS_BY_ID_STREAM_GET, id);
+            let mut stream =
+                SseLineStream::new(client.transport().stream_sse(client.base_url(), path));
+            tokio::time::timeout(Duration::from_secs(24), async {
+                while let Some(frame) = stream.next().await {
+                    let batch: FolderChangeBatch = decode_sse_json(&frame?)?;
+                    if batch.reset || !batch.changes.is_empty() {
+                        return Ok(serde_json::to_value(batch)?);
+                    }
+                }
+                Err(medousa_sdk::SdkError::Transport(
+                    "Folder stream closed".into(),
+                ))
+            })
+            .await
+            .map_err(|_| medousa_sdk::SdkError::Transport("Folder stream timed out".into()))?
+        }
         Request::Read(key) => {
             http.get_query(
                 &route(ops::FOLDERS_BY_ID_FILE_GET, folder_id(key)?),
@@ -180,6 +209,7 @@ fn new_buffer(baseline: Source) -> Buffer {
 }
 fn select_folder(w: &mut World, c: &mut Code, id: String) {
     c.selected = None;
+    c.plain.watched.insert(id.clone());
     c.plain.origin = Some(Origin::Folder(id.clone()));
     c.explorer_picker = None;
     reset_explorer_query(w, c);
@@ -205,6 +235,10 @@ pub(super) fn open(w: &mut World, c: &mut Code, key: Key) {
 }
 
 pub(super) fn closed(c: &mut Code, key: &Key) {
+    c.plain.invalidated.remove(key);
+    if c.plain.compare.as_ref() == Some(key) {
+        c.plain.compare = None;
+    }
     if c.plain
         .save_as
         .as_ref()
@@ -309,6 +343,61 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
             Err(e) => c.plain.notice = format!("Could not load folder: {e}"),
         },
+        Request::Watch(id) => {
+            let batch = parse::<FolderChangeBatch>(result);
+            let delay = if batch.is_ok() { 1 } else { 5 };
+            c.plain
+                .watch_due
+                .insert(id.clone(), Instant::now() + Duration::from_secs(delay));
+            let batch = batch.unwrap_or(FolderChangeBatch {
+                reset: true,
+                changes: Vec::new(),
+            });
+            let origin = Origin::Folder(id.clone());
+            let affects = |path: &str, changed: &str| {
+                path == changed
+                    || path
+                        .strip_prefix(changed)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            };
+            for key in c.open_tabs.iter().filter(|key| key.0 == origin) {
+                if batch.reset
+                    || batch.changes.iter().any(|change| {
+                        affects(&key.1, &change.path)
+                            || change
+                                .from
+                                .as_deref()
+                                .is_some_and(|from| affects(&key.1, from))
+                    })
+                {
+                    c.plain.invalidated.insert(key.clone());
+                }
+            }
+            let refresh = c
+                .plain
+                .trees
+                .keys()
+                .filter(|(root, dir)| {
+                    root == &id
+                        && (batch.reset
+                            || batch.changes.iter().any(|change| {
+                                let parent = |path: &str| {
+                                    path.rsplit_once('/')
+                                        .map_or("".to_owned(), |(p, _)| p.to_owned())
+                                };
+                                parent(&change.path) == *dir
+                                    || change
+                                        .from
+                                        .as_deref()
+                                        .is_some_and(|from| parent(from) == *dir)
+                            }))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for (root, dir) in refresh {
+                send(c, Request::Tree(root, dir));
+            }
+        }
         Request::Read(key) => match source(result) {
             Ok(incoming) => {
                 if let Some(b) = c.buffers.get_mut(&key) {
@@ -320,7 +409,9 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
             Err(e) => {
                 if let Some(b) = c.buffers.get_mut(&key) {
-                    b.error = format!("Read failed: {e}. Draft unchanged.");
+                    b.remote = None;
+                    b.uncertain = true;
+                    b.error = format!("Workshop copy unavailable: {e}. Draft unchanged.");
                 } else {
                     c.plain.notice = format!("Read failed: {e}");
                 }
@@ -344,10 +435,11 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                             .err()
                             .unwrap_or_else(|| "Missing save digest".into());
                         b.uncertain = true;
-                        b.error = if reason.starts_with("http error: 409")
-                            || reason.starts_with("http error: JSON request failed: 409")
-                        {
-                            "File changed on disk. Your draft is unchanged. Choose Check latest to read the workshop copy; nothing was retried.".into()
+                        let conflict = reason.starts_with("http error: 409")
+                            || reason.starts_with("http error: JSON request failed: 409");
+                        b.error = if conflict {
+                            c.plain.invalidated.insert(key.clone());
+                            "File changed on disk. Checking latest; your draft is unchanged.".into()
                         } else {
                             format!(
                                 "Save not confirmed: {reason}. Check latest before saving again."
@@ -412,6 +504,148 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
         }
     }
+}
+
+pub(super) fn tick(w: &mut World, c: &mut Code) {
+    let now = Instant::now();
+    let ready = c
+        .plain
+        .invalidated
+        .iter()
+        .filter(|key| !c.busy("save", key) && !c.busy("load", key))
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in ready {
+        c.plain.invalidated.remove(&key);
+        send(c, Request::Read(key));
+    }
+    let mut roots = c
+        .plain
+        .watched
+        .iter()
+        .filter(|id| !pending(c, &Request::Watch((*id).clone())))
+        .map(|id| {
+            (
+                c.plain.watch_due.get(id).copied().unwrap_or(now),
+                id.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    let in_flight = c
+        .pending
+        .keys()
+        .filter(|tag| tag.starts_with("plain:stream:"))
+        .count();
+    let mut deadline = None;
+    for (due, id) in roots.into_iter().take(4usize.saturating_sub(in_flight)) {
+        if due <= now {
+            send(c, Request::Watch(id));
+        } else {
+            deadline.get_or_insert(due);
+        }
+    }
+    if c.plain.watch_wake.as_ref().map(|(at, _)| *at) != deadline {
+        c.plain.watch_wake = deadline.map(|at| {
+            (
+                at,
+                after(
+                    w,
+                    at.saturating_duration_since(now)
+                        .max(Duration::from_millis(1)),
+                    LeaseWake,
+                ),
+            )
+        });
+    }
+}
+
+pub(super) fn conflict(w: &mut World, parent: Entity, c: &mut Code, key: &Key, remote: &Source) {
+    notice(w, parent, "Changed on disk · your draft is unchanged");
+    let enabled = !c.busy("save", key) && !c.busy("load", key);
+    button(
+        w,
+        parent,
+        c,
+        "Reload · discard draft",
+        Action::Reload(key.clone()),
+        enabled,
+    );
+    super::button(
+        w,
+        parent,
+        c,
+        "Keep mine",
+        super::Action::Acknowledge,
+        enabled && !remote.readonly,
+    );
+    let showing = c.plain.compare.as_ref() == Some(key);
+    button(
+        w,
+        parent,
+        c,
+        if showing {
+            "Close comparison"
+        } else {
+            "Compare"
+        },
+        Action::Compare(key.clone()),
+        true,
+    );
+    if showing && let Some(buffer) = c.buffers.get(key) {
+        let (value, truncated) = comparison(&remote.content, &buffer.content);
+        if truncated {
+            notice(
+                w,
+                parent,
+                "Comparison preview limited to the first 160 lines or 32 KiB per side.",
+            );
+        }
+        let region = w.spawn((Layout {
+            width: Size::Fill,
+            height: Size::Px(220.),
+            ..Layout::column()
+        },));
+        set_parent(w, region, parent);
+        let _ =
+            crate::diff_presentation::mount(w, region, UiId(next()), "Disk → draft".into(), &value);
+    }
+}
+
+fn comparison(disk: &str, draft: &str) -> (Value, bool) {
+    fn side(text: &str) -> (Vec<&str>, bool) {
+        let end = text.floor_char_boundary(text.len().min(32 * 1024));
+        let mut lines = text[..end].split_inclusive('\n');
+        let head = lines.by_ref().take(160).collect();
+        (head, end < text.len() || lines.next().is_some())
+    }
+    let (old, old_cut) = side(disk);
+    let (new, new_cut) = side(draft);
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut lines = Vec::new();
+    for (i, line) in old[..prefix].iter().enumerate() {
+        lines.push(json!({"kind":"context","content":line,"old_line":i+1,"new_line":i+1}));
+    }
+    for (i, line) in old[prefix..old.len() - suffix].iter().enumerate() {
+        lines.push(json!({"kind":"deletion","content":line,"old_line":prefix+i+1}));
+    }
+    for (i, line) in new[prefix..new.len() - suffix].iter().enumerate() {
+        lines.push(json!({"kind":"addition","content":line,"new_line":prefix+i+1}));
+    }
+    for i in 0..suffix {
+        lines.push(json!({"kind":"context","content":old[old.len()-suffix+i],"old_line":old.len()-suffix+i+1,"new_line":new.len()-suffix+i+1}));
+    }
+    (
+        json!({"hunks":[{"old_start":1,"old_count":old.len(),"new_start":1,"new_count":new.len(),"lines":lines}]}),
+        old_cut || new_cut,
+    )
 }
 
 fn button(w: &mut World, p: Entity, c: &mut Code, label: &str, action: Action, enabled: bool) {
@@ -682,6 +916,20 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     }
     c.plain.notice.clear();
     match action {
+        Action::Reload(key) => {
+            if !c.busy("save", &key)
+                && !c.busy("load", &key)
+                && let Some(b) = c.buffers.get_mut(&key)
+                && let Some(latest) = b.remote.take()
+            {
+                *b = new_buffer(latest);
+                c.plain.compare = None;
+                sync_view(w, c, &key);
+            }
+        }
+        Action::Compare(key) => {
+            c.plain.compare = (c.plain.compare.as_ref() != Some(&key)).then_some(key);
+        }
         Action::OpenFolder => {
             if c.pending.contains_key("plain:register") || c.pending.contains_key("plain:browse") {
                 return;

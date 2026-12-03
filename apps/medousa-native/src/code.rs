@@ -1446,27 +1446,31 @@ fn render(w: &mut World, c: &mut Code) {
                 );
             }
             if let Some(remote) = b.remote {
-                notice(
-                    w,
-                    toolbar,
-                    &format!(
-                        "Latest daemon content (bounded comparison):\n{}",
-                        remote.content.chars().take(1200).collect::<String>()
-                    ),
-                );
-                notice(
-                    w,
-                    toolbar,
-                    "Merge in your editor, then explicitly acknowledge the latest baseline. Save remains a separate action.",
-                );
-                button(
-                    w,
-                    toolbar,
-                    c,
-                    "Keep draft · acknowledge latest baseline",
-                    Action::Acknowledge,
-                    !remote.readonly,
-                );
+                if matches!(key.0, Origin::Folder(_)) {
+                    folders::conflict(w, toolbar, c, &key, &remote);
+                } else {
+                    notice(
+                        w,
+                        toolbar,
+                        &format!(
+                            "Latest daemon content (bounded comparison):\n{}",
+                            remote.content.chars().take(1200).collect::<String>()
+                        ),
+                    );
+                    notice(
+                        w,
+                        toolbar,
+                        "Merge in your editor, then explicitly acknowledge the latest baseline. Save remains a separate action.",
+                    );
+                    button(
+                        w,
+                        toolbar,
+                        c,
+                        "Keep draft · acknowledge latest baseline",
+                        Action::Acknowledge,
+                        !remote.readonly,
+                    );
+                }
             }
             if !b.error.is_empty() {
                 notice(w, toolbar, &b.error);
@@ -1729,6 +1733,7 @@ pub fn sync(w: &mut World) {
         }
     }
 
+    folders::tick(w, &mut c);
     let heartbeats: Vec<_> = c
         .sessions
         .iter()

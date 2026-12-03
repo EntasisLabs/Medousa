@@ -515,3 +515,51 @@ async fn native_trash_round_trip_to_os() {
     assert_eq!(events[0].outcome, Outcome::Completed);
     eprintln!("disposable native trash fixture verified at {trashed:?}");
 }
+
+#[tokio::test]
+async fn folder_stream_reports_external_write_with_disk_digest() {
+    use futures_util::StreamExt as _;
+    let f = Fixtures::new();
+    let state = f.state();
+    let id = register_path(&state, &f.root).await;
+    let file = f.root.join("draft.txt");
+    fs::write(&file, "before\n").unwrap();
+    let app = surface()
+        .with_state(state)
+        .into_router()
+        .layer(Extension(reader()));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/folders/{id}/stream"))
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    fs::write(&file, "external\n").unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let latest = digest(b"external\n");
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.unwrap();
+            let text = std::str::from_utf8(&chunk).unwrap();
+            for frame in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                let batch: FolderChangeBatch = serde_json::from_str(frame).unwrap();
+                if batch
+                    .changes
+                    .iter()
+                    .any(|c| c.path == "draft.txt" && c.digest.as_deref() == Some(&latest))
+                {
+                    return;
+                }
+            }
+        }
+        panic!("stream ended before delivering the external write");
+    })
+    .await
+    .expect("external write notification timed out");
+}

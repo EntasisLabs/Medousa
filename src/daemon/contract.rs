@@ -100,7 +100,10 @@ pub fn operation_from_policy(policy: &RoutePolicy, profile: FeatureProfile) -> O
         bootstrap_public: policy.bootstrap_public,
         stream: stream.map(|(transport, name)| {
             let mut spec = stream_spec(transport, name);
-            if operation_id == "browser.worlds.isolated.by_world_id.presentation.get" {
+            if matches!(
+                operation_id,
+                "browser.worlds.isolated.by_world_id.presentation.get" | "folders.by_id.stream.get"
+            ) {
                 // Presentation is a live projection. Reconnect uses the
                 // semantic revision cursor, not a durable event replay log.
                 spec.last_event_id = false;
@@ -213,6 +216,7 @@ fn apply_folder_wire_metadata(spec: &mut OperationSpec) {
             &[("path", "string", false), ("depth", "integer", false)],
             &[400, 404],
         ),
+        "folders.by_id.stream.get" => (200, &[], &[404, 429]),
         "folders.by_id.file.get" => (200, &[("path", "string", true)], &[400, 404]),
         "folders.by_id.file.put" => (200, &[], &[400, 404, 409, 413, 415, 422]),
         "folders.by_id.file.post" => (201, &[], &[400, 404, 409, 413, 415, 422, 501]),

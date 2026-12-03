@@ -1639,7 +1639,7 @@ fn plain_origin_isolates_same_path_and_id_from_forge_and_other_folders() {
     assert_ne!(c.views[&first].document, c.views[&second].document);
 }
 #[test]
-fn plain_digest_conflict_requires_explicit_read_acknowledge_and_second_save() {
+fn plain_digest_conflict_reads_latest_without_retrying_and_requires_explicit_acknowledgment() {
     let mut a = fixture();
     let w = a.world_mut();
     let k = plain_file(w, "folder", "a.rs", "first", "p1");
@@ -1659,7 +1659,7 @@ fn plain_digest_conflict_requires_explicit_read_acknowledge_and_second_save() {
     assert_eq!(w.resource::<Code>().unwrap().buffers[&k].content, "draft");
     assert!(shortcut(w, "save"));
     assert!(take_commands(w).is_empty());
-    click(w, Action::Check);
+    sync(w);
     let command = plain_command(w, |r| matches!(r, folders::Request::Read(key) if key == &k));
     // The on-disk text can be identical while bytes (e.g. line endings) changed.
     apply(
@@ -1690,4 +1690,62 @@ fn plain_digest_conflict_requires_explicit_read_acknowledge_and_second_save() {
     assert_eq!(c.buffers[&k].baseline.content, "draft");
     assert_eq!(c.buffers[&k].content, "newer draft");
     assert!(c.buffers[&k].dirty());
+}
+
+#[test]
+fn folder_watch_reloads_clean_files_and_retains_dirty_drafts() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let clean = plain_file(w, "watched", "clean.txt", "clean old", "c1");
+    // Re-arm the watch tag discarded by the fixture's one-shot mock dispatcher.
+    w.resource_mut::<Code>()
+        .unwrap()
+        .pending
+        .remove("plain:stream:\"watched\"");
+    let dirty = plain_file(w, "watched", "dirty.txt", "dirty old", "d1");
+    w.resource_mut::<Code>()
+        .unwrap()
+        .pending
+        .remove("plain:stream:\"watched\"");
+    edit(w, &dirty, "my draft");
+    sync(w);
+    let command = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Watch(id) if id == "watched"),
+    );
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"reset":true,"changes":[]})),
+        },
+    );
+    sync(w);
+    let reads = take_commands(w);
+    for command in reads {
+        let Operation::Plain(folders::Request::Read(key)) = &command.operation else {
+            continue;
+        };
+        let (text, digest) = if key == &clean {
+            ("clean next", "c2")
+        } else {
+            ("disk next", "d2")
+        };
+        apply(
+            w,
+            CodeUpdate {
+                command,
+                result: Ok(plain_payload(text, digest)),
+            },
+        );
+    }
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.buffers[&clean].content, "clean next");
+    assert_eq!(c.buffers[&dirty].content, "my draft");
+    assert_eq!(c.buffers[&dirty].remote.as_ref().unwrap().digest, "d2");
+    click(w, Action::Plain(folders::Action::Reload(dirty.clone())));
+    assert_eq!(
+        w.resource::<Code>().unwrap().buffers[&dirty].content,
+        "disk next"
+    );
 }
