@@ -27,6 +27,31 @@ fn named(w: &World, name: &str) -> Option<Entity> {
     })
 }
 
+/// Scrolls the page until all of `e` is inside its scroll port.
+fn scroll_into_view(w: &mut World, e: Entity) {
+    let mut port = w.get::<Parent>(e).map(|p| p.entity);
+    while let Some(p) = port.filter(|p| !w.has::<Scroll>(*p)) {
+        port = w.get::<Parent>(p).map(|p| p.entity);
+    }
+    let (Some(port), Some(r)) = (port, w.get::<Rect>(e).copied()) else {
+        return;
+    };
+    let view = *w.get::<Rect>(port).unwrap();
+    let below = (r.y + r.h) - (view.y + view.h);
+    let above = view.y - r.y;
+    let dy = if below > 0. {
+        -below
+    } else if above > 0. {
+        above
+    } else {
+        0.
+    };
+    let scroll = w.get_mut::<Scroll>(port).unwrap();
+    scroll.offset[1] += dy;
+    scroll.clamp_to(view.w, view.h);
+    layout_propagate(w);
+}
+
 fn click(app: &mut App, name: &str) {
     for _ in 0..2 {
         app.update();
@@ -38,7 +63,7 @@ fn click(app: &mut App, name: &str) {
         let e = named(app.world(), name).unwrap_or_else(|| panic!("{name} shown"));
         if app.world().get::<Rect>(e).is_some() {
             // Scroll it into view as a person would before pressing.
-            rndr_core::reveal_entity(app.world_mut(), e);
+            scroll_into_view(app.world_mut(), e);
             app.update();
             let e = named(app.world(), name).unwrap_or_else(|| panic!("{name} shown"));
             r = app.world().get::<Rect>(e).copied();
@@ -167,6 +192,68 @@ fn a_look_sets_theme_effect_and_material_in_one_press() {
         let sem = app.world().get::<Semantics>(card).unwrap();
         assert!(!sem.description.starts_with("Selected"), "{}", look.label);
     }
+}
+
+#[test]
+fn dragging_the_framing_preview_moves_the_wallpaper_not_the_page() {
+    use crate::shell_appearance::{Appearance, tests::load_test_wallpaper};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app();
+    load_test_wallpaper(&mut app, dir.path());
+    click(&mut app, "Wallpaper & material: wallpaper.png");
+    // Zoom in so there is room to move vertically too.
+    let zoom = named(app.world(), "Zoom").unwrap();
+    rndr_core::send(
+        app.world_mut(),
+        rndr_ui::inputs::SliderChange {
+            control: zoom,
+            value: 50.,
+        },
+    );
+    app.update();
+    assert_eq!(
+        app.world().resource::<Appearance>().unwrap().prefs.zoom,
+        250
+    );
+    let framer = named(app.world(), "Wallpaper framing").unwrap();
+    scroll_into_view(app.world_mut(), framer);
+    app.update();
+    let framer = named(app.world(), "Wallpaper framing").unwrap();
+    let r = *app.world().get::<Rect>(framer).unwrap();
+    let port = |w: &World| {
+        let body = state(w).unwrap().body;
+        w.get::<Parent>(body)
+            .and_then(|p| w.get::<Scroll>(p.entity))
+            .unwrap()
+            .offset
+    };
+    let before = port(app.world());
+    let start = [r.x + r.w / 2., r.y + r.h / 2.];
+    for (at, pressed, down, released) in [
+        (start, true, true, false),
+        ([start[0] + 60., start[1] + 40.], false, true, false),
+        ([start[0] + 60., start[1] + 40.], false, false, true),
+    ] {
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.position = at;
+        input.pointer.press_at = pressed.then_some(at);
+        input.pointer.pressed = pressed;
+        input.pointer.down = down;
+        input.pointer.released = released;
+        input.pointer.button = PointerButton::Left;
+        app.update();
+    }
+    let prefs = app.world().resource::<Appearance>().unwrap().prefs.clone();
+    // Dragged right and down: the view moves toward the top left.
+    assert!(
+        prefs.position[0] < 500 && prefs.position[1] < 500,
+        "{:?}",
+        prefs.position
+    );
+    assert_eq!(port(app.world()), before, "the page did not scroll");
+    click(&mut app, "Reset framing");
+    let prefs = app.world().resource::<Appearance>().unwrap().prefs.clone();
+    assert_eq!((prefs.position, prefs.zoom), ([500, 500], 100));
 }
 
 #[test]
@@ -2976,7 +3063,7 @@ fn chatgpt_account_visual_acceptance() {
 }
 
 #[test]
-#[ignore = "GPU acceptance; writes verification/looks-{gallery,chosen,effects}.png"]
+#[ignore = "GPU acceptance; writes verification/looks-{gallery,accounts-glass,chosen,effects,framing}.png"]
 fn looks_visual_acceptance() {
     use crate::shell_appearance::{Finish, tests::load_test_wallpaper};
     let dir = tempfile::tempdir().unwrap();
@@ -2988,6 +3075,17 @@ fn looks_visual_acceptance() {
     );
     with_state(app.world_mut(), |_, s| s.redraw = true);
     crate::ui::visual_tests::render_dark(&mut app, "looks-gallery");
+    // Bordered commands over glass: a veil and a stroke, not content tiles.
+    with_state(app.world_mut(), |_, s| {
+        s.section = Section::Accounts;
+        s.redraw = true;
+    });
+    crate::ui::visual_tests::render_dark(&mut app, "looks-accounts-glass");
+    with_state(app.world_mut(), |_, s| {
+        s.section = Section::Preferences;
+        s.redraw = true;
+    });
+    app.update();
     // The wallpaper's own colour gets a card once an image is loaded.
     assert!(named(app.world(), "Match wallpaper").is_some());
     // Orange and blue squares match one of the two, never purple between.
@@ -3006,4 +3104,15 @@ fn looks_visual_acceptance() {
     let tile = named(app.world(), "Halftone").unwrap();
     rndr_core::reveal_entity(app.world_mut(), tile);
     crate::ui::visual_tests::render_dark(&mut app, "looks-effects");
+    // Zoomed and moved: the window and the framing preview agree.
+    {
+        let state = app
+            .world_mut()
+            .resource_mut::<crate::shell_appearance::Appearance>()
+            .unwrap();
+        (state.prefs.zoom, state.prefs.position) = (250, [300, 350]);
+    }
+    let framer = named(app.world(), "Wallpaper framing").unwrap();
+    scroll_into_view(app.world_mut(), framer);
+    crate::ui::visual_tests::render_dark(&mut app, "looks-framing");
 }

@@ -958,3 +958,63 @@ fn shared_workspace_frame_visual_acceptance() {
         assert_eq!(surfaces::active(app.world()), id);
     }
 }
+
+#[test]
+#[ignore = "GPU acceptance; writes verification/terminal-{solid,glass}.png"]
+fn themed_terminal_over_wallpaper_visual_acceptance() {
+    use crate::shell_appearance::{Edit, Finish, edit, tests::load_test_wallpaper};
+    let mut app = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let _channels = crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("fixture-owner", "Synthetic workshop")],
+    );
+    assert!(crate::workshops::navigate_binding(
+        app.world_mut(),
+        SurfaceId::Terminal,
+        "fixture-owner"
+    ));
+    let terminal = crate::terminal::tests::preview(app.world_mut(), "terminal-visual");
+    // Every palette slot, normal then bright, as text and as a swatch.
+    let mut sample = b"\r\n".to_vec();
+    for (row, base) in [(30, "normal "), (90, "bright ")] {
+        sample.extend_from_slice(base.as_bytes());
+        for i in 0..8 {
+            sample.extend_from_slice(format!("\x1b[{}m{i}{i}\x1b[0m ", row + i).as_bytes());
+        }
+        for i in 0..8 {
+            sample.extend_from_slice(format!("\x1b[{}m  \x1b[0m", row + 10 + i).as_bytes());
+        }
+        sample.extend_from_slice(b"\r\n");
+    }
+    sample.extend_from_slice(b"\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \x1b[7m inverse \x1b[0m\r\n$ ");
+    assert!(rndr_term::feed_terminal(app.world_mut(), terminal, &sample));
+    enter(&mut app);
+    let shell = items(app.world())
+        .into_iter()
+        .find(|i| i.entity == terminal)
+        .unwrap();
+    command(&mut app, Action::Open(shell.resource));
+    load_test_wallpaper(&mut app, dir.path());
+    for (finish, name) in [
+        (Finish::Solid, "terminal-solid"),
+        (Finish::Glass, "terminal-glass"),
+    ] {
+        edit(app.world_mut(), Edit::Finish(finish));
+        crate::ui::visual_tests::render_dark(&mut app, name);
+        assert!(!app.world().has::<Hidden>(terminal));
+    }
+    // The well around default cells follows the look; the emulator itself
+    // stays clear inside it so the two do not stack.
+    let well = app.world().get::<Parent>(terminal).unwrap().entity;
+    assert!(
+        app.world()
+            .has::<crate::shell_appearance::TerminalWell>(well)
+    );
+    assert!(app.world().get::<Color>(well).unwrap().a < 1.);
+    assert_eq!(
+        app.world().get::<Color>(terminal),
+        Some(&Color::TRANSPARENT)
+    );
+}

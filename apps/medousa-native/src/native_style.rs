@@ -429,6 +429,13 @@ pub fn surface_filled(world: &mut World, entity: Entity, role: Surface, fill: To
     {
         world.remove::<rndr_ui::SurfaceAppearance>(entity);
     }
+    // A content-coloured card rests on the content plane as an inset: the
+    // shell pass gives it the inset density of the current look.
+    if role == Surface::Card && fill == canvas() {
+        world.insert(entity, crate::shell_appearance::InsetCard);
+    } else {
+        world.remove::<crate::shell_appearance::InsetCard>(entity);
+    }
     if matches!(role, Surface::Content | Surface::Navigation) {
         // Only a hairline a role gave it: a control's own border stays.
         if world.remove::<SemanticBorder>(entity).is_some() {

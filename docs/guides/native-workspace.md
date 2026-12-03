@@ -77,6 +77,14 @@ there or choose it again after moving it. The image fills the window behind a sh
 content panel. Workspace uses the same panel as Chat, including when panes
 are empty or split. **Remove wallpaper** restores the theme background.
 
+If the image doesn't sit right, frame it in the preview under the file name.
+The preview has the window's shape and shows exactly what the window shows.
+Drag the image to move it, or click the preview and use the arrow keys. **Zoom**
+enlarges it up to four times, and the view never moves past the image's edges.
+**Reset framing** returns to the centered, unzoomed image. Look and effect previews
+use the same framing, and panels judge readability over the part you framed, so
+zooming into a bright corner makes them denser just as a bright image would.
+
 Each **Image effect** tile previews your wallpaper with that effect: **Theme tint**,
 **Theme duotone**, **CRT**, **Dither**, **Halftone**, **Pixelate**, or
 **Grayscale**. Adjust **Wallpaper fade** to reveal more of
@@ -86,8 +94,9 @@ image in your theme's accent, so switching themes recolors the wallpaper too.
 **Frosted** softens the image behind a panel. **Glass** bends it at the edge.
 Adjust the material strength or choose **Solid** for an opaque reading surface.
 Everything resting on a panel follows the same material: the composer, your
-messages, code cards, launcher tiles and the terminal stay slightly denser than
-the panel under them, and floating toolbars, menus and the command palette turn
+messages, code cards, Settings cards, launcher tiles and the terminal stay slightly
+denser than the panel under them, bordered buttons turn into a light tint with a
+thin outline instead of a solid tile, and floating toolbars, menus and the command palette turn
 frosted or glass too. The terminal always uses your theme's dark background, and
 its colors come from your theme: red, green and yellow from its status colors,
 and blue, magenta and cyan leaning toward its accent. Over a bright or busy image,

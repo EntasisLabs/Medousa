@@ -1460,6 +1460,8 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         // The inset shares the emulator's fill: one surface, not a box in a card.
                         w.get_mut::<Layout>(body).unwrap().padding = 8.;
                         w.insert(body, rndr_core::tokens::MONO_SURFACE);
+                        // The shell pass gives it the look's terminal fill.
+                        w.insert(body, crate::shell_appearance::TerminalWell);
                     }
                     let open = s.items.iter().any(|i| i.resource == tab.resource);
                     if open && matches!(tab.resource, Resource::Note { .. } | Resource::Code { .. })

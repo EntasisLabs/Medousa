@@ -900,8 +900,15 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
             "High contrast is using the theme background and solid panels.",
         );
     }
-    if file.is_some() {
-        shell::art(w, body, true);
+    let framed = file.is_some() && shell::has_wallpaper(w);
+    if framed {
+        shell::framer(w, body, (664., 300.));
+        quiet(
+            w,
+            body,
+            "Drag the image to choose what shows, or focus it and use the arrow keys.",
+        );
+        shell::slider(w, body, Adjustment::Zoom);
     }
     let row = appearance_row(w, body);
     button(
@@ -923,6 +930,17 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
             s,
             "Remove wallpaper",
             Action::Appearance(Edit::Remove),
+            true,
+        );
+    }
+    if framed {
+        // Always offered: a drag moves the framing without redrawing here.
+        button(
+            w,
+            row,
+            s,
+            "Reset framing",
+            Action::Appearance(Edit::ResetFraming),
             true,
         );
     }
