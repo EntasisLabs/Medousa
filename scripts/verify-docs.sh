@@ -98,6 +98,8 @@ expected_errors = {
     "folders.by_id.file.delete": {"409", "501"},
 }
 expected_queries = {
+    "folders.by_id.search.get": {("q", True, "string"), ("glob", False, "string"), ("case", False, "boolean"), ("regex", False, "boolean")},
+
     "folders.browse.get": {("path", False, "string")},
     "folders.by_id.tree.get": {("path", False, "string"), ("depth", False, "integer")},
     "folders.by_id.file.get": {("path", True, "string")},
