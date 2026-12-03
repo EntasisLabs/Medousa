@@ -1,5 +1,6 @@
 //! Retained Forge review reader. Sealed evidence is never substituted with the
 //! working checkout. Every mutation is explicit, revision-bound and not replayed.
+use crate::menus::{self, Menu};
 use medousa_sdk::{MedousaClient, operations as ops};
 use rndr_core::*;
 use rndr_ui::controls::HostIntent;
@@ -368,7 +369,7 @@ pub fn sync(w: &mut World) {
         s.query = query;
         s.redraw = true;
     }
-    if s.redraw {
+    if s.redraw && !menus::is_open(w) {
         view::render(w, &mut s);
         s.redraw = false;
     }
@@ -473,6 +474,49 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         crate::code::open_file(w, &work, &path);
     }
     true
+}
+fn run(w: &mut World, a: Action) {
+    let id = view::next();
+    w.resource_mut::<State>().unwrap().actions.insert(id, a);
+    action(w, &HostIntent::Command(id));
+}
+fn review_menu(work: String, title: String) -> Menu {
+    Menu::default()
+        .item("Open", move |w| run(w, Action::Open(work)))
+        .item("Copy title", move |w| menus::copy(w, title))
+}
+fn file_menu(w: &mut World, path: &str) -> Menu {
+    let s = w.resource::<State>().unwrap();
+    let on = |make: fn(String) -> Action| {
+        let path = path.to_owned();
+        move |w: &mut World| run(w, make(path))
+    };
+    let busy = s.mutation_pending.is_some();
+    let copied = path.to_owned();
+    let label = if s.expanded.contains(path) {
+        "Collapse"
+    } else {
+        "Expand"
+    };
+    Menu::default()
+        .item(label, on(Action::ToggleFile))
+        .enabled(!busy && s.read_pending.is_none())
+        .item("Open in Code", on(Action::OpenInCode))
+        .enabled(!busy)
+        .item("Copy path", move |w| menus::copy(w, copied))
+        .separator()
+        .item("Restore before this change…", on(Action::Restore))
+        .enabled(ready(s) && s.file_cache.contains_key(path))
+}
+fn comment_menu(w: &mut World, id: &str, body: &str, open: bool) -> Menu {
+    let usable = ready(w.resource::<State>().unwrap());
+    let (id, body) = (id.to_owned(), body.to_owned());
+    let menu = Menu::default().item("Copy comment", move |w| menus::copy(w, body));
+    if !open {
+        return menu;
+    }
+    menu.item("Resolve thread", move |w| run(w, Action::Resolve(id)))
+        .enabled(usable)
 }
 fn ready(s: &State) -> bool {
     !s.uncertain

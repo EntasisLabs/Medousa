@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct FileDiff(String, Revision, bool);
 impl Component for FileDiff {}
 static NEXT: AtomicU64 = AtomicU64::new(0x5256_0000);
-fn next() -> u64 {
+pub(super) fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 fn panel(w: &mut World, p: Entity, layout: Layout) -> Entity {
@@ -197,6 +197,10 @@ fn clear(w: &mut World, p: Entity) {
         despawn(w, e);
     }
 }
+fn attach_review(w: &mut World, row: Entity, item: &Value) {
+    let (id, title) = (string(item, "id"), string(item, "title"));
+    menus::attach(w, row, move |_| review_menu(id.clone(), title.clone()));
+}
 /// Nothing open: what's waiting for you, one click from reading it.
 fn landing(w: &mut World, p: Entity, s: &mut State, items: &[Value], busy: bool) {
     let l = visual::landing(
@@ -237,13 +241,14 @@ fn landing(w: &mut World, p: Entity, s: &mut State, items: &[Value], busy: bool)
         visual::landing_section(w, l.list, name);
         for item in rows {
             let id = next();
-            visual::landing_row(
+            let h = visual::landing_row(
                 w,
                 l.list,
                 id,
                 &string(item, "title"),
                 Some(phase_label(&string(item, "human_phase")).to_string()),
             );
+            attach_review(w, h.root, item);
             s.actions.insert(id, Action::Open(string(item, "id")));
         }
     }
@@ -696,6 +701,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         for item in rows {
             let id = string(item, "id");
             let entry = column(w, q);
+            attach_review(w, entry, item);
             w.get_mut::<Layout>(entry).unwrap().gap = 2.;
             nav(
                 w,
@@ -811,6 +817,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             w.get_mut::<Layout>(section).unwrap().gap = if open { 8. } else { 0. };
             visual::rule(w, section);
             let header = line(w, section, 2.);
+            let named = path.clone();
+            menus::attach(w, header, move |w| file_menu(w, &named));
             file_header(w, header, s, file, open);
             for (icon, label, action, enabled) in [
                 (
@@ -1381,6 +1389,12 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         {
             continue;
         }
+        let gap = w.get::<Layout>(p).unwrap().gap;
+        let p = column(w, p);
+        w.get_mut::<Layout>(p).unwrap().gap = gap;
+        let (id, body) = (string(&c, "id"), string(&c, "body"));
+        let open = c["resolved_at"].is_null();
+        menus::attach(w, p, move |w| comment_menu(w, &id, &body, open));
         caption(
             w,
             p,

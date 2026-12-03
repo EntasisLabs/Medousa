@@ -221,6 +221,10 @@ fn time(e: &CalendarEvent) -> String {
         e.dtstart.with_timezone(&Local).format("%H:%M").to_string()
     }
 }
+fn attach_event(w: &mut World, row: Entity, e: &CalendarEvent) {
+    let e = e.clone();
+    crate::menus::attach(w, row, move |w| event_menu(w, &e));
+}
 fn event(w: &mut World, p: Entity, s: &mut State, i: usize, compact: bool) {
     let e = &s.events[i];
     let time = time(e);
@@ -246,6 +250,7 @@ fn event(w: &mut World, p: Entity, s: &mut State, i: usize, compact: bool) {
     w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
     solid(w, h, true);
     w.insert(h.root, Radius(3.));
+    attach_event(w, h.root, &s.events[i]);
     s.actions.insert(id, Action::Open(i));
 }
 fn agenda(w: &mut World, p: Entity, s: &mut State, day: NaiveDate) {
@@ -344,6 +349,7 @@ fn mini_day(w: &mut World, p: Entity, s: &mut State, day: NaiveDate, busy: bool)
     };
     numeral(w, h);
     w.insert(h.root, Radius(15.));
+    crate::menus::attach(w, h.root, move |w| day_menu(w, day));
     if let Some(sem) = w.get_mut::<Semantics>(h.root) {
         sem.name = Some(format!("Select {}", day.format("%A, %B %e, %Y")));
     }
@@ -566,6 +572,7 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
             w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
             solid_on(w, h, false, visual::navigation(), false);
             w.insert(h.root, Radius(6.));
+            attach_event(w, h.root, &s.events[i]);
             s.actions.insert(id, Action::Open(i));
         }
         buckets += 1;
@@ -991,6 +998,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                         },
                     );
                     w.insert(cell, Radius(0.));
+                    crate::menus::attach(w, cell, move |w| day_menu(w, day));
                     day_button(w, cell, s, day);
                     let indices: Vec<_> = s
                         .events

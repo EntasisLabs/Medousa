@@ -1,5 +1,6 @@
 //! Retained personal calendar. Dates are local for timed events and UTC calendar
 //! dates for all-day events. Only the workshop daemon reads/writes calendar files.
+use crate::menus::Menu;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use medousa_sdk::MedousaClient;
 use medousa_types::{
@@ -52,13 +53,16 @@ enum Action {
     Today,
     Mode(Mode),
     Day(NaiveDate),
+    Show(NaiveDate),
     New,
+    NewOn(NaiveDate),
     Open(usize),
     AllDay,
     Save,
     Cancel,
     Delete,
     ConfirmDelete,
+    Remove(usize),
     Refresh,
     AddAlarm(i32),
     RemoveAlarm(usize),
@@ -394,7 +398,7 @@ pub fn sync(w: &mut World) {
         s.narrow = narrow;
         s.redraw = true;
     }
-    if s.redraw && can_render {
+    if s.redraw && can_render && !crate::menus::is_open(w) {
         view::render(w, &mut s);
         s.redraw = false;
     }
@@ -463,6 +467,10 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.day = d;
                 s.refresh();
             }
+            Action::Show(d) if s.draft.is_none() => {
+                (s.day, s.mode) = (d, Mode::Day);
+                s.refresh();
+            }
             Action::Refresh => {
                 s.refresh();
             }
@@ -501,8 +509,12 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     }
                 }
             }
-            Action::New if s.draft.is_none() => {
-                s.draft = Some(Draft::new(s.day));
+            Action::New | Action::NewOn(_) if s.draft.is_none() => {
+                let day = match a {
+                    Action::NewOn(day) => day,
+                    _ => s.day,
+                };
+                s.draft = Some(Draft::new(day));
                 s.message.clear();
                 s.uncertain = false;
             }
@@ -557,12 +569,63 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     s.message = "Deleting…".into();
                 }
             }
+            Action::Remove(i) if s.draft.is_none() => {
+                if let Some(e) = s.events.get(i).filter(|e| !repeats(e)) {
+                    let (uid, path) = (e.uid.clone(), e.calendar_path.clone());
+                    s.read = None;
+                    s.mutation = Some(s.enqueue(Kind::Delete(uid, path)));
+                    s.message = "Deleting…".into();
+                }
+            }
             _ => {}
         }
         s.redraw = true;
     }
     w.insert_resource(s);
     true
+}
+fn run(w: &mut World, a: Action) {
+    let id = next();
+    w.resource_mut::<State>().unwrap().actions.insert(id, a);
+    action(w, &HostIntent::Command(id));
+}
+fn repeats(e: &CalendarEvent) -> bool {
+    e.rrule.is_some() || e.recurrence_id.is_some()
+}
+fn event_menu(w: &mut World, e: &CalendarEvent) -> Menu {
+    let (uid, start) = (e.uid.clone(), e.dtstart);
+    // Found again when picked: a refresh may have moved it meanwhile.
+    let on = move |make: fn(usize) -> Action| {
+        let uid = uid.clone();
+        move |w: &mut World| {
+            let s = w.resource::<State>().unwrap();
+            let found = |e: &CalendarEvent| e.uid == uid && e.dtstart == start;
+            if let Some(i) = s.events.iter().position(found) {
+                run(w, make(i));
+            }
+        }
+    };
+    let s = w.resource::<State>().unwrap();
+    let free = s.draft.is_none() && s.mutation.is_none();
+    let (remove, question) = (on(Action::Remove), format!("Delete “{}”?", e.summary));
+    Menu::default()
+        .item("Open", on(Action::Open))
+        .enabled(free)
+        .separator()
+        .item("Delete event…", move |w| {
+            crate::menus::confirm(w, question, "Delete event", remove);
+        })
+        .enabled(free && !repeats(e))
+        .danger()
+}
+fn day_menu(w: &mut World, day: NaiveDate) -> Menu {
+    let s = w.resource::<State>().unwrap();
+    let free = s.draft.is_none() && s.mutation.is_none();
+    Menu::default()
+        .item("New event", move |w| run(w, Action::NewOn(day)))
+        .enabled(free)
+        .item("Show day", move |w| run(w, Action::Show(day)))
+        .enabled(free)
 }
 pub fn take_commands(w: &mut World) -> Vec<Command> {
     w.resource_mut::<State>()
@@ -637,9 +700,14 @@ pub fn apply(w: &mut World, u: Update) {
             s.message = if reading {
                 format!("Calendar could not be loaded: {e}")
             } else {
-                s.uncertain = true;
+                s.uncertain = s.draft.is_some();
+                let next = if s.uncertain {
+                    "Draft retained; close and refresh"
+                } else {
+                    "Refresh"
+                };
                 format!(
-                    "Could not confirm the change: {e}. It may have reached the daemon. Draft retained; close and refresh to inspect before trying again."
+                    "Could not confirm the change: {e}. It may have reached the daemon. {next} to inspect before trying again."
                 )
             };
         }

@@ -202,7 +202,7 @@ fn read_is_explicit_and_scoped_to_thread() {
     let w = a.world_mut();
     act(w, Action::Select("one".into()));
     assert!(take_commands(w).is_empty());
-    act(w, Action::MarkRead);
+    act(w, Action::MarkRead("one".into()));
     let c = take_commands(w).pop().unwrap();
     let Kind::Read { peer, messages } = c.kind else {
         panic!()
@@ -297,7 +297,7 @@ fn refresh_cannot_race_a_send() {
     let reads = take_commands(w);
     assert_eq!(reads.len(), 1);
     act(w, Action::Send);
-    act(w, Action::MarkRead);
+    act(w, Action::MarkRead("one".into()));
     assert!(take_commands(w).is_empty());
     assert!(w.resource::<State>().unwrap().mutation.is_none());
 }
@@ -364,4 +364,49 @@ fn redraw_does_not_accumulate_dead_controls() {
         sync(w);
     }
     assert_eq!(w.resource::<State>().unwrap().actions.len(), n);
+}
+fn labelled(w: &World, parent: Entity, text: &str) -> Entity {
+    let found = |e: &Entity| {
+        w.get::<Label>(*e).unwrap().text.contains(text)
+            && crate::surfaces::descendant(w, *e, parent)
+    };
+    w.entities_with::<Label>().into_iter().find(found).unwrap()
+}
+#[test]
+fn peers_and_messages_have_their_own_menus() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut a = app();
+    act(a.world_mut(), Action::Select("one".into()));
+    for _ in 0..4 {
+        a.update();
+    }
+    let s = a.world().resource::<State>().unwrap();
+    let (list, thread) = (s.list, s.thread);
+    let at = middle(a.world(), labelled(a.world(), thread, "Hey!"));
+    right_click(&mut a, at);
+    assert_eq!(labels(a.world()), ["Copy message"]);
+    pick(&mut a, "Copy message");
+    let copied = &a.world().resource::<Clipboard>().unwrap().text;
+    assert_eq!(copied, message("one")["body"].as_str().unwrap());
+
+    // Marking another peer's messages read leaves this conversation open.
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    (s.read, s.mutation) = (None, None);
+    let at = middle(a.world(), labelled(a.world(), list, "Workshop two"));
+    right_click(&mut a, at);
+    assert_eq!(labels(a.world()), ["Open", "Mark read"]);
+    run(a.world_mut(), Action::MarkRead("two".into()));
+    let sent = take_commands(a.world_mut()).pop().unwrap();
+    assert!(matches!(sent.kind, Kind::Read { peer, .. } if peer == "two"));
+    pick(&mut a, "Open");
+    let s = a.world().resource::<State>().unwrap();
+    assert_eq!(s.selected.as_deref(), Some("two"));
+}
+#[test]
+#[ignore = "GPU capture of the peer menu"]
+fn peer_menu_visual_acceptance() {
+    let mut a = app();
+    crate::menus::tests::render(&mut a, "peer-menu", |w| {
+        labelled(w, w.resource::<State>().unwrap().list, "Workshop one")
+    });
 }

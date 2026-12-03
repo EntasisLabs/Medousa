@@ -242,6 +242,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         let tile = col(w, s.list);
         w.get_mut::<Layout>(tile).unwrap().padding = 8.;
         w.insert(tile, Radius(8.));
+        let peer = p.clone();
+        menus::attach(w, tile, move |w| peer_menu(w, &peer));
         visual::plane(
             w,
             tile,
@@ -392,7 +394,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             bar,
             s,
             "Mark read",
-            Action::MarkRead,
+            Action::MarkRead(p.id.clone()),
             has_unread && s.mutation.is_none(),
         );
         let messages = s
@@ -467,6 +469,13 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 },
             );
             w.insert(bubble, Radius(10.));
+            let body = text(&m, "body");
+            if !body.is_empty() {
+                menus::attach(w, bubble, move |_| {
+                    let body = body.clone();
+                    Menu::default().item("Copy message", move |w| menus::copy(w, body))
+                });
+            }
             let who = if outbound {
                 "You".into()
             } else {

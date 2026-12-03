@@ -2,6 +2,7 @@
 //! Context usage/pointers are source facts supplied by the host, never guessed
 //! from text. Stickies currently have no public Rust DTO: keep their wire JSON
 //! opaque rather than inventing a second serde schema in the shell.
+use crate::menus::{self, Menu};
 use medousa_sdk::{MedousaClient, generated::expand_path};
 use medousa_types::{ContextPointerDigest, ContextUsageReport};
 use rndr_core::*;
@@ -141,7 +142,7 @@ pub fn sync(world: &mut World, root: Entity, session: Option<&str>) {
         .and_then(|s| c.sessions.get(s))
         .map_or(0, |s| s.revision);
     let key = (session.map(str::to_owned), revision, c.expanded);
-    if c.rendered.as_ref() == Some(&key) {
+    if c.rendered.as_ref() == Some(&key) || menus::is_open(world) {
         *world.resource_mut::<Context>().unwrap() = c;
         return;
     }
@@ -252,16 +253,16 @@ pub fn sync(world: &mut World, root: Entity, session: Option<&str>) {
                         let resolved =
                             note.get("status").and_then(Value::as_str) == Some("resolved");
                         let pinned = note.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-                        label(
-                            world,
-                            root,
-                            &format!(
-                                "{}{}{}",
-                                if resolved { "Resolved · " } else { "" },
-                                if pinned { "Pinned · " } else { "" },
-                                note.get("text").and_then(Value::as_str).unwrap_or("")
-                            ),
+                        let shown = format!(
+                            "{}{}{}",
+                            if resolved { "Resolved · " } else { "" },
+                            if pinned { "Pinned · " } else { "" },
+                            note.get("text").and_then(Value::as_str).unwrap_or("")
                         );
+                        let row =
+                            text(world, root, &shown, Typography::Secondary).expect("context text");
+                        let on = (session.to_owned(), id.to_owned());
+                        menus::attach(world, row, move |w| note_menu(w, &on.0, &on.1));
                         button(
                             world,
                             root,
@@ -427,6 +428,75 @@ pub fn sync(world: &mut World, root: Entity, session: Option<&str>) {
         }
     }
     *world.resource_mut::<Context>().unwrap() = c;
+}
+fn run(w: &mut World, session: &str, a: Action) {
+    let id = next();
+    let c = w.resource_mut::<Context>().unwrap();
+    c.actions.insert(id, (session.into(), a));
+    action(w, &HostIntent::Command(id));
+}
+fn find(w: &World, session: &str, id: &str) -> Option<Value> {
+    let board = w.resource::<Context>()?.sessions.get(session)?;
+    let notes = board.board.as_ref()?.get("notes")?.as_array()?;
+    notes.iter().find(|n| n["id"] == id).cloned()
+}
+fn note_menu(w: &mut World, session: &str, id: &str) -> Menu {
+    let Some(note) = find(w, session, id) else {
+        return Menu::default();
+    };
+    let s = &w.resource::<Context>().unwrap().sessions[session];
+    let free = !s.busy && s.retry.is_none() && s.edit_revision.is_none();
+    let on = |make: fn(Value) -> Action| {
+        let (session, id) = (session.to_owned(), id.to_owned());
+        // As it reads when picked: a reload may have changed it meanwhile.
+        move |w: &mut World| {
+            if let Some(note) = find(w, &session, &id) {
+                run(w, &session, make(note));
+            }
+        }
+    };
+    fn name(note: &Value) -> String {
+        note["id"].as_str().unwrap_or_default().into()
+    }
+    let resolved = note["status"] == "resolved";
+    let pinned = note["pinned"] == true;
+    let exact = note["exact"] == true;
+    let body = note["text"].as_str().unwrap_or_default().to_owned();
+    let ask = on(|n| Action::Remove(name(&n)));
+    let remove = on(|n| Action::ConfirmRemove(name(&n)));
+    Menu::default()
+        .item("Edit note", on(Action::Edit))
+        .enabled(free)
+        .item("Copy text", move |w| menus::copy(w, body))
+        .separator()
+        .item(
+            if pinned { "Unpin" } else { "Pin" },
+            on(|n| Action::Pin(name(&n), n["pinned"] != true)),
+        )
+        .enabled(free)
+        .item(
+            if exact {
+                "Allow summarizing"
+            } else {
+                "Preserve exact text"
+            },
+            on(Action::Exact),
+        )
+        .enabled(free)
+        .item(
+            if resolved { "Reopen" } else { "Resolve" },
+            on(|n| Action::Resolve(name(&n), n["status"] == "resolved")),
+        )
+        .enabled(free)
+        .separator()
+        .item("Remove note…", move |w| {
+            menus::confirm(w, "Remove this note?", "Remove note", move |w| {
+                ask(w);
+                remove(w);
+            });
+        })
+        .enabled(free)
+        .danger()
 }
 fn enqueue(c: &mut Context, session: &str, mut command: ContextCommand) {
     let s = c.sessions.entry(session.into()).or_default();

@@ -1181,3 +1181,80 @@ fn symbols_toggle_per_file() {
     act(&mut w, Action::Symbols("src/main.rs".into()));
     assert!(w.resource::<State>().unwrap().symbols.is_empty());
 }
+fn menu_app() -> App {
+    let mut a = crate::ui::app();
+    a.world_mut().insert_resource(Viewport::new(1200., 800.));
+    a.update();
+    crate::surfaces::select(a.world_mut(), crate::surfaces::SurfaceId::Reviews);
+    seed_visual(a.world_mut(), true, false);
+    for _ in 0..4 {
+        a.update();
+    }
+    a
+}
+fn labelled(w: &World, text: &str) -> Entity {
+    let found = |e: &Entity| {
+        w.get::<Label>(*e).unwrap().text == text && w.get::<Rect>(*e).is_some_and(|r| r.w > 0.)
+    };
+    w.entities_with::<Label>().into_iter().find(found).unwrap()
+}
+#[test]
+fn reviews_and_files_have_their_own_menus() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut a = menu_app();
+    let at = middle(a.world(), labelled(a.world(), "main.rs"));
+    right_click(&mut a, at);
+    let items = [
+        "Collapse",
+        "Open in Code",
+        "Copy path",
+        "Restore before this change…",
+    ];
+    assert_eq!(labels(a.world()), items);
+    pick(&mut a, "Collapse");
+    let s = a.world().resource::<State>().unwrap();
+    assert!(!s.expanded.contains("src/main.rs"));
+    for _ in 0..4 {
+        a.update();
+    }
+    let at = middle(
+        a.world(),
+        labelled(a.world(), "Composer attachment handling"),
+    );
+    right_click(&mut a, at);
+    assert_eq!(labels(a.world()), ["Open", "Copy title"]);
+    pick(&mut a, "Open");
+    let s = a.world().resource::<State>().unwrap();
+    assert_eq!(s.work.as_deref(), Some("next"));
+}
+#[test]
+fn comments_can_be_copied_and_resolved() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut a = menu_app();
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.changes = false;
+    s.file = None;
+    s.review["comments"] =
+        json!([{"id":"c","body":"Why?","path":"src/main.rs","resolved_at":null}]);
+    s.redraw = true;
+    let detail = s.detail.unwrap();
+    for _ in 0..4 {
+        a.update();
+    }
+    a.world_mut().get_mut::<Scroll>(detail).unwrap().offset[1] = -1e8;
+    for _ in 0..4 {
+        a.update();
+    }
+    let at = middle(a.world(), labelled(a.world(), "Why?"));
+    right_click(&mut a, at);
+    assert_eq!(labels(a.world()), ["Copy comment", "Resolve thread"]);
+    pick(&mut a, "Resolve thread");
+    let s = a.world().resource::<State>().unwrap();
+    assert!(matches!(&s.confirmation, Some(Mutation::Resolve(id)) if id == "c"));
+}
+#[test]
+#[ignore = "GPU capture of the file menu"]
+fn file_menu_visual_acceptance() {
+    let mut a = menu_app();
+    crate::menus::tests::render(&mut a, "review-menu", |w| labelled(w, "main.rs"));
+}

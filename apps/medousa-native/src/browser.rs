@@ -1,4 +1,5 @@
 //! Device-local browsing. No daemon credentials, artifact bridge or agent tools.
+use crate::menus::Menu;
 use rndr_core::*;
 use rndr_ui::{
     Typography, UiId,
@@ -44,6 +45,8 @@ enum Action {
     New,
     Select(u64),
     Close(u64),
+    Reload(u64),
+    Duplicate(u64),
     Go,
     Command(Command),
 }
@@ -311,6 +314,26 @@ fn perform(w: &mut World, action: Action) {
             replace_field_text(w, s.address, &t.url);
             s.dirty = true;
         }
+        Action::Reload(id) => s.commands.push((id, Command::Reload)),
+        Action::Duplicate(id) if s.tabs.len() < MAX_TABS => {
+            let Some(i) = s.tabs.iter().position(|t| t.id == id) else {
+                return;
+            };
+            let Ok(url) = destination(&s.tabs[i].url) else {
+                return;
+            };
+            let mut tab = Tab::new(s.next);
+            s.next += 1;
+            tab.title = s.tabs[i].title.clone();
+            tab.url = url.clone();
+            tab.loading = true;
+            tab.status = "Loading…".into();
+            s.active = tab.id;
+            replace_field_text(w, s.address, &url);
+            s.commands.push((tab.id, Command::Navigate(url)));
+            s.tabs.insert(i + 1, tab);
+            s.dirty = true;
+        }
         Action::Go => {
             let raw = w
                 .get::<Label>(s.address)
@@ -348,6 +371,39 @@ fn perform(w: &mut World, action: Action) {
     w.insert_resource(s);
     sync(w);
     frame_wake(w).wake();
+}
+fn tab_menu(w: &mut World, id: u64) -> Menu {
+    let menu = Menu::default();
+    let Some(s) = w.resource::<State>() else {
+        return menu;
+    };
+    let Some(t) = s.tabs.iter().find(|t| t.id == id) else {
+        return menu;
+    };
+    let others: Vec<_> = s.tabs.iter().map(|t| t.id).filter(|t| *t != id).collect();
+    let url = destination(&t.url).ok();
+    let page = url.is_some();
+    let (copied, opened) = (url.clone().unwrap_or_default(), url.unwrap_or_default());
+    menu.item("Reload", move |w| perform(w, Action::Reload(id)))
+        .enabled(page)
+        .item("Duplicate tab", move |w| perform(w, Action::Duplicate(id)))
+        .enabled(page && s.tabs.len() < MAX_TABS)
+        .separator()
+        .item("Copy address", move |w| crate::menus::copy(w, copied))
+        .enabled(page)
+        .item("Open in default browser", move |w| {
+            let _ = request_open_url(w, &opened);
+        })
+        .enabled(page)
+        .separator()
+        .item("Close tab", move |w| perform(w, Action::Close(id)))
+        .item("Close other tabs", move |w| {
+            perform(w, Action::Select(id));
+            for other in others {
+                perform(w, Action::Close(other));
+            }
+        })
+        .enabled(s.tabs.len() > 1)
 }
 pub fn update(w: &mut World) {
     if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
@@ -489,6 +545,11 @@ fn sync(w: &mut World) {
         .unwrap();
         // WebKit's retained viewport is below the strip, not inside a tab panel.
         w.insert(strip.body, Hidden);
+        for id in s.tabs.iter().map(|t| t.id) {
+            if let Some(e) = strip.tab(w, TabId(id)) {
+                crate::menus::attach(w, e, move |w| tab_menu(w, id));
+            }
+        }
         let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
         w.get_mut::<Label>(s.status).unwrap().text = t.status.clone();
         // Routine loading/ready text is not an extra toolbar row.
@@ -946,6 +1007,83 @@ mod tests {
             )
             .unwrap();
         }
+    }
+    fn paged(urls: &[&str]) -> App {
+        let mut app = crate::ui::app();
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Web);
+        for (i, url) in urls.iter().enumerate() {
+            if i > 0 {
+                perform(app.world_mut(), Action::New);
+            }
+            let s = app.world_mut().resource_mut::<State>().unwrap();
+            let t = s.tabs.last_mut().unwrap();
+            (t.url, t.title) = ((*url).into(), format!("Page {i}"));
+            s.dirty = true;
+        }
+        // A new tab slides into place.
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(50));
+            app.update();
+        }
+        app
+    }
+    fn tab(w: &World, i: usize) -> Entity {
+        let s = w.resource::<State>().unwrap();
+        let root = children_of(w, s.tabs_root)[0];
+        let mut tabs = w.entities_with::<rndr_core::Tab>();
+        tabs.retain(|e| crate::surfaces::descendant(w, *e, root));
+        tabs.sort_by(|a, b| {
+            let x = |e: &Entity| w.get::<Rect>(*e).unwrap().x;
+            x(a).total_cmp(&x(b))
+        });
+        tabs[i]
+    }
+    #[test]
+    fn tab_menu_acts_on_its_own_tab() {
+        use crate::menus::tests::{labels, middle, pick, right_click};
+        let mut app = paged(&["https://one.test/", "https://two.test/"]);
+        let open = |app: &mut App, i: usize| {
+            let at = middle(app.world(), tab(app.world(), i));
+            right_click(app, at);
+        };
+        open(&mut app, 0);
+        let items = [
+            "Reload",
+            "Duplicate tab",
+            "Copy address",
+            "Open in default browser",
+            "Close tab",
+            "Close other tabs",
+        ];
+        assert_eq!(labels(app.world()), items);
+        pick(&mut app, "Copy address");
+        let copied = &app.world().resource::<Clipboard>().unwrap().text;
+        assert_eq!(copied, "https://one.test/");
+
+        open(&mut app, 0);
+        pick(&mut app, "Reload");
+        open(&mut app, 0);
+        pick(&mut app, "Duplicate tab");
+        for _ in 0..4 {
+            app.update();
+        }
+        let s = app.world().resource::<State>().unwrap();
+        assert!(matches!(s.commands[..], [(1, Command::Reload), (3, _)]));
+        let ids: Vec<_> = s.tabs.iter().map(|t| t.id).collect();
+        assert_eq!((ids, s.active), (vec![1, 3, 2], 3));
+        assert_eq!(s.tabs[1].url, "https://one.test/");
+
+        open(&mut app, 2);
+        pick(&mut app, "Close other tabs");
+        let s = app.world().resource::<State>().unwrap();
+        assert_eq!((s.tabs.len(), s.active), (1, 2));
+    }
+    #[test]
+    #[ignore = "GPU capture of the tab menu"]
+    fn tab_menu_visual_acceptance() {
+        let mut app = paged(&["https://one.test/", "https://two.test/"]);
+        crate::menus::tests::render(&mut app, "browser-menu", |w| tab(w, 0));
     }
     #[test]
     fn retained_tabs_and_close_last() {

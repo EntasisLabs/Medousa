@@ -358,3 +358,65 @@ async fn sdk_transport_uses_real_encoded_route_auth_and_flat_mutation_contract()
     );
     handle.join().unwrap();
 }
+#[test]
+fn sticky_note_menu_acts_on_the_note_as_it_is_now() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut app = App::new();
+    app.add_plugin(rndr_ui::UiPlugin);
+    app.world_mut().insert_resource(Viewport::new(600., 800.));
+    app.add_system(Schedule::Update, menus::tick);
+    let w = app.world_mut();
+    w.insert_resource(Context::default());
+    let parent = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        ..Layout::column()
+    },));
+    let root = setup(w, parent);
+    let board = |w: &mut World, revision: u64, text: &str| {
+        let mut note = note();
+        note["text"] = json!(text);
+        let result = Ok(json!({"revision": revision, "notes": [note]}));
+        let command = refresh("s");
+        apply(w, ContextUpdate { command, result });
+        sync(w, root, Some("s"));
+    };
+    w.resource_mut::<Context>().unwrap().expanded = true;
+    board(w, 1, "Original");
+    let open = |app: &mut App| {
+        sync(app.world_mut(), root, Some("s"));
+        for _ in 0..3 {
+            app.update();
+        }
+        let w = app.world();
+        let shown = |e: &Entity| w.get::<Label>(*e).unwrap().text.starts_with("Pinned · ");
+        let e = w.entities_with::<Label>().into_iter().find(shown).unwrap();
+        let at = middle(w, e);
+        right_click(app, at);
+    };
+    open(&mut app);
+    let items = [
+        "Edit note",
+        "Copy text",
+        "Unpin",
+        "Allow summarizing",
+        "Resolve",
+        "Remove note…",
+    ];
+    assert_eq!(labels(app.world()), items);
+    board(app.world_mut(), 2, "Newer");
+    pick(&mut app, "Edit note");
+    let s = &app.world().resource::<Context>().unwrap().sessions["s"];
+    assert_eq!((s.draft.as_str(), s.edit_revision), ("Newer", Some(2)));
+
+    click(app.world_mut(), Action::Cancel);
+    open(&mut app);
+    pick(&mut app, "Remove note…");
+    assert!(drain_commands(app.world_mut()).is_empty());
+    pick(&mut app, "Remove note");
+    let sent = drain_commands(app.world_mut()).remove(0).body.unwrap();
+    assert_eq!(
+        (&sent["action"], &sent["id"]),
+        (&json!("sticky.remove"), &json!("real-note-id"))
+    );
+}

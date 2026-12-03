@@ -228,6 +228,14 @@ pub(crate) mod tests {
         let r = w.get::<Rect>(e).unwrap();
         [r.x + r.w / 2., r.y + r.h / 2.]
     }
+    /// Save a picture of the menu on what `find` picks.
+    pub(crate) fn render(app: &mut App, name: &str, find: impl Fn(&World) -> Entity) {
+        crate::ui::visual_tests::render_dark(app, name);
+        let at = middle(app.world(), find(app.world()));
+        right_click(app, at);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::ui::visual_tests::render_dark(app, name);
+    }
     /// What the open menu reads, or nothing.
     pub(crate) fn labels(w: &World) -> Vec<String> {
         if !is_open(w) {

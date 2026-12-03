@@ -1,4 +1,5 @@
 //! Retained human/workshop conversations, separate from agent assignments.
+use crate::menus::{self, Menu};
 use rndr_core::*;
 use rndr_ui::controls::HostIntent;
 use serde_json::Value;
@@ -95,7 +96,7 @@ enum Action {
     Search,
     Clear,
     Send,
-    MarkRead,
+    MarkRead(String),
     AllowResend,
     Manage,
     OpenAttachment(Value, String, bool),
@@ -264,7 +265,7 @@ pub fn sync(w: &mut World) {
             s.narrow = narrow;
             s.redraw = true;
         }
-        if s.redraw && can {
+        if s.redraw && can && !crate::menus::is_open(w) {
             view::render(w, s);
             s.redraw = false;
         }
@@ -371,8 +372,8 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                     }
                 }
             }
-            Action::MarkRead if s.mutation.is_none() && s.read.is_none() => {
-                if let Some(p) = s.peer().cloned() {
+            Action::MarkRead(id) if s.mutation.is_none() && s.read.is_none() => {
+                if let Some(p) = s.peers.iter().find(|p| p.id == id).cloned() {
                     let messages = s
                         .messages
                         .iter()
@@ -399,6 +400,20 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
         s.redraw = true;
     });
     true
+}
+fn run(w: &mut World, a: Action) {
+    let id = next();
+    w.resource_mut::<State>().unwrap().actions.insert(id, a);
+    action(w, &HostIntent::Command(id));
+}
+fn peer_menu(w: &mut World, p: &Peer) -> Menu {
+    let s = w.resource::<State>().unwrap();
+    let unread = s.messages.iter().any(|m| involves(m, p) && unread(m));
+    let (open, read) = (p.id.clone(), p.id.clone());
+    Menu::default()
+        .item("Open", move |w| run(w, Action::Select(open)))
+        .item("Mark read", move |w| run(w, Action::MarkRead(read)))
+        .enabled(unread && s.mutation.is_none() && s.read.is_none())
 }
 pub fn take_commands(w: &mut World) -> Vec<Command> {
     w.resource_mut::<State>()

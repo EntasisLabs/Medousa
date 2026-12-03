@@ -827,3 +827,62 @@ fn calendar_buttons_paint_solid_faces_without_overriding_focus_layers() {
         assert!(app.world().get::<UiStyle>(gap).is_none());
     }
 }
+fn labelled(w: &World, text: &str) -> Entity {
+    let main = w.resource::<State>().unwrap().main;
+    let found = |e: &Entity| {
+        w.get::<Label>(*e).unwrap().text.contains(text) && crate::surfaces::descendant(w, *e, main)
+    };
+    w.entities_with::<Label>().into_iter().find(found).unwrap()
+}
+#[test]
+fn events_and_days_have_their_own_menus() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut app = seeded();
+    let open = |app: &mut App, text: &str| {
+        for _ in 0..4 {
+            app.update();
+        }
+        let at = middle(app.world(), labelled(app.world(), text));
+        right_click(app, at);
+    };
+    open(&mut app, "Planning");
+    assert_eq!(labels(app.world()), ["Open", "Delete event…"]);
+    pick(&mut app, "Delete event…");
+    assert!(take_commands(app.world_mut()).is_empty());
+    pick(&mut app, "Delete event");
+    let s = app.world().resource::<State>().unwrap();
+    let serial = s.mutation.expect("the delete is on its way");
+    let kind = Kind::Delete("fixture".into(), "calendar/team.ics".into());
+    let command = Command { serial, kind };
+    let result = Err("offline".into());
+    apply(app.world_mut(), Update { command, result });
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.message.contains("Refresh to inspect"), "{}", s.message);
+    assert!(!s.uncertain && s.draft.is_none());
+
+    open(&mut app, "Planning");
+    pick(&mut app, "Open");
+    let s = app.world().resource::<State>().unwrap();
+    assert_eq!(
+        s.draft.as_ref().unwrap().original.as_ref().unwrap().uid,
+        "fixture"
+    );
+    act(app.world_mut(), Action::Cancel);
+
+    open(&mut app, "24");
+    assert_eq!(labels(app.world()), ["New event", "Show day"]);
+    pick(&mut app, "New event");
+    let s = app.world().resource::<State>().unwrap();
+    assert_eq!(s.draft.as_ref().unwrap().values[1], "2026-11-24");
+    act(app.world_mut(), Action::Cancel);
+    open(&mut app, "24");
+    pick(&mut app, "Show day");
+    let s = app.world().resource::<State>().unwrap();
+    assert_eq!((s.day, s.mode), (date("2026-11-24"), Mode::Day));
+}
+#[test]
+#[ignore = "GPU capture of the event menu"]
+fn event_menu_visual_acceptance() {
+    let mut app = seeded();
+    crate::menus::tests::render(&mut app, "calendar-menu", |w| labelled(w, "Planning"));
+}
