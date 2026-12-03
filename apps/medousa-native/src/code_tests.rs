@@ -17,7 +17,7 @@ fn click(w: &mut World, a: Action) {
     assert!(action(w, &HostIntent::Command(id)));
 }
 fn key(work: &str, path: &str) -> Key {
-    (work.into(), path.into())
+    undertaking(work, path)
 }
 fn file(work: &str, path: &str, content: &str, digest: &str) -> Value {
     json!({"work_id":work,"path":path,"content":content,"digest":digest,"encoding":"utf-8","byte_size":content.len()})
@@ -269,8 +269,12 @@ fn activation_only_reads_and_is_idempotent() {
     activate(w);
     activate(w);
     let q = take_commands(w);
-    assert_eq!(q.len(), 1);
+    assert_eq!(q.len(), 2);
     assert!(matches!(q[0].operation, Operation::Projects));
+    assert!(matches!(
+        q[1].operation,
+        Operation::Plain(folders::Request::List)
+    ));
 }
 #[test]
 fn retained_files_and_projects_keep_distinct_documents_and_drafts() {
@@ -514,7 +518,10 @@ fn stale_updates_do_not_clear_live_request() {
     let mut a = fixture();
     let w = a.world_mut();
     activate(w);
-    let c = take_commands(w).pop().unwrap();
+    let c = take_commands(w)
+        .into_iter()
+        .find(|c| matches!(c.operation, Operation::Projects))
+        .unwrap();
     let mut stale = c.clone();
     stale.serial += 1;
     apply(
@@ -1561,7 +1568,10 @@ fn workspace_reparents_source_without_losing_draft_or_work_identity() {
     load(w, "two", "src/a.rs", "other work", "v2");
     let items = workspace_items(w);
     assert_eq!(items.len(), 2);
-    let item = items.iter().find(|i| i.work == "one").unwrap();
+    let item = items
+        .iter()
+        .find(|i| i.origin.work() == Some("one"))
+        .unwrap();
     assert_eq!(item.path, "src/a.rs");
     assert_eq!(item.title, "a.rs");
     assert!(item.dirty);
@@ -1573,8 +1583,8 @@ fn workspace_reparents_source_without_losing_draft_or_work_identity() {
     workspace_show(w, &[k.clone()]);
     sync(w);
     assert!(!w.has::<Hidden>(entity));
-    assert!(workspace_focus(w, "one", "src/a.rs"));
-    assert!(!workspace_focus(w, "missing", "src/a.rs"));
+    assert!(workspace_focus(w, &k));
+    assert!(!workspace_focus(w, &key("missing", "src/a.rs")));
     workspace_show(w, &[]);
     set_parent(w, entity, home);
     sync(w);
@@ -1583,5 +1593,101 @@ fn workspace_reparents_source_without_losing_draft_or_work_identity() {
     assert_eq!(c.views[&k].handle.root, entity);
     assert_eq!(c.views[&k].document, document);
     assert_eq!(c.buffers[&k].content, "unsaved draft");
+    assert!(c.buffers[&k].dirty());
+}
+
+fn plain_command(w: &mut World, predicate: impl Fn(&folders::Request) -> bool) -> CodeCommand {
+    take_commands(w)
+        .into_iter()
+        .find(|c| matches!(&c.operation, Operation::Plain(r) if predicate(r)))
+        .unwrap()
+}
+fn plain_file(w: &mut World, root: &str, path: &str, content: &str, digest: &str) -> Key {
+    let key = (Origin::Folder(root.into()), path.into());
+    click(w, Action::Plain(folders::Action::Open(key.clone())));
+    let command = plain_command(w, |r| matches!(r, folders::Request::Read(k) if k == &key));
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(plain_payload(content, digest)),
+        },
+    );
+    key
+}
+fn plain_payload(content: &str, digest: &str) -> Value {
+    json!({"content":content,"digest":digest,"encoding":"utf-8","line_ending":"lf","readonly":false})
+}
+#[test]
+fn plain_origin_isolates_same_path_and_id_from_forge_and_other_folders() {
+    let mut a = fixture();
+    let w = a.world_mut();
+    load(w, "same", "a.rs", "forge", "f1");
+    let forge = key("same", "a.rs");
+    edit(w, &forge, "forge draft");
+    let first = plain_file(w, "same", "a.rs", "first", "p1");
+    edit(w, &first, "plain draft");
+    let second = plain_file(w, "other", "a.rs", "second", "p2");
+    click(w, Action::Plain(folders::Action::Open(first.clone())));
+    assert!(take_commands(w).is_empty());
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.key(), Some(first.clone()));
+    assert_eq!(c.buffers[&first].content, "plain draft");
+    assert_eq!(c.buffers[&second].content, "second");
+    assert_eq!(c.buffers[&forge].content, "forge draft");
+    assert_ne!(c.views[&first].document, c.views[&forge].document);
+    assert_ne!(c.views[&first].document, c.views[&second].document);
+}
+#[test]
+fn plain_digest_conflict_requires_explicit_read_acknowledge_and_second_save() {
+    let mut a = fixture();
+    let w = a.world_mut();
+    let k = plain_file(w, "folder", "a.rs", "first", "p1");
+    edit(w, &k, "draft");
+    assert!(shortcut(w, "save"));
+    let command = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Write(key, text, digest) if key == &k && text == "draft" && digest == "p1"),
+    );
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Err("http error: 409 Conflict".into()),
+        },
+    );
+    assert_eq!(w.resource::<Code>().unwrap().buffers[&k].content, "draft");
+    assert!(shortcut(w, "save"));
+    assert!(take_commands(w).is_empty());
+    click(w, Action::Check);
+    let command = plain_command(w, |r| matches!(r, folders::Request::Read(key) if key == &k));
+    // The on-disk text can be identical while bytes (e.g. line endings) changed.
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(plain_payload("first", "p2")),
+        },
+    );
+    assert!(shortcut(w, "save"));
+    assert!(take_commands(w).is_empty());
+    click(w, Action::Acknowledge);
+    assert!(take_commands(w).is_empty());
+    assert!(shortcut(w, "save"));
+    let command = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Write(key, text, digest) if key == &k && text == "draft" && digest == "p2"),
+    );
+    edit(w, &k, "newer draft");
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"digest":"p3"})),
+        },
+    );
+    let c = w.resource::<Code>().unwrap();
+    assert_eq!(c.buffers[&k].baseline.content, "draft");
+    assert_eq!(c.buffers[&k].content, "newer draft");
     assert!(c.buffers[&k].dirty());
 }

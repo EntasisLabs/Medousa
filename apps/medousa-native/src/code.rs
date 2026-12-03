@@ -1,5 +1,5 @@
-//! Native adapter over the canonical Forge source API. SourceDocuments owns
-//! per-file history/selection/scroll; the daemon owns project files and leases.
+//! Native source editor. SourceDocuments owns per-file history; the bound
+//! workshop owns plain files and governed undertaking files alike.
 use crate::native_style as visual;
 use medousa_sdk::{MedousaClient, operations as ops};
 use rndr_core::{
@@ -26,7 +26,26 @@ static NEXT: AtomicU64 = AtomicU64::new(0x434f_0000);
 fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
-type Key = (String, String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Origin {
+    Undertaking(String),
+    Folder(String),
+    Untitled,
+}
+impl Origin {
+    fn work(&self) -> Option<&str> {
+        match self {
+            Self::Undertaking(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+pub(crate) type Key = (Origin, String);
+fn undertaking(work: &str, path: &str) -> Key {
+    (Origin::Undertaking(work.into()), path.into())
+}
+#[path = "code_folders.rs"]
+mod folders;
 #[path = "code_workbench.rs"]
 mod workbench;
 #[derive(Clone, Debug)]
@@ -37,6 +56,7 @@ pub struct CodeCommand {
 #[derive(Clone, Debug)]
 enum Operation {
     Workbench(workbench::Command),
+    Plain(folders::Request),
     Projects,
     Tree(String),
     Load(Key),
@@ -87,7 +107,7 @@ struct Source {
     readonly: bool,
 }
 fn source(v: &Value, key: &Key) -> Result<Source, String> {
-    if v["work_id"].as_str() != Some(&key.0) || v["path"].as_str() != Some(&key.1) {
+    if v["work_id"].as_str() != key.0.work() || v["path"].as_str() != Some(&key.1) {
         return Err("Daemon returned a different file identity".into());
     }
     let content = v["content"]
@@ -160,6 +180,7 @@ struct View {
 #[derive(Clone)]
 enum Action {
     Workbench(workbench::Action),
+    Plain(folders::Action),
     Find,
     Refresh,
     Project(String),
@@ -185,6 +206,7 @@ enum ExplorerPicker {
 #[derive(Default)]
 struct Code {
     landing: Option<Entity>,
+    plain: folders::State,
     repositories: HashMap<String, (String, String, String)>,
     explorer_picker: Option<ExplorerPicker>,
     explorer_context: Option<Entity>,
@@ -228,15 +250,22 @@ struct Code {
     status: String,
     lease_wake: Option<(Instant, TimerHandle)>,
 }
+fn file_tag(prefix: &str, key: &Key) -> String {
+    match &key.0 {
+        Origin::Undertaking(work) => format!("{prefix}:{work}:{}", key.1),
+        _ => format!("plain:{prefix}:{key:?}"),
+    }
+}
 fn tag(op: &Operation) -> String {
     match op {
         Operation::Workbench(c) => format!("workbench:{}", c.work),
         Operation::Projects => "projects".into(),
         Operation::Tree(w) => format!("tree:{w}"),
-        Operation::Load((w, p)) => format!("load:{w}:{p}"),
+        Operation::Load(key) => file_tag("load", key),
         Operation::Begin { work, .. } => format!("begin:{work}"),
         Operation::Heartbeat { work, .. } => format!("heartbeat:{work}"),
-        Operation::Save { key: (w, p), .. } => format!("save:{w}:{p}"),
+        Operation::Save { key, .. } => file_tag("save", key),
+        Operation::Plain(request) => request.tag(),
     }
 }
 impl Code {
@@ -256,9 +285,13 @@ impl Code {
         }
     }
     fn tab_specs(&self) -> Vec<TabSpec> {
+        let active = self.origin();
         self.open_tabs
             .iter()
-            .filter(|k| Some(&k.0) == self.selected.as_ref())
+            .filter(|k| {
+                Some(&k.0) == active.as_ref()
+                    || (self.selected.is_none() && k.0 == Origin::Untitled)
+            })
             .filter_map(|k| {
                 let view = self.views.get(k)?;
                 Some(
@@ -269,13 +302,40 @@ impl Code {
             })
             .collect()
     }
+    fn origin(&self) -> Option<Origin> {
+        self.selected
+            .clone()
+            .map(Origin::Undertaking)
+            .or_else(|| self.plain.origin.clone())
+    }
     fn key(&self) -> Option<Key> {
-        let w = self.selected.as_ref()?;
-        Some((w.clone(), self.current.get(w)?.clone()))
+        let origin = self.origin()?;
+        let path = if let Some(work) = origin.work() {
+            self.current.get(work)?
+        } else {
+            self.plain.current.get(&origin)?
+        };
+        Some((origin, path.clone()))
+    }
+    fn select_key(&mut self, key: &Key) {
+        if let Some(work) = key.0.work() {
+            self.selected = Some(work.into());
+            self.current.insert(work.into(), key.1.clone());
+        } else {
+            self.selected = None;
+            self.plain.origin = Some(key.0.clone());
+            self.plain.current.insert(key.0.clone(), key.1.clone());
+        }
+    }
+    fn clear_key(&mut self, origin: &Origin) {
+        if let Some(work) = origin.work() {
+            self.current.remove(work);
+        } else {
+            self.plain.current.remove(origin);
+        }
     }
     fn busy(&self, prefix: &str, key: &Key) -> bool {
-        self.pending
-            .contains_key(&format!("{prefix}:{}:{}", key.0, key.1))
+        self.pending.contains_key(&file_tag(prefix, key))
     }
     fn save(&mut self) {
         let Some(key) = self.key() else {
@@ -284,12 +344,19 @@ impl Code {
         if self.busy("save", &key) || self.busy("load", &key) {
             return;
         }
+        if self.busy("load", &key) || self.busy("save", &key) {
+            return;
+        }
+        let Some(work) = key.0.work() else {
+            folders::save(self, key);
+            return;
+        };
         let Some(b) = self.buffers.get(&key).filter(|b| b.saveable()) else {
             return;
         };
         let Some(s) = self
             .sessions
-            .get(&key.0)
+            .get(work)
             .filter(|s| s.checked.elapsed() < Duration::from_secs(45))
         else {
             return;
@@ -394,8 +461,7 @@ fn tree_row(w: &mut World, p: Entity, c: &mut Code, s: &str, a: Action, selected
     compact(w, h, Size::Fill);
     if let (Action::File(path), Some(work)) = (&a, &c.selected) {
         w.insert(h.root, ContextTarget);
-        c.context_targets
-            .insert(h.root, (work.clone(), path.clone()));
+        c.context_targets.insert(h.root, undertaking(&work, &path));
     }
     c.actions.insert(id, a);
 }
@@ -673,6 +739,7 @@ pub fn activate(w: &mut World) {
         if !c.started {
             c.started = true;
             c.enqueue(Operation::Projects);
+            c.enqueue(Operation::Plain(folders::Request::List));
         }
     }
 }
@@ -743,7 +810,7 @@ fn sync_view(w: &mut World, c: &Code, key: &Key) {
             let _ = d.reload(d.revision(), b.content.clone());
         }
     }
-    let mut props = EditorSurfaceProps::new(v.document, format!("Source {} · {}", key.1, key.0));
+    let mut props = EditorSurfaceProps::new(v.document, format!("Source {} · {:?}", key.1, key.0));
     props.readonly = b.baseline.readonly;
     let _ = EditorSurface::mount(w, c.editors.unwrap(), v.id, props);
     style_editor(w, v.handle);
@@ -771,7 +838,7 @@ fn ensure_view(w: &mut World, c: &mut Code, key: &Key) {
         }
     }
     let id = UiId(next());
-    let mut props = EditorSurfaceProps::new(document, format!("Source {} · {}", key.1, key.0));
+    let mut props = EditorSurfaceProps::new(document, format!("Source {} · {:?}", key.1, key.0));
     props.readonly = b.baseline.readonly;
     let handle = EditorSurface::mount(w, parent, id, props).expect("source document");
     style_editor(w, handle);
@@ -977,7 +1044,11 @@ fn landing(w: &mut World, c: &mut Code) {
     for child in children_of(w, landing) {
         despawn(w, child);
     }
-    let empty = c.views.is_empty();
+    let empty = if c.selected.is_some() {
+        c.views.is_empty()
+    } else {
+        c.key().is_none_or(|key| !c.views.contains_key(&key))
+    };
     for (e, shown) in [(landing, empty), (editors, !empty)] {
         if shown {
             w.remove::<Hidden>(e);
@@ -995,10 +1066,10 @@ fn landing(w: &mut World, c: &mut Code) {
         .map(|p| p.title.clone());
     let purpose = match &project {
         Some(title) => format!("Open a file in {title}, or switch to another project."),
-        None => "Browse and edit your projects. Drafts stay put while you switch views.".into(),
+        None => "Open a folder on your workshop, or choose an undertaking.".into(),
     };
     let l = visual::landing(w, landing, Icon::Code, "Code", &purpose);
-    let mut tile = |w: &mut World, c: &mut Code, icon, label: &str, action, enabled| {
+    let tile = |w: &mut World, c: &mut Code, icon, label: &str, action, enabled| {
         let id = next();
         visual::landing_tile(w, l.actions, id, icon, label, enabled);
         c.actions.insert(id, action);
@@ -1007,7 +1078,37 @@ fn landing(w: &mut World, c: &mut Code) {
         w,
         c,
         Icon::FolderOpen,
-        "Choose project",
+        "Open Folder…",
+        Action::Plain(folders::Action::OpenFolder),
+        true,
+    );
+    tile(
+        w,
+        c,
+        Icon::FileCode,
+        "Open File…",
+        Action::Plain(folders::Action::OpenFolder),
+        false,
+    );
+    tile(
+        w,
+        c,
+        Icon::Pencil,
+        "New File",
+        Action::Plain(folders::Action::New),
+        true,
+    );
+    caption(
+        w,
+        l.list,
+        "To open an existing file, open its folder first.",
+    );
+    folders::recent(w, l.list, c);
+    tile(
+        w,
+        c,
+        Icon::GitBranch,
+        "Choose undertaking",
         Action::ChooseProjects,
         true,
     );
@@ -1030,7 +1131,7 @@ fn landing(w: &mut World, c: &mut Code) {
         !c.pending.contains_key("projects"),
     );
     if !c.projects.is_empty() {
-        visual::landing_section(w, l.list, "Projects");
+        visual::landing_section(w, l.list, "Undertakings");
     }
     for p in c.projects.clone().into_iter().take(6) {
         let id = next();
@@ -1076,7 +1177,9 @@ fn render(w: &mut World, c: &mut Code) {
         c.actions.insert(id, Action::Refresh);
     }
     render_explorer_context(w, c);
-    let picking = c.explorer_picker.is_some() || c.selected.is_none();
+    let plain = c.selected.is_none();
+    folders::explorer(w, rows, c);
+    let picking = c.explorer_picker.is_some() || (plain && c.plain.origin.is_none());
     if let Some(filter) = c.explorer_filter {
         w.insert(
             filter,
@@ -1151,7 +1254,7 @@ fn render(w: &mut World, c: &mut Code) {
                 }
             }
             if visible {
-                let key = (work.clone(), path.clone());
+                let key = undertaking(&work, &path);
                 let dirty = c.buffers.get(&key).is_some_and(Buffer::dirty);
                 tree_row(
                     w,
@@ -1194,7 +1297,7 @@ fn render(w: &mut World, c: &mut Code) {
     let segments: Vec<String> = match (&project, c.key()) {
         (_, Some(key)) => key.1.split('/').map(String::from).collect(),
         (Some(p), None) => vec![p.title.clone()],
-        (None, None) => vec!["Select a project".into()],
+        (None, None) => vec!["Select a folder or undertaking".into()],
     };
     let crumb =
         text(w, header, &segments.join("  ›  "), Typography::Label).expect("source location");
@@ -1239,8 +1342,19 @@ fn render(w: &mut World, c: &mut Code) {
         );
         w.get_mut::<Layout>(status).unwrap().width = Size::Hug;
     }
-    visual::icon_action(w, header, 0x5445_0001, Icon::Terminal, "Terminal", c.selected.is_some());
-    let commands = workbench::commands(c);
+    visual::icon_action(
+        w,
+        header,
+        0x5445_0001,
+        Icon::Terminal,
+        "Terminal",
+        c.selected.is_some(),
+    );
+    let commands = if plain {
+        Vec::new()
+    } else {
+        workbench::commands(c)
+    };
     let mut overflow = Vec::new();
     let has_editor = c.key().is_some_and(|k| c.views.contains_key(&k));
     for (label, action, enabled) in commands {
@@ -1258,12 +1372,17 @@ fn render(w: &mut World, c: &mut Code) {
         c.actions.insert(id, action);
     }
     overflow.push(("Find in file", Action::Find, has_editor));
+    if plain {
+        folders::toolbar(w, header, toolbar, c);
+    }
+    folders::forms(w, toolbar, c);
     if let Some(key) = c.key()
+        && let Some(work) = key.0.work()
         && buffer.is_some()
     {
         let saveable = buffer.as_ref().is_some_and(|b| b.saveable)
             && c.sessions
-                .get(&key.0)
+                .get(work)
                 .is_some_and(|s| s.checked.elapsed() < Duration::from_secs(45))
             && !c.busy("load", &key)
             && !c.busy("save", &key);
@@ -1414,10 +1533,10 @@ fn render(w: &mut World, c: &mut Code) {
         }
     }
 }
-/// A source pane retains its undertaking identity, document and editor history.
+/// A source pane retains its origin, document and editor history.
 #[derive(Clone, Debug)]
 pub struct WorkspaceItem {
-    pub work: String,
+    pub origin: Origin,
     pub path: String,
     pub title: String,
     pub entity: Entity,
@@ -1446,7 +1565,7 @@ pub fn workspace_items(w: &World) -> Vec<WorkspaceItem> {
             let view = c.views.get(key)?;
             let buffer = c.buffers.get(key)?;
             Some(WorkspaceItem {
-                work: key.0.clone(),
+                origin: key.0.clone(),
                 path: key.1.clone(),
                 title: key.1.rsplit('/').next().unwrap_or(&key.1).into(),
                 entity: view.handle.root,
@@ -1456,7 +1575,7 @@ pub fn workspace_items(w: &World) -> Vec<WorkspaceItem> {
         .collect()
 }
 /// Host-owned placement, independent of the canonical source selection.
-pub fn workspace_show(w: &mut World, keys: &[(String, String)]) {
+pub fn workspace_show(w: &mut World, keys: &[Key]) {
     let Some(state) = w.resource_mut::<Code>() else {
         return;
     };
@@ -1476,20 +1595,32 @@ pub fn workspace_show(w: &mut World, keys: &[(String, String)]) {
     }
     *w.resource_mut::<Code>().unwrap() = c;
 }
-pub fn workspace_focus(w: &mut World, work: &str, path: &str) -> bool {
+pub fn workspace_open_folder(w: &mut World, id: &str, path: &str) -> bool {
+    let Some(state) = w.resource_mut::<Code>() else {
+        return false;
+    };
+    let mut c = std::mem::take(state);
+    capture(w, &mut c);
+    let accepted = !composing(w, &c);
+    if accepted {
+        folders::open(w, &mut c, (Origin::Folder(id.into()), path.into()));
+        c.redraw = true;
+    }
+    *w.resource_mut::<Code>().unwrap() = c;
+    accepted
+}
+pub fn workspace_focus(w: &mut World, key: &Key) -> bool {
     if w.resource::<Code>().is_some_and(|c| composing(w, c)) {
         return false;
     }
     let Some(c) = w.resource_mut::<Code>() else {
         return false;
     };
-    let key = (work.to_owned(), path.to_owned());
-    if !c.views.contains_key(&key) || !c.open_tabs.contains(&key) {
+    if !c.views.contains_key(key) || !c.open_tabs.contains(key) {
         return false;
     }
-    if c.key().as_ref() != Some(&key) {
-        c.selected = Some(work.into());
-        c.current.insert(work.into(), path.into());
+    if c.key().as_ref() != Some(key) {
+        c.select_key(key);
         c.redraw = true;
     }
     true
@@ -1521,6 +1652,7 @@ pub fn sync(w: &mut World) {
     };
     let mut c = std::mem::take(r);
     capture(w, &mut c);
+    folders::capture_fields(w, &mut c);
     if let Some(query) = c
         .explorer_filter
         .and_then(|e| w.get::<Label>(e))
@@ -1548,7 +1680,8 @@ pub fn sync(w: &mut World) {
             c.open_tabs
                 .iter()
                 .find(|k| {
-                    Some(&k.0) == c.selected.as_ref()
+                    (Some(k.0.clone()) == c.origin()
+                        || (c.selected.is_none() && k.0 == Origin::Untitled))
                         && c.views.get(*k).is_some_and(|v| v.id.0 == id.0)
                 })
                 .cloned()
@@ -1556,54 +1689,22 @@ pub fn sync(w: &mut World) {
         match event.kind {
             TabStripEventKind::Activated(id) => {
                 if let Some(key) = owned_key(&c, id) {
-                    c.current.insert(key.0, key.1);
+                    c.select_key(&key);
                     clear_focus(w, &c);
                 }
             }
             TabStripEventKind::CloseRequested(id) => {
                 if let Some(key) = owned_key(&c, id) {
-                    let index = c.open_tabs.iter().position(|k| k == &key).unwrap();
-                    c.open_tabs.remove(index);
-                    if c.key().as_ref() == Some(&key) {
-                        let next = c.open_tabs[index..]
-                            .iter()
-                            .find(|k| k.0 == key.0)
-                            .or_else(|| c.open_tabs[..index].iter().rev().find(|k| k.0 == key.0))
-                            .cloned();
-                        if let Some(next) = next {
-                            c.current.insert(next.0, next.1);
-                        } else {
-                            c.current.remove(&key.0);
-                        }
-                        clear_focus(w, &c);
+                    if key.0.work().is_none()
+                        && c.buffers
+                            .get(&key)
+                            .is_some_and(|b| b.dirty() || b.uncertain)
+                    {
+                        c.plain.close = Some(key);
+                        c.redraw = true;
+                        continue;
                     }
-                    // A clean file gives everything back; reopening loads it
-                    // again. A draft keeps its editor and undo history.
-                    let (w0, p0) = (&key.0, &key.1);
-                    let busy = c.pending.contains_key(&format!("load:{w0}:{p0}"))
-                        || c.pending.contains_key(&format!("save:{w0}:{p0}"));
-                    let clean = c
-                        .buffers
-                        .get(&key)
-                        .is_some_and(|b| !b.dirty() && !b.uncertain && b.remote.is_none());
-                    if clean && !busy {
-                        if let Some(v) = c.views.remove(&key) {
-                            if let Some(bar) = v.find {
-                                despawn(w, bar.root);
-                            }
-                            despawn(w, v.handle.root);
-                            if let Some(docs) = w.resource_mut::<SourceDocuments>() {
-                                docs.close(v.document);
-                            }
-                        }
-                        c.buffers.remove(&key);
-                        c.status = format!("Closed {}.", key.1);
-                    } else {
-                        c.status = format!(
-                            "Closed {} · draft and undo history retained; reopen from Explorer.",
-                            key.1
-                        );
-                    }
+                    close_tab(w, &mut c, &key, false);
                 }
             }
             TabStripEventKind::Reordered(moved) => {
@@ -1612,8 +1713,12 @@ pub fn sync(w: &mut World) {
                 {
                     let order: Vec<_> = specs.iter().filter_map(|s| owned_key(&c, s.id)).collect();
                     let mut order = order.into_iter();
+                    let origin = c.origin();
                     for key in &mut c.open_tabs {
-                        if Some(&key.0) == c.selected.as_ref() && c.views.contains_key(key) {
+                        if (Some(&key.0) == origin.as_ref()
+                            || (c.selected.is_none() && key.0 == Origin::Untitled))
+                            && c.views.contains_key(key)
+                        {
                             *key = order.next().expect("RNDR reorder preserves membership");
                         }
                     }
@@ -1733,7 +1838,7 @@ fn context_events(w: &mut World, c: &mut Code) {
             continue;
         }
         let (_, key, mut actions) = c.context_menu.take().unwrap();
-        if c.selected.as_ref() != Some(&key.0) || composing(w, c) {
+        if c.origin().as_ref() != Some(&key.0) || composing(w, c) {
             continue;
         }
         if matches!(
@@ -1760,7 +1865,9 @@ fn context_events(w: &mut World, c: &mut Code) {
                 .find(|(_, v)| v.handle.editor == event.entity)
                 .map(|(key, _)| key.clone())
         });
-        let Some(key) = key.filter(|key| c.selected.as_ref() == Some(&key.0)) else {
+        let Some(key) =
+            key.filter(|key| key.0.work().is_some() && c.origin().as_ref() == Some(&key.0))
+        else {
             continue;
         };
         if composing(w, c) {
@@ -1824,14 +1931,19 @@ pub fn keyboard(w: &mut World) {
     for (index, event) in keys.into_iter().enumerate() {
         let command = (!event.released && !event.repeat && !event.synthetic)
             .then(|| {
-                [('f', "find"), ('p', "quick-open"), ('s', "save")]
-                    .into_iter()
-                    .find(|(ch, _)| {
-                        Keystroke::character(*ch)
-                            .primary()
-                            .matches(&event, platform)
-                    })
-                    .map(|(_, command)| command)
+                [
+                    ('f', "find"),
+                    ('p', "quick-open"),
+                    ('s', "save"),
+                    ('n', "new-file"),
+                ]
+                .into_iter()
+                .find(|(ch, _)| {
+                    Keystroke::character(*ch)
+                        .primary()
+                        .matches(&event, platform)
+                })
+                .map(|(_, command)| command)
             })
             .flatten();
         if !command.is_some_and(|command| shortcut(w, command)) {
@@ -1863,6 +1975,7 @@ pub fn shortcut(w: &mut World, command: &str) -> bool {
         "find" if c.key().is_some_and(|key| c.views.contains_key(&key)) => Action::Find,
         "quick-open" if c.selected.is_some() => Action::Workbench(workbench::Action::QuickOpen),
         "save" if c.key().is_some() => Action::Save,
+        "new-file" => Action::Plain(folders::Action::New),
         _ => return false,
     };
     let id = next();
@@ -1898,9 +2011,9 @@ pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
             c.enqueue(Operation::Tree(work.to_owned()));
         }
     }
-    let key = (work.to_owned(), path.to_owned());
+    let key = undertaking(work, path);
     c.open_tab(&key);
-    c.current.insert(key.0.clone(), key.1.clone());
+    c.select_key(&key);
     if !c.buffers.contains_key(&key) {
         c.enqueue(Operation::Load(key));
     }
@@ -1924,7 +2037,7 @@ pub(crate) fn open_location(w: &mut World, work: &str, path: &str, line: Option<
         let Some(mut c) = w.resource_mut::<Code>().map(std::mem::take) else {
             return;
         };
-        workbench::navigate_to(w, &mut c, (work.to_owned(), path.to_owned()), line);
+        workbench::navigate_to(w, &mut c, undertaking(work, path), line);
         *w.resource_mut::<Code>().unwrap() = c;
     }
 }
@@ -1964,7 +2077,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     match a {
         Action::More => {
             use rndr_ui::menu::{MenuAt, MenuItem, open_menu};
-            if let (Some((anchor, commands)), Some(work)) = (c.more.clone(), c.selected.clone()) {
+            if let (Some((anchor, commands)), Some(work)) = (c.more.clone(), c.origin()) {
                 let mut actions = HashMap::new();
                 let mut entries = Vec::new();
                 for (label, action, enabled) in commands {
@@ -1978,6 +2091,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 }
             }
         }
+        Action::Plain(a) => folders::action(w, &mut c, a),
         Action::Workbench(a) => workbench::action(w, &mut c, a),
         Action::Find => {
             if !composing(w, &c) {
@@ -2004,7 +2118,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
         }
         Action::CopyRelative(key) => {
-            if c.selected.as_ref() == Some(&key.0) {
+            if c.origin().as_ref() == Some(&key.0) {
                 if let Some(clipboard) = w.resource_mut::<Clipboard>() {
                     clipboard.text = key.1;
                     clipboard.html.clear();
@@ -2014,20 +2128,23 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             }
         }
         Action::Reveal(key) => {
-            if c.selected.as_ref() == Some(&key.0) && !composing(w, &c) {
+            if c.origin().as_ref() == Some(&key.0) && !composing(w, &c) {
                 c.explorer_query.clear();
                 if let Some(e) = c.explorer_filter {
                     w.get_mut::<Label>(e).unwrap().text.clear();
                 }
                 let parts: Vec<_> = key.1.split('/').collect();
                 for i in 1..parts.len() {
-                    c.expanded.insert((key.0.clone(), parts[..i].join("/")));
+                    if let Some(work) = key.0.work() {
+                        c.expanded.insert((work.into(), parts[..i].join("/")));
+                    }
                 }
                 c.status = format!("Revealed {} in Explorer", key.1);
             }
         }
         Action::Refresh => {
             c.enqueue(Operation::Projects);
+            c.enqueue(Operation::Plain(folders::Request::List));
             if let Some(work) = c.selected.clone() {
                 c.enqueue(Operation::Tree(work));
             }
@@ -2064,7 +2181,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         Action::File(path) => {
             if !composing(w, &c) {
                 if let Some(work) = c.selected.clone() {
-                    let key = (work.clone(), path.clone());
+                    let key = undertaking(&work, &path);
                     c.open_tab(&key);
                     c.current.insert(work, path);
                     if !c.buffers.contains_key(&key) {
@@ -2100,7 +2217,13 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         Action::Check => {
             if let Some(key) = c.key() {
                 if !c.busy("save", &key) {
-                    c.enqueue(Operation::Load(key));
+                    match &key.0 {
+                        Origin::Undertaking(_) => c.enqueue(Operation::Load(key)),
+                        Origin::Folder(_) => {
+                            c.enqueue(Operation::Plain(folders::Request::Read(key)))
+                        }
+                        Origin::Untitled => {}
+                    }
                 }
             }
         }
@@ -2133,6 +2256,54 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     sync(w);
     true
 }
+fn close_tab(w: &mut World, c: &mut Code, key: &Key, discard: bool) {
+    let Some(index) = c.open_tabs.iter().position(|k| k == key) else {
+        return;
+    };
+    if key.0.work().is_none() && (c.busy("load", key) || c.busy("save", key)) {
+        return;
+    }
+    c.open_tabs.remove(index);
+    folders::closed(c, key);
+    if c.key().as_ref() == Some(key) {
+        let next = c.open_tabs[index..]
+            .iter()
+            .find(|k| k.0 == key.0)
+            .or_else(|| c.open_tabs[..index].iter().rev().find(|k| k.0 == key.0))
+            .cloned();
+        if let Some(next) = next {
+            c.select_key(&next);
+        } else {
+            c.clear_key(&key.0);
+        }
+        clear_focus(w, c);
+    }
+    // A clean file gives everything back; reopening loads it
+    // again. A draft keeps its editor and undo history.
+    let busy = c.busy("load", key) || c.busy("save", key);
+    let clean = c
+        .buffers
+        .get(key)
+        .is_some_and(|b| !b.dirty() && !b.uncertain && b.remote.is_none());
+    if (clean || discard) && !busy {
+        if let Some(v) = c.views.remove(key) {
+            if let Some(bar) = v.find {
+                despawn(w, bar.root);
+            }
+            despawn(w, v.handle.root);
+            if let Some(docs) = w.resource_mut::<SourceDocuments>() {
+                docs.close(v.document);
+            }
+        }
+        c.buffers.remove(key);
+        c.status = format!("Closed {}.", key.1);
+    } else {
+        c.status = format!(
+            "Closed {} · draft and undo history retained; reopen from Explorer.",
+            key.1
+        );
+    }
+}
 fn clear_focus(w: &mut World, c: &Code) {
     let editors: Vec<_> = c.views.values().map(|v| v.handle.editor).collect();
     if let Some(f) = w.resource_mut::<Focus>() {
@@ -2152,13 +2323,15 @@ fn route(op: ops::Operation, work: &str) -> String {
 pub async fn execute(client: &MedousaClient, command: CodeCommand) -> CodeUpdate {
     let http = client.http();
     let result:Result<Value,medousa_sdk::SdkError>=match &command.operation {
+        Operation::Plain(request)=>folders::execute(client, request).await,
         Operation::Workbench(c)=>workbench::execute(client,c).await,
         Operation::Projects=>list_projects(client).await,
         Operation::Tree(work)=>http.get(&route(ops::FORGE_ITEMS_BY_WORK_ID_TREE_GET,work)).await,
-        Operation::Load((work,path))=>http.get_query(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_GET,work),&[("path",path.clone())]).await,
+        Operation::Load((Origin::Undertaking(work),path))=>http.get_query(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_GET,work),&[("path",path.clone())]).await,
         Operation::Begin{work,resume}=>http.post(&route(if *resume {ops::FORGE_ITEMS_BY_WORK_ID_REVIEW_CONTINUE_EDITING_POST}else{ops::FORGE_ITEMS_BY_WORK_ID_ATTEMPTS_POST},work),&if *resume{json!({})}else{json!({"executor":{"kind":"human","detail":{}}})}).await,
         Operation::Heartbeat{lease,..}=>http.post(&ops::FORGE_LEASES_BY_LEASE_ID_HEARTBEAT_POST.path.replace("{lease_id}",&urlencoding::encode(&lease.id)),&json!({"generation":lease.generation})).await,
-        Operation::Save{key:(work,path),content,digest,lease}=>http.put(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_PUT,work),&json!({"path":path,"content":content,"expected_digest":digest,"lease_id":lease.id,"generation":lease.generation})).await,
+        Operation::Save{key:(Origin::Undertaking(work),path),content,digest,lease}=>http.put(&route(ops::FORGE_ITEMS_BY_WORK_ID_SOURCE_PUT,work),&json!({"path":path,"content":content,"expected_digest":digest,"lease_id":lease.id,"generation":lease.generation})).await,
+        Operation::Load(_) | Operation::Save { .. } => Err(medousa_sdk::SdkError::Compatibility("Not an undertaking document".into())),
     };
     CodeUpdate {
         command,
@@ -2208,9 +2381,10 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
     };
     let mut c = std::mem::take(r);
     capture(w, &mut c);
+    folders::capture_fields(w, &mut c);
     if matches!(
         &u.command.operation,
-        Operation::Load(_) | Operation::Save { .. }
+        Operation::Load(_) | Operation::Save { .. } | Operation::Plain(_)
     ) && composing(w, &c)
     {
         c.deferred.push(u);
@@ -2225,6 +2399,7 @@ pub fn apply(w: &mut World, u: CodeUpdate) {
     }
     c.pending.remove(&pending);
     match command.operation {
+        Operation::Plain(request) => folders::apply(w, &mut c, request, u.result),
         Operation::Workbench(command) => workbench::apply(w, &mut c, command, u.result),
         Operation::Projects => match u.result {
             Ok(v) => {
@@ -2418,7 +2593,7 @@ mod workspace_open_tests {
         assert_eq!(crate::surfaces::active(w), before);
         let c = w.resource::<Code>().unwrap();
         assert_eq!(c.selected.as_deref(), Some("exact-work"));
-        assert!(c.queue.iter().any(|c| matches!(&c.operation, Operation::Load((work, path)) if work == "exact-work" && path == "src/exact.rs")));
+        assert!(c.queue.iter().any(|c| matches!(&c.operation, Operation::Load((Origin::Undertaking(work), path)) if work == "exact-work" && path == "src/exact.rs")));
         assert!(!workspace_open(w, "", "src/exact.rs"));
     }
 }

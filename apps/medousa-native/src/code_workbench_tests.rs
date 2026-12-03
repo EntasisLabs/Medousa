@@ -417,9 +417,10 @@ fn daemon_diff_hunks_map_to_canonical_rndr_markers_and_line_numbers() {
 fn references_use_saved_file_preconditions_like_other_language_observations() {
     let mut app = fixture();
     let w = app.world_mut();
-    let key = ("work".to_owned(), "lib.rs".to_owned());
+    let key = undertaking("work", "lib.rs");
     let c = w.resource_mut::<Code>().unwrap();
-    c.current.insert(key.0.clone(), key.1.clone());
+    c.current
+        .insert(key.0.work().unwrap().into(), key.1.clone());
     c.open_tab(&key);
     c.enqueue(Operation::Load(key.clone()));
     let command = super::super::take_commands(w).pop().unwrap();

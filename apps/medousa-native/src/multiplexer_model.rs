@@ -38,6 +38,15 @@ pub enum Resource {
         workshop_id: String,
         work_id: String,
     },
+    FolderCode {
+        path: String,
+        workshop_id: String,
+        folder_id: String,
+    },
+    UntitledCode {
+        name: String,
+        workshop_id: String,
+    },
     Create {
         document_id: String,
         workshop_id: String,
@@ -54,6 +63,8 @@ impl Resource {
             Self::Terminal { .. } => "terminal",
             Self::Note { .. } => "note",
             Self::Code { .. } => "code",
+            Self::FolderCode { .. } => "folder-code",
+            Self::UntitledCode { .. } => "untitled-code",
             Self::Create { .. } => "create",
             Self::Review { .. } => "review",
         }
@@ -80,6 +91,16 @@ impl Resource {
                 work_id,
             } => {
                 json!({"kind":"code","path":path,"workshop_id":workshop_id,"work_id":work_id})
+            }
+            Self::FolderCode {
+                path,
+                workshop_id,
+                folder_id,
+            } => {
+                json!({"kind":"folder-code","path":path,"workshop_id":workshop_id,"folder_id":folder_id})
+            }
+            Self::UntitledCode { name, workshop_id } => {
+                json!({"kind":"untitled-code","name":name,"workshop_id":workshop_id})
             }
             Self::Create {
                 document_id,
@@ -109,6 +130,15 @@ impl Resource {
             "code" => Self::Code {
                 path: text(v, "path", MAX_TEXT)?,
                 work_id: text(v, "work_id", MAX_TEXT)?,
+                workshop_id: text(v, "workshop_id", MAX_TEXT)?,
+            },
+            "folder-code" => Self::FolderCode {
+                path: text(v, "path", MAX_TEXT)?,
+                workshop_id: text(v, "workshop_id", MAX_TEXT)?,
+                folder_id: text(v, "folder_id", MAX_TEXT)?,
+            },
+            "untitled-code" => Self::UntitledCode {
+                name: text(v, "name", MAX_TEXT)?,
                 workshop_id: text(v, "workshop_id", MAX_TEXT)?,
             },
             "create" => Self::Create {
@@ -153,6 +183,19 @@ impl Resource {
                 valid(path)?;
                 valid(workshop_id)?;
                 valid(work_id)
+            }
+            Self::FolderCode {
+                path,
+                workshop_id,
+                folder_id,
+            } => {
+                valid(path)?;
+                valid(folder_id)?;
+                valid(workshop_id)
+            }
+            Self::UntitledCode { name, workshop_id } => {
+                valid(name)?;
+                valid(workshop_id)
             }
             Self::Note { path, workshop_id } => {
                 valid(path)?;

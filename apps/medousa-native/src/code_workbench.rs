@@ -283,13 +283,12 @@ fn enqueue(c: &mut Code, work: String, kind: Kind) {
     c.enqueue(Operation::Workbench(Command { work, kind }));
 }
 fn clean_project(c: &Code, work: &str) -> bool {
-    !c.buffers
-        .iter()
-        .any(|(key, b)| key.0 == work && (b.dirty() || b.uncertain || b.remote.is_some()))
-        && !c
-            .pending
-            .keys()
-            .any(|s| s.starts_with(&format!("save:{work}:")))
+    !c.buffers.iter().any(|(key, b)| {
+        key.0.work() == Some(work) && (b.dirty() || b.uncertain || b.remote.is_some())
+    }) && !c
+        .pending
+        .keys()
+        .any(|s| s.starts_with(&format!("save:{work}:")))
 }
 pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     if composing(w, c) {
@@ -513,7 +512,7 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
             if target != work || !safe_path(&path) {
                 return;
             }
-            let key = (work.clone(), path.clone());
+            let key = undertaking(&work, &path);
             c.open_tab(&key);
             c.current.insert(work, path);
             c.workbench.jump = Some((key.clone(), line, character));
@@ -592,8 +591,7 @@ pub(super) fn apply_jump(w: &mut World, c: &mut Code) {
     // A link load may finish after the user moved elsewhere. Update its retained
     // selection, but only focus/reveal when it is still the visible destination.
     if crate::surfaces::active(w) == crate::surfaces::SurfaceId::Code
-        && c.selected.as_ref() == Some(&key.0)
-        && c.current.get(&key.0) == Some(&key.1)
+        && c.key().as_ref() == Some(&key)
         && let Some(focus) = w.resource_mut::<Focus>()
     {
         focus.entity = Some(view.handle.editor);
@@ -882,7 +880,7 @@ pub(super) fn apply(
         return;
     }
     if let Kind::Language { path, digest, .. } = &command.kind {
-        let key = (work.clone(), path.clone());
+        let key = undertaking(&work, &path);
         if c.key().as_ref() != Some(&key)
             || !c.buffers.get(&key).is_some_and(|b| {
                 !b.dirty() && !b.uncertain && b.remote.is_none() && b.baseline.digest == *digest

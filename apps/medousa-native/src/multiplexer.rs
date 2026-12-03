@@ -23,7 +23,7 @@ enum Local {
     Chat(u64),
     Terminal(u64),
     Note(String),
-    Code(String, String),
+    Code(crate::code::Key),
     Create(String),
     Review(String),
 }
@@ -328,14 +328,25 @@ fn items(w: &World) -> Vec<Item> {
     if let Some(workshop_id) = owner(w, SurfaceId::Code) {
         for c in crate::code::workspace_items(w) {
             out.push(Item {
-                resource: Resource::Code {
-                    path: c.path.clone(),
-                    work_id: c.work.clone(),
-                    workshop_id: workshop_id.clone(),
+                resource: match &c.origin {
+                    crate::code::Origin::Undertaking(id) => Resource::Code {
+                        path: c.path.clone(),
+                        work_id: id.clone(),
+                        workshop_id: workshop_id.clone(),
+                    },
+                    crate::code::Origin::Folder(id) => Resource::FolderCode {
+                        path: c.path.clone(),
+                        folder_id: id.clone(),
+                        workshop_id: workshop_id.clone(),
+                    },
+                    crate::code::Origin::Untitled => Resource::UntitledCode {
+                        name: c.path.clone(),
+                        workshop_id: workshop_id.clone(),
+                    },
                 },
                 title: c.title,
                 entity: c.entity,
-                local: Local::Code(c.work, c.path),
+                local: Local::Code((c.origin, c.path)),
                 dirty: c.dirty,
             });
         }
@@ -415,7 +426,9 @@ fn surface(r: &Resource) -> SurfaceId {
         Resource::Chat { .. } => SurfaceId::Chat,
         Resource::Terminal { .. } => SurfaceId::Terminal,
         Resource::Note { .. } => SurfaceId::Notes,
-        Resource::Code { .. } => SurfaceId::Code,
+        Resource::Code { .. } | Resource::FolderCode { .. } | Resource::UntitledCode { .. } => {
+            SurfaceId::Code
+        }
         Resource::Create { .. } => SurfaceId::Create,
         Resource::Review { .. } => SurfaceId::Reviews,
     }
@@ -448,8 +461,8 @@ fn focus_item(w: &mut World, item: &Item) {
         Local::Note(p) => {
             crate::notes::workspace_focus(w, p);
         }
-        Local::Code(work, p) => {
-            crate::code::workspace_focus(w, work, p);
+        Local::Code(key) => {
+            crate::code::workspace_focus(w, key);
         }
         _ => {}
     }
@@ -526,8 +539,8 @@ fn show(w: &mut World, visible: &[Item]) {
     let code: Vec<_> = visible
         .iter()
         .filter_map(|i| {
-            if let Local::Code(ref a, ref b) = i.local {
-                Some((a.clone(), b.clone()))
+            if let Local::Code(ref key) = i.local {
+                Some(key.clone())
             } else {
                 None
             }
@@ -917,6 +930,8 @@ fn reopen(w: &mut World, r: &Resource) {
         | Resource::Terminal { workshop_id, .. }
         | Resource::Note { workshop_id, .. }
         | Resource::Code { workshop_id, .. }
+        | Resource::FolderCode { workshop_id, .. }
+        | Resource::UntitledCode { workshop_id, .. }
         | Resource::Create { workshop_id, .. }
         | Resource::Review { workshop_id, .. } => workshop_id,
     };
@@ -942,6 +957,9 @@ fn reopen(w: &mut World, r: &Resource) {
         .is_some(),
         Resource::Note { path, .. } => crate::notes::workspace_open(w, path),
         Resource::Code { work_id, path, .. } => crate::code::workspace_open(w, work_id, path),
+        Resource::FolderCode {
+            folder_id, path, ..
+        } => crate::code::workspace_open_folder(w, folder_id, path),
         Resource::Create { document_id, .. } => crate::create::workspace_open(w, document_id),
         Resource::Review { work_id, .. } => crate::reviews::workspace_open(w, work_id),
         _ => false,
@@ -1464,7 +1482,14 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         w.insert(body, crate::shell_appearance::TerminalWell);
                     }
                     let open = s.items.iter().any(|i| i.resource == tab.resource);
-                    if open && matches!(tab.resource, Resource::Note { .. } | Resource::Code { .. })
+                    if open
+                        && matches!(
+                            tab.resource,
+                            Resource::Note { .. }
+                                | Resource::Code { .. }
+                                | Resource::FolderCode { .. }
+                                | Resource::UntitledCode { .. }
+                        )
                     {
                         actions.extend([
                             (
@@ -1593,7 +1618,9 @@ fn kind_icon(r: &Resource) -> Icon {
         Resource::Chat { .. } => Icon::MessageCircle,
         Resource::Terminal { .. } => Icon::Terminal,
         Resource::Note { .. } => Icon::Book,
-        Resource::Code { .. } => Icon::FileCode,
+        Resource::Code { .. } | Resource::FolderCode { .. } | Resource::UntitledCode { .. } => {
+            Icon::FileCode
+        }
         Resource::Create { .. } => Icon::PenTool,
         Resource::Review { .. } => Icon::CheckCheck,
     }
@@ -1604,6 +1631,8 @@ fn resource_owner(r: &Resource) -> &str {
         | Resource::Terminal { workshop_id, .. }
         | Resource::Note { workshop_id, .. }
         | Resource::Code { workshop_id, .. }
+        | Resource::FolderCode { workshop_id, .. }
+        | Resource::UntitledCode { workshop_id, .. }
         | Resource::Create { workshop_id, .. }
         | Resource::Review { workshop_id, .. } => workshop_id,
     }

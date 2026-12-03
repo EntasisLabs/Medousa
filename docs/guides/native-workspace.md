@@ -453,6 +453,26 @@ open notes before switching vaults; relative note paths are never rebound across
 
 ## Read and edit project source
 
+### Open a plain folder (no undertaking)
+
+In **Code**, choose **Open Folder…** or a folder under **Recent folders**.
+For a workshop on this device, Medousa opens the native folder picker. For a
+remote workshop, browse its filesystem and choose **Open this folder**. Files
+aren't uploaded or added to Forge. Standalone **Open File…** is unavailable;
+open existing files from the folder explorer instead.
+
+Expand directories and select a text file. A dot on its tab marks unsaved edits.
+Use **Save** or **⌘S** (**Ctrl+S** on other platforms); there is no autosave.
+For an untitled document, **Save As** asks for a registered folder and relative
+path. **Create file** never replaces an existing file.
+
+If the file has changed on disk, a conflicting save leaves both copies intact.
+Choose **Check latest**, compare and merge in the editor, then acknowledge the
+latest baseline. Saving again is a separate action.
+
+### Edit an undertaking
+
+
 Choose **Code**, choose a project, then choose one of its undertakings (threads).
 The fixed **Project / Undertaking** breadcrumb above the file filter switches
 context: the project segment opens the project picker; the undertaking segment

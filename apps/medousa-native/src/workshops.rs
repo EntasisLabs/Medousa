@@ -662,6 +662,24 @@ pub(crate) fn source_label(w: &World, owner: &str) -> String {
 pub(crate) fn binding(w: &World, surface: SurfaceId) -> Option<Binding> {
     w.resource::<Workshops>()?.bindings.get(&surface).cloned()
 }
+/// A filesystem picker can only represent the bound daemon for a positively
+/// identified local connection. A loopback URL alone is not sufficient.
+pub(crate) fn colocated(w: &World, surface: SurfaceId) -> bool {
+    let Some(state) = w.resource::<Workshops>() else {
+        return false;
+    };
+    let Some(binding) = state.bindings.get(&surface) else {
+        return false;
+    };
+    state.entries.iter().any(|entry| {
+        entry.owner.as_deref() == Some(&binding.authority)
+            && entry.saved.kind == "local"
+            && medousa_desktop_host::connection::local_url(
+                &medousa_desktop_host::workshop_runtime::resolve_workshop_url(&entry.saved),
+            )
+            .is_ok()
+    })
+}
 /// Bind an explicit navigation destination to the emitting daemon. Never fall
 /// back to a different connected source; reuse the normal unsaved-edit guard.
 pub(crate) fn navigate_binding(w: &mut World, surface: SurfaceId, owner: &str) -> bool {
