@@ -90,7 +90,7 @@ pub(super) fn sidebar_header(w: &mut World, n: &mut Notes, header: Entity) {
         (
             Icon::Plus,
             "New note",
-            Action::Manage(management::Action::New),
+            Action::Manage(management::Action::New(String::new())),
             management::idle(n),
         ),
         (Icon::Search, "Filter notes", Action::SearchList, true),
@@ -164,9 +164,9 @@ pub(super) fn open_picker(w: &mut World, n: &mut Notes, picker: Picker, anchor: 
             ];
             if let Some(path) = &n.selected {
                 for (name, a) in [
-                    ("Rename / move…", M::Move),
-                    ("Move to trash…", M::Delete),
-                    ("Close note", M::CloseNote),
+                    ("Rename / move…", M::Move(path.clone())),
+                    ("Move to trash…", M::Delete(path.clone())),
+                    ("Close note", M::CloseNote(path.clone())),
                 ] {
                     tools.push(entry(
                         name,

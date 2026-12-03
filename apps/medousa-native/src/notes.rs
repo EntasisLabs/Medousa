@@ -94,6 +94,8 @@ enum Browse {
     #[default]
     Recent,
 }
+#[path = "notes_menus.rs"]
+mod context;
 #[path = "notes_sidebar.rs"]
 mod sidebar;
 use sidebar::{Picker, open_picker, sidebar_header};
@@ -747,7 +749,7 @@ fn landing(world: &mut World, n: &mut Notes) {
         (
             Icon::Plus,
             "New note",
-            Action::Manage(management::Action::New),
+            Action::Manage(management::Action::New(String::new())),
         ),
         (Icon::Search, "Search", Action::SearchList),
         (Icon::Folder, "Folders", Action::Browse(Browse::Folders)),
@@ -787,7 +789,8 @@ fn landing(world: &mut World, n: &mut Notes) {
     }
     for (path, title, when) in rows {
         let id = next();
-        visual::landing_row(world, l.list, id, &title, Some(when));
+        let h = visual::landing_row(world, l.list, id, &title, Some(when));
+        context::attach(world, h.root, path.clone());
         n.actions.insert(id, Action::Open(path));
     }
 }
@@ -948,6 +951,11 @@ fn render(world: &mut World, n: &mut Notes) {
         world.get_mut::<Layout>(strip.root).unwrap().height = Size::Px(34.);
         world.insert(strip.body, Hidden);
         crate::ui::chrome::document_tabs(world, strip, true);
+        for path in &open {
+            if let Some(tab) = strip.tab(world, TabId(n.views[path].tab)) {
+                context::attach(world, tab, path.clone());
+            }
+        }
         n.tabstrip = Some(strip.root);
     }
     let crumb = text(
@@ -1421,11 +1429,24 @@ pub fn tick(world: &mut World) {
     let mut n = std::mem::take(world.resource_mut::<Notes>().unwrap());
     capture(world, &mut n);
     capture_rich(world, &mut n);
-    for event in events::<TreeEvent>(world).to_vec() {
-        if n.tree.is_none_or(|tree| tree.root != event.tree) {
-            continue;
-        }
+    let tree_events: Vec<_> = events::<TreeEvent>(world)
+        .iter()
+        .filter(|event| n.tree.is_some_and(|tree| tree.root == event.tree))
+        .copied()
+        .collect();
+    let asked = tree_events.iter().find_map(|event| match event.kind {
+        TreeEventKind::ContextMenu(request) => Some(request),
+        _ => None,
+    });
+    for event in tree_events {
         match event.kind {
+            // A right-click marks its row while the menu is up; it opens nothing.
+            TreeEventKind::Selected(id) if asked.is_some_and(|a| Some(a.id) == id) => {
+                n.redraw = true;
+            }
+            TreeEventKind::ContextMenu(request) => {
+                context::row(world, &n, event.tree, request.id, request.at);
+            }
             TreeEventKind::Selected(Some(id)) | TreeEventKind::Activated(id) => {
                 if let Some(path) = n.tree_paths.get(&id).cloned() {
                     if n.selected.as_ref() != Some(&path) {
@@ -1516,7 +1537,8 @@ pub fn tick(world: &mut World) {
             }
         }
     }
-    if n.redraw {
+    // A redraw would take the row or tab an open menu hangs from.
+    if n.redraw && !crate::menus::is_open(world) {
         n.redraw = false;
         render(world, &mut n);
     }

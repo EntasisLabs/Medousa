@@ -33,7 +33,7 @@ fn moved(w: &mut World, c: NoteCommand, to: &str) {
 fn invalid_create_path_never_reaches_daemon() {
     let mut app = fixture();
     let w = app.world_mut();
-    manage(w, ManageAction::New);
+    manage(w, ManageAction::New(String::new()));
     form(w, "../escape.md");
     manage(w, ManageAction::Create);
     assert!(drain_commands(w).is_empty());
@@ -70,7 +70,7 @@ fn move_preserves_late_draft_and_excludes_concurrent_save() {
     let w = app.world_mut();
     roots(w);
     load(w, "a.md", "saved", Some("v1"));
-    manage(w, ManageAction::Move);
+    manage(w, ManageAction::Move("a.md".into()));
     form(w, "folder/b.md");
     manage(w, ManageAction::SubmitMove("a.md".into()));
     let c = drain_commands(w).pop().unwrap();
@@ -99,7 +99,7 @@ fn clean_move_retires_old_document_identity() {
     let w = app.world_mut();
     roots(w);
     load(w, "a.md", "saved", Some("v1"));
-    manage(w, ManageAction::Move);
+    manage(w, ManageAction::Move("a.md".into()));
     form(w, "b.md");
     manage(w, ManageAction::SubmitMove("a.md".into()));
     let c = drain_commands(w).pop().unwrap();

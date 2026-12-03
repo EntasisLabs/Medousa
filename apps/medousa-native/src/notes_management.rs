@@ -30,11 +30,12 @@ pub(super) enum Command {
 }
 #[derive(Clone)]
 pub(super) enum Action {
-    Move,
+    Move(String),
     SubmitMove(String),
-    New,
+    /// A new note, starting in this folder.
+    New(String),
     Create,
-    Delete,
+    Delete(String),
     ConfirmDelete(String),
     Search,
     Trash,
@@ -44,7 +45,7 @@ pub(super) enum Action {
     AddRoot,
     SubmitRoot,
     Close,
-    CloseNote,
+    CloseNote(String),
 }
 #[derive(Default)]
 pub(super) struct Management {
@@ -90,6 +91,11 @@ fn prompt(w: &mut World, p: Entity, name: &str) -> Entity {
     set_parent(w, e, p);
     visual::plane(w, e, visual::rail());
     e
+}
+/// Start a path for the person to finish, with the keyboard already in it.
+fn prefill(w: &mut World, input: Entity, path: &str) {
+    w.get_mut::<Label>(input).unwrap().text = path.into();
+    request_focus(w, input);
 }
 fn panel(w: &mut World, n: &mut Notes, title: &str) -> Option<Entity> {
     let p = n.management.panel?;
@@ -139,8 +145,9 @@ pub(super) fn idle(n: &Notes) -> bool {
         && n.saves.is_empty()
         && n.list_pending.is_none()
 }
+/// Nothing typed here would be lost; true of a note that isn't open.
 pub(super) fn clean(n: &Notes, path: &str) -> bool {
-    n.core.get(path).is_some_and(|b| !b.dirty && !b.conflict)
+    n.core.get(path).is_none_or(|b| !b.dirty && !b.conflict)
         && !n.uncertain.contains(path)
         && !n.remote.contains_key(path)
 }
@@ -176,10 +183,11 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
         return;
     }
     match a {
-        Action::Move => {
-            if let Some(path) = n.selected.clone().filter(|p| clean(n, p)) {
+        Action::Move(path) => {
+            if clean(n, &path) {
                 if let Some(p) = panel(w, n, &format!("Rename or move {path} within this vault")) {
                     let input = prompt(w, p, "New folder/name.md");
+                    prefill(w, input, &path);
                     n.management.input = Some(input);
                     control(w, p, n, "Move note", Action::SubmitMove(path), true);
                 }
@@ -187,11 +195,7 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
         }
         Action::SubmitMove(from) => {
             let to = text_input(w, n.management.input);
-            if n.selected.as_ref() != Some(&from)
-                || !clean(n, &from)
-                || !valid_path(&to)
-                || from == to
-            {
+            if !clean(n, &from) || !valid_path(&to) || from == to {
                 return;
             }
             let root = n.core.workshop_scope_id().to_owned();
@@ -211,9 +215,11 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
             }
             n.management.actions.clear();
         }
-        Action::New => {
+        Action::New(folder) => {
             if let Some(p) = panel(w, n, "New Markdown note · path on workshop") {
-                n.management.input = Some(prompt(w, p, "Folder/name.md"));
+                let input = prompt(w, p, "Folder/name.md");
+                prefill(w, input, &folder);
+                n.management.input = Some(input);
                 control(w, p, n, "Create note", Action::Create, true);
             }
         }
@@ -229,8 +235,8 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
             }
             enqueue(n, Command::Create(path));
         }
-        Action::Delete => {
-            if let Some(path) = n.selected.clone().filter(|p| clean(n, p)) {
+        Action::Delete(path) => {
+            if clean(n, &path) {
                 if let Some(p) = panel(w, n, &format!("Move {path} to workshop trash?")) {
                     control(
                         w,
@@ -244,12 +250,12 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
             }
         }
         Action::ConfirmDelete(path) => {
-            if n.selected.as_ref() == Some(&path) && clean(n, &path) {
+            if clean(n, &path) {
                 enqueue(n, Command::Delete(path));
             }
         }
-        Action::CloseNote => {
-            if let Some(path) = n.selected.clone().filter(|p| clean(n, p)) {
+        Action::CloseNote(path) => {
+            if clean(n, &path) {
                 forget(w, n, &path);
             }
         }
@@ -429,6 +435,7 @@ pub(super) fn apply(
         Command::Move { from, to, .. } => match serde_json::from_value::<VaultWriteResponse>(value)
         {
             Ok(r) if r.note.path == *to && !r.created => {
+                let open = n.views.contains_key(from) || n.selected.as_ref() == Some(from);
                 if clean(n, from) {
                     forget(w, n, from);
                 } else {
@@ -440,9 +447,12 @@ pub(super) fn apply(
                     n,
                     "Note moved on the workshop. Links and vault identity preserved.",
                 );
-                n.source = true;
-                n.live = false;
-                open_note(w, n, to.clone());
+                // Renaming from the list leaves what you're reading alone.
+                if open {
+                    n.source = true;
+                    n.live = false;
+                    open_note(w, n, to.clone());
+                }
                 n.list_page(false);
             }
             _ => message(

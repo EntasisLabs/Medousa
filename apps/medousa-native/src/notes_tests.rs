@@ -486,7 +486,8 @@ fn rich_composition_blocks_mode_note_and_management_navigation() {
     click(w, Action::ToggleSource);
     click(w, Action::Read);
     click(w, Action::Open("b.md".into()));
-    click(w, Action::Manage(management::Action::CloseNote));
+    let open = w.resource::<Notes>().unwrap().selected.clone().unwrap();
+    click(w, Action::Manage(management::Action::CloseNote(open)));
     assert!(w.resource::<Notes>().unwrap().live);
     assert!(!w.has::<Hidden>(root));
     assert_eq!(
@@ -1602,7 +1603,8 @@ fn closing_a_clean_note_releases_its_source_and_rich_documents() {
             .get(document)
             .is_some()
     );
-    click(w, Action::Manage(management::Action::CloseNote));
+    let open = w.resource::<Notes>().unwrap().selected.clone().unwrap();
+    click(w, Action::Manage(management::Action::CloseNote(open)));
     assert!(!w.resource::<Notes>().unwrap().views.contains_key("a.md"));
     assert!(
         w.resource::<SourceDocuments>()
@@ -1835,4 +1837,132 @@ fn notes_landing_visual_acceptance() {
     .collect();
     w.resource_mut::<Notes>().unwrap().redraw = true;
     crate::ui::visual_tests::render_dark(&mut app, "native-landing-notes");
+}
+
+fn menu_scene() -> App {
+    let mut app = crate::ui::app();
+    app.world_mut().insert_resource(Viewport::new(1200., 800.));
+    app.update();
+    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
+    let w = app.world_mut();
+    let n = w.resource_mut::<Notes>().unwrap();
+    n.core = VaultBufferCore::new("vault-a");
+    n.list_pending = None;
+    n.management.pending = None;
+    n.list = vec![
+        summary("ideas/one.md", "One", "2026-01-03T00:00:00Z"),
+        summary("ideas/two.md", "Two", "2026-01-02T00:00:00Z"),
+        summary("three.md", "Three", "2026-01-01T00:00:00Z"),
+    ];
+    n.redraw = true;
+    drain_commands(w);
+    load(w, "three.md", "saved", Some("v1"));
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_commands(app.world_mut());
+    app
+}
+fn tree_row(w: &World, key: &str) -> [f32; 2] {
+    let n = w.resource::<Notes>().unwrap();
+    let row = n.tree.unwrap().row(w, n.tree_ids[key]).unwrap();
+    crate::menus::tests::middle(w, row)
+}
+
+#[test]
+fn right_clicking_a_note_offers_its_menu_without_opening_it() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let mut app = menu_scene();
+    let at = tree_row(app.world(), "note:ideas/two.md");
+    right_click(&mut app, at);
+    assert_eq!(
+        labels(app.world()),
+        [
+            "Open",
+            "Copy path",
+            "New note here…",
+            "Rename or move…",
+            "Move to trash…"
+        ]
+    );
+    let selected = |app: &App| app.world().resource::<Notes>().unwrap().selected.clone();
+    assert_eq!(selected(&app).as_deref(), Some("three.md"));
+    assert!(app.world().resource::<Notes>().unwrap().loads.is_empty());
+
+    // Renaming starts from the note's own path and leaves the open one alone.
+    pick(&mut app, "Rename or move…");
+    let input = app.world().resource::<Notes>().unwrap().management.input;
+    let input = input.unwrap();
+    let text = &app.world().get::<Label>(input).unwrap().text;
+    assert_eq!(text, "ideas/two.md");
+    assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(input));
+    let w = app.world_mut();
+    w.get_mut::<Label>(input).unwrap().text = "ideas/second.md".into();
+    let submit = management::Action::SubmitMove("ideas/two.md".into());
+    click(w, Action::Manage(submit));
+    let moved = drain_commands(w).pop().unwrap();
+    let mut done = write("ideas/second.md", Some("x"), Some("v2"));
+    done.created = false;
+    apply(
+        w,
+        NoteUpdate {
+            command: moved,
+            result: Ok(Response::Managed(serde_json::to_value(done).unwrap())),
+        },
+    );
+    assert_eq!(selected(&app).as_deref(), Some("three.md"));
+}
+
+#[test]
+fn trashing_from_the_list_asks_first_and_drafts_are_kept() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let mut app = menu_scene();
+    let at = tree_row(app.world(), "note:ideas/one.md");
+    right_click(&mut app, at);
+    pick(&mut app, "Move to trash…");
+    let deleting = |app: &App| {
+        let n = app.world().resource::<Notes>().unwrap();
+        n.management.pending.is_some()
+    };
+    assert!(!deleting(&app));
+    pick(&mut app, "Move to trash");
+    assert!(deleting(&app));
+
+    let mut app = menu_scene();
+    edit(app.world_mut(), "three.md", "unsaved");
+    app.update();
+    let at = tree_row(app.world(), "note:three.md");
+    right_click(&mut app, at);
+    pick(&mut app, "Move to trash…");
+    assert!(labels(app.world()).len() > 2, "a draft is never trashed");
+}
+
+#[test]
+fn a_folder_starts_new_notes_inside_it() {
+    use crate::menus::tests::{pick, right_click};
+    let mut app = menu_scene();
+    click(app.world_mut(), Action::Browse(Browse::Folders));
+    for _ in 0..3 {
+        app.update();
+    }
+    let at = tree_row(app.world(), "folder:ideas");
+    right_click(&mut app, at);
+    pick(&mut app, "New note here…");
+    let n = app.world().resource::<Notes>().unwrap();
+    let input = n.management.input.unwrap();
+    assert_eq!(app.world().get::<Label>(input).unwrap().text, "ideas/");
+}
+
+#[test]
+#[ignore = "writes local visual acceptance PNGs"]
+fn notes_menus_visual_acceptance() {
+    use crate::menus::tests::{pick, right_click};
+    let mut app = menu_scene();
+    crate::ui::visual_tests::render_dark(&mut app, "notes-menu-none");
+    let at = tree_row(app.world(), "note:ideas/two.md");
+    right_click(&mut app, at);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crate::ui::visual_tests::render_dark(&mut app, "notes-menu-row");
+    pick(&mut app, "Rename or move…");
+    crate::ui::visual_tests::render_dark(&mut app, "notes-menu-rename");
 }

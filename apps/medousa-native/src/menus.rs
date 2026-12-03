@@ -96,6 +96,17 @@ fn open(w: &mut World, anchors: Vec<Entity>, at: [f32; 2], mut menu: Menu) {
         })));
     }
 }
+/// For a widget that reports right-clicks itself; others use [`attach`].
+pub fn open_at(w: &mut World, anchor: Entity, at: [f32; 2], menu: Menu) {
+    if menu.runs.is_empty() {
+        return;
+    }
+    let mut anchors = vec![anchor];
+    while let Some(parent) = w.get::<Parent>(*anchors.last().unwrap()) {
+        anchors.push(parent.entity);
+    }
+    open(w, anchors, at, menu);
+}
 /// From a picked item: ask once more, where the menu was.
 pub fn confirm(
     w: &mut World,
@@ -170,14 +181,7 @@ pub fn tick(w: &mut World) {
             continue;
         };
         let menu = list(w);
-        if menu.runs.is_empty() {
-            continue;
-        }
-        let mut anchors = vec![event.entity];
-        while let Some(parent) = w.get::<Parent>(*anchors.last().unwrap()) {
-            anchors.push(parent.entity);
-        }
-        open(w, anchors, event.at, menu);
+        open_at(w, event.entity, event.at, menu);
     }
 }
 
