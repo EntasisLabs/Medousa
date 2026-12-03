@@ -16,6 +16,16 @@ OUT = ROOT / "apps" / "medousa-home" / "src" / "lib" / "types" / "generated" / "
 # Stream + session types TypeScript surfaces rely on for contract parity.
 # Nested $ref targets (MediaRef, ContextUsageReport, …) are resolved automatically.
 EXPORTED_TYPES = [
+    "FolderBrowseResponse",
+    "FolderCreateRequest",
+    "FolderFileResponse",
+    "FolderMoveRequest",
+    "FolderPathResponse",
+    "FolderRegisterRequest",
+    "FolderRootsResponse",
+    "FolderTreeResponse",
+    "FolderWriteRequest",
+    "FolderWriteResponse",
     "SessionHistoryListResponse",
     "BrowserDesignCapture",
     "BrowserDesignPageCapture",

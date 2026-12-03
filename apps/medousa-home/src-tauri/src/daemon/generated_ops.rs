@@ -308,6 +308,26 @@ pub enum DaemonOperation {
     FeedsGet,
     #[serde(rename = "feeds.stream.get")]
     FeedsStreamGet,
+    #[serde(rename = "folders.browse.get")]
+    FoldersBrowseGet,
+    #[serde(rename = "folders.by_id.delete")]
+    FoldersByIdDelete,
+    #[serde(rename = "folders.by_id.file.delete")]
+    FoldersByIdFileDelete,
+    #[serde(rename = "folders.by_id.file.get")]
+    FoldersByIdFileGet,
+    #[serde(rename = "folders.by_id.file.patch")]
+    FoldersByIdFilePatch,
+    #[serde(rename = "folders.by_id.file.post")]
+    FoldersByIdFilePost,
+    #[serde(rename = "folders.by_id.file.put")]
+    FoldersByIdFilePut,
+    #[serde(rename = "folders.by_id.tree.get")]
+    FoldersByIdTreeGet,
+    #[serde(rename = "folders.get")]
+    FoldersGet,
+    #[serde(rename = "folders.post")]
+    FoldersPost,
     #[serde(rename = "forge.evidence.by_evidence_id.commands.get")]
     ForgeEvidenceByEvidenceIdCommandsGet,
     #[serde(rename = "forge.evidence.by_evidence_id.patch.get")]
@@ -712,6 +732,8 @@ pub enum DaemonOperation {
     PairByPairingIdPolicyPut,
     #[serde(rename = "pair.code.get")]
     PairCodeGet,
+    #[serde(rename = "pair.discover.get")]
+    PairDiscoverGet,
     #[serde(rename = "pair.heartbeat.get")]
     PairHeartbeatGet,
     #[serde(rename = "pair.heartbeat.post")]
@@ -736,14 +758,32 @@ pub enum DaemonOperation {
     PeerMessagesPost,
     #[serde(rename = "peer.messages.unread_count.get")]
     PeerMessagesUnreadCountGet,
+    #[serde(rename = "peers.attachment.post")]
+    PeersAttachmentPost,
     #[serde(rename = "peers.by_device_id.execution_policy.get")]
     PeersByDeviceIdExecutionPolicyGet,
     #[serde(rename = "peers.by_device_id.execution_policy.put")]
     PeersByDeviceIdExecutionPolicyPut,
+    #[serde(rename = "peers.connections.get")]
+    PeersConnectionsGet,
     #[serde(rename = "peers.execution_policies.get")]
     PeersExecutionPoliciesGet,
     #[serde(rename = "peers.execution_policy_audit.get")]
     PeersExecutionPolicyAuditGet,
+    #[serde(rename = "peers.forget.post")]
+    PeersForgetPost,
+    #[serde(rename = "peers.pair.post")]
+    PeersPairPost,
+    #[serde(rename = "peers.policy.post")]
+    PeersPolicyPost,
+    #[serde(rename = "peers.read.post")]
+    PeersReadPost,
+    #[serde(rename = "peers.send.post")]
+    PeersSendPost,
+    #[serde(rename = "peers.share.post")]
+    PeersSharePost,
+    #[serde(rename = "peers.snapshot.get")]
+    PeersSnapshotGet,
     #[serde(rename = "prompt_stashes.by_stash_id.delete")]
     PromptStashesByStashIdDelete,
     #[serde(rename = "prompt_stashes.get")]
@@ -1205,6 +1245,16 @@ impl DaemonOperation {
             Self::FeedsByFeedIdTailGet => "feeds.by_feed_id.tail.get",
             Self::FeedsGet => "feeds.get",
             Self::FeedsStreamGet => "feeds.stream.get",
+            Self::FoldersBrowseGet => "folders.browse.get",
+            Self::FoldersByIdDelete => "folders.by_id.delete",
+            Self::FoldersByIdFileDelete => "folders.by_id.file.delete",
+            Self::FoldersByIdFileGet => "folders.by_id.file.get",
+            Self::FoldersByIdFilePatch => "folders.by_id.file.patch",
+            Self::FoldersByIdFilePost => "folders.by_id.file.post",
+            Self::FoldersByIdFilePut => "folders.by_id.file.put",
+            Self::FoldersByIdTreeGet => "folders.by_id.tree.get",
+            Self::FoldersGet => "folders.get",
+            Self::FoldersPost => "folders.post",
             Self::ForgeEvidenceByEvidenceIdCommandsGet => "forge.evidence.by_evidence_id.commands.get",
             Self::ForgeEvidenceByEvidenceIdPatchGet => "forge.evidence.by_evidence_id.patch.get",
             Self::ForgeEvidenceByEvidenceIdReceiptsGet => "forge.evidence.by_evidence_id.receipts.get",
@@ -1407,6 +1457,7 @@ impl DaemonOperation {
             Self::PairByPairingIdDelete => "pair.by_pairing_id.delete",
             Self::PairByPairingIdPolicyPut => "pair.by_pairing_id.policy.put",
             Self::PairCodeGet => "pair.code.get",
+            Self::PairDiscoverGet => "pair.discover.get",
             Self::PairHeartbeatGet => "pair.heartbeat.get",
             Self::PairHeartbeatPost => "pair.heartbeat.post",
             Self::PairInitPost => "pair.init.post",
@@ -1419,10 +1470,19 @@ impl DaemonOperation {
             Self::PeerMessagesGet => "peer.messages.get",
             Self::PeerMessagesPost => "peer.messages.post",
             Self::PeerMessagesUnreadCountGet => "peer.messages.unread_count.get",
+            Self::PeersAttachmentPost => "peers.attachment.post",
             Self::PeersByDeviceIdExecutionPolicyGet => "peers.by_device_id.execution_policy.get",
             Self::PeersByDeviceIdExecutionPolicyPut => "peers.by_device_id.execution_policy.put",
+            Self::PeersConnectionsGet => "peers.connections.get",
             Self::PeersExecutionPoliciesGet => "peers.execution_policies.get",
             Self::PeersExecutionPolicyAuditGet => "peers.execution_policy_audit.get",
+            Self::PeersForgetPost => "peers.forget.post",
+            Self::PeersPairPost => "peers.pair.post",
+            Self::PeersPolicyPost => "peers.policy.post",
+            Self::PeersReadPost => "peers.read.post",
+            Self::PeersSendPost => "peers.send.post",
+            Self::PeersSharePost => "peers.share.post",
+            Self::PeersSnapshotGet => "peers.snapshot.get",
             Self::PromptStashesByStashIdDelete => "prompt_stashes.by_stash_id.delete",
             Self::PromptStashesGet => "prompt_stashes.get",
             Self::PromptStashesPost => "prompt_stashes.post",

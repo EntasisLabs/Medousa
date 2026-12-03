@@ -94,8 +94,12 @@ pub enum FolderFileResponse {
         line_ending: FolderLineEnding,
         readonly: bool,
     },
-    Binary { binary: bool },
-    TooLarge { too_large: bool },
+    Binary {
+        binary: bool,
+    },
+    TooLarge {
+        too_large: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1287,6 +1287,38 @@ class FeedListEntry(MedousaModel):
     subscriberComponentIds: list[str]
 
 
+class FolderEntryKind(Enum):
+    file = 'file'
+    directory = 'directory'
+    symlink = 'symlink'
+    other = 'other'
+
+
+class FolderCreateKind(Enum):
+    file = 'file'
+    directory = 'directory'
+
+
+class FolderEncoding(Enum):
+    utf_8 = 'utf-8'
+    utf_8_bom = 'utf-8-bom'
+
+
+class FolderLineEnding(Enum):
+    none = 'none'
+    lf = 'lf'
+    crlf = 'crlf'
+    cr = 'cr'
+    mixed = 'mixed'
+
+
+class FolderRoot(MedousaModel):
+    git: bool
+    id: str
+    label: str
+    path: str
+
+
 class DaemonRuntimeDescriptor(MedousaModel):
     advertised_capabilities: list[str]
     authority_id: AuthorityId
@@ -4952,6 +4984,76 @@ class FeedTailQuery(MedousaModel):
     profileId: str | None = None
 
 
+class FolderCreateRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    content: str | None = None
+    kind: FolderCreateKind
+    path: str
+
+
+class FolderFileResponse1(MedousaModel):
+    content: str
+    digest: str
+    encoding: FolderEncoding
+    line_ending: FolderLineEnding
+    readonly: bool
+
+
+class FolderFileResponse2(MedousaModel):
+    binary: bool
+
+
+class FolderFileResponse3(MedousaModel):
+    too_large: bool
+
+
+class FolderFileResponse(
+    RootModel[FolderFileResponse1 | FolderFileResponse2 | FolderFileResponse3]
+):
+    root: FolderFileResponse1 | FolderFileResponse2 | FolderFileResponse3 = Field(
+        ..., title='FolderFileResponse'
+    )
+
+
+class FolderMoveRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    destination: str
+    path: str
+
+
+class FolderPathResponse(MedousaModel):
+    path: str
+
+
+class FolderRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    label: str | None = None
+    path: str
+
+
+class FolderRootsResponse(MedousaModel):
+    roots: list[FolderRoot]
+
+
+class FolderWriteRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    content: str
+    expected_digest: str
+    path: str
+
+
+class FolderWriteResponse(MedousaModel):
+    digest: str
+
+
 class HealthResponse(MedousaModel):
     active_profile_display_name: (
         str | None
@@ -6119,6 +6221,15 @@ class WorkProviderRequestInput(MedousaModel):
     work_unit_id: str
 
 
+class FolderEntry(MedousaModel):
+    ignored: bool
+    kind: FolderEntryKind
+    modified: str | None = None
+    name: str
+    path: str
+    size: int | None = Field(None, ge=0)
+
+
 class WakeGrant(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -6909,6 +7020,18 @@ class FeedStreamEvent(MedousaModel):
 class FeedTailResponse(MedousaModel):
     events: list[FeedEvent]
     feedId: str
+
+
+class FolderBrowseResponse(MedousaModel):
+    entries: list[FolderEntry]
+    parent: str | None = None
+    path: str
+    truncated: bool
+
+
+class FolderTreeResponse(MedousaModel):
+    entries: list[FolderEntry]
+    truncated: bool
 
 
 class InteractiveTurnRequest(MedousaModel):

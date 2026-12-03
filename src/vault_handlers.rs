@@ -138,7 +138,7 @@ pub fn vault_surface() -> DeclaredRouter {
         )])
 }
 
-fn vault_read_policy(path: &'static str) -> RoutePolicy {
+pub(crate) fn vault_read_policy(path: &'static str) -> RoutePolicy {
     vault_policy(
         axum::http::Method::GET,
         path,
@@ -149,7 +149,7 @@ fn vault_read_policy(path: &'static str) -> RoutePolicy {
     )
 }
 
-fn vault_write_policy(
+pub(crate) fn vault_write_policy(
     method: axum::http::Method,
     path: &'static str,
     body_limit: usize,
@@ -164,7 +164,7 @@ fn vault_write_policy(
     )
 }
 
-fn vault_admin_policy(
+pub(crate) fn vault_admin_policy(
     method: axum::http::Method,
     path: &'static str,
     body_limit: usize,

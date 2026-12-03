@@ -1,6 +1,7 @@
 //! Handle-relative access to a directory grant. Ambient paths are used only for
 //! admission and protection checks; file operations use a held parent.
 
+use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -8,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use axum::http::StatusCode as Status;
 use medousa_types::folders::*;
 
-use crate::store_root::{AtomicWriteError, StoreEntryKind, StorePath, StoreRoot, StoreRootError, StoreRootPath};
+use crate::store_root::{
+    AtomicWriteError, StoreEntryKind, StorePath, StoreRoot, StoreRootError, StoreRootPath,
+};
 
 use super::folders_registry::Grant;
 use super::folders_text::{self as text, MAX_BYTES, TextError};
@@ -17,6 +20,7 @@ pub(super) const MAX_PATH: usize = 4096;
 const MAX_ENTRIES: usize = 1000;
 const MAX_DEPTH: usize = 4;
 const MAX_IGNORE_BYTES: u64 = 32 * 1024;
+const MAX_IGNORE_LAYERS: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct FolderError {
@@ -29,16 +33,27 @@ pub(super) type Result<T> = std::result::Result<T, FolderError>;
 
 impl FolderError {
     pub(super) fn new(status: Status, message: &'static str) -> Self {
-        Self { status, message, current_digest: None }
+        Self {
+            status,
+            message,
+            current_digest: None,
+        }
     }
 
     pub(super) fn registry(error: anyhow::Error) -> Self {
         tracing::warn!(%error, "folder registry operation failed");
-        Self::new(Status::INTERNAL_SERVER_ERROR, "folder registry operation failed")
+        Self::new(
+            Status::INTERNAL_SERVER_ERROR,
+            "folder registry operation failed",
+        )
     }
 
     fn conflict(digest: String) -> Self {
-        Self { status: Status::CONFLICT, message: "file changed on disk", current_digest: Some(digest) }
+        Self {
+            status: Status::CONFLICT,
+            message: "file changed on disk",
+            current_digest: Some(digest),
+        }
     }
 }
 
@@ -48,14 +63,22 @@ impl From<io::Error> for FolderError {
         let (status, message) = match error.kind() {
             NotFound => (Status::NOT_FOUND, "path not found"),
             AlreadyExists => (Status::CONFLICT, "destination already exists"),
-            PermissionDenied | ReadOnlyFilesystem => (Status::FORBIDDEN, "filesystem denied access"),
+            PermissionDenied | ReadOnlyFilesystem => {
+                (Status::FORBIDDEN, "filesystem denied access")
+            }
             InvalidInput | NotADirectory | IsADirectory | CrossesDevices => {
                 (Status::BAD_REQUEST, "operation is not valid for this path")
             }
-            Unsupported => (Status::NOT_IMPLEMENTED, "operation is not available on this filesystem"),
+            Unsupported => (
+                Status::NOT_IMPLEMENTED,
+                "operation is not available on this filesystem",
+            ),
             _ => {
                 tracing::warn!(%error, "plain-folder filesystem operation failed");
-                (Status::INTERNAL_SERVER_ERROR, "folder filesystem operation failed")
+                (
+                    Status::INTERNAL_SERVER_ERROR,
+                    "folder filesystem operation failed",
+                )
             }
         };
         Self::new(status, message)
@@ -76,8 +99,13 @@ impl From<StoreRootError> for FolderError {
 impl From<TextError> for FolderError {
     fn from(error: TextError) -> Self {
         match error {
-            TextError::Binary => Self::new(Status::UNSUPPORTED_MEDIA_TYPE, "not a supported UTF-8 text file"),
-            TextError::TooLarge => Self::new(Status::PAYLOAD_TOO_LARGE, "text exceeds the 8 MiB limit"),
+            TextError::Binary => Self::new(
+                Status::UNSUPPORTED_MEDIA_TYPE,
+                "not a supported UTF-8 text file",
+            ),
+            TextError::TooLarge => {
+                Self::new(Status::PAYLOAD_TOO_LARGE, "text exceeds the 8 MiB limit")
+            }
         }
     }
 }
@@ -87,34 +115,61 @@ fn invalid_path() -> FolderError {
 }
 
 fn forbidden() -> FolderError {
-    FolderError::new(Status::FORBIDDEN, "protected path or unsafe filesystem entry")
+    FolderError::new(
+        Status::FORBIDDEN,
+        "protected path or unsafe filesystem entry",
+    )
 }
 
 fn reserved(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name == ".git" || name == ".medousa" || name == "embedded-daemon"
-        || name.starts_with(".medousa-worktree-") || name.starts_with(".medousa-tmp-")
+    name == ".git"
+        || name == ".medousa"
+        || name == "embedded-daemon"
+        || name.starts_with(".medousa-worktree-")
+        || name.starts_with(".medousa-tmp-")
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Rel(Vec<String>);
 
 impl StoreRootPath for Rel {
-    fn segments(&self) -> &[String] { &self.0 }
+    fn segments(&self) -> &[String] {
+        &self.0
+    }
 }
 
 impl Rel {
     fn parse(path: &str, allow_empty: bool) -> Result<Self> {
-        if path.is_empty() && allow_empty { return Ok(Self(Vec::new())); }
-        if path.len() > MAX_PATH || path.contains('\\') { return Err(invalid_path()); }
+        if path.is_empty() && allow_empty {
+            return Ok(Self(Vec::new()));
+        }
+        if path.len() > MAX_PATH || path.contains('\\') {
+            return Err(invalid_path());
+        }
         let segments: Vec<_> = path.split('/').collect();
-        if segments.len() > 64 { return Err(invalid_path()); }
+        if segments.len() > 64 {
+            return Err(invalid_path());
+        }
         for name in &segments {
-            if reserved(name) { return Err(forbidden()); }
+            if reserved(name) {
+                return Err(forbidden());
+            }
             // Use the store's portable component grammar, but not its ASCII-
             // only rule: ordinary Unicode filenames are legitimate here.
-            let portable: String = name.chars().map(|c| if !c.is_ascii() && !c.is_control() { 'x' } else { c }).collect();
-            if name.len() > 255 || StorePath::parse(&portable).is_err() { return Err(invalid_path()); }
+            let portable: String = name
+                .chars()
+                .map(|c| {
+                    if !c.is_ascii() && !c.is_control() {
+                        'x'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            if name.len() > 255 || StorePath::parse(&portable).is_err() {
+                return Err(invalid_path());
+            }
         }
         Ok(Self(segments.into_iter().map(String::from).collect()))
     }
@@ -125,7 +180,13 @@ impl Rel {
         current
     }
 
-    fn wire(&self) -> String { self.0.join("/") }
+    fn wire(&self) -> String {
+        self.0.join("/")
+    }
+}
+
+pub(super) fn validate_file_path(path: &str) -> Result<()> {
+    Rel::parse(path, false).map(|_| ())
 }
 
 pub(super) struct Protection {
@@ -135,7 +196,11 @@ pub(super) struct Protection {
 }
 
 fn absolute(path: &Path) -> io::Result<PathBuf> {
-    if path.is_absolute() { Ok(path.to_owned()) } else { Ok(std::env::current_dir()?.join(path)) }
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
 }
 
 impl Protection {
@@ -166,15 +231,27 @@ impl Protection {
         #[cfg(unix)]
         let identities = {
             use std::os::unix::fs::MetadataExt as _;
-            protected.iter().filter_map(|path| std::fs::metadata(path).ok())
-                .map(|metadata| (metadata.dev(), metadata.ino())).collect()
+            protected
+                .iter()
+                .filter_map(|path| std::fs::metadata(path).ok())
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .collect()
         };
-        Ok(Self { paths: protected, #[cfg(unix)] identities })
+        Ok(Self {
+            paths: protected,
+            #[cfg(unix)]
+            identities,
+        })
     }
 
     fn check(&self, path: &Path, moving_directory: bool) -> Result<()> {
-        if path.components().any(|c| matches!(c, Component::Normal(name) if name.to_str().is_some_and(reserved)))
-            || self.paths.iter().any(|root| under(path, root) || (moving_directory && under(root, path)))
+        if path
+            .components()
+            .any(|c| matches!(c, Component::Normal(name) if name.to_str().is_some_and(reserved)))
+            || self
+                .paths
+                .iter()
+                .any(|root| under(path, root) || (moving_directory && under(root, path)))
         {
             return Err(forbidden());
         }
@@ -183,9 +260,11 @@ impl Protection {
         #[cfg(unix)]
         if !self.identities.is_empty() {
             use std::os::unix::fs::MetadataExt as _;
-            if path.ancestors().any(|ancestor| std::fs::metadata(ancestor).is_ok_and(|metadata| {
-                metadata.is_dir() && self.identities.contains(&(metadata.dev(), metadata.ino()))
-            })) {
+            if path.ancestors().any(|ancestor| {
+                std::fs::metadata(ancestor).is_ok_and(|metadata| {
+                    metadata.is_dir() && self.identities.contains(&(metadata.dev(), metadata.ino()))
+                })
+            }) {
                 return Err(forbidden());
             }
         }
@@ -194,7 +273,10 @@ impl Protection {
 
     fn canonical_directory(&self, path: &str) -> Result<(PathBuf, StoreRoot)> {
         let path = Path::new(path);
-        if !path.is_absolute() || path.as_os_str().len() > MAX_PATH || path.components().any(|c| c == Component::ParentDir) {
+        if !path.is_absolute()
+            || path.as_os_str().len() > MAX_PATH
+            || path.components().any(|c| c == Component::ParentDir)
+        {
             return Err(invalid_path());
         }
         self.check(path, false)?;
@@ -206,14 +288,29 @@ impl Protection {
 
     pub(super) fn admit(&self, path: &str, label: Option<String>) -> Result<Grant> {
         let (path, held) = self.canonical_directory(path)?;
-        let label = label.unwrap_or_else(|| path.file_name().and_then(|x| x.to_str()).unwrap_or("Folder").to_owned());
+        let label = label.unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Folder")
+                .to_owned()
+        });
         if label.trim().is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
-            return Err(FolderError::new(Status::BAD_REQUEST, "invalid folder label"));
+            return Err(FolderError::new(
+                Status::BAD_REQUEST,
+                "invalid folder label",
+            ));
         }
         let git = path.ancestors().take(64).any(|dir| {
-            dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_file() || m.is_dir())
+            dir.join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() || m.is_dir())
         });
-        let root = FolderRoot { id: uuid::Uuid::new_v4().simple().to_string(), path: wire_abs(&path)?, label, git };
+        let root = FolderRoot {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            path: wire_abs(&path)?,
+            label,
+            git,
+        };
         Ok(Grant::new(root, held.root_metadata()?))
     }
 
@@ -221,18 +318,34 @@ impl Protection {
         let path = grant.path();
         self.check(path, false)?;
         let held = StoreRoot::open_nofollow(path)?;
-        if !grant.matches(held.root_metadata()?) { return Err(forbidden()); }
-        if path.canonicalize()? != path { return Err(forbidden()); }
-        Ok(Folder { protection: self, path, held })
+        if !grant.matches(held.root_metadata()?) {
+            return Err(forbidden());
+        }
+        if path.canonicalize()? != path {
+            return Err(forbidden());
+        }
+        Ok(Folder {
+            protection: self,
+            path,
+            held,
+        })
     }
 
     pub(super) fn browse(&self, path: &str) -> Result<FolderBrowseResponse> {
         let (path, held) = self.canonical_directory(path)?;
-        let folder = Folder { protection: self, path: &path, held };
+        let folder = Folder {
+            protection: self,
+            path: &path,
+            held,
+        };
         let tree = folder.list("", 1, true)?;
         Ok(FolderBrowseResponse {
             path: wire_abs(&path)?,
-            parent: path.parent().filter(|p| self.check(p, false).is_ok()).map(wire_abs).transpose()?,
+            parent: path
+                .parent()
+                .filter(|p| self.check(p, false).is_ok())
+                .map(wire_abs)
+                .transpose()?,
             entries: tree.entries,
             truncated: tree.truncated,
         })
@@ -241,7 +354,9 @@ impl Protection {
 
 fn under(path: &Path, root: &Path) -> bool {
     #[cfg(target_os = "linux")]
-    { path.starts_with(root) }
+    {
+        path.starts_with(root)
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let path = path.to_string_lossy().to_lowercase();
@@ -268,7 +383,9 @@ impl Folder<'_> {
         // Reject aliases, including symlink traversals and alternate path
         // spellings. Capability-relative opens independently reject links.
         self.protection.check(&canonical, moving_directory)?;
-        if canonical != path { return Err(forbidden()); }
+        if canonical != path {
+            return Err(forbidden());
+        }
         Ok(())
     }
 
@@ -283,37 +400,72 @@ impl Folder<'_> {
 
     fn parent(&self, relative: &Rel) -> Result<(Option<StoreRoot>, Rel)> {
         let (leaf, rest) = relative.0.split_last().ok_or_else(invalid_path)?;
-        self.protection.check(&relative.append_to(self.path), false)?;
-        let parent = if rest.is_empty() { None } else { Some(self.directory(&Rel(rest.to_vec()))?) };
+        self.protection
+            .check(&relative.append_to(self.path), false)?;
+        let parent = if rest.is_empty() {
+            None
+        } else {
+            Some(self.directory(&Rel(rest.to_vec()))?)
+        };
         Ok((parent, Rel(vec![leaf.clone()])))
     }
 
-    pub(super) fn list(&self, path: &str, depth: usize, browse: bool) -> Result<FolderTreeResponse> {
+    pub(super) fn list(
+        &self,
+        path: &str,
+        depth: usize,
+        browse: bool,
+    ) -> Result<FolderTreeResponse> {
         if !(1..=MAX_DEPTH).contains(&depth) {
-            return Err(FolderError::new(Status::BAD_REQUEST, "listing depth must be 1–4"));
+            return Err(FolderError::new(
+                Status::BAD_REQUEST,
+                "listing depth must be 1–4",
+            ));
         }
         let relative = Rel::parse(path, true)?;
-        let mut walk = Walk { remaining: MAX_ENTRIES, entries: Vec::new(), truncated: false };
+        let mut walk = Walk {
+            remaining: MAX_ENTRIES,
+            entries: Vec::new(),
+            truncated: false,
+            ignores: HashMap::new(),
+        };
         self.walk(&relative, depth, browse, &mut walk)?;
         walk.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(FolderTreeResponse { entries: walk.entries, truncated: walk.truncated })
+        Ok(FolderTreeResponse {
+            entries: walk.entries,
+            truncated: walk.truncated,
+        })
     }
 
     fn walk(&self, relative: &Rel, depth: usize, browse: bool, walk: &mut Walk) -> Result<()> {
-        let owned = if relative.0.is_empty() { None } else { Some(self.directory(relative)?) };
+        let owned = if relative.0.is_empty() {
+            None
+        } else {
+            Some(self.directory(relative)?)
+        };
         let dir = owned.as_ref().unwrap_or(&self.held);
         let (entries, visited, truncated) = dir.list_root_utf8_bounded(walk.remaining)?;
         walk.truncated |= truncated;
         // Charge the full directory if the raw enumeration was truncated (it
         // may include omitted, non-UTF-8 names).
-        walk.remaining = if truncated { 0 } else { walk.remaining.saturating_sub(visited.max(1)) };
-        let ignores = if browse { Vec::new() } else { self.ignore_layers(relative) };
+        walk.remaining = if truncated {
+            0
+        } else {
+            walk.remaining.saturating_sub(visited.max(1))
+        };
+        let ignores = if browse {
+            Vec::new()
+        } else {
+            self.ignore_layers(relative, &mut walk.ignores)
+        };
         for entry in entries {
             let mut child = relative.clone();
             child.0.push(entry.name.clone());
             let wire = child.wire();
             let path = child.append_to(self.path);
-            if Rel::parse(&wire, false).is_err() || self.protection.check(&path, false).is_err() { continue; }
+            if Rel::parse(&wire, false).is_err() || self.protection.check(&path, false).is_err() {
+                continue;
+            }
             let kind = match entry.kind {
                 StoreEntryKind::Link => FolderEntryKind::Symlink,
                 StoreEntryKind::Directory => FolderEntryKind::Directory,
@@ -321,44 +473,85 @@ impl Folder<'_> {
                 StoreEntryKind::Other => FolderEntryKind::Other,
             };
             // Do not expose metadata about a protected canonical alias.
-            if kind != FolderEntryKind::Symlink && self.verify_existing(&child, false).is_err() { continue; }
+            if kind != FolderEntryKind::Symlink && self.verify_existing(&child, false).is_err() {
+                continue;
+            }
             let is_dir = kind == FolderEntryKind::Directory;
-            let ignored = ignores.iter().rev().find_map(|rules| {
-                let matched = rules.matched_path_or_any_parents(&path, is_dir);
-                if matched.is_none() { None } else { Some(matched.is_ignore()) }
-            }).unwrap_or(false);
+            let ignored = ignores
+                .iter()
+                .rev()
+                .find_map(|rules| {
+                    let matched = rules.matched_path_or_any_parents(&path, is_dir);
+                    if matched.is_none() {
+                        None
+                    } else {
+                        Some(matched.is_ignore())
+                    }
+                })
+                .unwrap_or(false);
             walk.entries.push(FolderEntry {
                 path: if browse { wire_abs(&path)? } else { wire },
                 name: entry.name,
                 kind,
                 size: (kind == FolderEntryKind::File).then_some(entry.size),
-                modified: entry.modified.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
+                modified: entry
+                    .modified
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
                 ignored,
             });
             if is_dir && depth > 1 {
-                if walk.remaining == 0 { walk.truncated = true; }
-                else if let Err(error) = self.walk(&child, depth - 1, browse, walk) {
-                    if !matches!(error.status, Status::NOT_FOUND | Status::FORBIDDEN) { return Err(error); }
+                if walk.remaining == 0 {
+                    walk.truncated = true;
+                } else if let Err(error) = self.walk(&child, depth - 1, browse, walk) {
+                    if !matches!(error.status, Status::NOT_FOUND | Status::FORBIDDEN) {
+                        return Err(error);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn ignore_layers(&self, relative: &Rel) -> Vec<ignore::gitignore::Gitignore> {
+    fn ignore_layers(
+        &self,
+        relative: &Rel,
+        cache: &mut IgnoreCache,
+    ) -> Vec<std::sync::Arc<ignore::gitignore::Gitignore>> {
+        (0..=relative.0.len())
+            .filter_map(|depth| {
+                let rel = Rel(relative.0[..depth].to_vec());
+                if cache.len() >= MAX_IGNORE_LAYERS && !cache.contains_key(&rel) {
+                    return None;
+                }
+                cache
+                    .entry(rel.clone())
+                    .or_insert_with(|| self.ignore_layer(&rel).map(std::sync::Arc::new))
+                    .clone()
+            })
+            .collect()
+    }
+
+    fn ignore_layer(&self, rel: &Rel) -> Option<ignore::gitignore::Gitignore> {
         let name = StorePath::parse(".gitignore").expect("static name");
-        (0..=relative.0.len()).filter_map(|depth| {
-            let rel = Rel(relative.0[..depth].to_vec());
-            let owned = if depth == 0 { None } else { Some(self.directory(&rel).ok()?) };
-            let dir = owned.as_ref().unwrap_or(&self.held);
-            let file = dir.open_regular_read_file(&name).ok()?;
-            let mut data = String::new();
-            file.take(MAX_IGNORE_BYTES + 1).read_to_string(&mut data).ok()?;
-            if data.len() as u64 > MAX_IGNORE_BYTES { return None; }
-            let mut rules = ignore::gitignore::GitignoreBuilder::new(rel.append_to(self.path));
-            for line in data.lines() { let _ = rules.add_line(None, line); }
-            rules.build().ok()
-        }).collect()
+        let owned = if rel.0.is_empty() {
+            None
+        } else {
+            Some(self.directory(rel).ok()?)
+        };
+        let dir = owned.as_ref().unwrap_or(&self.held);
+        let file = dir.open_regular_read_file(&name).ok()?;
+        let mut data = String::new();
+        file.take(MAX_IGNORE_BYTES + 1)
+            .read_to_string(&mut data)
+            .ok()?;
+        if data.len() as u64 > MAX_IGNORE_BYTES {
+            return None;
+        }
+        let mut rules = ignore::gitignore::GitignoreBuilder::new(rel.append_to(self.path));
+        for line in data.lines().take(256) {
+            let _ = rules.add_line(None, line);
+        }
+        rules.build().ok()
     }
 
     pub(super) fn read(&self, path: &str, can_write: bool) -> Result<FolderFileResponse> {
@@ -368,7 +561,9 @@ impl Folder<'_> {
         let meta = file.metadata()?;
         let bytes = match read_bounded(file, &meta) {
             Ok(bytes) => bytes,
-            Err(err) if err.status == Status::PAYLOAD_TOO_LARGE => return Ok(FolderFileResponse::TooLarge { too_large: true }),
+            Err(err) if err.status == Status::PAYLOAD_TOO_LARGE => {
+                return Ok(FolderFileResponse::TooLarge { too_large: true });
+            }
             Err(err) => return Err(err),
         };
         let decoded = match text::decode(&bytes) {
@@ -377,8 +572,10 @@ impl Folder<'_> {
             Err(err) => return Err(err.into()),
         };
         Ok(FolderFileResponse::Text {
-            content: decoded.content.to_owned(), digest: text::digest(&bytes),
-            encoding: decoded.encoding, line_ending: decoded.line_ending,
+            content: decoded.content.to_owned(),
+            digest: text::digest(&bytes),
+            encoding: decoded.encoding,
+            line_ending: decoded.line_ending,
             readonly: !can_write || meta.permissions().readonly(),
         })
     }
@@ -390,21 +587,34 @@ impl Folder<'_> {
         let (parent, leaf) = self.parent(&relative)?;
         let parent = parent.as_ref().unwrap_or(&self.held);
         let (bytes, meta) = read_current(parent, &leaf, &req.expected_digest)?;
-        if meta.permissions().readonly() { return Err(forbidden()); }
+        if meta.permissions().readonly() {
+            return Err(forbidden());
+        }
         let old = text::decode(&bytes)?;
         let new = text::encode(&req.content, old.encoding, old.line_ending)?;
         let digest = text::digest(&new);
         if bytes != new {
             let permissions = replacement_permissions(meta.permissions());
-            parent.atomic_replace_with_permissions(&leaf, &new, permissions, || {
-                self.verify_existing(&relative, false)?;
-                let (_, current) = read_current(parent, &leaf, &req.expected_digest)?;
-                if current.permissions() != meta.permissions() { return Err(forbidden()); }
-                Ok(())
-            }).map_err(|e| match e {
-                AtomicWriteError::Stage(error) => error,
-                AtomicWriteError::Store(error) => error.into(),
-            })?;
+            parent
+                .atomic_replace_with_permissions(&leaf, &new, &meta, permissions, || {
+                    self.verify_existing(&relative, false)?;
+                    let (current_parent, _) = self.parent(&relative)?;
+                    let current_parent = current_parent.as_ref().unwrap_or(&self.held);
+                    let (held, current) =
+                        (parent.root_metadata()?, current_parent.root_metadata()?);
+                    if (held.device, held.inode) != (current.device, current.inode) {
+                        return Err(forbidden());
+                    }
+                    let (_, current) = read_current(parent, &leaf, &req.expected_digest)?;
+                    if !same_save_metadata(&current, &meta) {
+                        return Err(forbidden());
+                    }
+                    Ok(())
+                })
+                .map_err(|e| match e {
+                    AtomicWriteError::Stage(error) => error,
+                    AtomicWriteError::Store(error) => error.into(),
+                })?;
         }
         Ok(FolderWriteResponse { digest })
     }
@@ -416,11 +626,20 @@ impl Folder<'_> {
         assert_missing(parent, &leaf)?;
         match req.kind {
             FolderCreateKind::Directory => {
-                if req.content.is_some() { return Err(FolderError::new(Status::BAD_REQUEST, "a directory cannot have content")); }
+                if req.content.is_some() {
+                    return Err(FolderError::new(
+                        Status::BAD_REQUEST,
+                        "a directory cannot have content",
+                    ));
+                }
                 parent.create_directory(&leaf)?;
             }
             FolderCreateKind::File => {
-                let content = text::encode(req.content.as_deref().unwrap_or(""), FolderEncoding::Utf8, FolderLineEnding::None)?;
+                let content = text::encode(
+                    req.content.as_deref().unwrap_or(""),
+                    FolderEncoding::Utf8,
+                    FolderLineEnding::None,
+                )?;
                 parent.atomic_create(&leaf, &content)?;
             }
         }
@@ -439,7 +658,9 @@ impl Folder<'_> {
         let target = target.as_ref().unwrap_or(&self.held);
         assert_missing(target, &target_leaf)?;
         source.move_regular_create_only(&source_leaf, target, &target_leaf)?;
-        Ok(FolderPathResponse { path: req.destination })
+        Ok(FolderPathResponse {
+            path: req.destination,
+        })
     }
 
     pub(super) fn trash(&self, path: &str, expected_digest: &str) -> Result<()> {
@@ -454,32 +675,50 @@ impl Folder<'_> {
     }
 }
 
+type IgnoreCache = HashMap<Rel, Option<std::sync::Arc<ignore::gitignore::Gitignore>>>;
+
 struct Walk {
     remaining: usize,
     entries: Vec<FolderEntry>,
     truncated: bool,
+    ignores: IgnoreCache,
 }
 
 fn assert_missing(parent: &StoreRoot, leaf: &Rel) -> Result<()> {
     match parent.metadata(leaf) {
         Err(error) if error.is_not_found() => Ok(()),
-        Ok(_) | Err(StoreRootError::Confinement { .. }) => Err(FolderError::new(Status::CONFLICT, "destination already exists")),
+        Ok(_) | Err(StoreRootError::Confinement { .. }) => Err(FolderError::new(
+            Status::CONFLICT,
+            "destination already exists",
+        )),
         Err(error) => Err(error.into()),
     }
 }
 
 fn validate_digest(digest: &str) -> Result<()> {
     if digest.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) { return Ok(()); }
-    Err(FolderError::new(Status::BAD_REQUEST, "expected_digest must be a SHA-256 digest"))
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Ok(());
+    }
+    Err(FolderError::new(
+        Status::BAD_REQUEST,
+        "expected_digest must be a SHA-256 digest",
+    ))
 }
 
 fn read_bounded(file: File, metadata: &Metadata) -> Result<Vec<u8>> {
-    if metadata.len() > MAX_BYTES as u64 { return Err(TextError::TooLarge.into()); }
+    if metadata.len() > MAX_BYTES as u64 {
+        return Err(TextError::TooLarge.into());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES { return Err(TextError::TooLarge.into()); }
+    if bytes.len() > MAX_BYTES {
+        return Err(TextError::TooLarge.into());
+    }
     Ok(bytes)
 }
 
@@ -488,7 +727,9 @@ fn read_current(parent: &StoreRoot, leaf: &Rel, expected: &str) -> Result<(Vec<u
     let metadata = file.metadata()?;
     let bytes = read_bounded(file, &metadata)?;
     let current = text::digest(&bytes);
-    if current != expected { return Err(FolderError::conflict(current)); }
+    if current != expected {
+        return Err(FolderError::conflict(current));
+    }
     Ok((bytes, metadata))
 }
 
@@ -500,5 +741,30 @@ fn replacement_permissions(permissions: std::fs::Permissions) -> std::fs::Permis
         std::fs::Permissions::from_mode(permissions.mode() & 0o777)
     }
     #[cfg(not(unix))]
-    { permissions }
+    {
+        permissions
+    }
+}
+
+fn same_save_metadata(current: &Metadata, original: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (
+            current.dev(),
+            current.ino(),
+            current.uid(),
+            current.gid(),
+            current.mode(),
+        ) != (
+            original.dev(),
+            original.ino(),
+            original.uid(),
+            original.gid(),
+            original.mode(),
+        ) {
+            return false;
+        }
+    }
+    current.permissions() == original.permissions()
 }

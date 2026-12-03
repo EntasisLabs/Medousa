@@ -28383,6 +28383,411 @@
       }
     }
   },
+  "FolderBrowseResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderBrowseResponse",
+    "type": "object",
+    "required": [
+      "entries",
+      "path",
+      "truncated"
+    ],
+    "properties": {
+      "entries": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderEntry"
+        }
+      },
+      "parent": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderEntry": {
+        "type": "object",
+        "required": [
+          "ignored",
+          "kind",
+          "name",
+          "path"
+        ],
+        "properties": {
+          "ignored": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderEntryKind"
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      },
+      "FolderEntryKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory",
+          "symlink",
+          "other"
+        ]
+      }
+    }
+  },
+  "FolderCreateRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderCreateRequest",
+    "type": "object",
+    "required": [
+      "kind",
+      "path"
+    ],
+    "properties": {
+      "content": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "kind": {
+        "$ref": "#/definitions/FolderCreateKind"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "FolderCreateKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory"
+        ]
+      }
+    }
+  },
+  "FolderFileResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderFileResponse",
+    "anyOf": [
+      {
+        "type": "object",
+        "required": [
+          "content",
+          "digest",
+          "encoding",
+          "line_ending",
+          "readonly"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "encoding": {
+            "$ref": "#/definitions/FolderEncoding"
+          },
+          "line_ending": {
+            "$ref": "#/definitions/FolderLineEnding"
+          },
+          "readonly": {
+            "type": "boolean"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "required": [
+          "binary"
+        ],
+        "properties": {
+          "binary": {
+            "type": "boolean"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "required": [
+          "too_large"
+        ],
+        "properties": {
+          "too_large": {
+            "type": "boolean"
+          }
+        }
+      }
+    ],
+    "definitions": {
+      "FolderEncoding": {
+        "type": "string",
+        "enum": [
+          "utf-8",
+          "utf-8-bom"
+        ]
+      },
+      "FolderLineEnding": {
+        "type": "string",
+        "enum": [
+          "none",
+          "lf",
+          "crlf",
+          "cr",
+          "mixed"
+        ]
+      }
+    }
+  },
+  "FolderMoveRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderMoveRequest",
+    "type": "object",
+    "required": [
+      "destination",
+      "path"
+    ],
+    "properties": {
+      "destination": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderPathResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderPathResponse",
+    "type": "object",
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "FolderRegisterRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRegisterRequest",
+    "type": "object",
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "label": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderRoot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRoot",
+    "type": "object",
+    "required": [
+      "git",
+      "id",
+      "label",
+      "path"
+    ],
+    "properties": {
+      "git": {
+        "type": "boolean"
+      },
+      "id": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "FolderRootsResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRootsResponse",
+    "type": "object",
+    "required": [
+      "roots"
+    ],
+    "properties": {
+      "roots": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderRoot"
+        }
+      }
+    },
+    "definitions": {
+      "FolderRoot": {
+        "type": "object",
+        "required": [
+          "git",
+          "id",
+          "label",
+          "path"
+        ],
+        "properties": {
+          "git": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "FolderTreeResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderTreeResponse",
+    "type": "object",
+    "required": [
+      "entries",
+      "truncated"
+    ],
+    "properties": {
+      "entries": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderEntry"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderEntry": {
+        "type": "object",
+        "required": [
+          "ignored",
+          "kind",
+          "name",
+          "path"
+        ],
+        "properties": {
+          "ignored": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderEntryKind"
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      },
+      "FolderEntryKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory",
+          "symlink",
+          "other"
+        ]
+      }
+    }
+  },
+  "FolderWriteRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderWriteRequest",
+    "type": "object",
+    "required": [
+      "content",
+      "expected_digest",
+      "path"
+    ],
+    "properties": {
+      "content": {
+        "type": "string"
+      },
+      "expected_digest": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderWriteResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderWriteResponse",
+    "type": "object",
+    "required": [
+      "digest"
+    ],
+    "properties": {
+      "digest": {
+        "type": "string"
+      }
+    }
+  },
   "HealthResponse": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "HealthResponse",

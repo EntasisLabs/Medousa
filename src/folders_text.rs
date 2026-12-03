@@ -7,22 +7,22 @@ pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn detect_line_ending(content: &str) -> LineEnding {
-        use LineEnding::*;
-        let mut bytes = content.bytes().peekable();
-        let mut style = LineEnding::None;
-        while let Some(byte) = bytes.next() {
-            let next = match byte {
-                b'\n' => Lf,
-                b'\r' if bytes.next_if_eq(&b'\n').is_some() => CrLf,
-                b'\r' => Cr,
-                _ => continue,
-            };
-            if style != None && style != next {
-                return Mixed;
-            }
-            style = next;
+    use LineEnding::*;
+    let mut bytes = content.bytes().peekable();
+    let mut style = LineEnding::None;
+    while let Some(byte) = bytes.next() {
+        let next = match byte {
+            b'\n' => Lf,
+            b'\r' if bytes.next_if_eq(&b'\n').is_some() => CrLf,
+            b'\r' => Cr,
+            _ => continue,
+        };
+        if style != None && style != next {
+            return Mixed;
         }
-        style
+        style = next;
+    }
+    style
 }
 
 pub(crate) struct Text<'a> {
@@ -148,7 +148,11 @@ mod tests {
             Err(TextError::TooLarge),
         );
         assert_eq!(
-            encode(&"\n".repeat(MAX_BYTES / 2 + 1), Encoding::Utf8, LineEnding::CrLf),
+            encode(
+                &"\n".repeat(MAX_BYTES / 2 + 1),
+                Encoding::Utf8,
+                LineEnding::CrLf
+            ),
             Err(TextError::TooLarge),
         );
     }

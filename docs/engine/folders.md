@@ -12,7 +12,18 @@ Send a bearer credential as described in [HTTP API authentication](http-api.md#a
 Capabilities follow the notes policy. Portal reads require `ContentRead`;
 portal file mutations require `ContentWrite`. Registering and forgetting roots
 and browsing unregistered directories are administration operations requiring
-`AdminRuntime`. There are no per-member folder ACLs.
+`AdminRuntime`. Like notes, these routes are native-only. There are no
+per-member folder ACLs. In Shared mode a paired writer must have an authenticated
+profile binding; the local app uses the active workshop profile. A personal-mode
+unbound Portal operator uses the workshop identity, not a caller-supplied author.
+
+The daemon records file mutations in a folder-specific journal in its protected
+data directory. It retains the latest 128 attempts: profile, folder ID,
+operation, paths, time and outcome, but no file content. It does not stamp
+source files, index notes, or create Forge work. If the journal cannot record
+an attempt, the operation does not start. A pending or unconfirmed entry is
+not proof of success or rollback. Re-read before retrying after a server error;
+filesystem publication and journal confirmation are not one transaction.
 
 | Method and path | Operation ID | Capability | Success |
 | --- | --- | --- | --- |
@@ -36,10 +47,16 @@ optional `path` query parameter, defaulting to the daemon user’s home.
 contain `path`, `name`, `kind` (`file`, `directory`, `symlink`, or `other`),
 nullable `size` (bytes), nullable `modified` (RFC 3339), and `ignored`. `parent`
 in browse is a path or `null`; `truncated` means the listing is incomplete.
+Depth is 1–4, and a request inspects at most 1,000 directory entries. Tree
+marks entries using bounded, best-effort `.gitignore` files within the
+registered root; it does not hide ignored entries or use global Git rules.
 
 File operation paths and rename destinations are relative to the registered
 root, not to the client or to the working directory. Encode query parameter
-values separately from the URL path. Paths may not escape the registered root.
+values separately from the URL path. File operations do not follow symlinks
+or operate on hard-linked or special files. Protected daemon/workshop storage
+and Forge worktrees are not accessible through an ancestor grant. If a
+registered directory is replaced, it must be explicitly registered again.
 
 ## Read, write, move and trash
 
@@ -49,8 +66,9 @@ values separately from the URL path. Paths may not escape the registered root.
   `{binary: true}` or `{too_large: true}`, without content.
 - **Save:** send `{path, content, expected_digest}`. Use the digest from the
   last read or successful save (`sha256:` followed by lowercase hex, computed
-  from the raw bytes, including any BOM). A stale save or trash request returns
-  `409 conflict` with `details.current_digest` in its error envelope. Keep the unsaved buffer and reconcile with a fresh read;
+  from the raw bytes, including any BOM). A mismatched digest on a readable,
+  size-bounded file returns `409 conflict` with `details.current_digest`.
+  Keep the unsaved buffer and reconcile with a fresh read;
   do not retry by substituting the reported digest. The daemon checks the disk
   digest before replacement. An atomic rename is not a filesystem-wide
   compare-and-swap: an independent writer can still race the check and rename.
@@ -60,16 +78,20 @@ values separately from the URL path. Paths may not escape the registered root.
   separators as sent. Text must be UTF-8 without NUL bytes. The file limit is
   8 MiB, measured on disk for reads and after encoding (including any BOM)
   for writes. Incompatible writes return `415 invalid_parameter`; oversized
-  writes return `413`.
+  writes return `413`. A byte-identical save does not replace the file. On
+  Unix, replacement preserves ordinary permission bits and refuses to change
+  ownership or group; it does not copy special permission bits, extended
+  attributes, ACLs, or timestamps.
 - **Create:** send `{path, kind, content?}` with `kind` equal to `file` or
   `directory`. **Move:** send `{path, destination}`; the response `path` is the
-  destination. Create and move are create-only at the destination (`409` if
-  it exists).
+  destination. Only regular files can be moved. Create and move are create-only
+  at the destination (`409` if it exists).
 - **Trash:** pass `path` and `expected_digest` in the query. This operates on
-  regular files only and moves them to the daemon machine’s OS trash. Restore
-  through that OS, not through this API. When OS trash is unsupported, the
-  daemon returns `501 unavailable_feature`; it never falls back to hard
-  deletion.
+  supported UTF-8 text files within the 8 MiB limit. It uses the daemon’s
+  recoverable OS trash (`trash` on macOS or `gio trash` on Linux). Restore
+  through the OS, not through this API. If the backend is absent, unsupported
+  or cannot confirm completion, the daemon returns `501 unavailable_feature`;
+  it never falls back to hard deletion. Re-read after an ambiguous failure.
 
 ## Not part of F0
 
