@@ -526,27 +526,34 @@ automatically. This is task output, not an interactive terminal emulator.
 
 ### Interactive terminal
 
-Open **Terminal** from the navigation rail for a dedicated workspace with a
-collapsible, resizable session sidebar and terminal tabs. The sidebar discovers
-active human shells on the owning workshop; agent, task and SSH processes are
-not offered as interactive shells. **Active sessions** contains running shells only.
-**Open undertakings** excludes completed, discarded and failed work. Choose an
-existing session to open it in a tab. The sidebar's top **+** creates a shell
-without an undertaking, in the daemon's configured shell root. Each open
-undertaking has its own **+** to create a shell in that checkout. All shell
-actions live in the sidebar as icons with tooltips, including refresh, reconnect
-and detach for the selected tab. Tabs and active sessions use friendly numbered
-names such as **Shell 1** and **Shell 2**, retained through reconnects and detach /
-reattach while this Terminal view remains mounted. Raw session IDs are available
-in tooltips instead of the visible names; these labels are not persisted across
-app restarts.
+Open **Terminal** from the navigation rail. Each tab holds one or more panes, and
+each pane is named by the program it runs and the folder it is in. The focused
+pane's header splits it right or down, expands it, or closes it.
+
+| Action | macOS | Windows, Linux |
+|--------|-------|----------------|
+| New tab | Cmd+T | Ctrl+Shift+T |
+| Split right | Cmd+D | Ctrl+Shift+D |
+| Split down | Cmd+Shift+D | Ctrl+Shift+E |
+| Expand or restore the pane | Cmd+Shift+Enter | Ctrl+Shift+Enter |
+| Next / previous pane | Cmd+] / Cmd+[ | Ctrl+Shift+] / Ctrl+Shift+[ |
+| Close the pane | Cmd+W | Ctrl+Shift+W |
+
+New tabs and splits open in the folder you are in. A split stays in its pane's
+undertaking; a new tab does not belong to one. Live program and folder names need
+a current Shell session host (**Settings → Packages**); with an older one, panes
+use the title the shell sets.
+
+The sidebar's **Running** list shows human shells on the owning workshop, including
+ones no pane is showing; agent, task and SSH processes are not offered. Choose an
+undertaking to open a shell in its checkout. Tooltips carry raw session IDs.
 Opening Terminal does not itself start a process. The **Terminal** action in Code
 opens this same destination for the selected undertaking.
 
 Multiple shells can remain attached at once, including several for the same
 undertaking. Switching tabs retains terminal screens and connections. Closing a
-tab **detaches only**: it does not terminate the workshop shell, which can be
-rediscovered in the sidebar. Switching to another view also leaves sessions
+tab or pane **detaches only**: it does not terminate the workshop shell, which can be
+rediscovered in the sidebar. Typing `exit` ends the shell and closes its pane. Switching to another view also leaves sessions
 running. The shell runs on the **workshop**, never in a substitute folder on the
 app device, and opening it does not take a Forge editing lease.
 

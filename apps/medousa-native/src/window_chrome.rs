@@ -21,6 +21,9 @@ const TAB_CLOSE_BOX: f32 = 16.;
 const TAB_MIN: f32 = 96.;
 pub(crate) struct BandStrip(pub(crate) TabStripHandle);
 impl Component for BandStrip {}
+/// A tab whose icon carries a colour of its own.
+pub(crate) struct TabTone(pub(crate) Color);
+impl Component for TabTone {}
 /// A pane tree that runs to the window's top edge and seats its own headers
 /// in the titlebar row, as the navigation sidebars do. Where it is shown, the
 /// band shrinks to the traffic lights and sidebar toggle so it never covers
@@ -424,6 +427,9 @@ fn place_document_tabs(world: &mut World, strip: TabStripHandle, index: usize) {
     let host = state.documents[index];
     let bar = world.get::<Parent>(strip.scroll).unwrap().entity;
     set_parent(world, bar, host);
+    // RNDR resets a strip to its own height when the theme changes; it stays
+    // on the titlebar's centre line either way.
+    world.insert(host, Align::center());
     world.remove::<Hidden>(bar);
     world.insert(bar, BandStrip(strip));
     *world.get_mut::<Layout>(bar).unwrap() = Layout {
@@ -855,8 +861,9 @@ pub fn polish(world: &mut World) {
                 } else if glyph {
                     style.size = TAB_ICON;
                     style.line_height = Some(1.);
+                    let tone = world.get::<TabTone>(entity).map_or(quiet, |t| t.0);
                     let label = world.get_mut::<Label>(child).unwrap();
-                    label.color = Some(quiet);
+                    label.color = Some(tone);
                     label.overflow = TextOverflow::Visible;
                     world.insert(
                         child,

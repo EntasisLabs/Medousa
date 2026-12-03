@@ -35,6 +35,12 @@ const NEW: u64 = 0x5445_0003;
 const CLOSE: u64 = 0x5445_0004;
 const STRIP: u64 = 0x5445_0005;
 const GENERAL: u64 = 0x5445_0006;
+#[path = "terminal_panes.rs"]
+mod panes;
+pub use panes::{fit_headings, install};
+const FONT: f32 = 13.5;
+/// A shell that ended the way people end one: its pane closes with it.
+const LEFT: &str = "Shell exited (0). Use New shell explicitly.";
 fn next() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5446_0000);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -61,9 +67,19 @@ struct Open {
 }
 #[derive(Debug)]
 enum Fact {
-    Bound { session: String, cwd: String },
-    Connected { session: String, cwd: String },
+    Bound {
+        session: String,
+        cwd: String,
+    },
+    Connected {
+        session: String,
+        cwd: String,
+    },
     Output(Vec<u8>),
+    Foreground {
+        program: String,
+        folder: Option<String>,
+    },
     End(String),
     Catalog(Result<(Vec<Value>, Vec<Value>), String>),
 }
@@ -389,6 +405,13 @@ fn decode_text(text: &str) -> Result<Option<Fact>, String> {
                 .decode(value["data"].as_str().ok_or("Missing terminal output")?)
                 .map_err(|_| "Invalid terminal output encoding")?,
         )),
+        Some("foreground") => {
+            let now = &value["foreground"];
+            now["program"].as_str().map(|program| Fact::Foreground {
+                program: program.into(),
+                folder: now["cwd"].as_str().map(str::to_owned),
+            })
+        }
         Some("exit") => Some(Fact::End(format!(
             "Shell exited ({}). Use New shell explicitly.",
             value["exit_code"]
@@ -456,6 +479,15 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
 }
 struct Pane {
     folder_cwd: Option<String>,
+    /// Where a new shell should step to once it answers.
+    start_in: Option<String>,
+    /// What it runs and where, as the session host reports it.
+    program: Option<String>,
+    here: Option<String>,
+    /// The title its program set.
+    title: String,
+    /// Finished something or rang while out of sight.
+    unseen: bool,
     entity: Entity,
     name: String,
     work: String,
@@ -476,6 +508,14 @@ struct View {
     tabs: Entity,
     body: Entity,
     empty: Entity,
+    /// Holds attached emulators that no card is showing.
+    park: Entity,
+    stage: panes::Stage,
+    tabs_open: Vec<panes::Tab>,
+    /// Where the next pane goes: beside this one, or in a tab of its own.
+    place: Option<(u64, crate::multiplexer_model::Edge)>,
+    /// Give the selected pane the keyboard once it can take it.
+    want_focus: bool,
     strip: Option<TabStripHandle>,
     panes: HashMap<u64, Pane>,
     order: Vec<u64>,
@@ -519,7 +559,7 @@ pub fn mount_view(w: &mut World, parent: Entity) {
     w.insert(sidebar, Scroll::default());
     visual::navigation_frame(w, sidebar);
     w.get_mut::<Layout>(sidebar).unwrap().padding = 12.;
-    w.get_mut::<Layout>(sidebar).unwrap().gap = 8.;
+    w.get_mut::<Layout>(sidebar).unwrap().gap = 2.;
     w.insert(sidebar, visual::SidebarPane);
     let main = column(w, row);
     crate::ui::chrome::frame_body(w, main);
@@ -532,12 +572,20 @@ pub fn mount_view(w: &mut World, parent: Entity) {
     let body = column(w, main);
     // Landing shown while no shell is open; rebuilt with the sidebar.
     let empty = column(w, body);
+    let park = column(w, body);
+    w.insert(park, Hidden);
+    w.insert(row, Context::new("Terminal"));
     w.insert_resource(ViewState(Some(View {
         sidebar,
         header,
         tabs,
         body,
         empty,
+        park,
+        stage: Default::default(),
+        tabs_open: Vec::new(),
+        place: None,
+        want_focus: false,
         strip: None,
         panes: HashMap::new(),
         order: Vec::new(),
@@ -587,7 +635,6 @@ fn refresh(w: &World, d: &mut View) {
         .is_some_and(|tx| tx.try_send(id).is_ok())
     {
         d.discovery = Some(id);
-        d.status = "Discovering workshop shells…".into();
     } else {
         d.status = "Terminal unavailable for this workshop. Local authenticated workshop connection required.".into();
     }
@@ -659,10 +706,13 @@ pub fn workspace_show(w: &mut World, ids: &[u64]) {
 /// Restore focused Terminal ownership without detaching or clearing emulator state.
 pub fn workspace_restore(w: &mut World) {
     if let Some(d) = w.resource::<ViewState>().and_then(|s| s.0.as_ref()) {
-        let body = d.body;
-        let entities: Vec<_> = d.panes.values().map(|p| p.entity).collect();
-        for entity in entities {
-            set_parent(w, entity, body);
+        let homes: Vec<_> = d
+            .panes
+            .iter()
+            .map(|(id, p)| (p.entity, d.stage.cards.get(id).map_or(d.park, |c| c.well)))
+            .collect();
+        for (entity, home) in homes {
+            set_parent(w, entity, home);
         }
     }
     workspace_show(w, &[]);
@@ -689,8 +739,7 @@ pub fn workspace_attach(w: &mut World, work: String, session: String) -> Option<
         .find(|(_, p)| p.work == work && p.session.as_ref() == Some(&session))
         .map(|(id, _)| *id);
     let id = if let Some(id) = existing {
-        d.selected = Some(id);
-        d.redraw = true;
+        panes::select(&mut d, id);
         Some(id)
     } else if d.panes.len() < 32 && w.resource::<Service>().is_some_and(|s| !s.tx.is_closed()) {
         let id = add_tab(w, &mut d, work, Some(session));
@@ -721,17 +770,21 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
             .find(|(_, p)| p.work == work && p.session.as_ref() == Some(s))
             .map(|(id, _)| *id)
     }) {
-        d.selected = Some(existing);
-        d.redraw = true;
+        panes::select(d, existing);
         return existing;
     }
     let name = shell_name(d, session.as_deref());
     let id = next();
-    let e = column(w, d.body);
+    let e = column(w, d.park);
     d.panes.insert(
         id,
         Pane {
             folder_cwd: None,
+            start_in: None,
+            program: None,
+            here: None,
+            title: String::new(),
+            unseen: false,
             entity: e,
             name,
             work,
@@ -746,8 +799,15 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
         },
     );
     d.order.push(id);
-    d.selected = Some(id);
-    d.redraw = true;
+    let beside = d.place.take().is_some_and(|(pane, edge)| {
+        d.tabs_open
+            .iter_mut()
+            .any(|tab| tab.root.split(pane, id, edge))
+    });
+    if !beside {
+        d.tabs_open.push(panes::Tab::new(id));
+    }
+    panes::select(d, id);
     id
 }
 fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
@@ -765,7 +825,15 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
     p.generation = next();
     p.connected = false;
     p.size = None;
-    if let Err(e) = rndr_term::open_terminal(w, p.entity, rndr_term::TerminalOptions::offline()) {
+    let options = rndr_term::TerminalOptions {
+        font: Some(TextStyle {
+            family: "monospace".into(),
+            size: FONT,
+            ..TextStyle::default()
+        }),
+        ..rndr_term::TerminalOptions::offline()
+    };
+    if let Err(e) = rndr_term::open_terminal(w, p.entity, options) {
         p.status = e.to_string();
         return;
     }
@@ -795,6 +863,7 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
     d.redraw = true;
 }
 fn close(w: &mut World, d: &mut View, id: u64) {
+    panes::forget(d, id);
     if let Some(p) = d.panes.remove(&id) {
         input_enabled(w, p.entity, false);
         drop(p.cancel);
@@ -803,9 +872,6 @@ fn close(w: &mut World, d: &mut View, id: u64) {
     }
     d.order.retain(|i| *i != id);
     d.workspace_visible.remove(&id);
-    if d.selected == Some(id) {
-        d.selected = d.order.last().copied();
-    }
     d.redraw = true;
 }
 pub(crate) fn can_rebind(w: &World) -> bool {
@@ -834,13 +900,23 @@ pub(crate) fn disable(w: &mut World) {
     }
 }
 fn new_shell(w: &mut World, d: &mut View, work: String) {
+    open_shell(w, d, work, None);
+}
+fn open_shell(w: &mut World, d: &mut View, work: String, start_in: Option<String>) {
     if d.panes.len() >= 32 {
         d.status = "Detach a tab before opening more terminals (32 maximum).".into();
         d.redraw = true;
     } else if w.resource::<Service>().is_some_and(|s| !s.tx.is_closed()) {
         let id = add_tab(w, d, work, None);
+        if let Some(p) = d.panes.get_mut(&id) {
+            p.start_in = start_in;
+        }
         connect(w, d, id, true);
     }
+}
+/// Steps a fresh shell into `folder`, then clears the line that did it.
+fn step_into(folder: &str) -> Vec<u8> {
+    format!(" cd -- '{}'\r\x0c", folder.replace('\'', r"'\''")).into_bytes()
 }
 pub fn action(w: &mut World, host: &HostIntent) -> bool {
     let HostIntent::Command(id) = host else {
@@ -855,7 +931,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             true
         }
         GENERAL => {
-            new_shell(w, &mut d, String::new());
+            panes::new_tab(w, &mut d);
             true
         }
         NEW => {
@@ -894,7 +970,13 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 }
                 true
             }
-            None => false,
+            None => match d.stage.commands.get(id).copied() {
+                Some((pane, command)) => {
+                    panes::run(w, &mut d, pane, command);
+                    true
+                }
+                None => false,
+            },
         },
     };
     w.resource_mut::<ViewState>().unwrap().0 = Some(d);
@@ -911,13 +993,48 @@ pub fn tick(w: &mut World) {
                 continue;
             }
             match event.kind {
-                TabStripEventKind::Activated(TabId(id)) if d.panes.contains_key(&id) => {
-                    d.selected = Some(id);
-                    d.redraw = true;
+                TabStripEventKind::Activated(TabId(id)) => {
+                    panes::select_tab(&mut d, id);
                 }
-                TabStripEventKind::CloseRequested(TabId(id)) => close(w, &mut d, id),
+                TabStripEventKind::CloseRequested(TabId(id)) => {
+                    let panes = d
+                        .tabs_open
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(panes::Tab::panes);
+                    for pane in panes.unwrap_or_default() {
+                        close(w, &mut d, pane);
+                    }
+                }
+                TabStripEventKind::Reordered(moved) => {
+                    let at = |id| d.tabs_open.iter().position(|t| t.id == id);
+                    if let Some(from) = at(moved.id.0) {
+                        let tab = d.tabs_open.remove(from);
+                        let to = d
+                            .tabs_open
+                            .iter()
+                            .position(|t| t.id == moved.target.0)
+                            .map_or(d.tabs_open.len(), |to| {
+                                to + usize::from(moved.place == rndr_ui::drag::DropPlace::After)
+                            });
+                        d.tabs_open.insert(to, tab);
+                        d.redraw = true;
+                    }
+                }
                 _ => {}
             }
+        }
+        panes::shortcuts(w, &mut d);
+        panes::resized(w, &mut d);
+        // Clicking into a pane is choosing it.
+        if let Some(focus) = w.resource::<Focus>().and_then(|f| f.entity)
+            && let Some(id) = panes::visible(&d)
+                .into_iter()
+                .find(|id| d.panes.get(id).is_some_and(|p| p.entity == focus))
+            && d.selected != Some(id)
+            && !d.want_focus
+        {
+            panes::select(&mut d, id);
         }
     }
     let updates = w
@@ -929,6 +1046,29 @@ pub fn tick(w: &mut World) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let mut left = Vec::new();
+    let shown = if active {
+        panes::visible(&d)
+    } else {
+        Vec::new()
+    };
+    for event in events::<rndr_term::TerminalTitle>(w).to_vec() {
+        if let Some(p) = d.panes.values_mut().find(|p| p.entity == event.entity) {
+            let title = panes::plain_title(&event.title);
+            d.redraw |= p.title != title;
+            p.title = title;
+        }
+    }
+    for event in events::<rndr_term::TerminalBell>(w).to_vec() {
+        if let Some((_, p)) = d
+            .panes
+            .iter_mut()
+            .find(|(id, p)| p.entity == event.entity && !shown.contains(id))
+        {
+            d.redraw |= !p.unseen;
+            p.unseen = true;
+        }
+    }
     for u in updates {
         if let Fact::Catalog(result) = u.fact {
             if d.discovery != Some(u.generation) {
@@ -966,6 +1106,21 @@ pub fn tick(w: &mut World) {
                 p.cwd = cwd;
                 p.connected = true;
                 p.status = "Connected".into();
+                if let Some(folder) = p.start_in.take().filter(|f| *f != p.cwd)
+                    && let Some(tx) = &p.frames
+                {
+                    let _ = tx.try_send(Frame::Input(step_into(&folder)));
+                }
+            }
+            Fact::Foreground { program, folder } => {
+                let busy = |p: &str| !panes::shell(p);
+                let done = p.program.as_deref().is_some_and(busy) && !busy(&program);
+                if done {
+                    p.title.clear();
+                    p.unseen |= !shown.contains(&u.tab);
+                }
+                p.program = Some(program);
+                p.here = folder.or(p.here.take());
             }
             Fact::Output(bytes) => {
                 rndr_term::feed_terminal(w, p.entity, &bytes);
@@ -976,11 +1131,17 @@ pub fn tick(w: &mut World) {
                 p.connected = false;
                 p.frames = None;
                 p.cancel = None;
+                if message == LEFT {
+                    left.push(u.tab);
+                }
                 p.status = message;
             }
             Fact::Catalog(_) => unreachable!(),
         }
         d.redraw = true;
+    }
+    for id in left {
+        close(w, &mut d, id);
     }
     // An event during an in-flight discovery must trigger a subsequent read,
     // rather than letting that older snapshot mask a newly created/exited shell.
@@ -988,10 +1149,14 @@ pub fn tick(w: &mut World) {
         refresh(w, &mut d);
         d.catalog_dirty = false;
     }
+    if active {
+        panes::arrange(w, &mut d);
+    }
+    let shown = panes::visible(&d);
     for (id, p) in &mut d.panes {
         let workspace = !active && d.workspace_visible.contains(id);
         let show = if active {
-            d.selected == Some(*id)
+            shown.contains(id)
         } else {
             workspace
         };
@@ -1034,6 +1199,14 @@ pub fn tick(w: &mut World) {
             }
         }
     }
+    if active
+        && d.want_focus
+        && let Some(p) = d.selected.and_then(|id| d.panes.get(&id))
+        && p.connected
+    {
+        w.resource_mut::<Focus>().unwrap().entity = Some(p.entity);
+        d.want_focus = false;
+    }
     if d.panes.is_empty() {
         w.remove::<Hidden>(d.empty);
     } else {
@@ -1043,23 +1216,98 @@ pub fn tick(w: &mut World) {
         render(w, &mut d);
         d.redraw = false;
     }
+    if active {
+        panes::dress(w, &d);
+    }
     w.resource_mut::<ViewState>().unwrap().0 = Some(d);
 }
-fn sidebar_action(w: &mut World, parent: Entity, id: u64, label: &str, hint: &str) {
-    let h = visual::document_action(w, parent, id, label, true);
-    visual::action_hint(w, h.root, hint);
-    w.remove::<visual::FitLabel>(h.root);
-    w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
+/// One sidebar entry: what it is, then where, quieter.
+fn sidebar_row(
+    w: &mut World,
+    parent: Entity,
+    id: u64,
+    icon: Icon,
+    label: &str,
+    meta: Option<String>,
+    selected: bool,
+    enabled: bool,
+) -> rndr_ui::controls::ControlHandle {
+    use rndr_ui::controls::{ButtonProps, NavigationMeta, NavigationRow};
+    let mut props = ButtonProps::new(label, HostIntent::Command(id));
+    props.name = Some(match &meta {
+        Some(meta) => format!("{label}, {meta}"),
+        None => label.to_owned(),
+    });
+    props.enabled = enabled;
+    let h = NavigationRow::mount(
+        w,
+        parent,
+        UiId(id),
+        props,
+        NavigationMeta {
+            selected,
+            secondary: meta,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        h.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(30.),
+            padding: 0.,
+            ..Layout::column()
+        },
+    );
+    w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+    visual::trailing_meta(w, h);
+    // The icon keeps one column, so titles line up whatever their glyph.
+    if let Some(face) = w.get::<Parent>(h.label).map(|p| p.entity) {
+        let glyph = w.spawn((
+            Layout {
+                width: Size::Px(14.),
+                height: Size::Px(14.),
+                ..Layout::row()
+            },
+            Label::new(icon.scalar().to_string()),
+            visual::IconSize(14.),
+            ResolvedColor,
+        ));
+        set_parent(w, glyph, face);
+        w.get_mut::<Layout>(face).unwrap().gap = 8.;
+        w.insert(
+            face,
+            Padding {
+                left: 8.,
+                right: 4.,
+                ..Padding::default()
+            },
+        );
+        let children = &mut w.get_mut::<Children>(face).unwrap().list;
+        children.retain(|e| *e != glyph);
+        children.insert(0, glyph);
+    }
+    h
 }
-fn sidebar_row(w: &mut World, parent: Entity) -> Entity {
-    let row = w.spawn((Layout {
-        width: Size::Fill,
-        height: Size::Hug,
-        gap: 4.,
-        ..Layout::row()
-    },));
+fn sidebar_heading(w: &mut World, parent: Entity, title: &str) {
+    let row = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(38.),
+            ..Layout::row()
+        },
+        Padding {
+            left: 8.,
+            right: 8.,
+            top: 14.,
+            bottom: 0.,
+        },
+    ));
     set_parent(w, row, parent);
-    row
+    let e = text(w, row, title, Typography::Secondary).unwrap();
+    w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    visual::section_heading(w, e);
 }
 /// Start a shell, or pick up one that's still running, without the sidebar.
 fn landing(w: &mut World, d: &mut View, available: bool) {
@@ -1138,47 +1386,20 @@ fn render(w: &mut World, d: &mut View) {
     }
     d.actions.clear();
     let available = w.resource::<Service>().is_some_and(|s| !s.tx.is_closed());
-    let title = sidebar_row(w, d.sidebar);
-    visual::icon_action(
-        w,
-        title,
-        GENERAL,
-        Icon::Plus,
-        "New shell without undertaking",
-        available && d.panes.len() < 32,
-    );
-    visual::icon_action(
-        w,
-        title,
-        REFRESH,
-        Icon::RefreshCw,
-        "Refresh sessions",
-        d.discovery.is_none(),
-    );
-    let p = d.selected.and_then(|id| d.panes.get(&id));
-    if let Some(p) = p {
-        let tools = sidebar_row(w, d.sidebar);
-        let label = text(w, tools, "Selected tab", Typography::Caption).unwrap();
-        w.get_mut::<Layout>(label).unwrap().width = Size::Fill;
-        visual::icon_action(
+    let room = available && d.panes.len() < 32;
+    if room {
+        sidebar_row(
             w,
-            tools,
-            RECONNECT,
-            Icon::RefreshCw,
-            "Reconnect selected shell",
-            available && p.frames.is_none() && p.session.is_some(),
-        );
-        visual::icon_action(
-            w,
-            tools,
-            CLOSE,
-            Icon::X,
-            "Detach selected tab (keep shell running)",
+            d.sidebar,
+            GENERAL,
+            Icon::Plus,
+            "New terminal",
+            None,
+            false,
             true,
         );
     }
-    visual::rule(w, d.sidebar);
-    text(w, d.sidebar, "Active sessions", Typography::Caption).unwrap();
+    sidebar_heading(w, d.sidebar, "Running");
     let sessions: Vec<_> = d
         .sessions
         .iter()
@@ -1191,7 +1412,7 @@ fn render(w: &mut World, d: &mut View) {
             continue;
         };
         let work = session["work_id"].as_str().unwrap_or_default();
-        let title = d
+        let project = d
             .projects
             .iter()
             .find(|p| p["id"].as_str() == Some(work))
@@ -1202,64 +1423,80 @@ fn render(w: &mut World, d: &mut View) {
                 "Undertaking shell"
             })
             .to_owned();
-        let label = shell_name(d, Some(shell));
-        let hint = format!("{label} · {title}\nSession: {shell}");
+        let name = shell_name(d, Some(shell));
+        let attached = d
+            .panes
+            .iter()
+            .find(|(_, p)| p.session.as_deref() == Some(shell));
+        let face = match attached {
+            Some((_, p)) => panes::face(p),
+            None => panes::listed(session, &name),
+        };
+        let selected = attached.is_some_and(|(id, _)| d.selected == Some(*id));
+        let meta = if attached.is_some_and(|(_, p)| p.unseen) {
+            "Done".to_owned()
+        } else {
+            panes::last(&face.place).to_owned()
+        };
         let id = next();
         d.actions
             .insert(id, Action::Attach(work.into(), shell.into()));
-        sidebar_action(w, d.sidebar, id, &label, &hint);
-        count += 1;
-    }
-    if count == 0 {
-        text(w, d.sidebar, "No active sessions", Typography::Caption).unwrap();
-    }
-    visual::rule(w, d.sidebar);
-    text(w, d.sidebar, "Open undertakings", Typography::Caption).unwrap();
-    let mut count = 0;
-    for project in d.projects.iter().filter(|p| open_project(p)) {
-        let work = project["id"].as_str().unwrap();
-        let title = project["title"].as_str().unwrap_or(work);
-        let row = sidebar_row(w, d.sidebar);
-        let label = text(w, row, title, Typography::Label).unwrap();
-        w.get_mut::<Layout>(label).unwrap().width = Size::Fill;
-        w.get_mut::<Label>(label).unwrap().overflow = TextOverflow::Ellipsis;
-        visual::action_hint(w, label, title);
-        let id = next();
-        d.actions.insert(id, Action::NewWork(work.into()));
-        visual::icon_action(
+        let h = sidebar_row(
             w,
-            row,
+            d.sidebar,
             id,
-            Icon::Plus,
-            &format!("New shell for {title}"),
-            available && d.panes.len() < 32,
+            face.icon,
+            &face.title,
+            (!meta.is_empty()).then_some(meta),
+            selected,
+            true,
         );
+        let hint = format!("{name} · {project}\n{}\nSession: {shell}", face.place);
+        visual::action_hint(w, h.root, &hint);
         count += 1;
     }
     if count == 0 {
-        text(w, d.sidebar, "No open undertakings", Typography::Caption).unwrap();
+        let row = w.spawn((
+            Layout {
+                width: Size::Fill,
+                height: Size::Px(24.),
+                ..Layout::row()
+            },
+            Padding::symmetric(0., 8.),
+        ));
+        set_parent(w, row, d.sidebar);
+        text(w, row, "Nothing running", Typography::Caption).unwrap();
+    }
+    let open: Vec<_> = d
+        .projects
+        .iter()
+        .filter(|p| open_project(p))
+        .map(|p| {
+            let work = p["id"].as_str().unwrap().to_owned();
+            let title = p["title"].as_str().unwrap_or(&work).to_owned();
+            (work, title)
+        })
+        .collect();
+    if !open.is_empty() {
+        sidebar_heading(w, d.sidebar, "Undertakings");
+    }
+    for (work, title) in open {
+        let id = next();
+        d.actions.insert(id, Action::NewWork(work));
+        let h = sidebar_row(w, d.sidebar, id, Icon::Folder, &title, None, false, room);
+        visual::action_hint(w, h.root, &format!("New terminal in {title}"));
     }
     landing(w, d, available);
-    let p = d.selected.and_then(|id| d.panes.get(&id));
-    if let Some(p) = p {
-        text(
-            w,
-            d.header,
-            &format!("{} · {}", p.cwd, p.status),
-            Typography::Caption,
-        )
-        .unwrap();
-    }
-    if !d.status.is_empty() {
+    // The landing already says why there is nothing to open.
+    if !d.status.is_empty() && (available || !d.panes.is_empty()) {
         text(w, d.header, &d.status, Typography::Caption).unwrap();
+        w.remove::<Hidden>(d.header);
+    } else {
+        w.insert(d.header, Hidden);
     }
-    if let Some(selected) = d.selected {
+    if let Some(selected) = panes::active_tab(d).map(|i| d.tabs_open[i].id) {
         w.remove::<Hidden>(d.tabs);
-        let specs: Vec<_> = d
-            .order
-            .iter()
-            .filter_map(|id| d.panes.get(id).map(|p| TabSpec::new(*id, &p.name)))
-            .collect();
+        let specs = panes::tab_specs(d);
         let strip = TabStrip::mount(
             w,
             d.tabs,
@@ -1269,14 +1506,7 @@ fn render(w: &mut World, d: &mut View) {
             TabId(selected),
         )
         .expect("terminal tabs");
-        for id in &d.order {
-            if let Some(p) = d.panes.get(id)
-                && let Some(tab) = strip.tab(w, TabId(*id))
-                && let Some(session) = &p.session
-            {
-                visual::action_hint(w, tab, &format!("{}\nSession: {session}", p.name));
-            }
-        }
+        panes::dress_tabs(w, d, strip);
         w.insert(
             strip.root,
             Layout {
@@ -1287,6 +1517,7 @@ fn render(w: &mut World, d: &mut View) {
         );
         w.insert(strip.body, Hidden);
         crate::ui::chrome::terminal_tabs(w, strip);
+        panes::tab_tools(w, strip, room);
         d.strip = Some(strip);
     } else {
         crate::ui::chrome::clear_terminal_tabs(w);

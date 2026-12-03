@@ -284,7 +284,7 @@ impl SplitNode {
                 .or_else(|| second.depth_of(group, depth + 1)),
         }
     }
-    fn split(&mut self, group: Id, new_group: Id, edge: Edge) -> bool {
+    pub(crate) fn split(&mut self, group: Id, new_group: Id, edge: Edge) -> bool {
         match self {
             Self::Group(id) if *id == group => {
                 let old = Self::Group(group);
@@ -312,7 +312,7 @@ impl SplitNode {
             }
         }
     }
-    fn without(self, group: Id) -> Option<Self> {
+    pub(crate) fn without(self, group: Id) -> Option<Self> {
         match self {
             Self::Group(id) => (id != group).then_some(Self::Group(id)),
             Self::Split {

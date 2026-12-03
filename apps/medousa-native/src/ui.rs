@@ -201,7 +201,7 @@ pub fn app() -> App {
     app.add_system(Schedule::PostUpdate, timeline::table_copy::sync);
     // Reuse RNDR retained rich Markdown for Notes alongside read-only rendering.
     app.add_plugin(rndr_markdown_ui::MarkdownPlugin);
-    app.add_plugin(rndr_term::TerminalPlugin);
+    crate::terminal::install(&mut app);
     for stroke in [
         Keystroke::named(NamedKey::Enter),
         Keystroke::named(NamedKey::Enter).primary(),
@@ -264,6 +264,7 @@ pub fn app() -> App {
     // Apply sidebar visibility before positioning the window band.
     app.add_system(Schedule::Layout, crate::sidebars::sync);
     app.add_system(Schedule::Layout, chrome::polish);
+    app.add_system(Schedule::Layout, crate::terminal::fit_headings);
     app.add_system(Schedule::Layout, visual::action_icons);
     app.add_system(Schedule::Layout, crate::browser::layout);
     app.add_system(Schedule::Layout, visual::borders);

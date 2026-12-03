@@ -259,6 +259,7 @@ async fn list_sessions(State(state): State<Arc<SessionHostState>>) -> Json<Value
         if let Some(session) = state.manager.get(&meta.session_id).await {
             value["exited"] = json!(session.exited());
             value["exit_code"] = json!(session.exit_code());
+            value["foreground"] = json!(session.foreground());
         }
         if meta.root_kind == SessionRootKind::Workspace
             && let Some(work_id) = meta.work_id.clone()
@@ -511,6 +512,9 @@ fn attach_replay(
     }
 }
 
+/// How soon an attached client hears that its terminal runs something else.
+const FOREGROUND_POLL: std::time::Duration = std::time::Duration::from_millis(400);
+
 async fn session_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<SessionHostState>>,
@@ -564,6 +568,10 @@ async fn handle_ws(
     {
         return;
     }
+
+    let mut foreground_poll = tokio::time::interval(FOREGROUND_POLL);
+    foreground_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut foreground = None;
 
     loop {
         tokio::select! {
@@ -634,6 +642,16 @@ async fn handle_ws(
                         }
                     }
                     None => {}
+                }
+            }
+            _ = foreground_poll.tick() => {
+                let now = session.foreground();
+                if now.is_some() && now != foreground {
+                    let frame = json!({ "type": "foreground", "foreground": now }).to_string();
+                    if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                        return;
+                    }
+                    foreground = now;
                 }
             }
             _ = exit_poll.tick() => {

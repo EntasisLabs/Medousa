@@ -370,6 +370,32 @@ impl Session {
         self.pty.process_id
     }
 
+    /// The program this terminal is running now. `None` once it has exited, or
+    /// where the platform cannot say.
+    pub fn foreground(&self) -> Option<crate::foreground::Foreground> {
+        #[cfg(unix)]
+        {
+            if self.exited() {
+                return None;
+            }
+            let group = {
+                let master = self.pty.master.lock().ok()?;
+                let fd = master.as_ref()?.as_raw_fd()?;
+                // SAFETY: the descriptor stays open while the master is locked.
+                unsafe { libc::tcgetpgrp(fd) }
+            };
+            if group <= 1 {
+                return None;
+            }
+            // A pipeline's leader can exit before the rest of it; the shell
+            // still says where the terminal is.
+            crate::foreground::Foreground::of(group)
+                .or_else(|| crate::foreground::Foreground::of(self.process_id()? as libc::pid_t))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     pub fn output_finished(&self) -> bool {
         self.pty.output_finished.load(Ordering::SeqCst)
     }

@@ -1338,10 +1338,12 @@ fn paint_terminals(w: &mut World, alpha: f32) {
     }
     for e in w.entities_with::<rndr_term::Terminal>() {
         // Inside a well the well carries the fill; a second translucent
-        // wash over it would read as a darker box within the padding.
-        let in_well = w
-            .get::<Parent>(e)
-            .is_some_and(|p| w.has::<TerminalWell>(p.entity));
+        // wash over it would read as a darker box within the padding. The
+        // well is the emulator's parent, or the card around that.
+        let parent = |e| w.get::<Parent>(e).map(|p| p.entity);
+        let in_well = std::iter::successors(parent(e), |e| parent(*e))
+            .take(2)
+            .any(|e| w.has::<TerminalWell>(e));
         let own = if in_well { Color::TRANSPARENT } else { fill };
         if w.get::<Color>(e) != Some(&own) {
             w.insert(e, own);

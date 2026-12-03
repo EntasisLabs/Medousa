@@ -960,3 +960,292 @@ fn workspace_api_is_safe_without_mounted_terminal_or_service() {
     workspace_show(&mut w, &[1]);
     workspace_restore(&mut w);
 }
+
+/// A tab of three panes beside two more tabs, as a working day looks.
+fn scene(w: &mut World) -> (mpsc::Receiver<Open>, mpsc::Sender<Update>, Vec<Open>) {
+    let (tx, mut opens) = mpsc::channel(16);
+    let (updates, rx) = mpsc::channel(64);
+    let (wake, _) = feed::open::<Wake>(w, FeedConfig::latest());
+    w.insert_resource(Service {
+        discover: None,
+        tx,
+        rx: Mutex::new(rx),
+        _wake: wake,
+    });
+    let home = std::env::var("HOME").unwrap();
+    let mut kept = Vec::new();
+    let mut shell_at = |w: &mut World,
+                        how: &dyn Fn(&mut World),
+                        program: &str,
+                        dir: &str,
+                        title: &str,
+                        out: &str| {
+        how(w);
+        let open = opens.try_recv().unwrap();
+        fact(
+            &updates,
+            &open,
+            Fact::Connected {
+                session: format!("shell-{}", open.tab),
+                cwd: format!("{home}/{dir}"),
+            },
+        );
+        fact(
+            &updates,
+            &open,
+            Fact::Output(format!("\x1b]2;{title}\x07{}", out.replace('\n', "\r\n")).into_bytes()),
+        );
+        fact(
+            &updates,
+            &open,
+            Fact::Foreground {
+                program: program.into(),
+                folder: Some(format!("{home}/{dir}")),
+            },
+        );
+        tick(w);
+        let id = open.tab;
+        kept.push(open);
+        id
+    };
+    let new = |w: &mut World| {
+        assert!(action(w, &HostIntent::Command(GENERAL)));
+    };
+    let split = |edge| {
+        move |w: &mut World| {
+            let mut d = w.resource_mut::<ViewState>().unwrap().0.take().unwrap();
+            let pane = d.selected.unwrap();
+            panes::run(w, &mut d, pane, panes::Command::Split(edge));
+            w.resource_mut::<ViewState>().unwrap().0 = Some(d);
+        }
+    };
+    use crate::multiplexer_model::Edge;
+    let first = shell_at(
+        w,
+        &new,
+        "claude",
+        "medousa/Medousa",
+        "✳ Polish the terminal",
+        "\x1b[32m●\x1b[0m \x1b[1mRan\x1b[0m \x1b[34mgit\x1b[0m diff \x1b[36m--\x1b[0m src/terminal.rs\n  \x1b[90m└ diff --git a/src/terminal.rs b/src/terminal.rs\n    index a405d8c..333798e 100644\n    +76 lines (ctrl+o to expand)\x1b[0m\n\n\x1b[1m● Review summary\x1b[0m\n\n  I inspected \x1b[32msrc/terminal.rs\x1b[0m and ran it in an\n  interactive terminal. Panes keep their shells\n  when a split closes.\n\n\x1b[90m>\x1b[0m ",
+    );
+    shell_at(
+        w,
+        &split(Edge::Right),
+        "cargo",
+        "rndr",
+        "cargo test -p rndr_term",
+        "\x1b[32m➜\x1b[0m  \x1b[36mrndr\x1b[0m \x1b[34mgit:(\x1b[31mmedousa/pan-zoom-surface\x1b[34m)\x1b[0m cargo test -p rndr_term\n\x1b[1;32m   Compiling\x1b[0m rndr_term v0.3.0\n\x1b[1;32m    Finished\x1b[0m `test` profile in 4.12s\n\x1b[1;32m     Running\x1b[0m unittests src/lib.rs\n\nrunning 31 tests\ntest encode::arrows ... \x1b[32mok\x1b[0m\ntest screen::palette ... \x1b[32mok\x1b[0m\ntest session::resize ... \x1b[32mok\x1b[0m\n",
+    );
+    shell_at(
+        w,
+        &|w: &mut World| {
+            let d = w.resource_mut::<ViewState>().unwrap().0.as_mut().unwrap();
+            panes::select(d, first);
+            split(Edge::Bottom)(w)
+        },
+        "zsh",
+        "medousa/Medousa",
+        "me@mac:~/medousa/Medousa",
+        "\x1b[32m➜\x1b[0m  \x1b[36mMedousa\x1b[0m \x1b[34mgit:(\x1b[31mmedousa/native-polish\x1b[34m)\x1b[0m git status --short\n \x1b[31mM\x1b[0m src/terminal.rs\n\x1b[31m??\x1b[0m src/terminal_panes.rs\n\x1b[32m➜\x1b[0m  \x1b[36mMedousa\x1b[0m \x1b[34mgit:(\x1b[31mmedousa/native-polish\x1b[34m)\x1b[0m ",
+    );
+    let lg = shell_at(w, &new, "lazygit", "sites/announcement", "", "");
+    shell_at(w, &new, "nvim", "notes", "nvim ideas.md", "");
+    let d = w.resource_mut::<ViewState>().unwrap().0.as_mut().unwrap();
+    d.panes.get_mut(&lg).unwrap().unseen = true;
+    panes::select(d, first);
+    d.projects = [
+        "Update resume",
+        "Rust CI Engine — MVP",
+        "Continue native migration",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| json!({"id": format!("w{i}"), "title": t, "state": "ready"}))
+    .collect();
+    d.sessions = d
+        .order
+        .iter()
+        .map(|id| {
+            let mut s = shell(d.panes[id].session.as_deref().unwrap(), "");
+            s["root_kind"] = json!("scripts");
+            s["work_id"] = Value::Null;
+            s
+        })
+        .collect();
+    d.catalog_dirty = false;
+    d.status.clear();
+    d.redraw = true;
+    tick(w);
+    (opens, updates, kept)
+}
+
+#[test]
+#[ignore = "writes local visual acceptance PNGs"]
+fn terminal_panes_visual_acceptance() {
+    use crate::shell_appearance::{Edit, Finish, edit};
+    let mut app = crate::ui::app();
+    app.update();
+    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Terminal);
+    let _kept = scene(app.world_mut());
+    let dir = tempfile::tempdir().unwrap();
+    crate::ui::visual_tests::render_dark(&mut app, "terminal-panes-solid");
+    crate::shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+    edit(app.world_mut(), Edit::Finish(Finish::Glass));
+    crate::ui::visual_tests::render_dark(&mut app, "terminal-panes-glass");
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 2400, 1600, 2.)
+            .unwrap()
+    });
+    image::save_buffer(
+        "verification/terminal-panes-2x.png",
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}
+
+fn view(w: &World) -> &View {
+    w.resource::<ViewState>().unwrap().0.as_ref().unwrap()
+}
+fn run_command(w: &mut World, pane: u64, command: panes::Command) {
+    let id = *view(w)
+        .stage
+        .commands
+        .iter()
+        .find(|(_, c)| **c == (pane, command))
+        .unwrap()
+        .0;
+    assert!(action(w, &HostIntent::Command(id)));
+    tick(w);
+}
+
+#[test]
+fn splits_share_a_tab_and_closing_one_gives_its_room_back() {
+    use crate::multiplexer_model::Edge;
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(NEW));
+    let first = opens.try_recv().unwrap();
+    connected(&updates, &first);
+    fact(
+        &updates,
+        &first,
+        Fact::Foreground {
+            program: "zsh".into(),
+            folder: Some("/else/it's here".into()),
+        },
+    );
+    tick(w);
+    run_command(w, first.tab, panes::Command::Split(Edge::Right));
+    let mut second = opens.try_recv().unwrap();
+    assert_eq!(second.work, "one", "a split stays in its undertaking");
+    fact(
+        &updates,
+        &second,
+        Fact::Connected {
+            session: "second".into(),
+            cwd: "/work/project".into(),
+        },
+    );
+    tick(w);
+    // It opens where the first one was, and has the keyboard.
+    let Ok(Frame::Input(typed)) = second.frames.try_recv() else {
+        panic!("expected the new shell to step into the folder");
+    };
+    assert_eq!(typed, b" cd -- '/else/it'\\''s here'\r\x0c");
+    assert_eq!(
+        w.resource::<Focus>().unwrap().entity,
+        Some(view(w).panes[&second.tab].entity)
+    );
+    assert_eq!(view(w).tabs_open.len(), 1);
+    for id in [first.tab, second.tab] {
+        assert!(!w.has::<Hidden>(view(w).panes[&id].entity));
+    }
+    run_command(w, second.tab, panes::Command::Zoom);
+    assert!(w.has::<Hidden>(view(w).panes[&first.tab].entity));
+    run_command(w, second.tab, panes::Command::Zoom);
+    run_command(w, second.tab, panes::Command::Close);
+    let d = view(w);
+    assert_eq!(d.selected, Some(first.tab));
+    assert_eq!(d.tabs_open[0].panes(), [first.tab]);
+    assert!(w.has::<MonoGrid>(d.panes[&first.tab].entity));
+}
+
+#[test]
+fn a_shell_that_exits_cleanly_closes_its_pane() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(NEW));
+    let open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    let exit = decode_text(r#"{"type":"exit","exit_code":0}"#).unwrap();
+    fact(&updates, &open, exit.unwrap());
+    tick(w);
+    assert!(view(w).panes.is_empty() && view(w).tabs_open.is_empty());
+    action(w, &HostIntent::Command(NEW));
+    let open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    let exit = decode_text(r#"{"type":"exit","exit_code":2}"#).unwrap();
+    fact(&updates, &open, exit.unwrap());
+    tick(w);
+    assert_eq!(view(w).panes.len(), 1, "a failure stays to be read");
+}
+
+#[test]
+fn panes_are_named_by_what_they_run_and_where() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(NEW));
+    let open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    tick(w);
+    let named = |w: &World| {
+        let face = panes::face(&view(w).panes[&open.tab]);
+        (face.title, face.place)
+    };
+    assert_eq!(named(w), ("Shell 1".into(), "/work/project".into()));
+    // Without a session host that reports programs, the prompt's title does.
+    view_mut(w).panes.get_mut(&open.tab).unwrap().title = "me@mac:~/code".into();
+    assert_eq!(named(w), ("Shell 1".into(), "~/code".into()));
+    let running = decode_text(
+        r#"{"type":"foreground","foreground":{"program":"claude","cwd":"/srv/a/b/c/d"}}"#,
+    );
+    fact(&updates, &open, running.unwrap().unwrap());
+    tick(w);
+    assert_eq!(named(w), ("claude".into(), "/…/c/d".into()));
+    view_mut(w).panes.get_mut(&open.tab).unwrap().title = panes::plain_title("✳ Fix the tests");
+    assert_eq!(named(w).0, "Fix the tests");
+}
+fn view_mut(w: &mut World) -> &mut View {
+    w.resource_mut::<ViewState>().unwrap().0.as_mut().unwrap()
+}
+
+#[test]
+fn shortcuts_reach_the_app_from_a_focused_shell() {
+    let (mut app, mut opens, updates) = fixture();
+    app.world_mut().insert_resource(Platform::Mac);
+    action(app.world_mut(), &HostIntent::Command(NEW));
+    let mut open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    app.update();
+    app.update();
+    while open.frames.try_recv().is_ok() {}
+    if Platform::host() != Platform::Mac {
+        return;
+    }
+    let command = Modifiers {
+        super_key: true,
+        ..Default::default()
+    };
+    app.world_mut().resource_mut::<Input>().unwrap().keys = vec![KeyEvent::character('d', command)];
+    app.update();
+    assert_eq!(view(app.world()).panes.len(), 2, "Cmd+D splits");
+    assert!(opens.try_recv().is_ok());
+    while let Ok(frame) = open.frames.try_recv() {
+        assert!(!matches!(frame, Frame::Input(_)), "the shell never sees it");
+    }
+}

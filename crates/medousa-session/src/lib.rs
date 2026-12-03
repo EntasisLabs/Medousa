@@ -3,6 +3,7 @@
 //! One OS PTY per `session_id`. Home (Terminal tabs) and agent coding tools are
 //! peers on the same session — no tmux-style multiplexer, no pane ownership.
 
+pub mod foreground;
 pub mod owner;
 pub mod server;
 pub mod session;
