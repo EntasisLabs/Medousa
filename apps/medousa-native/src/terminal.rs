@@ -40,6 +40,7 @@ mod panes;
 pub use panes::{fit_headings, install};
 #[path = "terminal_menus.rs"]
 mod context;
+pub use context::workspace_menu;
 const FONT: f32 = 13.5;
 /// A shell that ended the way people end one: its pane closes with it.
 const LEFT: &str = "Shell exited (0). Use New shell explicitly.";

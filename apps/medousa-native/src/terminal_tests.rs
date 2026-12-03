@@ -1307,6 +1307,23 @@ fn pane_menu_acts_on_the_pane_under_the_pointer() {
 }
 
 #[test]
+fn a_shell_in_a_workspace_pane_wraps_that_panes_items() {
+    use crate::menus::tests::{labels, middle, right_click};
+    let (mut app, _scene, _ends) = menu_scene();
+    let id = view(app.world()).selected.unwrap();
+    let e = view(app.world()).panes[&id].entity;
+    crate::menus::attach(app.world_mut(), e, move |w| {
+        workspace_menu(w, id, |menu| menu.item("Split right", |_| {}))
+    });
+    let at = middle(app.world(), e);
+    right_click(&mut app, at);
+    let shown = labels(app.world());
+    assert_eq!(shown[..2], ["Copy", "Paste"]);
+    assert_eq!(shown[shown.len() - 2], "Split right");
+    assert!(shown.last().unwrap().starts_with("End shell"));
+}
+
+#[test]
 fn paste_reaches_the_shell_and_copy_waits_for_a_selection() {
     use crate::menus::tests::{middle, pick, right_click};
     let (mut app, (_o, _u, mut kept), _ends) = menu_scene();

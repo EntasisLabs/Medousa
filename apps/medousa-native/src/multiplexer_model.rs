@@ -524,6 +524,13 @@ impl Multiplexer {
         self.active_desktop = id;
         Ok(())
     }
+    /// A name no desktop has: there are fewer desktops than numbers to try.
+    pub fn free_name(&self) -> String {
+        (1..)
+            .map(|n| format!("Desktop {n}"))
+            .find(|name| !self.desktops.iter().any(|d| &d.name == name))
+            .unwrap()
+    }
     pub fn create_desktop(&mut self, name: impl Into<String>) -> ModelResult<Id> {
         let name = name.into();
         checked_text(&name, MAX_NAME)?;
@@ -767,6 +774,35 @@ impl Multiplexer {
         }
         if source != target_group {
             d.prune_empty(source);
+        }
+        Ok(())
+    }
+    /// To another desktop's focused pane, leaving the active desktop as it is.
+    pub fn send_tab(&mut self, tab: Id, desktop: Id) -> ModelResult<()> {
+        if desktop == self.active_desktop {
+            return Ok(());
+        }
+        let d = self.active();
+        let source = d.tab_group(tab).ok_or("Tab not found")?;
+        let resource = d.tab(tab).unwrap().resource.clone();
+        let target = self.desktops.iter_mut().find(|d| d.id == desktop);
+        let target = target.ok_or("Desktop not found")?;
+        let mut tabs = target.groups.iter().flat_map(|g| &g.tabs);
+        let open = tabs.find(|t| t.resource == resource).map(|t| t.id);
+        if open.is_none() && target.groups.iter().map(|g| g.tabs.len()).sum::<usize>() >= MAX_TABS {
+            return Err("Too many tabs".into());
+        }
+        // One desktop shows a resource once, so its own tab stands for both.
+        let group = open
+            .and_then(|t| target.tab_group(t))
+            .unwrap_or(target.focused_group);
+        target.group_mut(group).unwrap().active_tab = Some(open.unwrap_or(tab));
+        let d = self.active_mut();
+        let moved = Self::take_tab(d.group_mut(source).unwrap(), tab)?;
+        d.prune_empty(source);
+        if open.is_none() {
+            let target = self.desktops.iter_mut().find(|d| d.id == desktop).unwrap();
+            target.group_mut(group).unwrap().tabs.push(moved);
         }
         Ok(())
     }
@@ -1496,6 +1532,27 @@ mod tests {
         let mut v = Multiplexer::default().to_json();
         v["desktops"][0]["root"]["first"] = json!({"group":2});
         assert!(Multiplexer::from_json(&v).is_err());
+    }
+    #[test]
+    fn a_tab_sent_to_another_desktop_is_there_once() {
+        let mut m = Multiplexer::default();
+        let here = m.active_desktop;
+        let there = m.create_desktop("There").unwrap();
+        let kept = m.open(chat("a"), "A").unwrap();
+        m.select_desktop(here).unwrap();
+        let (a, b) = (
+            m.open(chat("a"), "A").unwrap(),
+            m.open(chat("b"), "B").unwrap(),
+        );
+        m.send_tab(b, there).unwrap();
+        m.send_tab(a, there).unwrap();
+        assert_eq!(m.active_desktop, here);
+        assert!(m.active().groups.iter().all(|g| g.tabs.is_empty()));
+        m.select_desktop(there).unwrap();
+        let tabs: Vec<_> = m.active().groups[0].tabs.iter().map(|t| t.id).collect();
+        assert_eq!(tabs, [kept, b]);
+        assert_eq!(m.active().groups[0].active_tab, Some(kept));
+        roundtrip(&m);
     }
     #[test]
     fn generated_operation_sequences_keep_graph_valid() {

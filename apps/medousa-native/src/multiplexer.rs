@@ -15,6 +15,8 @@ use rndr_ui::{
     *,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
+#[path = "multiplexer_menus.rs"]
+mod context;
 #[path = "multiplexer_picker.rs"]
 mod picker;
 
@@ -843,10 +845,7 @@ fn run(w: &mut World, a: Action) {
                 Action::Desktop(id) => s.model.select_desktop(id),
                 Action::NewDesktop => {
                     let name = if name == s.model.active().name {
-                        (1..=33)
-                            .map(|n| format!("Desktop {n}"))
-                            .find(|name| !s.model.desktops.iter().any(|d| &d.name == name))
-                            .unwrap_or(name)
+                        s.model.free_name()
                     } else {
                         name
                     };
@@ -883,15 +882,7 @@ fn run(w: &mut World, a: Action) {
                 Action::CloseGroup(id) => s.model.remove_empty_group(id),
                 _ => Ok(()),
             };
-            if let Err(e) = result {
-                s.notice = e;
-            }
-            if let Some(c) = &s.chrome {
-                w.get_mut::<Label>(c.name).unwrap().text = s.model.active().name.clone();
-            }
-            s.rendered.clear();
-            s.catalog_key.clear();
-            w.insert_resource(s);
+            settle(w, s, result);
         }
     }
     if let Some(s) = w.resource_mut::<State>() {
@@ -899,6 +890,15 @@ fn run(w: &mut World, a: Action) {
         s.catalog_key.clear();
     }
     sync(w);
+}
+fn settle(w: &mut World, mut s: State, result: Result<(), String>) {
+    if let Err(e) = result {
+        s.notice = e;
+    }
+    if let Some(c) = &s.chrome {
+        w.get_mut::<Label>(c.name).unwrap().text = s.model.active().name.clone();
+    }
+    w.insert_resource(s);
 }
 fn restore_active(w: &mut World) {
     let missing: Vec<_> = w
@@ -1036,6 +1036,8 @@ fn render_catalog(w: &mut World, s: &mut State) {
         .unwrap();
         row_layout(w, h);
         s.actions.insert(id, Action::Desktop(d.id));
+        let desktop = d.id;
+        crate::menus::attach(w, row, move |w| context::desktop(w, desktop));
         if !active {
             continue;
         }
@@ -1115,6 +1117,8 @@ fn render_catalog(w: &mut World, s: &mut State) {
             )
             .unwrap();
             row_layout(w, h);
+            let resource = item.resource.clone();
+            crate::menus::attach(w, h.root, move |w| context::item(w, &resource));
             s.actions.insert(id, Action::Open(item.resource));
         }
     }
@@ -1172,6 +1176,8 @@ fn render_catalog(w: &mut World, s: &mut State) {
             },
         );
         s.actions.insert(id, Action::ApplyTemplate(t.id));
+        let layout = t.id;
+        crate::menus::attach(w, row, move |_| context::layout(layout));
         s.next += 1;
         let id = s.next;
         let label = format!("Delete layout {}", t.name);
@@ -1336,6 +1342,8 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
             let controls_here = !several || d.focused_group == *id;
             let zoomed = d.zoomed_group == Some(*id);
             let root = column(w, parent);
+            let pane = *id;
+            crate::menus::attach(w, root, move |w| context::pane(w, pane));
             let header = panel(
                 w,
                 root,
@@ -1450,6 +1458,12 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                 w.insert(bar, crate::ui::chrome::BandStrip(h));
                 body = h.panel(w, TabId(g.active_tab.unwrap())).unwrap();
                 strip = Some(h);
+                for t in &g.tabs {
+                    let tab = t.id;
+                    if let Some(e) = h.tab(w, TabId(tab)) {
+                        crate::menus::attach(w, e, move |w| context::tab(w, tab));
+                    }
+                }
                 if let Some(tab) = g.active() {
                     // Where a pane runs only matters once panes run in different places.
                     if mixed {
@@ -1806,10 +1820,12 @@ pub fn sync(w: &mut World) {
             .map(|i| (&i.resource, i.entity, i.dirty))
             .collect::<Vec<_>>()
     );
-    if s.catalog_key != key {
+    // A rebuild would take the open menu with it.
+    let menu_open = crate::menus::is_open(w);
+    if s.catalog_key != key && !menu_open {
         render_catalog(w, &mut s);
     }
-    if s.rendered != render_key {
+    if s.rendered != render_key && !menu_open {
         park(w, &mut s);
         let c = s.chrome.as_mut().unwrap();
         let body = c.body;

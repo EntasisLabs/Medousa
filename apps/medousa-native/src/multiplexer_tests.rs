@@ -786,6 +786,246 @@ fn desktops_live_in_the_sidebar_with_inline_rename() {
     assert_eq!(m.active().name, "Research");
 }
 
+fn model(app: &App) -> &Multiplexer {
+    &app.world().resource::<State>().unwrap().model
+}
+fn settled(app: &mut App) {
+    for _ in 0..4 {
+        app.update();
+    }
+}
+/// Right-click whatever is marked for a menu and named `name`.
+fn menu_on(app: &mut App, name: &str) -> Vec<String> {
+    use crate::menus::tests::{labels, middle, right_click};
+    let w = app.world();
+    let named = |e: &Entity| {
+        w.get::<Semantics>(*e).and_then(|s| s.name.as_deref()) == Some(name)
+            || w.get::<Label>(*e).is_some_and(|l| l.text == name)
+    };
+    let seen = |e: &Entity| {
+        let r = w.get::<Rect>(*e).copied().unwrap_or_default();
+        let at = [r.x + r.w / 2., r.y + r.h / 2.];
+        r.w > 0. && hit_test(w, at[0], at[1]).is_some_and(|hit| surfaces::descendant(w, hit, *e))
+    };
+    let sidebar = w
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .catalog;
+    let all = w.entities_with::<Rect>().into_iter();
+    let e = all
+        .filter(named)
+        .filter(seen)
+        .find(|e| surfaces::descendant(w, *e, sidebar))
+        .unwrap_or_else(|| panic!("no row {name}"));
+    let at = middle(app.world(), e);
+    right_click(app, at);
+    labels(app.world())
+}
+fn tab_at(app: &App, resource: &Resource) -> [f32; 2] {
+    let id = TabId(tab(app.world(), resource));
+    let groups = &app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups;
+    let mut tabs = groups.iter().filter_map(|g| g.strip?.tab(app.world(), id));
+    crate::menus::tests::middle(app.world(), tabs.next().unwrap())
+}
+
+#[test]
+fn tabs_split_move_and_close_from_their_menu() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    let b = chat(&mut app, "chat-b", "draft B");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Open(b.resource.clone()));
+    settled(&mut app);
+    let at = tab_at(&app, &a.resource);
+    right_click(&mut app, at);
+    let shown = labels(app.world());
+    assert!(shown.iter().any(|l| l == "New desktop"), "{shown:?}");
+    pick(&mut app, "Split right");
+    settled(&mut app);
+    assert_eq!(model(&app).active().groups.len(), 2);
+
+    // The other pane was not focused: focusing it must not lose the menu.
+    let other = model(&app)
+        .active()
+        .tab_group(tab(app.world(), &b.resource));
+    assert_ne!(other, Some(model(&app).active().focused_group));
+    let at = tab_at(&app, &b.resource);
+    right_click(&mut app, at);
+    assert_eq!(labels(app.world()).first().unwrap(), "Split right");
+    app.update();
+    pick(&mut app, "Close tab");
+    settled(&mut app);
+    assert_eq!(model(&app).active().groups.len(), 1);
+    assert_retained(&app, &[&a, &b]);
+}
+
+#[test]
+fn a_tab_moves_to_another_desktop_from_its_menu() {
+    use crate::menus::tests::{expand, pick, right_click};
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    settled(&mut app);
+    let here = model(&app).active_desktop;
+    let at = tab_at(&app, &a.resource);
+    right_click(&mut app, at);
+    expand(&mut app, "Move to desktop");
+    pick(&mut app, "New desktop");
+    settled(&mut app);
+    let m = model(&app);
+    assert_eq!((m.active_desktop, m.desktops.len()), (here, 2));
+    assert!(m.active().groups[0].tabs.is_empty());
+    assert_eq!(m.desktops[1].groups[0].tabs[0].resource, a.resource);
+    assert_retained(&app, &[&a]);
+}
+
+#[test]
+#[ignore = "Workspace menu Parley/GPU acceptance"]
+fn tab_menu_visual_acceptance() {
+    use crate::menus::tests::{expand, right_click};
+    use std::sync::Arc;
+    let mut app = fixture();
+    let a = chat(&mut app, "menu-chat", "");
+    let b = chat(&mut app, "other-chat", "");
+    enter(&mut app);
+    command(&mut app, Action::NewDesktop);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Open(b.resource.clone()));
+    app.world_mut()
+        .insert_resource(Arc::new(rndr_render::ParleyText::new()) as Arc<dyn TextEngine>);
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    for _ in 0..10 {
+        rndr_paint::frame(&mut app);
+    }
+    let at = tab_at(&app, &b.resource);
+    right_click(&mut app, at);
+    let settle = |app: &mut App| {
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            rndr_paint::frame(app);
+        }
+    };
+    settle(&mut app);
+    expand(&mut app, "Move to desktop");
+    settle(&mut app);
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 1400, 900, 1.)
+            .unwrap()
+    });
+    image::save_buffer(
+        "verification/native-workspace-tab-menu.png",
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_empty_pane_splits_and_closes_from_its_menu() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Split(Edge::Right));
+    settled(&mut app);
+    let full = model(&app)
+        .active()
+        .tab_group(tab(app.world(), &a.resource));
+    let groups = &app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups;
+    let empty = groups.iter().find(|g| Some(g.id) != full).unwrap().body;
+    let r = *app.world().get::<Rect>(empty).unwrap();
+    right_click(&mut app, [r.x + 12., r.y + r.h - 12.]);
+    let items = [
+        "Open or create…",
+        "Split right",
+        "Split down",
+        "Zoom pane",
+        "Close pane",
+    ];
+    assert_eq!(labels(app.world()), items);
+    pick(&mut app, "Split down");
+    settled(&mut app);
+    assert_eq!(model(&app).active().groups.len(), 3);
+    let groups = &app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups;
+    let empty = groups.iter().find(|g| Some(g.id) != full).unwrap().body;
+    let r = *app.world().get::<Rect>(empty).unwrap();
+    right_click(&mut app, [r.x + 12., r.y + r.h - 12.]);
+    pick(&mut app, "Close pane");
+    settled(&mut app);
+    assert_eq!(model(&app).active().groups.len(), 2);
+}
+
+#[test]
+fn sidebar_rows_have_menus() {
+    use crate::menus::tests::pick;
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "draft A");
+    enter(&mut app);
+    command(&mut app, Action::NewDesktop);
+    command(&mut app, Action::SaveTemplate);
+    settled(&mut app);
+    let items = ["Open", "Rename", "Duplicate", "Delete desktop…"];
+    assert_eq!(menu_on(&mut app, "Desktop 1"), items);
+    pick(&mut app, "Rename");
+    settled(&mut app);
+    assert_eq!(model(&app).active().name, "Desktop 1");
+    assert!(app.world().resource::<State>().unwrap().renaming);
+    command(&mut app, Action::CancelRename);
+    settled(&mut app);
+    menu_on(&mut app, "Desktop 1");
+    pick(&mut app, "Delete desktop…");
+    assert_eq!(model(&app).desktops.len(), 2);
+    pick(&mut app, "Delete desktop");
+    settled(&mut app);
+    assert_eq!(model(&app).desktops.len(), 1);
+
+    let items = &app.world().resource::<State>().unwrap().items;
+    let item = items.iter().find(|i| i.resource == a.resource).unwrap();
+    let title = picker::display_title(item);
+    assert_eq!(menu_on(&mut app, &title), ["Open here", "Open in split"]);
+    pick(&mut app, "Open here");
+    settled(&mut app);
+    assert_eq!(model(&app).active().groups[0].tabs[0].resource, a.resource);
+    assert_retained(&app, &[&a]);
+
+    let layout = format!("Apply layout {}", model(&app).templates[0].name);
+    menu_on(&mut app, &layout);
+    pick(&mut app, "Delete layout");
+    assert!(model(&app).templates.is_empty());
+}
+
 #[test]
 fn pane_headers_rise_into_the_titlebar_and_the_band_steps_aside() {
     let mut app = fixture();

@@ -44,9 +44,24 @@ impl Menu {
     pub fn danger(self) -> Self {
         self.last(|item| item.danger = true)
     }
+    /// A row that opens `menu` beside itself. An empty one adds nothing.
+    pub fn submenu(mut self, label: impl Into<String>, menu: Menu) -> Self {
+        let first = self.runs.len() as u64;
+        let mut entries = menu.entries;
+        for entry in &mut entries {
+            if let MenuEntry::Item(item) = entry {
+                item.id += first;
+            }
+        }
+        if !entries.is_empty() {
+            self.entries.push(MenuEntry::submenu(label, entries));
+            self.runs.extend(menu.runs);
+        }
+        self
+    }
     /// A rule before whatever comes next, if anything does.
     pub fn separator(mut self) -> Self {
-        if matches!(self.entries.last(), Some(MenuEntry::Item(_))) {
+        if !matches!(self.entries.last(), None | Some(MenuEntry::Separator)) {
             self.entries.push(MenuEntry::Separator);
         }
         self
@@ -248,6 +263,15 @@ pub(crate) mod tests {
             .unwrap()
             .handle;
         let row = handle.item(app.world(), item).unwrap();
+        click(app, row);
+    }
+    /// Open the submenu `label` in the open menu.
+    pub(crate) fn expand(app: &mut App, label: &str) {
+        let open = app.world().resource::<State>().unwrap().0.as_ref().unwrap();
+        let row = open.handle.submenu_row(app.world(), label).unwrap();
+        click(app, row);
+    }
+    fn click(app: &mut App, row: Entity) {
         let at = middle(app.world(), row);
         for down in [true, false] {
             let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;

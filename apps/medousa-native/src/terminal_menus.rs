@@ -86,6 +86,35 @@ fn send_end(w: &mut World, session: String) {
     }
 }
 
+fn clipboard(w: &World, menu: Menu, id: u64, p: &Pane) -> Menu {
+    // A plain click leaves one cell selected.
+    let selection = w
+        .get::<MonoGrid>(p.entity)
+        .is_some_and(|g| g.selection.len() > 1 || g.selection.iter().any(|b| b.end > b.start + 1));
+    menu.item("Copy", move |w| press(w, id, 'c'))
+        .keys(clipboard_chord(w, 'c').display(platform_of(w)))
+        .enabled(selection)
+        .item("Paste", move |w| press(w, id, 'v'))
+        .keys(clipboard_chord(w, 'v').display(platform_of(w)))
+        .enabled(p.connected)
+}
+/// For a shell shown in a Workspace pane: what comes before that pane's own
+/// items, and what after. Nothing if the shell's program took the click.
+pub fn workspace_menu(w: &World, id: u64, items: impl FnOnce(Menu) -> Menu) -> Menu {
+    let Some(p) = view(w).and_then(|d| d.panes.get(&id)) else {
+        return items(Menu::default());
+    };
+    if p.clicked {
+        return Menu::default();
+    }
+    let menu = copy_folder(clipboard(w, Menu::default(), id, p), folder(p));
+    end(
+        items(menu.separator()),
+        p.session.clone(),
+        p.program.clone(),
+    )
+}
+
 pub(super) fn pane(w: &mut World, id: u64) -> Menu {
     let menu = Menu::default();
     // A program that uses the mouse has already had this click.
@@ -105,17 +134,7 @@ pub(super) fn pane(w: &mut World, id: u64) -> Menu {
     let d = view(w).unwrap();
     let p = &d.panes[&id];
     let tab = panes::active_tab(d).map(|i| &d.tabs_open[i]);
-    // A plain click leaves one cell selected.
-    let selection = w
-        .get::<MonoGrid>(p.entity)
-        .is_some_and(|g| g.selection.len() > 1 || g.selection.iter().any(|b| b.end > b.start + 1));
-    let menu = menu
-        .item("Copy", move |w| press(w, id, 'c'))
-        .keys(clipboard_chord(w, 'c').display(platform_of(w)))
-        .enabled(selection)
-        .item("Paste", move |w| press(w, id, 'v'))
-        .keys(clipboard_chord(w, 'v').display(platform_of(w)))
-        .enabled(p.connected);
+    let menu = clipboard(w, menu, id, p);
     let mut menu = splits(w, copy_folder(menu, folder(p)).separator(), id);
     if let Some(tab) = tab.filter(|t| t.panes().len() > 1) {
         let label = if tab.zoomed {
