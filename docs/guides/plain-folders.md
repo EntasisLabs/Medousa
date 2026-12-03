@@ -12,15 +12,19 @@ compare them or reload explicitly. **Keep mine** acknowledges the latest disk
 version; it does not immediately overwrite the file.
 
 For supported languages, install workshop language packages and use the folder
-editor’s Hover, Definition, Symbols and Diagnostics actions. These actions
-currently query the saved copy. **Open in Terminal** uses the native co-located
-shell. For Git folders, **Start undertaking here** asks before registering an
-isolated undertaking. After **Begin editing**, explicitly copy eligible drafts
-into its editor; copying never saves to either checkout. A draft whose saved
-base does not match the undertaking file stays in the folder. **Reference saved
-file in Chat** adds a removable read-only reference to the composer. The daemon
-reads a bounded excerpt of the saved file at send time with the sender's content
-read permission. It never attaches unsaved text or grants access to the folder.
+editor’s Hover, Definition, Symbols and Diagnostics actions. They query the
+current editor buffer, including unsaved changes, without writing it to disk.
+
+**Open in Terminal** uses the native co-located shell. For Git folders,
+**Start undertaking here** asks before registering an isolated undertaking.
+After **Begin editing**, explicitly copy eligible drafts into its editor; copying
+never saves to either checkout. A draft whose saved base does not match the
+undertaking file stays in the folder.
+
+Unlike language actions, **Reference saved file in Chat** uses only saved bytes.
+It adds a removable read-only reference to the composer. At send time the daemon
+reads a bounded excerpt from disk with the sender’s content-read permission.
+The reference never includes unsaved text or grants filesystem access.
 
 ## Disposable post-F5 dry run (owner, not yet run)
 
@@ -48,19 +52,43 @@ roots. Do not deploy or use production credentials.
 4. **F4 — Rust and TS.** Give each root a minimal Rust workspace and a minimal
    `tsconfig.json` project with same-named symbols but distinct definitions.
    With workshop language packages installed, verify diagnostics for an
-   intentional unsaved type error, hover, `⌘⇧O` symbols and `F12` navigation in each.
-   Confirm the draft does not land on disk. Check overlap between parent and nested root registrations and verify no
-   cross-root result opens. Repeat an existing undertaking lookup unchanged.
+   intentional unsaved type error. Verify hover, `⌘⇧O` symbols and `F12`
+   navigation in each root before saving. Confirm saved bytes do not change.
+   Register overlapping parent and nested roots. Verify no cross-root result
+   opens. Repeat an existing undertaking lookup unchanged.
 5. **F5 — bridges.** In A run `pwd` in the new terminal tab; verify no Forge
    attempt. In a disposable committed Git root dirty a buffer, confirm Start
-   undertaking here, and verify its separate group starts from committed content.
+   undertaking here, and verify its separate group starts from committed
+   content.
    Begin editing the undertaking, then explicitly choose **Copy unsaved folder
    drafts into editor**. Verify the new tab is dirty but neither checkout was
    written; the original tab and its draft are unchanged. Save in the
    undertaking only if intended, through its usual edit and Review flow.
-   Attach a folder file to a disposable chat. Confirm the composer lists a
-   saved-file reference (not pasted text), it can be removed before sending,
-   and the resolved content excludes the draft and grants no filesystem access.
+   Give a folder file distinct saved and unsaved markers, then reference it in
+   a disposable chat. Confirm the composer lists a removable reference, not
+   pasted text. On send, verify that the resolved excerpt contains only the
+   saved marker and the reference grants no filesystem access.
 
 After testing, close disposable shells, forget the folders and remove only the
 explicitly disposable workshop and fixtures.
+
+### Automated evidence and remaining checks
+
+- At `09a67762`: native Code 40 passed (3 ignored), daemon folders 11 passed
+  (1 ignored), daemon route contract 14/14, code sidecar 28/28, and host context
+  3/3. The focused LSP diagnostics isolation regression passed. API contract
+  tests passed 18/18; SDK and Home route-literal checks passed.
+- Direct headless probes with `rust-analyzer` and `typescript-language-server`
+  4.4.1 (TypeScript 5.9.3) returned diagnostics and definitions for unsaved
+  text and verified unchanged saved bytes. The TypeScript probe reported
+  TS2322 and resolved a definition present only in the draft. Neither probe
+  exercised the native-to-daemon path.
+- The tracked Python models were regenerated with `datamodel-code-generator`
+  0.71.0. Two generations were byte-identical and the Python SDK passed 40/40.
+- The unsuppressed static ContractRouter check still flags two unchanged
+  baseline registrations: `src/peer_connections_protocol_tests.rs:52` and
+  `src/daemon_worker/session.rs:427`.
+
+The desktop checklist above, including native-to-daemon Rust and TypeScript
+behavior and accessibility checks, has not been run. Full workspace and Home
+CI checks were not run.

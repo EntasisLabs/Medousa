@@ -141,7 +141,11 @@ Native toolbar queries additionally use `POST /v1/code/request` with
 `folder_id`, relative `path`, `action` (`hover`, `definition`, `symbols`, or
 `diagnostics`), zero-based `line` and UTF-16 `character`, and `text` (up to 512
 KiB). These requests require the existing native Code and content-read
-permissions. The buffer is opened only in memory in a private editor session;
-definition responses identify authorized targets by relative `path` and
-zero-based `line`. A folder reference never grants generic Code RPC or agent
-write access.
+permissions. The current editor buffer, including unsaved text, is opened only
+in memory in a private editor session; the query does not save it. Definition
+responses identify authorized targets by relative `path` and zero-based `line`.
+
+A Chat folder-file reference is different: it carries only the folder ID and
+relative path. At send time the daemon resolves a bounded excerpt of saved bytes
+under the sender’s content-read permission. The reference never includes editor
+drafts or grants generic Code RPC or agent write access.

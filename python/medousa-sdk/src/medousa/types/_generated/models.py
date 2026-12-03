@@ -839,34 +839,51 @@ class TurnResourceReference1(MedousaModel):
 
 
 class Kind10(Enum):
-    code_project = 'code_project'
+    folder_file = 'folder_file'
 
 
 class TurnResourceReference2(MedousaModel):
+    folder_id: str
     kind: Kind10
+    path: str
+
+
+class Kind11(Enum):
+    code_project = 'code_project'
+
+
+class TurnResourceReference3(MedousaModel):
+    kind: Kind11
     title: str
     work_id: str
 
 
-class Kind11(Enum):
+class Kind12(Enum):
     creative_selection = 'creative_selection'
 
 
-class TurnResourceReference3(MedousaModel):
+class TurnResourceReference4(MedousaModel):
     document_id: str
-    kind: Kind11
+    kind: Kind12
     selected_ids: list[str] | None = []
     snapshot_id: str | None = None
     title: str
 
 
 class TurnResourceReference(
-    RootModel[TurnResourceReference1 | TurnResourceReference2 | TurnResourceReference3]
+    RootModel[
+        TurnResourceReference1
+        | TurnResourceReference2
+        | TurnResourceReference3
+        | TurnResourceReference4
+    ]
 ):
-    root: TurnResourceReference1 | TurnResourceReference2 | TurnResourceReference3 = Field(
-        ...,
-        description="A resource selected by the user. Identity is workshop-local; references never grant access or change a session's execution binding.",
-    )
+    root: (
+        TurnResourceReference1
+        | TurnResourceReference2
+        | TurnResourceReference3
+        | TurnResourceReference4
+    ) = Field(..., description="A resource selected by the user. Identity is workshop-local; references never grant access or change a session's execution binding.")
 
 
 class TurnTicketMode(Enum):
@@ -1294,6 +1311,13 @@ class FolderEntryKind(Enum):
     other = 'other'
 
 
+class FolderChangeKind(Enum):
+    changed = 'changed'
+    created = 'created'
+    removed = 'removed'
+    renamed = 'renamed'
+
+
 class FolderCreateKind(Enum):
     file = 'file'
     directory = 'directory'
@@ -1317,6 +1341,13 @@ class FolderRoot(MedousaModel):
     id: str
     label: str
     path: str
+
+
+class FolderSearchMatch(MedousaModel):
+    column: int = Field(..., ge=0)
+    line: int = Field(..., ge=0)
+    path: str
+    preview: str
 
 
 class DaemonRuntimeDescriptor(MedousaModel):
@@ -1372,45 +1403,45 @@ class IntegrationSecretSlot(Enum):
     auth_key = 'auth_key'
 
 
-class Kind12(Enum):
+class Kind13(Enum):
     acknowledge = 'acknowledge'
 
 
 class WakeAuthority1(MedousaModel):
-    kind: Kind12
-
-
-class Kind13(Enum):
-    report = 'report'
-
-
-class WakeAuthority2(MedousaModel):
     kind: Kind13
 
 
 class Kind14(Enum):
+    report = 'report'
+
+
+class WakeAuthority2(MedousaModel):
+    kind: Kind14
+
+
+class Kind15(Enum):
     continue_bounded = 'continue_bounded'
 
 
 class WakeAuthority3(MedousaModel):
-    kind: Kind14
+    kind: Kind15
     rounds: int = Field(..., ge=0)
 
 
-class Kind15(Enum):
+class Kind16(Enum):
     execute = 'execute'
 
 
 class WakeAuthority4(MedousaModel):
-    kind: Kind15
+    kind: Kind16
 
 
-class Kind16(Enum):
+class Kind17(Enum):
     continue_work = 'continue_work'
 
 
 class WakeAuthority5(MedousaModel):
-    kind: Kind16
+    kind: Kind17
 
 
 class WakeAuthority(
@@ -1822,7 +1853,7 @@ class ResourceRef(MedousaModel):
     kind: ResourceKind
 
 
-class Kind17(Enum):
+class Kind18(Enum):
     silent = 'silent'
 
 
@@ -1830,10 +1861,10 @@ class WorkContactPreference1(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind17
+    kind: Kind18
 
 
-class Kind18(Enum):
+class Kind19(Enum):
     return_to_origin = 'return_to_origin'
 
 
@@ -1841,10 +1872,10 @@ class WorkContactPreference2(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind18
+    kind: Kind19
 
 
-class Kind19(Enum):
+class Kind20(Enum):
     participant = 'participant'
 
 
@@ -1852,11 +1883,11 @@ class WorkContactPreference3(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind19
+    kind: Kind20
     participant: ResourceRef
 
 
-class Kind20(Enum):
+class Kind21(Enum):
     channel = 'channel'
 
 
@@ -1865,7 +1896,7 @@ class WorkContactPreference4(MedousaModel):
         extra='forbid',
     )
     channel: ResourceRef
-    kind: Kind20
+    kind: Kind21
 
 
 class WorkContactPreference(
@@ -2390,120 +2421,120 @@ class Status1(Enum):
     error = 'error'
 
 
-class Kind21(Enum):
+class Kind22(Enum):
     labels = 'labels'
 
 
 class ReviewProviderResult1(MedousaModel):
-    kind: Kind21
+    kind: Kind22
     labels: list[ReviewLabel]
     next_cursor: str | None = None
 
 
-class Kind22(Enum):
+class Kind23(Enum):
     people = 'people'
 
 
 class ReviewProviderResult2(MedousaModel):
-    kind: Kind22
+    kind: Kind23
     next_cursor: str | None = None
     people: list[ReviewPerson]
 
 
-class Kind23(Enum):
+class Kind24(Enum):
     updated = 'updated'
 
 
 class ReviewProviderResult3(MedousaModel):
-    kind: Kind23
+    kind: Kind24
     message: str
 
 
-class Kind24(Enum):
+class Kind25(Enum):
     check_details = 'check_details'
 
 
 class ReviewProviderResult4(MedousaModel):
     annotations: list[str]
-    kind: Kind24
+    kind: Kind25
     summary: str
     text: str
     title: str
     url: str | None = None
 
 
-class Kind25(Enum):
+class Kind26(Enum):
     repository = 'repository'
 
 
 class ReviewProviderResult5(MedousaModel):
     host: str
-    kind: Kind25
+    kind: Kind26
     provider_id: str
     repository: str
 
 
-class Kind26(Enum):
+class Kind27(Enum):
     published = 'published'
 
 
-class Kind27(Enum):
+class Kind28(Enum):
     connection = 'connection'
 
 
 class ReviewProviderResult7(MedousaModel):
     account: str | None = None
     authenticated: bool
-    kind: Kind27
+    kind: Kind28
     message: str
 
 
-class Kind28(Enum):
+class Kind29(Enum):
     reviews = 'reviews'
 
 
-class Kind29(Enum):
+class Kind30(Enum):
     review = 'review'
 
 
-class Kind30(Enum):
+class Kind31(Enum):
     files = 'files'
 
 
 class ReviewProviderResult10(MedousaModel):
     files: list[HostedReviewFile]
-    kind: Kind30
+    kind: Kind31
     next_cursor: str | None = None
 
 
-class Kind31(Enum):
+class Kind32(Enum):
     diff = 'diff'
 
 
 class ReviewProviderResult11(MedousaModel):
-    kind: Kind31
+    kind: Kind32
     message: str | None = None
     patch: str | None = None
     path: str
 
 
-class Kind32(Enum):
+class Kind33(Enum):
     checks = 'checks'
 
 
 class ReviewProviderResult12(MedousaModel):
     checks: list[HostedReviewCheck]
-    kind: Kind32
+    kind: Kind33
     next_cursor: str | None = None
 
 
-class Kind33(Enum):
+class Kind34(Enum):
     discussion = 'discussion'
 
 
 class ReviewProviderResult13(MedousaModel):
     entries: list[HostedReviewDiscussionEntry]
-    kind: Kind33
+    kind: Kind34
     next_cursor: str | None = None
 
 
@@ -2570,46 +2601,46 @@ class TurnArtifactRef(MedousaModel):
     role: str
 
 
-class Kind34(Enum):
+class Kind35(Enum):
     model_receipt = 'model_receipt'
 
 
 class TurnPart1(MedousaModel):
-    kind: Kind34
+    kind: Kind35
     model: str
     provider: str
 
 
-class Kind35(Enum):
+class Kind36(Enum):
     text = 'text'
 
 
 class TurnPart2(MedousaModel):
-    kind: Kind35
+    kind: Kind36
     markdown: str
     model_round: int | None = Field(None, ge=0)
     segment_id: str | None = None
 
 
-class Kind36(Enum):
+class Kind37(Enum):
     progress = 'progress'
 
 
 class TurnPart3(MedousaModel):
-    kind: Kind36
-    markdown: str
-
-
-class Kind37(Enum):
-    reasoning = 'reasoning'
-
-
-class TurnPart4(MedousaModel):
     kind: Kind37
     markdown: str
 
 
 class Kind38(Enum):
+    reasoning = 'reasoning'
+
+
+class TurnPart4(MedousaModel):
+    kind: Kind38
+    markdown: str
+
+
+class Kind39(Enum):
     tool_run = 'tool_run'
 
 
@@ -2618,7 +2649,7 @@ class TurnPart5(MedousaModel):
     finished_at: AwareDatetime | None = None
     input_params: list[ToolInputParam] | None = None
     input_summary: str
-    kind: Kind38
+    kind: Kind39
     output_summary: str | None = None
     run_id: str
     started_at: AwareDatetime
@@ -2627,43 +2658,43 @@ class TurnPart5(MedousaModel):
     tool_round: int | None = Field(None, ge=0)
 
 
-class Kind39(Enum):
+class Kind40(Enum):
     handoff = 'handoff'
 
 
 class TurnPart6(MedousaModel):
     handoff_kind: str
-    kind: Kind39
+    kind: Kind40
     text: str
     work_id: str | None = None
 
 
-class Kind40(Enum):
+class Kind41(Enum):
     user_media = 'user_media'
 
 
 class TurnPart7(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
-    kind: Kind40
+    kind: Kind41
     label: str | None = None
     media_id: str
     mime: str
 
 
-class Kind41(Enum):
+class Kind42(Enum):
     user_drawing = 'user_drawing'
 
 
 class TurnPart8(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
-    kind: Kind41
+    kind: Kind42
     label: str | None = None
     media_id: str
     mime: str
     preview_media_id: str
 
 
-class Kind42(Enum):
+class Kind43(Enum):
     generated_media = 'generated_media'
 
 
@@ -2671,7 +2702,7 @@ class TurnPart9(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
     generation_id: str
     height_px: int | None = Field(None, ge=0)
-    kind: Kind42
+    kind: Kind43
     label: str
     media_id: str
     mime: str
@@ -2681,11 +2712,11 @@ class TurnPart9(MedousaModel):
     width_px: int | None = Field(None, ge=0)
 
 
-class Kind43(Enum):
+class Kind44(Enum):
     host_context = 'host_context'
 
 
-class Kind44(Enum):
+class Kind45(Enum):
     attachment_ref = 'attachment_ref'
 
 
@@ -2693,18 +2724,18 @@ class TurnPart11(MedousaModel):
     artifact_id: str
     byte_size: int | None = Field(None, ge=0)
     height_px: int | None = Field(None, ge=0)
-    kind: Kind44
+    kind: Kind45
     label: str
     mime: str
     presentation: str | None = None
 
 
-class Kind45(Enum):
+class Kind46(Enum):
     unknown = 'unknown'
 
 
 class TurnPart12(MedousaModel):
-    kind: Kind45
+    kind: Kind46
 
 
 class TurnSliceSummary(MedousaModel):
@@ -4220,48 +4251,48 @@ class WorldRecipe(MedousaModel):
     steps: list[WorldRecipeStep]
 
 
-class Kind46(Enum):
+class Kind47(Enum):
     text = 'text'
 
 
 class WorldRecipeRunInputValue1(MedousaModel):
-    kind: Kind46
+    kind: Kind47
     text: str
 
 
-class Kind47(Enum):
+class Kind48(Enum):
     selection = 'selection'
 
 
 class WorldRecipeRunInputValue2(MedousaModel):
-    kind: Kind47
+    kind: Kind48
     value: str
 
 
-class Kind48(Enum):
+class Kind49(Enum):
     key = 'key'
 
 
 class WorldRecipeRunInputValue3(MedousaModel):
     key: str
-    kind: Kind48
+    kind: Kind49
 
 
-class Kind49(Enum):
+class Kind50(Enum):
     scroll_delta = 'scroll_delta'
 
 
 class WorldRecipeRunInputValue4(MedousaModel):
     delta_y: int
-    kind: Kind49
+    kind: Kind50
 
 
-class Kind50(Enum):
+class Kind51(Enum):
     wait_duration = 'wait_duration'
 
 
 class WorldRecipeRunInputValue5(MedousaModel):
-    kind: Kind50
+    kind: Kind51
     milliseconds: int = Field(..., ge=0)
 
 
@@ -5017,6 +5048,11 @@ class FolderFileResponse(
     )
 
 
+class FolderIndexResponse(MedousaModel):
+    paths: list[str]
+    truncated: bool
+
+
 class FolderMoveRequest(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -5039,6 +5075,11 @@ class FolderRegisterRequest(MedousaModel):
 
 class FolderRootsResponse(MedousaModel):
     roots: list[FolderRoot]
+
+
+class FolderSearchResponse(MedousaModel):
+    matches: list[FolderSearchMatch]
+    truncated: bool
 
 
 class FolderWriteRequest(MedousaModel):
@@ -6230,6 +6271,13 @@ class FolderEntry(MedousaModel):
     size: int | None = Field(None, ge=0)
 
 
+class FolderChange(MedousaModel):
+    digest: str | None = None
+    from_: str | None = Field(None, alias='from')
+    kind: FolderChangeKind
+    path: str
+
+
 class WakeGrant(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -6469,18 +6517,18 @@ class ReviewProviderOutcome2(MedousaModel):
 
 class ReviewProviderResult6(MedousaModel):
     existing: bool
-    kind: Kind26
+    kind: Kind27
     review: HostedReview
 
 
 class ReviewProviderResult8(MedousaModel):
-    kind: Kind28
+    kind: Kind29
     next_cursor: str | None = None
     reviews: list[HostedReview]
 
 
 class ReviewProviderResult9(MedousaModel):
-    kind: Kind29
+    kind: Kind30
     review: HostedReview
 
 
@@ -6523,7 +6571,7 @@ class RuntimeConfigCommandSpec(
 
 class TurnPart10(MedousaModel):
     context: HostTurnContext
-    kind: Kind43
+    kind: Kind44
 
 
 class TurnPart(
@@ -7027,6 +7075,11 @@ class FolderBrowseResponse(MedousaModel):
     parent: str | None = None
     path: str
     truncated: bool
+
+
+class FolderChangeBatch(MedousaModel):
+    changes: list[FolderChange]
+    reset: bool
 
 
 class FolderTreeResponse(MedousaModel):
