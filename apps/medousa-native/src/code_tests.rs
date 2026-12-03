@@ -1781,3 +1781,48 @@ fn folder_bridge_selects_separate_origin_without_touching_the_draft() {
     assert_eq!(code.buffers[&key].baseline.content, "saved");
     assert!(code.open_tabs.contains(&key));
 }
+
+#[test]
+fn folder_stream_reset_replaces_in_flight_quick_open_index() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    plain_file(w, "watched", "file.txt", "original", "d1");
+    let watch = folders::Request::Watch("watched".into());
+    let c = w.resource_mut::<Code>().unwrap();
+    c.pending.remove(&watch.tag());
+    c.enqueue(Operation::Plain(watch));
+    click(w, Action::Plain(folders::Action::Finder(false)));
+    let commands = take_commands(w);
+    let mut commands = commands.into_iter();
+    let stream = commands.next().unwrap();
+    assert!(matches!(
+        stream.operation,
+        Operation::Plain(folders::Request::Watch(_))
+    ));
+    let old = commands
+        .find(|cmd| matches!(cmd.operation, Operation::Plain(folders::Request::Index(_))))
+        .unwrap();
+    apply(
+        w,
+        CodeUpdate {
+            command: stream,
+            result: Ok(json!({"reset":true,"changes":[]})),
+        },
+    );
+    let fresh = plain_command(
+        w,
+        |r| matches!(r, folders::Request::Index(id) if id == "watched"),
+    );
+    assert_ne!(old.serial, fresh.serial);
+    apply(
+        w,
+        CodeUpdate {
+            command: old,
+            result: Ok(json!({"paths":["stale.txt"],"truncated":false})),
+        },
+    );
+    assert_eq!(
+        w.resource::<Code>().unwrap().pending[&tag(&fresh.operation)],
+        fresh.serial
+    );
+}

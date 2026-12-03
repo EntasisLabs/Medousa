@@ -463,10 +463,13 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                 reset: true,
                 changes: Vec::new(),
             });
-            if !batch.changes.is_empty() {
+            if batch.reset || !batch.changes.is_empty() {
                 c.plain.indexes.remove(&id);
+                let index = Request::Index(id.clone());
+                // The old listing may predate a missed or coalesced event.
+                c.pending.remove(&index.tag());
                 if c.plain.finder == Some(false) {
-                    send(c, Request::Index(id.clone()));
+                    send(c, index);
                 }
             }
             let origin = Origin::Folder(id.clone());
@@ -1488,6 +1491,15 @@ fn matches_path(path: &str, needle: &str) -> bool {
         .all(|wanted| path.any(|ch| ch == wanted))
 }
 
+fn group_search_hits(
+    results: &FolderSearchResponse,
+) -> Vec<&medousa_types::folders::FolderSearchMatch> {
+    let mut rows = results.matches.iter().collect::<Vec<_>>();
+    rows.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    rows.truncate(30);
+    rows
+}
+
 fn finder(w: &mut World, p: Entity, c: &mut Code) {
     let Some(search) = c.plain.finder else { return };
     c.plain.first_hit = None;
@@ -1528,13 +1540,20 @@ fn finder(w: &mut World, p: Entity, c: &mut Code) {
                 if results.truncated {
                     notice(w, p, &format!("Search results limited in {label}"));
                 }
-                hits.extend(results.matches.iter().take(30).map(|r| {
+                hits.extend(group_search_hits(results).into_iter().map(|r| {
                     (
                         (Origin::Folder(id.clone()), r.path.clone()),
                         r.line,
-                        format!("{label}/{}:{} · {}", r.path, r.line, r.preview),
+                        format!("{} · {}", r.line, r.preview),
                     )
                 }));
+                if results.matches.len() > 30 {
+                    caption(
+                        w,
+                        p,
+                        &format!("Showing 30 matches in {label}; narrow the query for more."),
+                    );
+                }
             }
         } else if let Some(index) = c.plain.indexes.get(&id) {
             if index.truncated {
@@ -1561,7 +1580,23 @@ fn finder(w: &mut World, p: Entity, c: &mut Code) {
         }
     }
     c.plain.first_hit = hits.first().map(|(key, line, _)| (key.clone(), *line));
+    let mut previous = None;
     for (key, line, label) in hits.into_iter().take(60) {
+        if search && previous.as_ref() != Some(&key) {
+            if let Origin::Folder(id) = &key.0 {
+                let root = c.plain.roots.iter().find(|root| root.id == *id);
+                caption(
+                    w,
+                    p,
+                    &format!(
+                        "{}/{}",
+                        root.map_or(id.as_str(), |r| r.label.as_str()),
+                        key.1
+                    ),
+                );
+            }
+            previous = Some(key.clone());
+        }
         button(w, p, c, &label, Action::Hit(key, line), true);
     }
 }
