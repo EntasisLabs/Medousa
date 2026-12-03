@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
@@ -47,6 +48,7 @@ mod servers;
 pub use servers::set_servers;
 pub use servers::{Server, Servers, load_servers, servers, workspace_server};
 const FONT: f32 = 13.5;
+const DRAG_RESIZE_INTERVAL: Duration = Duration::from_millis(33);
 /// A shell that ended the way people end one: its pane closes with it.
 const LEFT: &str = "Shell exited (0). Use New shell explicitly.";
 fn next() -> u64 {
@@ -86,6 +88,7 @@ enum Fact {
         cwd: String,
     },
     Output(Vec<u8>),
+    ResizeAck,
     Foreground {
         program: String,
         folder: Option<String>,
@@ -105,6 +108,27 @@ struct Update {
     generation: u64,
     fact: Fact,
 }
+
+fn drain_updates(rx: &mut mpsc::Receiver<Update>) -> Vec<Update> {
+    let mut updates: Vec<Update> = Vec::new();
+    for _ in 0..64 {
+        let Ok(update) = rx.try_recv() else { break };
+        // Each feed publishes the grid. Join consecutive reads from the same
+        // attachment so partial redraws within this frame are painted once.
+        if let Some(last) = updates.last_mut()
+            && last.tab == update.tab
+            && last.generation == update.generation
+            && last.work == update.work
+            && let (Fact::Output(previous), Fact::Output(bytes)) = (&mut last.fact, &update.fact)
+        {
+            previous.extend_from_slice(bytes);
+        } else {
+            updates.push(update);
+        }
+    }
+    updates
+}
+
 struct Service {
     tx: mpsc::Sender<Open>,
     discover: Option<mpsc::Sender<u64>>,
@@ -481,6 +505,7 @@ where
 fn decode_text(text: &str) -> Result<Option<Fact>, String> {
     let value: Value = serde_json::from_str(text).map_err(|_| "Malformed terminal message")?;
     Ok(match value["type"].as_str() {
+        Some("resize") => Some(Fact::ResizeAck),
         Some("stdout") => Some(Fact::Output(
             STANDARD
                 .decode(value["data"].as_str().ok_or("Missing terminal output")?)
@@ -558,6 +583,14 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
     }
     Ok((projects, sessions))
 }
+#[derive(Default)]
+struct ResizeFlow {
+    next_preview: Duration,
+    outstanding: usize,
+    acknowledges: bool,
+    dragging: bool,
+}
+
 struct Pane {
     folder_cwd: Option<String>,
     /// The saved server it was opened on.
@@ -584,6 +617,7 @@ struct Pane {
     frames: Option<mpsc::Sender<Frame>>,
     cancel: Option<oneshot::Sender<()>>,
     size: Option<(u16, u16)>,
+    resize_flow: ResizeFlow,
 }
 #[derive(Default)]
 struct ViewState(Option<View>);
@@ -885,6 +919,7 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
             frames: None,
             cancel: None,
             size: None,
+            resize_flow: ResizeFlow::default(),
         },
     );
     d.order.push(id);
@@ -914,6 +949,7 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
     p.generation = next();
     p.connected = false;
     p.size = None;
+    p.resize_flow = ResizeFlow::default();
     let options = rndr_term::TerminalOptions {
         font: Some(TextStyle {
             family: "monospace".into(),
@@ -1136,12 +1172,7 @@ pub fn tick(w: &mut World) {
     }
     let updates = w
         .resource::<Service>()
-        .map(|s| {
-            let mut rx = s.rx.lock().unwrap();
-            (0..64)
-                .filter_map(|_| rx.try_recv().ok())
-                .collect::<Vec<_>>()
-        })
+        .map(|s| drain_updates(&mut s.rx.lock().unwrap()))
         .unwrap_or_default();
     let mut left = Vec::new();
     let shown = if active {
@@ -1240,6 +1271,11 @@ pub fn tick(w: &mut World) {
                 rndr_term::feed_terminal(w, p.entity, &bytes);
                 continue;
             }
+            Fact::ResizeAck => {
+                p.resize_flow.acknowledges = true;
+                p.resize_flow.outstanding = p.resize_flow.outstanding.saturating_sub(1);
+                continue;
+            }
             Fact::End(message) => {
                 d.catalog_dirty = true;
                 p.connected = false;
@@ -1267,6 +1303,10 @@ pub fn tick(w: &mut World) {
         panes::arrange(w, &mut d);
     }
     let shown = panes::visible(&d);
+    let dragging_split = w
+        .resource::<Drag>()
+        .is_some_and(|drag| drag.entity.is_some());
+    let now = w.resource::<Time>().map_or(Duration::ZERO, |time| time.now);
     for (id, p) in &mut d.panes {
         let workspace = !active && d.workspace_visible.contains(id);
         let show = if active {
@@ -1289,17 +1329,41 @@ pub fn tick(w: &mut World) {
             .any(|report| bytes.windows(3).any(|b| b == *report));
         if p.connected && interactive {
             let mut failed = false;
+            let send_input = !bytes.is_empty() && (active || focused);
             let size = w.get::<MonoGrid>(p.entity).map(|g| (g.cols, g.rows));
+            let released = p.resize_flow.dragging && !dragging_split;
+            p.resize_flow.dragging = dragging_split;
             if size != p.size
                 && let (Some((cols, rows)), Some(tx)) = (size, p.frames.as_ref())
             {
-                failed = tx.try_send(Frame::Resize(cols, rows)).is_err();
-                if !failed {
-                    p.size = size;
+                // Sample the current grid. A release or input must get the current
+                // size even when the previous preview is still in flight.
+                // Window resizes have no captured sash. Bound those previews too,
+                // or a busy remote shell can repaint a backlog of obsolete widths.
+                let preview =
+                    (dragging_split || workspace) && !released && p.size.is_some() && !send_input;
+                let flow = &mut p.resize_flow;
+                let host_ready = !flow.acknowledges || flow.outstanding == 0;
+                let preview_due = preview && host_ready && now >= flow.next_preview;
+                if preview_due {
+                    flow.next_preview = now + DRAG_RESIZE_INTERVAL;
+                    after(w, DRAG_RESIZE_INTERVAL, Wake).detach();
+                }
+                if !preview || (preview_due && tx.capacity() == tx.max_capacity()) {
+                    match tx.try_send(Frame::Resize(cols, rows)) {
+                        Ok(()) => {
+                            p.size = size;
+                            flow.outstanding = flow.outstanding.saturating_add(1);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) if !send_input => {
+                            frame_wake(w).wake();
+                        }
+                        Err(_) => failed = true,
+                    }
                 }
             }
-            if !bytes.is_empty() && (active || focused) {
-                failed |= p
+            if send_input && !failed {
+                failed = p
                     .frames
                     .as_ref()
                     .is_none_or(|tx| tx.try_send(Frame::Input(bytes)).is_err());

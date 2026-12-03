@@ -1356,6 +1356,24 @@ fn catalog_key(s: &State) -> String {
         s.save_failed
     )
 }
+fn fit_terminal_in_well(w: &mut World, well: Entity) -> bool {
+    let terminal = w.get::<Children>(well).and_then(|children| {
+        children
+            .list
+            .iter()
+            .copied()
+            .find(|e| w.has::<rndr_term::Terminal>(*e))
+    });
+    if let Some(terminal) = terminal
+        && rndr_term::fit_terminal_to_layout(w, terminal)
+    {
+        // The transport samples the published size on Update, including after the last drag event.
+        frame_wake(w).wake();
+    }
+    // The terminal fills this pane. Changing its grid needs no further layout pass.
+    false
+}
+
 fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: Vec<bool>) {
     match node {
         SplitNode::Split {
@@ -1557,6 +1575,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                         w.insert(body, rndr_core::tokens::MONO_SURFACE);
                         // The shell pass gives it the look's terminal fill.
                         w.insert(body, crate::shell_appearance::TerminalWell);
+                        w.insert(body, ViewportRows(fit_terminal_in_well));
                     }
                     let open = s.items.iter().any(|i| i.resource == tab.resource);
                     if open

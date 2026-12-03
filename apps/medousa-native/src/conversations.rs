@@ -261,8 +261,12 @@ pub(crate) fn workspace_show(world: &mut World, routes: &[u64]) {
         .copied()
         .filter(|r| known.iter().any(|i| i.route == *r))
         .collect();
-    if let Some(deck) = world.resource_mut::<Deck>() {
+    if let Some(deck) = world.resource_mut::<Deck>()
+        && deck.workspace_visible != visible
+    {
         deck.workspace_visible = visible;
+        // Placement runs after chat sync. Paint newly exposed routes on the next frame.
+        frame_wake(world).wake();
     }
 }
 /// Swap the synchronous projection context, not UI entities or documents.
@@ -1121,6 +1125,7 @@ pub(super) fn sync_all(world: &mut World) {
             .collect()
     };
     let mut painted = std::collections::HashSet::new();
+    let paint_current = !workspace || routes.contains(&old);
     // Paint each retained view against its own context; focused shared chrome
     // is deliberately painted last. No editor or timeline is remounted.
     for r in routes {
@@ -1129,7 +1134,9 @@ pub(super) fn sync_all(world: &mut World) {
         }
     }
     swap(world, old);
-    sync(world);
+    if paint_current {
+        sync(world);
+    }
     // The coordinator owns mixed-layout parents and visibility, including chats
     // which are not selected in the focused Chat surface's ShellCore topology.
     if workspace {

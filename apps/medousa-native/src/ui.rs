@@ -2773,10 +2773,13 @@ fn sync(world: &mut World) {
             world.insert(entity, Hidden);
         }
     }
-    let width = if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Bots {
-        crate::surfaces::chat_width(world)
-    } else {
-        workspace::sync(world, sidebar, details)
+    let width = match crate::surfaces::active(world) {
+        // Mixed panes get their width from the multiplexer. Driving the Chat
+        // surface's hidden splitters here makes every window resize settle twice.
+        crate::surfaces::SurfaceId::Workspace | crate::surfaces::SurfaceId::Bots => {
+            crate::surfaces::chat_width(world)
+        }
+        _ => workspace::sync(world, sidebar, details),
     };
     let width = world
         .get::<Rect>(ui.exchange.main)

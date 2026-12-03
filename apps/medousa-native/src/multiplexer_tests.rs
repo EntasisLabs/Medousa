@@ -538,6 +538,100 @@ fn composing_chat_refuses_workspace_topology_transition() {
     assert_retained(&app, &[&a]);
 }
 
+#[test]
+fn workspace_paints_terminal_at_current_size_during_split_and_window_resizes() {
+    let mut app = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let _channels = crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("fixture-owner", "Workshop")],
+    );
+    let chat = chat(&mut app, "beside-terminal", "draft");
+    assert!(crate::workshops::navigate_binding(
+        app.world_mut(),
+        SurfaceId::Terminal,
+        "fixture-owner"
+    ));
+    let terminal = crate::terminal::tests::preview(app.world_mut(), "resizing");
+    enter(&mut app);
+    let resource = items(app.world())
+        .into_iter()
+        .find(|i| i.entity == terminal)
+        .unwrap()
+        .resource;
+    command(&mut app, Action::Open(resource));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(chat.resource.clone()));
+    for _ in 0..6 {
+        app.update();
+    }
+    let sash = app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .splits[0]
+        .1
+        .sash;
+    let r = *app.world().get::<Rect>(sash).unwrap();
+    let at = [r.x + r.w / 2., r.y + r.h / 2.];
+    {
+        let pointer = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        pointer.position = at;
+        pointer.press_at = Some(at);
+        pointer.pressed = true;
+        pointer.down = true;
+        pointer.button = PointerButton::Left;
+    }
+    app.update();
+    assert_eq!(app.world().resource::<Drag>().unwrap().entity, Some(sash));
+    let mut observations = Vec::new();
+    let mut observe = |app: &mut App| {
+        let (_, row) = rndr_paint::frame_with_snapshot(app, |world| {
+            let r = world.get::<Rect>(terminal).unwrap();
+            let grid = world.get::<MonoGrid>(terminal).unwrap();
+            let expected = (
+                (r.w / grid.cell_w).floor() as u16,
+                (r.h / grid.cell_h).floor() as u16,
+            );
+            ((grid.cols, grid.rows), expected)
+        });
+        observations.push(row);
+    };
+    for dx in [40., 100., -80., -140., 60.] {
+        let pointer = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        pointer.position = [at[0] + dx, at[1]];
+        pointer.press_at = None;
+        pointer.pressed = false;
+        observe(&mut app);
+    }
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .pointer
+        .down = false;
+    observe(&mut app);
+    for (w, h) in [(900., 700.), (1500., 950.), (1120., 670.)] {
+        app.world_mut().insert_resource(Viewport::new(w, h));
+        observe(&mut app);
+    }
+    observe(&mut app);
+    assert_eq!(
+        observations[8].1, observations[9].1,
+        "pane kept moving at rest"
+    );
+    assert!(observations[..5].windows(2).all(|p| p[0].1.0 != p[1].1.0));
+    assert!(
+        observations
+            .iter()
+            .all(|(painted, expected)| painted == expected),
+        "{observations:?}"
+    );
+}
+
 /// Synthetic GPU acceptance: no daemon, PTY process, app control, or network.
 #[test]
 #[ignore = "Mixed Workspace Parley/GPU offscreen acceptance"]

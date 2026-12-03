@@ -63,11 +63,10 @@ fn protocol_preserves_raw_bytes_and_names_failures() {
             .unwrap_err()
             .contains("read only")
     );
-    assert!(
-        decode_text(r#"{"type":"resize","cols":80,"rows":24}"#)
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        decode_text(r#"{"type":"resize","cols":80,"rows":24}"#).unwrap(),
+        Some(Fact::ResizeAck)
+    ));
 }
 fn fixture() -> (App, mpsc::Receiver<Open>, mpsc::Sender<Update>) {
     let mut app = crate::ui::app();
@@ -200,6 +199,182 @@ fn disconnect_discards_pending_input_and_fences_stale_updates() {
     let new = opens.try_recv().unwrap();
     assert!(new.fresh && new.create && new.session.is_none());
 }
+#[test]
+fn workspace_terminal_previews_the_latest_grid_during_drag_and_flushes_on_input_and_release() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    let id = workspace_new(w).unwrap();
+    let mut open = opens.try_recv().unwrap();
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Workspace);
+    workspace_show(w, &[id]);
+    let sash = w.spawn((Splitter::default(),));
+    w.insert_resource(Drag {
+        entity: Some(sash),
+        ..Default::default()
+    });
+    connected(&updates, &open);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(_, _))));
+    fact(&updates, &open, Fact::ResizeAck);
+    let grid = workspace_panes(w)[0].2;
+    w.resource_mut::<Focus>().unwrap().entity = Some(grid);
+    w.get_mut::<MonoGrid>(grid).unwrap().resize(60, 24);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(60, 24))));
+    // A slow host sees only the latest grid after acknowledging the first preview.
+    for cols in 61..160 {
+        w.resource_mut::<Time>().unwrap().now += Duration::from_millis(2);
+        w.get_mut::<MonoGrid>(grid).unwrap().resize(cols, 24);
+        tick(w);
+    }
+    assert!(matches!(
+        open.frames.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    fact(&updates, &open, Fact::ResizeAck);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(159, 24))));
+    // A fast host cannot make the UI send one resize per pointer sample.
+    fact(&updates, &open, Fact::ResizeAck);
+    w.get_mut::<MonoGrid>(grid).unwrap().resize(161, 24);
+    tick(w);
+    assert!(matches!(
+        open.frames.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    w.resource_mut::<Time>().unwrap().now += DRAG_RESIZE_INTERVAL;
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(161, 24))));
+    w.get_mut::<MonoGrid>(grid).unwrap().resize(158, 24);
+    rndr_term::write_terminal(w, grid, b"x");
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(158, 24))));
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Input(bytes)) if bytes == b"x"));
+    for cols in (60..159).rev() {
+        w.resource_mut::<Time>().unwrap().now += Duration::from_millis(2);
+        w.get_mut::<MonoGrid>(grid).unwrap().resize(cols, 24);
+        tick(w);
+    }
+    w.resource_mut::<Drag>().unwrap().entity = None;
+    tick(w);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(60, 24))));
+    assert!(matches!(
+        open.frames.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn workspace_window_resizes_send_only_the_latest_pending_size_to_a_busy_shell() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    let id = workspace_new(w).unwrap();
+    let mut open = opens.try_recv().unwrap();
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Workspace);
+    workspace_show(w, &[id]);
+    connected(&updates, &open);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(_, _))));
+    fact(&updates, &open, Fact::ResizeAck);
+    let grid = workspace_panes(w)[0].2;
+    for cols in [60, 90, 72, 105, 40] {
+        w.resource_mut::<Time>().unwrap().now += DRAG_RESIZE_INTERVAL;
+        w.get_mut::<MonoGrid>(grid).unwrap().resize(cols, 24);
+        tick(w);
+    }
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(60, 24))));
+    assert!(matches!(
+        open.frames.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    fact(&updates, &open, Fact::ResizeAck);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(40, 24))));
+}
+
+#[test]
+fn unacknowledged_terminal_previews_follow_the_latest_size_without_filling_the_mailbox() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(NEW));
+    let mut open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(_, _))));
+    let grid = pane(w, "one").entity;
+    let sash = w.spawn((Splitter::default(),));
+    w.insert_resource(Drag {
+        entity: Some(sash),
+        ..Default::default()
+    });
+    for cols in 60..160 {
+        w.resource_mut::<Time>().unwrap().now += DRAG_RESIZE_INTERVAL;
+        w.get_mut::<MonoGrid>(grid).unwrap().resize(cols, 24);
+        tick(w);
+    }
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(60, 24))));
+    assert!(matches!(
+        open.frames.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    w.resource_mut::<Time>().unwrap().now += DRAG_RESIZE_INTERVAL;
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(159, 24))));
+}
+
+#[test]
+fn output_batches_preserve_bytes_and_attachment_boundaries() {
+    let (tx, mut rx) = mpsc::channel(64);
+    for (tab, generation, fact) in [
+        (1, 1, Fact::Output(vec![0x1b, b'['])),
+        (1, 1, Fact::Output(b"2J".to_vec())),
+        (2, 1, Fact::Output(vec![1])),
+        (2, 2, Fact::Output(vec![2])),
+        (2, 2, Fact::End("closed".into())),
+        (2, 2, Fact::Output(vec![3])),
+    ] {
+        tx.try_send(Update {
+            tab,
+            work: "one".into(),
+            generation,
+            fact,
+        })
+        .unwrap();
+    }
+    let batches = drain_updates(&mut rx);
+    let facts: Vec<_> = batches.into_iter().map(|u| u.fact).collect();
+    assert!(matches!(&facts[..],
+        [Fact::Output(a), Fact::Output(b), Fact::Output(c), Fact::End(_), Fact::Output(d)]
+        if a == b"\x1b[2J" && b == &[1] && c == &[2] && d == &[3]
+    ));
+}
+
+#[test]
+fn resize_retries_the_latest_size_after_the_input_queue_drains() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    action(w, &HostIntent::Command(NEW));
+    let mut open = opens.try_recv().unwrap();
+    connected(&updates, &open);
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(_, _))));
+    let p = pane(w, "one");
+    let entity = p.entity;
+    let tx = p.frames.as_ref().unwrap().clone();
+    while tx.try_send(Frame::Input(vec![b'x'])).is_ok() {}
+    for cols in [73, 100] {
+        w.get_mut::<MonoGrid>(entity).unwrap().resize(cols, 35);
+        tick(w);
+        assert!(pane(w, "one").connected);
+    }
+    while let Ok(frame) = open.frames.try_recv() {
+        assert!(matches!(frame, Frame::Input(_)));
+    }
+    tick(w);
+    assert!(matches!(open.frames.try_recv(), Ok(Frame::Resize(100, 35))));
+}
+
 #[test]
 fn backpressure_disconnects_instead_of_silently_dropping_keystrokes() {
     let (mut app, mut opens, updates) = fixture();
