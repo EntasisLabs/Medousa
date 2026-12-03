@@ -12879,6 +12879,28 @@
           },
           {
             "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "folder_file"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
               "kind": {
                 "enum": [
                   "code_project"
