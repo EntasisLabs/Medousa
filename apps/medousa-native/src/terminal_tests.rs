@@ -269,6 +269,8 @@ async fn websocket_bridge_orders_resize_and_stdin_and_preserves_output() {
     let (tx, mut updates) = mpsc::channel(4);
     let (_cancel, cancelled) = oneshot::channel();
     let mut open = Open {
+        folder_cwd: None,
+
         tab: 11,
         work: "one".into(),
         generation: 7,
@@ -338,6 +340,8 @@ async fn cancellation_drops_queued_input_before_detach() {
         .unwrap();
     drop(cancel);
     let mut open = Open {
+        folder_cwd: None,
+
         tab: 11,
         work: "one".into(),
         generation: 1,

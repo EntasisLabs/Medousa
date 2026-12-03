@@ -234,7 +234,9 @@ pub fn app() -> App {
         title: "Medousa".into(),
         size: LogicalSize::new(1200., 850.),
         min_size: Some(LogicalSize::new(760., 540.)),
-        titlebar: Some(Titlebar::new(chrome::HEIGHT).traffic_lights(16. + chrome::FRAME_MARGIN, 21.)),
+        titlebar: Some(
+            Titlebar::new(chrome::HEIGHT).traffic_lights(16. + chrome::FRAME_MARGIN, 21.),
+        ),
         ..Default::default()
     });
     app.add_system(Schedule::Startup, setup);
@@ -1376,7 +1378,10 @@ fn update(world: &mut World) {
     crate::terminal::tick(world);
     refresh_idle_chat(world);
     crate::surfaces::remember_focus(world);
-    let chat_active = matches!(crate::surfaces::effective(world), crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots);
+    let chat_active = matches!(
+        crate::surfaces::effective(world),
+        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots
+    );
     if chat_active {
         conversations::focus_from_input(world);
     }
@@ -1561,7 +1566,9 @@ fn update(world: &mut World) {
     // up on return instead of reconciling all chat controls on every Code keystroke.
     if matches!(
         crate::surfaces::active(world),
-        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots | crate::surfaces::SurfaceId::Workspace
+        crate::surfaces::SurfaceId::Chat
+            | crate::surfaces::SurfaceId::Bots
+            | crate::surfaces::SurfaceId::Workspace
     ) {
         conversations::sync_all(world);
     }
@@ -1838,6 +1845,43 @@ fn create_initial_conversation(world: &mut World, runtime_picker: bool) {
     };
     dispatch(world, command);
 }
+pub(crate) fn append_folder_reference(
+    world: &mut World,
+    name: &str,
+    excerpt: &str,
+    truncated: bool,
+) -> bool {
+    let Some(id) = world.resource::<Model>().map(|model| model.document) else {
+        return false;
+    };
+    let Some(doc) = world
+        .resource_mut::<SourceDocuments>()
+        .and_then(|docs| docs.get_mut(id))
+    else {
+        return false;
+    };
+    if doc.is_composing() || doc.text().len() > 128 * 1024 {
+        return false;
+    }
+    let name = name.escape_debug().to_string();
+    let marker = if truncated { " (excerpt)" } else { "" };
+    let lines = excerpt
+        .split('\n')
+        .map(|line| format!("    {line}\n"))
+        .collect::<String>();
+    let end = doc.text().len();
+    doc.commit(rndr_core::editing::SourceBatch {
+        document: id,
+        base: doc.revision(),
+        origin: rndr_core::editing::EditOrigin::Host(0x464f4c44),
+        changes: vec![rndr_core::editing::SourceChange {
+            range: end..end,
+            replacement: format!("\n\nRead-only saved file: {name}{marker}\n\n{lines}"),
+        }],
+    })
+    .is_ok()
+}
+
 fn send_native(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
     if m.defaults_pending {
@@ -4139,9 +4183,12 @@ fn runtime_error_current(world: &mut World, session: &str, error: String) {
 }
 
 pub(crate) fn active_chat_session(world: &World) -> Option<String> {
-    world
-        .resource::<Model>()
-        .and_then(|m| m.chat.session().or(m.requested_session.as_deref()).map(str::to_owned))
+    world.resource::<Model>().and_then(|m| {
+        m.chat
+            .session()
+            .or(m.requested_session.as_deref())
+            .map(str::to_owned)
+    })
 }
 
 pub(crate) fn bot_composer_identity(world: &mut World, name: Option<&str>) {

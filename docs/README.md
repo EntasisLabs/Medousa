@@ -111,6 +111,8 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Interactive streaming](engine/interactive-streaming.md) | Two-step turn + SSE events |
 | [Artifacts](engine/artifacts.md) | Agent tools + HTTP commands |
 | [Vault](engine/vault.md) | Notes API + cognition vault tools |
+| [Plain folders](guides/plain-folders.md) | Native folder editor and disposable dry-run checklist |
+
 | [Plain folders](engine/folders.md) | Daemon-side folder registration and direct-to-disk file operations |
 | [Calendar](engine/calendar.md) | Personal `.ics` API + cognition calendar tools |
 | [Workspace](engine/workspace.md) | Work board, feed, SSE |

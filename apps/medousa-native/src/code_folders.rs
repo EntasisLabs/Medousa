@@ -32,6 +32,7 @@ pub(super) struct State {
     autosave_wake: Option<(Instant, TimerHandle)>,
     focused: Option<Key>,
     language_status: String,
+    undertaking_confirm: Option<String>,
 }
 #[derive(Default)]
 struct Browser {
@@ -56,6 +57,7 @@ pub(super) enum Request {
     Watch(String),
     Language(Key, LanguageAction, usize, usize),
     Index(String),
+    Undertake(FolderRoot),
     Search(String, String),
     Write(Key, String, String),
     Create {
@@ -71,6 +73,7 @@ impl Request {
             Self::Browse(_) => "plain:browse".into(),
             Self::PickLocal | Self::Register(_) => "plain:register".into(),
             Self::Tree(root, path) => format!("plain:tree:{root:?}:{path:?}"),
+            Self::Undertake(root) => format!("plain:undertake:{:?}", root.id),
             Self::Index(id) => format!("plain:index:{id:?}"),
             Self::Search(id, q) => format!("plain:search:{id:?}:{q:?}"),
             Self::Language(k, action, _, _) => format!("plain:language:{k:?}:{action:?}"),
@@ -99,6 +102,9 @@ pub(super) enum Action {
     Reload(Key),
     Compare(Key),
     Finder(bool),
+    Terminal(String),
+    Undertake(String, bool),
+    Reference(Key),
     Language(LanguageAction),
     Search,
     CloseFinder,
@@ -161,6 +167,19 @@ pub(super) async fn execute(
                 &[("path", path.clone()), ("depth", "1".into())],
             )
             .await
+        }
+        Request::Undertake(root) => {
+            let inspected: Value = http
+                .post(
+                    ops::FORGE_REPOSITORIES_INSPECT_POST.path,
+                    &json!({"path":root.path}),
+                )
+                .await?;
+            let repo = inspected["path"].as_str().ok_or_else(|| {
+                medousa_sdk::SdkError::Serde("Repository identity missing".into())
+            })?;
+            let base = inspected["suggested_base_ref"].as_str().unwrap_or("HEAD");
+            http.post(ops::FORGE_ITEMS_POST.path, &json!({"repo_path":repo,"base_ref":base,"title":root.label,"brief":"Work in a governed checkout. Plain-folder drafts are not included.","workspace_mode":"isolated"})).await
         }
         Request::Index(id) => http.get(&route(ops::FOLDERS_BY_ID_INDEX_GET, id)).await,
         Request::Search(id, q) => {
@@ -402,6 +421,22 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                 }
             }
         }
+        Request::Undertake(root) => match result {
+            Ok(project) if project["id"].as_str().is_some() => {
+                let work = project["id"].as_str().unwrap().to_owned();
+                c.selected = Some(work.clone());
+                c.enqueue(Operation::Projects);
+                c.enqueue(Operation::Tree(work));
+                reset_explorer_query(w, c);
+                clear_focus(w, c);
+                c.status = format!(
+                    "Undertaking opened separately. Unsaved work stays in {} under Folders.",
+                    root.label
+                );
+            }
+            Ok(_) => c.plain.notice = "Workshop returned no undertaking identity.".into(),
+            Err(error) => c.plain.notice = error,
+        },
         Request::Index(id) => match parse::<FolderIndexResponse>(result) {
             Ok(index) => {
                 c.plain.indexes.insert(id, index);
@@ -924,6 +959,51 @@ pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
             notice(w, p, &c.plain.language_status);
         }
     }
+    if let Some(Origin::Folder(id)) = c.origin()
+        && let Some(root) = c.plain.roots.iter().find(|r| r.id == id).cloned()
+    {
+        button(
+            w,
+            header,
+            c,
+            "Open in Terminal",
+            Action::Terminal(id.clone()),
+            crate::workshops::colocated(w, crate::surfaces::SurfaceId::Code),
+        );
+        if root.git {
+            let pending = pending(c, &Request::Undertake(root));
+            let confirmed = c.plain.undertaking_confirm.as_ref() == Some(&id);
+            if confirmed {
+                notice(
+                    w,
+                    p,
+                    "Create a separate governed checkout from Git? Unsaved folder drafts stay here and are not copied.",
+                );
+            }
+            button(
+                w,
+                header,
+                c,
+                if confirmed {
+                    "Create separate undertaking"
+                } else {
+                    "Start undertaking here…"
+                },
+                Action::Undertake(id, confirmed),
+                !pending,
+            );
+        }
+        if let Some(key) = c.key() {
+            button(
+                w,
+                header,
+                c,
+                "Reference saved file in Chat",
+                Action::Reference(key.clone()),
+                c.buffers.contains_key(&key),
+            );
+        }
+    }
     finder(w, p, c);
     if let Some(key) = c.key()
         && let Some(b) = c.buffers.get(&key)
@@ -1068,6 +1148,73 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                     String::new()
                 };
                 send(c, Request::Language(key, action, line, character));
+            }
+        }
+        Action::Terminal(id) => {
+            if let Some(root) = c.plain.roots.iter().find(|root| root.id == id) {
+                let owner = crate::workshops::binding(w, crate::surfaces::SurfaceId::Code);
+                if owner.is_none_or(|b| {
+                    crate::workshops::navigate_binding(
+                        w,
+                        crate::surfaces::SurfaceId::Terminal,
+                        &b.authority,
+                    )
+                }) {
+                    crate::surfaces::select(w, crate::surfaces::SurfaceId::Terminal);
+                    if crate::surfaces::active(w) == crate::surfaces::SurfaceId::Terminal {
+                        crate::terminal::open_folder(w, root.path.clone());
+                    }
+                }
+            }
+        }
+        Action::Undertake(id, confirmed) => {
+            if confirmed && c.plain.undertaking_confirm.as_ref() == Some(&id) {
+                c.plain.undertaking_confirm = None;
+                if let Some(root) = c
+                    .plain
+                    .roots
+                    .iter()
+                    .find(|root| root.id == id && root.git)
+                    .cloned()
+                {
+                    send(c, Request::Undertake(root));
+                }
+            } else {
+                c.plain.undertaking_confirm = Some(id);
+            }
+        }
+        Action::Reference(key) => {
+            if let Origin::Folder(id) = &key.0
+                && let Some(buffer) = c.buffers.get(&key).filter(|b| !b.uncertain)
+            {
+                // Snapshot the saved copy. No path outside the folder or write authority is attached.
+                let owner = crate::workshops::binding(w, crate::surfaces::SurfaceId::Code);
+                if owner.is_none_or(|b| {
+                    crate::workshops::navigate_binding(
+                        w,
+                        crate::surfaces::SurfaceId::Chat,
+                        &b.authority,
+                    )
+                }) {
+                    let label = c
+                        .plain
+                        .roots
+                        .iter()
+                        .find(|r| &r.id == id)
+                        .map_or(id.as_str(), |r| r.label.as_str());
+                    let excerpt = &buffer.baseline.content[..buffer
+                        .baseline
+                        .content
+                        .floor_char_boundary(buffer.baseline.content.len().min(24 * 1024))];
+                    if crate::ui::append_folder_reference(
+                        w,
+                        &format!("{label}/{}", key.1),
+                        excerpt,
+                        excerpt.len() < buffer.baseline.content.len(),
+                    ) {
+                        crate::surfaces::select(w, crate::surfaces::SurfaceId::Chat);
+                    }
+                }
             }
         }
         Action::Finder(search) => {

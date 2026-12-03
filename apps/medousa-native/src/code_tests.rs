@@ -1749,3 +1749,26 @@ fn folder_watch_reloads_clean_files_and_retains_dirty_drafts() {
         "disk next"
     );
 }
+
+#[test]
+fn folder_bridge_selects_separate_origin_without_touching_the_draft() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let key = plain_file(w, "folder", "file.rs", "saved", "base");
+    edit(w, &key, "not yet saved");
+    let mut code = std::mem::take(w.resource_mut::<Code>().unwrap());
+    let root = serde_json::from_value(
+        json!({"id":"folder","path":"/fixture","label":"Fixture","git":true}),
+    )
+    .unwrap();
+    folders::apply(
+        w,
+        &mut code,
+        folders::Request::Undertake(root),
+        Ok(json!({"id":"new-work"})),
+    );
+    assert_eq!(code.origin(), Some(Origin::Undertaking("new-work".into())));
+    assert_eq!(code.buffers[&key].content, "not yet saved");
+    assert_eq!(code.buffers[&key].baseline.content, "saved");
+    assert!(code.open_tabs.contains(&key));
+}

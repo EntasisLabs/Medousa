@@ -49,6 +49,7 @@ enum Frame {
 }
 struct Open {
     tab: u64,
+    folder_cwd: Option<String>,
     // Empty means a daemon-root shell, never an implicit Forge undertaking.
     work: String,
     generation: u64,
@@ -272,7 +273,10 @@ async fn attach(
     } {
         Some(v) => v,
         None if open.create => {
-            let (route, body) = creation(&open.work);
+            let (route, mut body) = creation(&open.work);
+            if let Some(cwd) = &open.folder_cwd {
+                body["cwd"] = json!(cwd);
+            }
             client.http().post::<_,Value>(route,&body).await.map_err(|_|"Shell creation not confirmed. Refresh sessions to discover it; creation is never automatically retried.")?
         }
         None => return Err("No running human shell found. Use New shell explicitly.".into()),
@@ -451,6 +455,7 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
     Ok((projects, sessions))
 }
 struct Pane {
+    folder_cwd: Option<String>,
     entity: Entity,
     name: String,
     work: String,
@@ -594,6 +599,18 @@ pub fn activate(w: &mut World) {
         w.resource_mut::<ViewState>().unwrap().0 = Some(d);
     }
 }
+pub fn open_folder(w: &mut World, cwd: String) {
+    let Some(mut d) = w.resource_mut::<ViewState>().and_then(|s| s.0.take()) else {
+        return;
+    };
+    let id = add_tab(w, &mut d, String::new(), None);
+    if let Some(pane) = d.panes.get_mut(&id) {
+        pane.folder_cwd = Some(cwd);
+    }
+    connect(w, &mut d, id, true);
+    d.redraw = true;
+    w.resource_mut::<ViewState>().unwrap().0 = Some(d);
+}
 pub fn open_work(w: &mut World, work: String) {
     if let Some(d) = w.resource_mut::<ViewState>().and_then(|s| s.0.as_mut()) {
         d.work = Some(work);
@@ -714,6 +731,7 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
     d.panes.insert(
         id,
         Pane {
+            folder_cwd: None,
             entity: e,
             name,
             work,
@@ -757,6 +775,7 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
     let open = Open {
         tab: id,
         work: p.work.clone(),
+        folder_cwd: p.folder_cwd.clone(),
         generation: p.generation,
         session: p.session.clone(),
         create: new,
