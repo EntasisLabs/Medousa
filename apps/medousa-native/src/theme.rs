@@ -99,6 +99,62 @@ impl NavigationColors {
     }
 }
 
+/// The terminal's colors from the active theme. The terminal is dark in
+/// both appearances, so everything comes from the theme's dark variant:
+/// its canvas and text, and its semantic colors for red, green and yellow.
+/// Blue, magenta and cyan keep their meaning (a directory is still blue)
+/// but lean a little toward the theme's accent. Bright variants are lifted
+/// toward white, and every hue is lifted until it reads on the canvas.
+/// High contrast keeps RNDR's classic palette.
+pub(crate) fn terminal_palette(theme: &UiTheme) -> rndr_term::TerminalPalette {
+    if theme.contrast == Contrast::High {
+        return rndr_term::TerminalPalette::default();
+    }
+    let dark = |token| theme.palette.color(Appearance::Dark, token).with_alpha(1.);
+    let background = dark(Token::Canvas);
+    let white = Color::rgb(1., 1., 1.);
+    // Lift toward white until `min` contrast with the canvas.
+    let readable = |color: Color, min: f32| {
+        let mut out = color;
+        let mut step = 0.;
+        while ratio(out, background) < min && step < 1. {
+            step += 0.05;
+            out = over(white, color, step);
+        }
+        out
+    };
+    let hue = |token| readable(dark(token), 4.5);
+    let accent = dark(Token::Accent);
+    let leaning = |r: u8, g: u8, b: u8| {
+        let c = Color::rgb(f32::from(r) / 255., f32::from(g) / 255., f32::from(b) / 255.);
+        readable(over(accent, c, 0.2), 4.5)
+    };
+    let bright = |c: Color| readable(over(white, c, 0.25), 4.5);
+    let base = [
+        dark(Token::Raised),
+        hue(Token::DangerText),
+        hue(Token::SuccessText),
+        hue(Token::WarningText),
+        leaning(97, 165, 239),
+        leaning(198, 120, 221),
+        leaning(86, 182, 194),
+        dark(Token::Secondary),
+    ];
+    let mut ansi = [background; 16];
+    ansi[..8].copy_from_slice(&base);
+    ansi[8] = readable(dark(Token::Quiet), 3.);
+    for i in 1..7 {
+        ansi[8 + i] = bright(base[i]);
+    }
+    ansi[15] = dark(Token::Text);
+    rndr_term::TerminalPalette {
+        foreground: dark(Token::Text),
+        background,
+        cursor: dark(Token::Accent),
+        ansi,
+    }
+}
+
 fn translucent(color: Color, alpha: f32) -> Color {
     Color::rgba(color.r, color.g, color.b, alpha)
 }

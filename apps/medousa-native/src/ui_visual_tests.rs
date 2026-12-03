@@ -1846,3 +1846,51 @@ fn navigation_frame_visual_acceptance() {
         render_dark(&mut app, capture);
     }
 }
+
+#[test]
+#[ignore = "GPU wallpaper and material acceptance"]
+fn popover_frost_visual_acceptance() {
+    use crate::shell_appearance::{self, Edit, Finish};
+    use rndr_ui::menu::{MenuAt, MenuEntry, MenuItem, open_menu_with};
+    let dir = tempfile::tempdir().unwrap();
+    let mut captures = vec![];
+    for (finish, name) in [
+        (Finish::Solid, "menu-solid"),
+        (Finish::Glass, "menu-glass"),
+    ] {
+        let (mut app, _rx) = fixture();
+        shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+        shell_appearance::edit(app.world_mut(), Edit::Finish(finish));
+        // Settle the look first, so the menu opens under it.
+        render_dark(&mut app, name);
+        let anchor = app.world().resource::<Ui>().unwrap().composer.root;
+        let entries: Vec<MenuEntry> = ["Rename", "Duplicate", "Move to desktop", "Archive"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| MenuEntry::from(MenuItem::new(i as u64 + 1, label)))
+            .collect();
+        let menu = open_menu_with(
+            app.world_mut(),
+            anchor,
+            MenuAt::Point([700., 200.]),
+            &entries,
+            rndr_ui::OverlayChrome::default(),
+        )
+        .unwrap();
+        render_dark(&mut app, name);
+        let rect = *app.world().get::<Rect>(menu.root).unwrap();
+        let blur = app.world().get::<BackdropBlur>(menu.root).map(|b| b.sigma());
+        let image = image::open(format!("verification/{name}.png"))
+            .unwrap()
+            .to_rgb8();
+        captures.push((rect, image, blur));
+    }
+    let [(rect, solid, solid_blur), (_, glass, glass_blur)] = &captures[..] else {
+        unreachable!()
+    };
+    assert!(solid_blur.is_none_or(|s| s == 0.), "{solid_blur:?}");
+    assert!(glass_blur.is_some_and(|s| s > 0.), "{glass_blur:?}");
+    // Inside the menu, the frost lets the wallpaper's colors in.
+    let (x, y) = ((rect.x + rect.w - 12.) as u32, (rect.y + rect.h / 2.) as u32);
+    assert_ne!(solid.get_pixel(x, y), glass.get_pixel(x, y));
+}

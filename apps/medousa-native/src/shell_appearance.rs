@@ -663,6 +663,7 @@ pub fn paint(w: &mut World, main: Entity, nav: Entity, tint: Color) {
         apply_finish(w, pane, content, recipes.strength, base);
     }
     apply_insets(w, recipes.inset);
+    apply_chrome(w, &recipes);
     paint_terminals(w, recipes.inset);
     for e in w.entities_with::<FloatingSurface>() {
         apply_floating(w, e, recipes.floating, recipes.strength);
@@ -733,19 +734,58 @@ fn apply_finish(
 /// instead of every surface carrying its own material. Changing the theme
 /// re-runs the appearance bridge, which restyles them on the next frame.
 fn apply_insets(w: &mut World, alpha: f32) {
+    apply_tokens(w, &[(Token::Raised, alpha)]);
+}
+
+/// Popovers frost what is behind them and let it through their overlay fill.
+const OVERLAY_ALPHA: f32 = 0.94;
+const OVERLAY_FROST: f32 = 24.;
+
+/// Set each token's alpha in both appearances, keeping its color.
+fn apply_tokens(w: &mut World, alphas: &[(Token, f32)]) {
     let Some(theme) = w.resource::<UiTheme>() else {
         return;
     };
-    let stale = [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light]
-        .into_iter()
-        .any(|a| (theme.palette.color(a, Token::Raised).a - alpha).abs() > 0.001);
+    let appearances = [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light];
+    let stale = alphas.iter().any(|(token, alpha)| {
+        appearances
+            .iter()
+            .any(|a| (theme.palette.color(*a, *token).a - alpha).abs() > 0.001)
+    });
     if !stale {
         return;
     }
     let theme = w.resource_mut::<UiTheme>().unwrap();
-    for a in [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light] {
-        let color = theme.palette.color(a, Token::Raised).with_alpha(alpha);
-        theme.palette.set(a, Token::Raised, color);
+    for (token, alpha) in alphas {
+        for a in appearances {
+            let color = theme.palette.color(a, *token).with_alpha(*alpha);
+            theme.palette.set(a, *token, color);
+        }
+    }
+}
+
+/// Selection washes, menus, palettes, selects, tooltips and toasts follow
+/// the look too: selection rows as translucent as an inset on the shell,
+/// popovers frosted under a translucent overlay fill.
+fn apply_chrome(w: &mut World, recipes: &Recipes) {
+    let floating = recipes.floating != Finish::Solid;
+    apply_tokens(
+        w,
+        &[
+            (
+                Token::Selected,
+                inset_alpha(recipes.shell_alpha, INSET_BASE),
+            ),
+            (
+                Token::Overlay,
+                if floating { OVERLAY_ALPHA } else { 1. },
+            ),
+        ],
+    );
+    // Zero frost draws no blur.
+    let frost = rndr_ui::OverlayFrost(if floating { OVERLAY_FROST } else { 0. });
+    if w.resource::<rndr_ui::OverlayFrost>() != Some(&frost) {
+        w.insert_resource(frost);
     }
 }
 
@@ -763,6 +803,11 @@ pub(crate) fn terminal_fill(theme: &UiTheme, alpha: f32) -> Color {
 }
 
 fn paint_terminals(w: &mut World, alpha: f32) {
+    let theme = w.resource::<UiTheme>().unwrap();
+    let palette = crate::theme::terminal_palette(theme);
+    if w.resource::<rndr_term::TerminalPalette>() != Some(&palette) {
+        w.insert_resource(palette);
+    }
     let fill = terminal_fill(w.resource::<UiTheme>().unwrap(), alpha);
     for e in w.entities_with::<rndr_term::Terminal>() {
         if w.get::<Color>(e) != Some(&fill) {
@@ -1005,33 +1050,70 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn terminal_ink_reads_on_every_themes_tinted_plane() {
-        let lum = |c: Color| {
-            let l = |v: f32| {
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            l(c.r) * 0.2126 + l(c.g) * 0.7152 + l(c.b) * 0.0722
-        };
+    fn terminal_palette_reads_on_every_themes_plane_and_keeps_hues_apart() {
+        use crate::theme::{ratio, terminal_palette};
         for swatch in crate::theme::swatches() {
-            let theme = UiTheme {
-                palette: crate::theme::resolve(&swatch.id).palette,
-                ..UiTheme::default()
-            };
-            let fill = terminal_fill(&theme, 1.);
-            let ink = rndr_core::tokens::MONO_TEXT;
-            let ratio = (lum(ink) + 0.05) / (lum(fill) + 0.05);
-            assert!(ratio >= 7., "{} terminal {ratio:.2}", swatch.id);
-            assert_eq!(terminal_fill(&theme, 0.7).a, 0.7);
+            for appearance in [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light] {
+                let theme = themed(&swatch.id, appearance);
+                let p = terminal_palette(&theme);
+                let tag = format!("{} {appearance:?}", swatch.id);
+                // The plane under default cells is the palette background.
+                let fill = terminal_fill(&theme, 1.);
+                assert_eq!(fill, p.background, "{tag}");
+                assert!(ratio(p.foreground, p.background) >= 4.5, "{tag} text");
+                for (i, c) in p.ansi.iter().enumerate() {
+                    let min = match i {
+                        0 => 1.,
+                        8 => 3.,
+                        _ => 4.5,
+                    };
+                    assert!(ratio(*c, p.background) >= min, "{tag} ansi {i}");
+                }
+                // Red, green, yellow, blue, magenta and cyan stay distinct.
+                for a in 1..7 {
+                    for b in a + 1..7 {
+                        let (x, y) = (p.ansi[a], p.ansi[b]);
+                        let d = (x.r - y.r).abs() + (x.g - y.g).abs() + (x.b - y.b).abs();
+                        assert!(d > 0.12, "{tag} ansi {a} vs {b}: {d:.2}");
+                    }
+                }
+            }
         }
         let high = UiTheme {
             contrast: Contrast::High,
             ..UiTheme::default()
         };
         assert_eq!(terminal_fill(&high, 0.5), rndr_core::tokens::MONO_SURFACE);
+        assert_eq!(terminal_palette(&high), rndr_term::TerminalPalette::default());
+    }
+
+    #[test]
+    fn selection_and_popovers_follow_the_look() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        let alpha = |w: &World, token| {
+            w.resource::<UiTheme>()
+                .unwrap()
+                .palette
+                .color(rndr_ui::Appearance::Dark, token)
+                .a
+        };
+        let glass = glass(55);
+        apply_chrome(w, &glass);
+        assert!(alpha(w, Token::Selected) < 1.);
+        assert_eq!(alpha(w, Token::Overlay), OVERLAY_ALPHA);
+        assert_eq!(
+            w.resource::<rndr_ui::OverlayFrost>(),
+            Some(&rndr_ui::OverlayFrost(OVERLAY_FROST))
+        );
+        let solid = Recipes::resolve(&Preferences::default(), true, false);
+        apply_chrome(w, &solid);
+        assert_eq!((alpha(w, Token::Selected), alpha(w, Token::Overlay)), (1., 1.));
+        assert_eq!(
+            w.resource::<rndr_ui::OverlayFrost>(),
+            Some(&rndr_ui::OverlayFrost(0.))
+        );
     }
 
     #[test]

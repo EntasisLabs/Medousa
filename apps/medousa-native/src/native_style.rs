@@ -1198,6 +1198,25 @@ pub fn landing(
 }
 
 /// An action you can take from a landing: icon square over a caption.
+/// A well that rests on a plane with the inset fill and a hairline, for a
+/// control that should read as an inset (and take the look's inset
+/// material) rather than an opaque tile. Put a quiet control inside it.
+pub fn inset_well(world: &mut World, parent: Entity, layout: Layout, radius: f32) -> Entity {
+    let well = node(world, parent, layout);
+    plane(world, well, raised());
+    world.insert(well, Radius(radius));
+    let line = color(world, stroke());
+    world.insert(
+        well,
+        Border {
+            color: line,
+            width: 1.,
+        },
+    );
+    world.insert(well, SemanticBorder(stroke()));
+    well
+}
+
 pub fn landing_tile(
     world: &mut World,
     parent: Entity,
@@ -1231,18 +1250,7 @@ pub fn landing_tile(
         height: Size::Px(52.),
         ..Layout::row()
     };
-    let well = node(world, tile, square);
-    plane(world, well, raised());
-    world.insert(well, Radius(14.));
-    let line = color(world, stroke());
-    world.insert(
-        well,
-        Border {
-            color: line,
-            width: 1.,
-        },
-    );
-    world.insert(well, SemanticBorder(stroke()));
+    let well = inset_well(world, tile, square, 14.);
     let mut props = ButtonProps::new(label, HostIntent::Command(id));
     props.variant = ButtonVariant::Quiet;
     props.enabled = enabled;

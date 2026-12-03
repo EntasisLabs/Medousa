@@ -236,14 +236,23 @@ pub fn mount(w: &mut World, parent: Entity) {
         layout.height = Size::Px(28.);
     }
     // One entry point for opening or creating anything in the focused pane.
-    let mut props = ButtonProps::new("Open or create…", HostIntent::Command(OPEN_PICKER));
-    props.variant = controls::ButtonVariant::Secondary;
-    let h = controls::Button::mount(w, sidebar, UiId(OPEN_PICKER), props).unwrap();
-    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
+    // An inset, so it takes the look's material instead of an opaque tile.
+    let field = Layout {
         width: Size::Fill,
         height: Size::Px(crate::native_style::ACTION_SIZE),
         ..Layout::row()
     };
+    let radius = w
+        .resource::<rndr_ui::RadiusScale>()
+        .copied()
+        .unwrap_or_default()
+        .of(rndr_ui::RadiusRole::Input);
+    let well = crate::native_style::inset_well(w, sidebar, field, radius);
+    let mut props = ButtonProps::new("Open or create…", HostIntent::Command(OPEN_PICKER));
+    props.variant = controls::ButtonVariant::Quiet;
+    let h = controls::Button::mount(w, well, UiId(OPEN_PICKER), props).unwrap();
+    *w.get_mut::<Layout>(h.root).unwrap() = field;
+    w.insert(h.root, Radius(radius));
     let catalog = column(w, sidebar);
     w.get_mut::<Layout>(catalog).unwrap().gap = 2.;
     w.insert(catalog, Scroll::default());
