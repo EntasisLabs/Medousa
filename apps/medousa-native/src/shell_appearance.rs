@@ -738,7 +738,7 @@ fn apply_insets(w: &mut World, alpha: f32) {
 }
 
 /// Popovers frost what is behind them and let it through their overlay fill.
-const OVERLAY_ALPHA: f32 = 0.94;
+const OVERLAY_ALPHA: f32 = 0.84;
 const OVERLAY_FROST: f32 = 24.;
 
 /// Set each token's alpha in both appearances, keeping its color.

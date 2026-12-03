@@ -1877,6 +1877,11 @@ fn popover_frost_visual_acceptance() {
             rndr_ui::OverlayChrome::default(),
         )
         .unwrap();
+        // Popups ease in on the wall clock; capture once the entrance is done.
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            app.update();
+        }
         render_dark(&mut app, name);
         let rect = *app.world().get::<Rect>(menu.root).unwrap();
         let blur = app.world().get::<BackdropBlur>(menu.root).map(|b| b.sigma());
