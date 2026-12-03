@@ -75,9 +75,9 @@ Open **Settings → Preferences → Wallpaper & material**. Choose a PNG, JPEG, 
 or GIF on this device. Medousa remembers the file location, so keep the file
 there or choose it again after moving it. The image fills the window behind a shared
 content panel. Workspace uses the same panel as Chat, including when panes
-are empty or split. **Remove wallpaper** restores the theme background.
+are empty or split. **Remove** restores the theme background.
 
-If the image doesn't sit right, frame it in the preview under the file name.
+If the image doesn't sit right, frame it in the preview above the file name.
 The preview has the window's shape and shows exactly what the window shows.
 Drag the image to move it, or click the preview and use the arrow keys. **Zoom**
 enlarges it up to four times, and the view never moves past the image's edges.

@@ -59,9 +59,6 @@ pub(crate) fn fallbacks(defaults: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// medousa-home offers two fallback slots.
-pub(crate) const FALLBACK_SLOTS: [&str; 2] = ["fallback.0", "fallback.1"];
-
 /// medousa-home's `CODING_RUNTIMES`: Medousa Coder, then the external
 /// agents.
 pub(crate) fn coding_runtimes() -> Vec<(&'static str, &'static str)> {

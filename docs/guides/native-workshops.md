@@ -30,12 +30,12 @@ overwritten by a successful connection.
 
 Use **Settings → Connection** only when you want to manage connections or change
 a view's source. A saved Personal connection can attach immediately. If its daemon
-is not running, **Set up / start Personal** deliberately uses the existing bundled
+is not running, **Set up** on its row deliberately uses the existing bundled
 startup/credential path. Launch does not download workloads, install another
 daemon, start an offline daemon, or borrow credentials from a different directory.
 
 To add another machine, enter its HTTP(S) address and paste the trusted pairing
-link generated on that workshop. Choose **Pair and save workshop**, then
+link generated on that workshop. Choose **Pair workshop**, then
 **Connect** on its saved row. This uses shared signed-link verification,
 per-workshop saved credentials, refresh, and LAN/Iroh routes. Sharing-only peer
 connections are not full client workspaces. Pasting a pairing link is supported;
@@ -50,10 +50,11 @@ retain their owning authority. Opening, renaming, deleting, sending, replying,
 approvals, attachments, streams, and caches follow that owner.
 
 New chat works directly with the restored destination. To change it deliberately,
-use **Settings → Connection**, choose **Chat**, then a saved source. This affects
+use **Settings → Connection → Where each view works** and pick a workshop next to
+**New chats**. This affects
 only future conversations, never retained chats or other views.
 
-The same optional settings control can change **Notes**, **Create**, **Reviews**,
+The same list can change **Notes**, **Create**, **Reviews**,
 or **Code** independently. There is no always-on source selector in those views.
 Notes and canvas reads/writes use the view's source, not a client-local filesystem
 or another daemon's vault.

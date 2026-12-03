@@ -39,7 +39,7 @@ impl Look {
 pub const LOOKS: [Look; 6] = [
     Look {
         label: "Studio",
-        blurb: "Opaque panels, the image as it is",
+        blurb: "Opaque panels, plain image",
         theme: Cow::Borrowed("medousa"),
         effect: Effect::Original,
         finish: Finish::Solid,
@@ -57,7 +57,7 @@ pub const LOOKS: [Look; 6] = [
     },
     Look {
         label: "Night glass",
-        blurb: "Clear glass, the image untouched",
+        blurb: "Clear glass, plain image",
         theme: Cow::Borrowed("tokyo-night"),
         effect: Effect::Original,
         finish: Finish::Glass,

@@ -1,6 +1,7 @@
 //! Concurrent workshop connections and view-local destinations. There is no
 //! application-wide selected daemon: chats retain their owner, and every other
 //! surface captures its own binding when it queues work.
+use crate::settings::kit;
 use crate::{
     auxiliary::Auxiliary,
     backend::{self, Command, Reply, Request, Update},
@@ -14,9 +15,8 @@ use medousa_desktop_host::{
 use medousa_sdk::MedousaClient;
 use rndr_core::*;
 use rndr_ui::{
-    Typography, UiId,
-    controls::{self, ButtonProps, HostIntent},
-    text,
+    controls::{ButtonVariant, HostIntent},
+    menu::{MenuAt, MenuEntry, MenuHandle, MenuItem, open_menu},
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
@@ -34,6 +34,11 @@ const VIEWS: [SurfaceId; 10] = [
     SurfaceId::Artifacts,
     SurfaceId::Terminal,
 ];
+/// Opens the menu of workshops for a view.
+const OPEN: u64 = 0x5753_5000;
+const SOURCE: u64 = 0x5753_3000;
+/// Menu items are a view's index times this, plus a workshop's.
+const PER_VIEW: u64 = 1000;
 const PAIR: u64 = 0x5753_0002;
 const RELOAD: u64 = 0x5753_0003;
 const CONNECT: u64 = 0x5753_1000;
@@ -95,7 +100,7 @@ enum Setup {
 impl Event for Setup {}
 struct Toolbar {
     root: Entity,
-    summary: Entity,
+    summary: String,
     body: Entity,
     dirty: bool,
     address: Option<Entity>,
@@ -103,6 +108,8 @@ struct Toolbar {
     address_draft: String,
     qr_draft: String,
     source_buttons: HashMap<u64, String>,
+    /// The menu of workshops a view may use, once one is open.
+    menu: Option<MenuHandle>,
     pairing: bool,
 }
 fn panel(w: &mut World, parent: Entity, layout: Layout) -> Entity {
@@ -110,75 +117,39 @@ fn panel(w: &mut World, parent: Entity, layout: Layout) -> Entity {
     set_parent(w, e, parent);
     e
 }
-fn label(w: &mut World, p: Entity, s: &str) -> Entity {
-    text(w, p, s, Typography::Caption).unwrap()
-}
-fn button(w: &mut World, p: Entity, id: u64, s: &str, on: bool) {
-    let mut props = ButtonProps::new(s, HostIntent::Command(id));
-    props.enabled = on;
-    let handle = controls::Button::mount(w, p, UiId(id), props).unwrap();
-    w.get_mut::<Layout>(handle.root).unwrap().width =
-        Size::Px((s.chars().count() as f32 * 7. + 28.).clamp(110., 320.));
-}
 pub fn mount(w: &mut World, parent: Entity) {
     let previous = w
         .resource::<Toolbar>()
         .map(|t| (t.address_draft.clone(), t.qr_draft.clone(), t.pairing));
-    let surface = rndr_ui::Surface::Content
-        .mount(w, parent, UiId(0x5753_ffff))
-        .unwrap();
-    *w.get_mut::<Layout>(surface.root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Hug,
-        ..Layout::column()
-    };
-    let root = surface.content;
-    *w.get_mut::<Layout>(root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Hug,
-        padding: 8.,
-        gap: 6.,
-        ..Layout::column()
-    };
-    let summary = label(w, root, "Connections");
-    let bar = panel(
+    let root = panel(
         w,
-        root,
+        parent,
         Layout {
             width: Size::Fill,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
-    label(
-        w,
-        bar,
-        "Saved connections are available together; changes below affect only the chosen view.",
-    );
-    let body = panel(
-        w,
-        root,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
+            gap: 20.,
             ..Layout::column()
         },
     );
     w.insert_resource(Toolbar {
         root,
-        summary,
-        body,
+        summary: String::new(),
+        body: root,
         dirty: true,
         address: None,
         qr: None,
         address_draft: previous.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
         qr_draft: previous.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
         source_buttons: HashMap::new(),
+        menu: None,
         pairing: previous.is_some_and(|p| p.2),
     });
     redraw(w);
+}
+/// Whether a menu is open over the panel, which must outlive it.
+pub(crate) fn choosing(w: &World) -> bool {
+    w.resource::<Toolbar>()
+        .and_then(|t| t.menu)
+        .is_some_and(|m| m.is_open(w))
 }
 fn read_registry() -> Result<WorkshopRegistry, String> {
     match std::fs::read(saved::workshops_registry_path()) {
@@ -896,26 +867,6 @@ pub(crate) fn receive(w: &mut World, reply: &Reply) -> bool {
     }
     true
 }
-fn field(w: &mut World, p: Entity, name: &str, value: &str) -> Entity {
-    let e = w.spawn((
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(30.),
-            padding: 6.,
-            ..Layout::column()
-        },
-        Label::new(value),
-        TextField,
-        Focusable,
-        Placeholder::new(name),
-        Semantics {
-            name: Some(name.into()),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, e, p);
-    e
-}
 fn persist(w: &World) {
     let s = w.resource::<Workshops>().unwrap();
     let prefs = crate::source_preferences::Preferences {
@@ -1050,6 +1001,16 @@ pub fn tick(w: &mut World) {
             t.dirty = true;
         }
     }
+    let menu = w.resource::<Toolbar>().and_then(|t| t.menu).map(|m| m.root);
+    let picked: Vec<u64> = events::<rndr_ui::menu::MenuPicked>(w)
+        .iter()
+        .filter(|e| Some(e.menu) == menu)
+        .map(|e| e.item)
+        .collect();
+    for item in picked {
+        action(w, &HostIntent::Command(VIEW + item / PER_VIEW));
+        action(w, &HostIntent::Command(SOURCE + item % PER_VIEW));
+    }
     // Text fields retain their draft across connection-status redraws.
     let fields = w.resource::<Toolbar>().map(|t| (t.address, t.qr));
     if let Some((address, qr)) = fields {
@@ -1082,6 +1043,7 @@ pub(crate) fn action(w: &mut World, event: &HostIntent) -> bool {
         return false;
     }
     let known = [RELOAD, PAIR].contains(&action)
+        || (OPEN..OPEN + VIEWS.len() as u64).contains(&action)
         || (VIEW..VIEW + VIEWS.len() as u64).contains(&action)
         || (CONNECT..CONNECT + 100).contains(&action)
         || (START..START + 100).contains(&action)
@@ -1093,6 +1055,9 @@ pub(crate) fn action(w: &mut World, event: &HostIntent) -> bool {
     if (VIEW..VIEW + VIEWS.len() as u64).contains(&action) {
         w.resource_mut::<Workshops>().unwrap().source_view = VIEWS[(action - VIEW) as usize];
         w.resource_mut::<Toolbar>().unwrap().dirty = true;
+    } else if (OPEN..OPEN + VIEWS.len() as u64).contains(&action) {
+        open_sources(w, action - OPEN);
+        return true;
     } else if action == RELOAD {
         reload(w);
     } else if action == PAIR {
@@ -1165,82 +1130,85 @@ pub(crate) fn action(w: &mut World, event: &HostIntent) -> bool {
     redraw(w);
     true
 }
-fn redraw(w: &mut World) {
-    if !w
-        .resource::<Toolbar>()
-        .is_some_and(|t| w.get::<Layout>(t.root).is_some())
-    {
-        return;
-    }
-    let surface = w.resource::<Workshops>().unwrap().source_view;
-    let s = w.resource::<Workshops>().unwrap();
-    let selected = if surface == SurfaceId::Chat {
+/// The workshop a view uses, or where new chats go.
+fn chosen(w: &World, view: SurfaceId) -> Option<String> {
+    let s = w.resource::<Workshops>()?;
+    if view == SurfaceId::Chat {
         s.destination.clone()
     } else {
-        s.bindings.get(&surface).map(|b| b.authority.clone())
-    };
-    let changeable = matches!(
-        surface,
-        SurfaceId::Chat
-            | SurfaceId::Notes
-            | SurfaceId::Code
-            | SurfaceId::Create
-            | SurfaceId::Reviews
-            | SurfaceId::Artifacts
-            | SurfaceId::Terminal
-    ) || selected.is_none();
-    let source = selected
-        .as_deref()
-        .map(|o| {
-            format!(
-                "{}{}",
-                source_label(w, o),
-                if s.clients.contains_key(o) {
-                    ""
-                } else {
-                    " (offline)"
-                }
-            )
-        })
-        .unwrap_or_else(|| "Choose a workshop".into());
-    let summary = if surface == SurfaceId::Chat {
-        format!("New chats: {source}")
-    } else {
-        format!("{surface:?} source: {source} · selection belongs only to this view")
-    };
-    let entries: Vec<_> = s
-        .entries
-        .iter()
-        .map(|e| {
-            (
-                e.saved.id.clone(),
-                e.saved.label.clone(),
-                e.status.clone(),
-                e.connecting,
-                e.owner.clone(),
-            )
-        })
-        .collect();
+        s.bindings.get(&view).map(|b| b.authority.clone())
+    }
+}
+/// Workshops that have said who they are, in saved order.
+fn owners(w: &World) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    let owners: Vec<_> = s
+    w.resource::<Workshops>()
+        .unwrap()
         .entries
         .iter()
         .filter_map(|e| e.owner.clone())
         .filter(|o| seen.insert(o.clone()))
+        .collect()
+}
+fn open_sources(w: &mut World, view: u64) {
+    let Some(anchor) = w
+        .entities_with::<SourcePicker>()
+        .into_iter()
+        .find(|e| w.get::<SourcePicker>(*e).is_some_and(|p| p.0 == view))
+    else {
+        return;
+    };
+    let current = chosen(w, VIEWS[view as usize]);
+    let items: Vec<MenuEntry> = owners(w)
+        .iter()
+        .enumerate()
+        .map(|(i, owner)| {
+            MenuItem::new(view * PER_VIEW + i as u64, source_label(w, owner))
+                .checked(current.as_ref() == Some(owner))
+                .into()
+        })
         .collect();
-    let summary_entity = w.resource::<Toolbar>().unwrap().summary;
-    if let Some(l) = w.get_mut::<Label>(summary_entity) {
-        if l.text != summary {
-            l.text = summary;
-            w.resource_mut::<Toolbar>().unwrap().dirty = true;
-        }
-    }
-    if !w.resource::<Toolbar>().unwrap().dirty {
+    let menu = open_menu(w, anchor, MenuAt::Below, &items).ok();
+    w.resource_mut::<Toolbar>().unwrap().menu = menu;
+}
+/// A view's workshop pop-up, by the view's place in [`VIEWS`].
+struct SourcePicker(u64);
+impl Component for SourcePicker {}
+
+fn redraw(w: &mut World) {
+    if !w
+        .resource::<Toolbar>()
+        .is_some_and(|t| w.get::<Layout>(t.root).is_some())
+        || choosing(w)
+    {
         return;
     }
+    let views: Vec<(String, bool)> = VIEWS
+        .into_iter()
+        .map(|view| {
+            let owner = chosen(w, view);
+            let changeable = !matches!(
+                view,
+                SurfaceId::Calendar | SurfaceId::Peers | SurfaceId::Settings
+            ) || owner.is_none();
+            let shown = owner.map_or("Choose a workshop".into(), |o| {
+                let offline = !w.resource::<Workshops>().unwrap().clients.contains_key(&o);
+                let note = if offline { " (offline)" } else { "" };
+                format!("{}{note}", source_label(w, &o))
+            });
+            (shown, changeable)
+        })
+        .collect();
+    let summary = format!("{views:?}");
     let t = w.resource_mut::<Toolbar>().unwrap();
+    if t.summary != summary {
+        t.summary = summary;
+        t.dirty = true;
+    }
+    if !t.dirty {
+        return;
+    }
     t.dirty = false;
-    t.source_buttons.clear();
     let body = t.body;
     let a = t.address_draft.clone();
     let qr = t.qr_draft.clone();
@@ -1251,121 +1219,120 @@ fn redraw(w: &mut World) {
     for child in children_of(w, body) {
         despawn(w, child);
     }
-    let views = panel(
+    let sources = owners(w);
+    let any = !sources.is_empty();
+    w.resource_mut::<Toolbar>().unwrap().source_buttons = sources
+        .into_iter()
+        .enumerate()
+        .map(|(i, owner)| (SOURCE + i as u64, owner))
+        .collect();
+
+    let card = kit::group(
         w,
         body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 4.,
-            ..Layout::column()
-        },
+        "Saved workshops",
+        "Connected workshops stay available together. Reconnecting one never redirects another.",
     );
-    for (i, view) in VIEWS.iter().enumerate() {
-        button(
+    let entries: Vec<_> = w
+        .resource::<Workshops>()
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.saved.id.clone(),
+                e.saved.label.clone(),
+                e.status.clone(),
+                e.connecting,
+                e.owner.is_some(),
+            )
+        })
+        .collect();
+    for (i, (id, name, status, busy, known)) in entries.into_iter().enumerate() {
+        let side = kit::row(w, card, &name, &status);
+        if id == saved::PERSONAL_WORKSHOP_ID && !known {
+            kit::command(
+                w,
+                side,
+                START + i as u64,
+                ButtonVariant::Secondary,
+                "Set up",
+                "Set up / start Personal".into(),
+                !busy,
+            );
+        }
+        let verb = if known { "Reconnect" } else { "Connect" };
+        kit::command(
             w,
-            views,
-            VIEW + i as u64,
-            &format!("{}{:?}", if *view == surface { "✓ " } else { "" }, view),
-            true,
-        );
-    }
-    let destinations = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    for (i, owner) in owners.iter().enumerate() {
-        let id = 0x5753_3000 + i as u64;
-        let name = source_label(w, owner);
-        button(
-            w,
-            destinations,
-            id,
-            &format!(
-                "{}{}",
-                if selected.as_ref() == Some(owner) {
-                    "✓ "
-                } else {
-                    ""
-                },
-                name
-            ),
-            changeable,
-        );
-        w.resource_mut::<Toolbar>()
-            .unwrap()
-            .source_buttons
-            .insert(id, owner.clone());
-    }
-    if !changeable {
-        label(
-            w,
-            body,
-            "This view keeps its launch binding for the window.",
-        );
-    }
-    label(
-        w,
-        body,
-        "Connected sources stay concurrently available. Reconnecting one never redirects another.",
-    );
-    for (i, (id, name, status, busy, owner)) in entries.into_iter().enumerate() {
-        let row = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 8.,
-                ..Layout::row()
-            },
-        );
-        label(w, row, &format!("{name} · {status}"));
-        button(
-            w,
-            row,
+            side,
             CONNECT + i as u64,
-            if owner.is_some() {
-                "Reconnect / refresh"
-            } else {
-                "Connect"
-            },
+            ButtonVariant::Secondary,
+            verb,
+            format!("{verb} {name}"),
             !busy,
         );
-        if id == saved::PERSONAL_WORKSHOP_ID && owner.is_none() {
-            button(w, row, START + i as u64, "Set up / start Personal", !busy);
-        }
     }
-    button(w, body, RELOAD, "Reload saved connections", true);
-    label(
+    if !note.is_empty() {
+        kit::note(w, card, &note);
+    }
+    let side = kit::actions(w, card);
+    kit::command(
+        w,
+        side,
+        RELOAD,
+        ButtonVariant::Secondary,
+        "Reload list",
+        "Reload saved connections".into(),
+        true,
+    );
+
+    let card = kit::group(
         w,
         body,
-        "Add a workshop using its trusted pairing link. Address and pairing link must refer to that same workshop; no data is copied.",
+        "Where each view works",
+        "Each view keeps its own workshop. Changing one leaves the others alone.",
     );
-    let address = field(w, body, "Workshop HTTP(S) address", &a);
-    let q = field(w, body, "Trusted pairing link", &qr);
-    w.insert(q, Secure);
+    for (i, (view, (shown, changeable))) in VIEWS.into_iter().zip(views).enumerate() {
+        let name = if view == SurfaceId::Chat {
+            "New chats".into()
+        } else {
+            format!("{view:?}")
+        };
+        if !changeable {
+            kit::fact(w, card, &name, &shown);
+            continue;
+        }
+        let side = kit::row(w, card, &name, "");
+        let spoken = format!("{name}: {shown}");
+        let root = kit::popup_button(w, side, OPEN + i as u64, &shown, spoken, any);
+        w.insert(root, SourcePicker(i as u64));
+    }
+
+    let card = kit::group(
+        w,
+        body,
+        "Add a workshop",
+        "The address and pairing link must belong to the same workshop. No data is copied.",
+    );
+    let side = kit::row(w, card, "Address", "");
+    let address = kit::input(w, side, "Workshop HTTP(S) address", &a, "https://…", false);
+    let side = kit::row(w, card, "Pairing link", "From a workshop you trust");
+    let q = kit::input(w, side, "Trusted pairing link", &qr, "", true);
     let t = w.resource_mut::<Toolbar>().unwrap();
     t.address = Some(address);
     t.qr = Some(q);
-    button(
+    let side = kit::actions(w, card);
+    kit::command(
         w,
-        body,
+        side,
         PAIR,
+        ButtonVariant::Primary,
         if pairing {
             "Pairing…"
         } else {
-            "Pair and save workshop"
+            "Pair workshop"
         },
+        "Pair and save workshop".into(),
         !pairing,
     );
-    if !note.is_empty() {
-        label(w, body, &note);
-    }
 }

@@ -2,10 +2,7 @@
 //! in are separate disclosures inside the same provider card.
 use super::*;
 use medousa_types::{ChatGptAuthMethod as Method, ChatGptOAuthStatusResponse as Status};
-use rndr_ui::{
-    UiId,
-    controls::{Button, ButtonProps, ButtonVariant},
-};
+use rndr_ui::controls::ButtonVariant;
 
 const CHATGPT_LOGO: u64 = 0x4347_5054_4c4f_474f;
 const GITHUB_LOGO: u64 = 0x4748_5542_4c4f_474f;
@@ -69,23 +66,7 @@ fn account_button(
     variant: ButtonVariant,
     enabled: bool,
 ) -> Entity {
-    let id = next();
-    let mut props = ButtonProps::new(title, HostIntent::Command(id));
-    props.variant = variant;
-    props.enabled = enabled;
-    let h = Button::mount(w, parent, UiId(id), props).unwrap();
-    w.insert(
-        h.root,
-        visual::FitLabel {
-            label: h.label,
-            extra: 10.,
-            min: 64.,
-            max: 320.,
-        },
-    );
-    w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(30.);
-    s.actions.insert(id, action);
-    h.root
+    push(w, parent, s, variant, title, title.into(), action, enabled)
 }
 
 fn card_content(
@@ -176,7 +157,7 @@ fn card_content(
             ..Layout::column()
         },
     );
-    label(w, names, header.title, Typography::Heading);
+    label(w, names, header.title, Typography::Emphasis);
     let sub = quiet(w, names, header.detail);
     w.get_mut::<Label>(sub).unwrap().overflow = TextOverflow::Ellipsis;
     let state = header.state;

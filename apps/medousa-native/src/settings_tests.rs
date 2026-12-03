@@ -16,10 +16,24 @@ fn texts(w: &World) -> Vec<String> {
         .collect()
 }
 
-/// A Settings control by its spoken name. Other surfaces may have one by
-/// the same name (Peers has its own pairing QR), so only Settings counts.
+/// A Settings control by its spoken name, in its open menu first. Other
+/// surfaces may have one by the same name (Peers has its own pairing QR), so
+/// only Settings counts.
 fn named(w: &World, name: &str) -> Option<Entity> {
     let root = state(w).map(|s| s.root);
+    let menu = state(w)
+        .and_then(|s| s.menu)
+        .filter(|(m, _)| m.is_open(w))
+        .map(|(m, _)| m.root);
+    if let Some(menu) = menu
+        && let Some(item) = w.entities_with::<Semantics>().into_iter().find(|e| {
+            w.get::<Semantics>(*e).and_then(|s| s.name.as_deref()) == Some(name)
+                && *e != menu
+                && crate::surfaces::descendant(w, *e, menu)
+        })
+    {
+        return Some(item);
+    }
     w.entities_with::<Semantics>().into_iter().find(|e| {
         w.has::<Focusable>(*e)
             && w.get::<Semantics>(*e).and_then(|s| s.name.as_deref()) == Some(name)
@@ -71,7 +85,10 @@ fn click(app: &mut App, name: &str) {
         }
         app.update();
     }
-    let r = r.unwrap_or_else(|| panic!("{name} laid out"));
+    press(app, r.unwrap_or_else(|| panic!("{name} laid out")));
+}
+
+fn press(app: &mut App, r: Rect) {
     let at = [r.x + r.w / 2., r.y + r.h / 2.];
     for (pressed, down, released) in [
         (true, true, false),
@@ -185,7 +202,6 @@ fn a_look_sets_theme_effect_and_material_in_one_press() {
             .starts_with("Selected"),
     );
     // Changing a part of the look leaves it: no card claims the result.
-    click(&mut app, "Wallpaper & material: Theme background");
     click(&mut app, "Solid");
     for look in &crate::looks::LOOKS {
         let card = named(app.world(), look.label).unwrap();
@@ -200,7 +216,6 @@ fn dragging_the_framing_preview_moves_the_wallpaper_not_the_page() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app();
     load_test_wallpaper(&mut app, dir.path());
-    click(&mut app, "Wallpaper & material: wallpaper.png");
     // Zoom in so there is room to move vertically too.
     let zoom = named(app.world(), "Zoom").unwrap();
     rndr_core::send(
@@ -260,7 +275,6 @@ fn dragging_the_framing_preview_moves_the_wallpaper_not_the_page() {
 fn navigation_material_controls_work_without_a_workshop() {
     use crate::shell_appearance::{Appearance, Finish};
     let mut app = app();
-    click(&mut app, "Wallpaper & material: Theme background");
     click(&mut app, "Frosted");
     assert_eq!(
         app.world().resource::<Appearance>().unwrap().prefs.finish,
@@ -498,6 +512,23 @@ fn settings_visual_acceptance() {
             rndr_paint::frame(&mut app);
         }
         shoot(&mut app, "agent");
+        let model = named(app.world(), "Conversation model: claude-opus-5-5").unwrap();
+        let menu = state(app.world())
+            .unwrap()
+            .actions
+            .iter()
+            .find(|(_, a)| matches!(a, Action::Menu(Some(x), _) if *x == model))
+            .map(|(id, _)| *id)
+            .unwrap();
+        action(app.world_mut(), &HostIntent::Command(menu));
+        // The menu fades in on the wall clock.
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            rndr_paint::frame(&mut app);
+        }
+        shoot(&mut app, "agent-menu");
+        let menu = state(app.world()).unwrap().menu.unwrap().0;
+        menu.close(app.world_mut());
         with_state(app.world_mut(), |_, s| {
             s.open.remove("model");
             s.open.remove("stance");
@@ -866,6 +897,20 @@ fn settings_visual_acceptance() {
             rndr_paint::frame(&mut app);
         }
         shoot(&mut app, "channels");
+        let dir = tempfile::tempdir().unwrap();
+        let _workshops = crate::workshops::install_fixture(
+            app.world_mut(),
+            dir.path().join("sources.json"),
+            &[("owner-a", "Studio"), ("owner-b", "Laptop")],
+        );
+        with_state(app.world_mut(), |_, s| {
+            s.section = Section::Connection;
+            s.redraw = true;
+        });
+        for _ in 0..4 {
+            rndr_paint::frame(&mut app);
+        }
+        shoot(&mut app, "workshops");
     }
 }
 
@@ -1022,12 +1067,9 @@ fn agent_open() -> App {
 #[test]
 fn stance_and_depth_save_to_the_workshop_defaults() {
     let mut app = agent_open();
-    let t = texts(app.world());
-    assert!(
-        t.iter()
-            .any(|x| x == "Default · Standard · claude-opus-5-5"),
-        "{t:?}"
-    );
+    for expected in ["Stance: Default", "Depth: Standard"] {
+        assert!(named(app.world(), expected).is_some(), "{expected}");
+    }
     click(&mut app, "Stance: Default");
     click(&mut app, "Direct");
     let s = state(app.world()).unwrap();
@@ -1055,14 +1097,88 @@ fn stance_and_depth_save_to_the_workshop_defaults() {
 fn the_conversation_model_is_picked_from_the_engine_models() {
     let mut app = agent_open();
     click(&mut app, "Conversation model: claude-opus-5-5");
-    click(&mut app, "gpt-6 · openai");
+    click(&mut app, "gpt-6");
     let s = state(app.world()).unwrap();
     assert_eq!(
         agent::role(s.defaults.as_ref().unwrap(), "main"),
         Some(("openai".into(), "gpt-6".into()))
     );
-    assert!(!s.open.contains("model"), "the list closes on a pick");
+    assert!(
+        !s.menu.unwrap().0.is_open(app.world()),
+        "the list closes on a pick"
+    );
     assert!(matches!(s.patching, Some((_, agent::Patch::Model(..)))));
+}
+
+#[test]
+fn a_view_changes_workshop_from_its_own_menu() {
+    let mut app = app();
+    let dir = tempfile::tempdir().unwrap();
+    let _workshops = crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("owner-a", "Studio"), ("owner-b", "Laptop")],
+    );
+    show_connection_fixture(app.world_mut());
+    app.update();
+    click(&mut app, "Notes: Choose a workshop");
+    assert!(crate::workshops::choosing(app.world()));
+    with_state(app.world_mut(), |_, s| s.redraw = true);
+    app.update();
+    let w = app.world();
+    let item = w
+        .entities_with::<Semantics>()
+        .into_iter()
+        .find(|e| w.get::<Semantics>(*e).unwrap().name.as_deref() == Some("Laptop"))
+        .expect("offered");
+    let r = *w.get::<Rect>(item).unwrap();
+    press(&mut app, r);
+    app.update();
+    let bound = crate::workshops::binding(app.world(), crate::surfaces::SurfaceId::Notes);
+    assert_eq!(bound.unwrap().authority, "owner-b");
+    let w = app.world();
+    let shown = w.entities_with::<Semantics>().into_iter().any(|e| {
+        let name = w.get::<Semantics>(e).unwrap().name.as_deref();
+        name.is_some_and(|n| n.starts_with("Notes: Laptop"))
+    });
+    assert!(shown, "the row says so");
+}
+
+#[test]
+fn a_page_waits_to_redraw_while_its_menu_is_open() {
+    let mut app = agent_open();
+    let anchor = named(app.world(), "Stance: Default").unwrap();
+    click(&mut app, "Stance: Default");
+    with_state(app.world_mut(), |_, s| s.redraw = true);
+    for _ in 0..3 {
+        app.update();
+    }
+    let menu = state(app.world()).unwrap().menu.unwrap().0;
+    assert!(menu.is_open(app.world()));
+    assert!(app.world().is_alive(anchor), "the menu keeps its anchor");
+    menu.close(app.world_mut());
+    app.update();
+    assert!(!app.world().is_alive(anchor), "then the page catches up");
+}
+
+#[test]
+fn a_long_model_catalog_opens_one_provider_at_a_time() {
+    let mut app = agent_open();
+    let mut all: Vec<_> = (0..300)
+        .map(|i| ("openrouter".to_string(), format!("m-{i}")))
+        .collect();
+    all.push(("openai".into(), "gpt-6".into()));
+    crate::ui::set_models(app.world_mut(), all);
+    with_state(app.world_mut(), |_, s| s.redraw = true);
+    app.update();
+    click(&mut app, "Conversation model: claude-opus-5-5");
+    click(&mut app, "openai");
+    click(&mut app, "gpt-6");
+    let s = state(app.world()).unwrap();
+    assert_eq!(
+        agent::role(s.defaults.as_ref().unwrap(), "main"),
+        Some(("openai".into(), "gpt-6".into()))
+    );
 }
 
 fn mcp_status(local: bool) -> medousa_desktop_host::mcp::Status {
@@ -1115,13 +1231,14 @@ fn mcp_lists_servers_and_edits_wait_for_a_restart() {
     let mut app = mcp_open(true);
     let t = texts(app.world());
     for expected in [
-        "Running · 1 connected · 12 tools",
+        "Running",
+        "1 connected · 12 tools",
         "github · Connected · 12 tools",
         "linear · Off",
     ] {
         assert!(t.iter().any(|x| x == expected), "{expected} in {t:?}");
     }
-    click(&mut app, "Turn off GitHub");
+    click(&mut app, "GitHub");
     let (serial, restart) = state(app.world())
         .unwrap()
         .mcp_busy
@@ -1148,7 +1265,8 @@ fn mcp_lists_servers_and_edits_wait_for_a_restart() {
 #[test]
 fn removing_a_server_takes_a_second_press() {
     let mut app = mcp_open(true);
-    click(&mut app, "Remove Linear");
+    click(&mut app, "Options for Linear");
+    click(&mut app, "Remove…");
     assert_eq!(
         state(app.world()).unwrap().mcp_confirm.as_deref(),
         Some("linear")
@@ -1167,7 +1285,7 @@ fn removing_a_server_takes_a_second_press() {
 fn a_workshop_elsewhere_manages_its_own_servers() {
     let app = mcp_open(false);
     let w = app.world();
-    assert!(named(w, "Turn off GitHub").is_none());
+    assert!(named(w, "GitHub").is_none());
     assert!(named(w, "Restart gateway").is_none());
     assert!(
         texts(w)
@@ -1613,12 +1731,6 @@ fn saved(app: &mut App) {
 #[test]
 fn runtime_controls_pick_toggle_and_step_one_field_at_a_time() {
     let mut app = runtime_open(serde_json::json!({ "slice_hot_window_turns": 9 }));
-    let t = texts(app.world());
-    assert!(
-        t.iter()
-            .any(|x| x == "Flexible · When needed · Shell off · Versions off · 30 rounds"),
-        "{t:?}"
-    );
     click(&mut app, "Tool posture: Flexible");
     click(&mut app, "Careful");
     let s = state(app.world()).unwrap();
@@ -1739,10 +1851,6 @@ fn sharing_open() -> App {
 fn sharing_turns_shared_mode_on_and_lists_paired_phones() {
     let mut app = sharing_open();
     let t = texts(app.world());
-    assert!(
-        t.iter().any(|x| x == "Personal · phone, peers & channels"),
-        "{t:?}"
-    );
     assert!(t.iter().any(|x| x == "Pixel"));
     click(&mut app, "Shared mode");
     let busy = state(app.world())
@@ -1758,10 +1866,7 @@ fn sharing_turns_shared_mode_on_and_lists_paired_phones() {
     );
     app.update();
     let t = texts(app.world());
-    assert!(
-        t.iter().any(|x| x == "Shared · phone, peers & channels"),
-        "{t:?}"
-    );
+    assert!(t.iter().any(|x| x == "Shared mode"), "{t:?}");
     assert!(
         t.iter()
             .any(|x| x == "Seats via Phone invites · admin user:root")
@@ -2216,7 +2321,8 @@ fn editing_a_remote_server_fills_the_form_and_keeps_its_token_hidden() {
     use medousa_desktop_host::mcp::{Transport, Upsert};
     let mut app = mcp_open(true);
     app.world_mut().insert_resource(Viewport::new(1200., 1600.));
-    click(&mut app, "Edit GitHub");
+    click(&mut app, "Options for GitHub");
+    click(&mut app, "Edit");
     let loading = state(app.world())
         .unwrap()
         .mcp_form
@@ -2468,11 +2574,11 @@ fn fallback_models_and_coding_runtime_save_one_change_at_a_time() {
     }));
     click(&mut app, "Fallback models");
     assert!(
-        named(app.world(), "Change second fallback").is_none(),
+        named(app.world(), "Second fallback: None").is_none(),
         "one slot at a time"
     );
-    click(&mut app, "Change first fallback");
-    click(&mut app, "gpt-6 · openai");
+    click(&mut app, "First fallback: None");
+    click(&mut app, "gpt-6");
     assert_eq!(
         patch_in_flight(&app),
         agent::Patch::Fallback(0, Some(("openai".into(), "gpt-6".into())))
@@ -2482,10 +2588,11 @@ fn fallback_models_and_coding_runtime_save_one_change_at_a_time() {
         !state(app.world()).unwrap().open.contains("fallback.0"),
         "the picker closes"
     );
-    assert!(named(app.world(), "Change second fallback").is_some());
+    assert!(named(app.world(), "Second fallback: None").is_some());
 
     click(&mut app, "Coding runtime");
-    click(&mut app, "Add Codex fallback");
+    click(&mut app, "Add fallback");
+    click(&mut app, "Codex");
     assert_eq!(
         patch_in_flight(&app),
         agent::Patch::Field(
@@ -2494,7 +2601,8 @@ fn fallback_models_and_coding_runtime_save_one_change_at_a_time() {
         )
     );
     saved(&mut app);
-    click(&mut app, "Add Cursor fallback");
+    click(&mut app, "Add fallback");
+    click(&mut app, "Cursor");
     saved(&mut app);
     click(&mut app, "Move Cursor earlier");
     assert_eq!(
@@ -2518,6 +2626,7 @@ fn a_stage_route_is_edited_and_saved_with_the_rest_kept() {
         .collect();
     let mut app = agent_extras_open(serde_json::json!({ "stage_routing": matrix }));
     click(&mut app, "Stage routing");
+    click(&mut app, "Stage: Lead");
     click(&mut app, "Verifier");
     assert_eq!(field_text(app.world(), "Model"), "a");
     click(&mut app, "Fallback chain");
@@ -2571,6 +2680,7 @@ fn mode_suggestions_and_artifact_cleanup_save_through_the_engine() {
     click(&mut app, "Mode suggestions");
     let t = texts(app.world());
     assert!(t.iter().any(|x| x == "30 s"), "{t:?}");
+    click(&mut app, "Accept suggestions: Never — ask me");
     click(&mut app, "Task-scoped only");
     assert!(state(app.world()).unwrap().mode_busy.is_some());
     click(&mut app, "Artifacts");
@@ -3097,7 +3207,6 @@ fn looks_visual_acceptance() {
     assert_eq!(state(app.world()).unwrap().theme, "ember");
     // Capture only: the disclosure's own click is covered above.
     with_state(app.world_mut(), |_, s| {
-        s.open.insert("shell-appearance");
         s.redraw = true;
     });
     app.update();

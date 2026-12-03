@@ -377,26 +377,6 @@ impl Num {
     }
 }
 
-/// The section's one-line summary, as medousa-home builds it.
-pub(crate) fn summary(d: &Value) -> String {
-    format!(
-        "{} · {} · {} · {} · {} rounds",
-        POSTURE.chosen(d).1,
-        SPECIALIST.chosen(d).1,
-        if SHELL_TOOLS.on(d) {
-            "Shell on"
-        } else {
-            "Shell off"
-        },
-        if d["vault_git_enabled"].as_bool().unwrap_or(false) {
-            "Versions on"
-        } else {
-            "Versions off"
-        },
-        TOOL_ROUNDS.value(d).round() as u64,
-    )
-}
-
 /// Shell tools are on with nothing listed: any command basename can run.
 pub(crate) fn shell_unguarded(d: &Value) -> bool {
     SHELL_TOOLS.on(d)
@@ -574,10 +554,10 @@ mod tests {
     #[test]
     fn an_empty_record_reads_as_medousa_home_defaults() {
         let d = json!({});
-        assert_eq!(
-            summary(&d),
-            "Flexible · When needed · Shell off · Versions off · 30 rounds"
-        );
+        assert_eq!(POSTURE.chosen(&d).1, "Flexible");
+        assert_eq!(SPECIALIST.chosen(&d).1, "When needed");
+        assert!(!SHELL_TOOLS.on(&d));
+        assert_eq!(TOOL_ROUNDS.value(&d).round(), 30.);
         assert_eq!(BACKEND.chosen(&d).1, "Surreal (memory)");
         assert_eq!(WEB_SEARCH.chosen(&d).1, "Auto (capability order)");
         assert!(SEARCH_FALLBACKS.on(&d));

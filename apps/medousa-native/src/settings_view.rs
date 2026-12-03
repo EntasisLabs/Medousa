@@ -5,10 +5,18 @@ use crate::native_style as visual;
 use medousa_types::ExternalProvider;
 use rndr_ui::{Token, Typography, UiColor, UiStyle, text};
 
-const TILE_W: f32 = 148.;
+#[path = "settings_accounts_view.rs"]
+mod accounts_view;
+#[path = "settings_kit.rs"]
+pub(crate) mod kit;
+use accounts_view::{chatgpt_account, review_account};
+pub(super) use kit::SwitchAction;
+use kit::*;
+
+const TILE_W: f32 = 153.;
 const TILE_H: f32 = 76.;
 /// A look card and the miniature window inside it.
-const LOOK_W: f32 = 212.;
+const LOOK_W: f32 = 206.;
 const LOOK_H: f32 = 152.;
 const SCENE_H: f32 = 100.;
 /// An image effect tile and its thumbnail.
@@ -16,12 +24,6 @@ const EFFECT_W: f32 = 100.;
 const EFFECT_H: f32 = 84.;
 /// Package progress bar length.
 const BAR: f32 = 320.;
-
-fn panel(w: &mut World, parent: Entity, layout: Layout) -> Entity {
-    let e = w.spawn((layout,));
-    set_parent(w, e, parent);
-    e
-}
 
 pub(super) fn mount(w: &mut World, root: Entity) -> (Entity, Entity) {
     let nav = panel(
@@ -62,7 +64,7 @@ pub(super) fn mount(w: &mut World, root: Entity) -> (Entity, Entity) {
             width: Size::Px(720.),
             height: Size::Hug,
             padding: 28.,
-            gap: 10.,
+            gap: 20.,
             ..Layout::column()
         },
     );
@@ -86,19 +88,6 @@ fn quiet(w: &mut World, p: Entity, value: &str) -> Entity {
         },
     );
     e
-}
-
-fn heading(w: &mut World, p: Entity, value: &str) {
-    panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(6.),
-            ..Layout::row()
-        },
-    );
-    label(w, p, value, Typography::Emphasis);
 }
 
 fn button(
@@ -141,12 +130,43 @@ fn nav(w: &mut World, s: &mut State) {
             } else {
                 "Medousa"
             };
+            if section.machine() {
+                panel(
+                    w,
+                    nav,
+                    Layout {
+                        width: Size::Fill,
+                        height: Size::Px(10.),
+                        ..Layout::row()
+                    },
+                );
+            }
             let h = label(w, nav, name, Typography::Secondary);
             visual::section_heading(w, h);
         }
         let h = button(w, nav, s, section.label(), Action::Section(section), true);
-        w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
         w.remove::<visual::FitLabel>(h.root);
+        w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
+        if let Some(b) = w.get_mut::<LabelBox>(h.label) {
+            b.inset_x = 32.;
+        }
+        let glyph = text(
+            w,
+            h.root,
+            &section.icon().scalar().to_string(),
+            Typography::Label,
+        )
+        .unwrap();
+        w.insert(
+            glyph,
+            Absolute {
+                left: Some(10.),
+                top: Some(8.),
+                ..Default::default()
+            },
+        );
+        w.insert(glyph, visual::IconSize(16.));
+        w.insert(glyph, rndr_core::IgnorePointer);
         if section == s.section {
             mark(w, h.root);
         }
@@ -295,267 +315,78 @@ fn pinned(
     }
 }
 
-/// medousa-home's summary trigger: what is chosen now, with Change to open
-/// its picker in place. Returns whether it is open.
-#[allow(clippy::too_many_arguments)]
-fn summary(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    key: &'static str,
-    kicker: &str,
-    title: &str,
-    meta: &str,
-    swatch: Option<[Color; 3]>,
-    enabled: bool,
-) -> bool {
-    let open = s.open.contains(key);
-    let h = button(
-        w,
-        p,
-        s,
-        &format!("{kicker}: {title}"),
-        Action::Toggle(key),
-        enabled,
-    );
-    w.remove::<visual::FitLabel>(h.root);
-    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Px(70.),
-        ..Layout::column()
-    };
-    fill_layers(w, h.root);
-    card(w, h.root);
-    w.insert(
-        h.label,
-        UiStyle {
-            foreground: Some(UiColor::Explicit(Color::rgba(0., 0., 0., 0.))),
-            ..Default::default()
-        },
-    );
-    if open {
-        mark(w, h.root);
-    }
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.description = if open {
-            "Close".into()
-        } else {
-            "Change".into()
-        };
-    }
-    let mut left = 14.;
-    if let Some(colors) = swatch {
-        let strip = w.spawn((
-            Layout {
-                width: Size::Px(54.),
-                height: Size::Px(30.),
-                ..Layout::row()
-            },
-            Absolute {
-                left: Some(14.),
-                top: Some(20.),
-                ..Default::default()
-            },
-            Radius(6.),
-        ));
-        set_parent(w, strip, h.root);
-        for (i, color) in colors.into_iter().enumerate() {
-            let block = w.spawn((
-                Layout {
-                    width: if i == 2 { Size::Px(14.) } else { Size::Fill },
-                    height: Size::Fill,
-                    ..Layout::row()
-                },
-                color,
-            ));
-            set_parent(w, block, strip);
-        }
-        left = 82.;
-    }
-    pinned(
-        w,
-        h.root,
-        kicker,
-        Typography::Secondary,
-        Some(left),
-        None,
-        10.,
-        None,
-        true,
-    );
-    pinned(
-        w,
-        h.root,
-        title,
-        Typography::Emphasis,
-        Some(left),
-        None,
-        27.,
-        Some(480.),
-        false,
-    );
-    if !meta.is_empty() {
-        pinned(
-            w,
-            h.root,
-            meta,
-            Typography::Secondary,
-            Some(left),
-            None,
-            47.,
-            Some(480.),
-            true,
-        );
-    }
-    pinned(
-        w,
-        h.root,
-        if open { "Close" } else { "Change" },
-        Typography::Secondary,
-        None,
-        Some(14.),
-        26.,
-        None,
-        true,
-    );
-    open
-}
-
-/// medousa-home's "more" disclosure: a title, what it holds, and a chevron.
-/// Returns whether it is open.
-fn more(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    key: &'static str,
-    title: &str,
-    meta: &str,
-) -> bool {
-    let open = s.open.contains(key);
-    let h = button(w, p, s, title, Action::Toggle(key), true);
-    w.remove::<visual::FitLabel>(h.root);
-    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Fill,
-        height: Size::Px(40.),
-        ..Layout::column()
-    };
-    fill_layers(w, h.root);
-    card(w, h.root);
-    w.insert(
-        h.label,
-        UiStyle {
-            foreground: Some(UiColor::Explicit(Color::rgba(0., 0., 0., 0.))),
-            ..Default::default()
-        },
-    );
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.description = format!("{}. {meta}", if open { "Expanded" } else { "Collapsed" });
-    }
-    pinned(
-        w,
-        h.root,
-        title,
-        Typography::Emphasis,
-        Some(12.),
-        None,
-        11.,
-        None,
-        false,
-    );
-    if !meta.is_empty() {
-        pinned(
-            w,
-            h.root,
-            meta,
-            Typography::Secondary,
-            None,
-            Some(40.),
-            12.,
-            None,
-            true,
-        );
-    }
-    let chevron = if open {
-        Icon::ChevronUp
-    } else {
-        Icon::ChevronDown
-    };
-    pinned(
-        w,
-        h.root,
-        &chevron.scalar().to_string(),
-        Typography::Secondary,
-        None,
-        Some(14.),
-        12.,
-        None,
-        true,
-    );
-    open
-}
-
-fn look(w: &mut World, s: &mut State, body: Entity) {
-    heading(w, body, "Plain folder autosave");
-    use crate::code::folders::Autosave;
-    let current = crate::shell_appearance::folder_autosave(w);
-    for (mode, name) in [
-        (Autosave::Off, "Off"),
-        (Autosave::Delay, "After a delay"),
-        (Autosave::Focus, "When focus leaves"),
-    ] {
-        button(w, body, s, name, Action::Autosave(mode), mode != current);
-    }
-    heading(w, body, "Look");
-    quiet(
-        w,
-        body,
-        "Light and dark follow your system. Wallpaper and shell materials are saved on this device.",
-    );
+fn look(w: &mut World, s: &mut State, page: Entity) {
     let dark = w
         .resource::<rndr_ui::UiTheme>()
         .is_some_and(|t| t.appearance == rndr_ui::Appearance::Dark);
     let swatches = crate::theme::swatches();
-    let current = swatches.iter().find(|t| t.id == s.theme).cloned();
-    let (title, colors) = current.as_ref().map_or((s.theme.clone(), None), |t| {
+    let current = swatches.iter().find(|t| t.id == s.theme);
+    let (title, colors) = current.map_or((s.theme.clone(), None), |t| {
         (t.label.clone(), Some(if dark { t.dark } else { t.light }))
     });
+    let body = group(
+        w,
+        page,
+        "Look",
+        "A look sets a theme, image effect and panel material together. Light and dark follow your system.",
+    );
+    looks(w, s, body);
+    let open = s.open.contains("theme");
     let meta = if s.saving.is_some() {
         "Saving…"
     } else {
-        "25 themes, shared with every Medousa app"
+        &title
     };
-    looks(w, s, body);
-    if summary(w, body, s, "theme", "Theme", &title, meta, colors, true) {
-        let grid = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 8.,
-                ..Layout::row()
-            },
-        );
-        w.insert(grid, Wrap { line_gap: 8. });
+    disclosure(
+        w,
+        body,
+        s,
+        "Theme",
+        format!("Theme: {title}"),
+        meta,
+        colors,
+        open,
+        Action::Toggle("theme"),
+    );
+    if open {
+        let grid = tiles(w, body);
         for swatch in &swatches {
             tile(w, grid, s, swatch, dark);
         }
     }
-    shell_look(w, s, body);
-    if more(
+    shell_look(w, s, page);
+
+    use crate::code::folders::Autosave;
+    let body = group(w, page, "Files", "");
+    let current = crate::shell_appearance::folder_autosave(w);
+    let modes = [
+        (
+            Autosave::Off,
+            "Off",
+            "Files in plain folders save when you ask",
+        ),
+        (
+            Autosave::Delay,
+            "After a delay",
+            "Files in plain folders save shortly after you stop typing",
+        ),
+        (
+            Autosave::Focus,
+            "When focus leaves",
+            "Files in plain folders save when you move elsewhere",
+        ),
+    ];
+    let (_, shown, hint) = modes.iter().find(|(m, ..)| *m == current).unwrap();
+    let choices = modes
+        .iter()
+        .map(|(m, name, _)| offer(name, "", Action::Autosave(*m), *m == current))
+        .collect();
+    pick_row(w, body, s, "Autosave", hint, shown, choices, true);
+    quiet(
         w,
-        body,
-        s,
-        "prefs-more",
-        "More preferences",
-        "Code, activity, proofreading",
-    ) {
-        quiet(
-            w,
-            body,
-            "Code, task activity, proofreading and everyday options are coming to this app soon. Until then, change them in the original Medousa app.",
-        );
-    }
+        page,
+        "Task activity, proofreading and everyday options are still in the original Medousa app.",
+    );
 }
 
 /// Looks: each card is a live miniature of the app in that look, over the
@@ -566,22 +397,7 @@ fn looks(w: &mut World, s: &mut State, body: Entity) {
     let Some(prefs) = w.resource::<shell::Appearance>().map(|a| a.prefs.clone()) else {
         return;
     };
-    quiet(
-        w,
-        body,
-        "Each look sets a theme, image effect and panel material together. Pick one, then tune it below.",
-    );
-    let grid = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
-    w.insert(grid, Wrap { line_gap: 8. });
+    let grid = tiles(w, body);
     let mut chosen = false;
     let mut cards: Vec<(looks::Look, Option<usize>)> = LOOKS
         .iter()
@@ -875,7 +691,7 @@ fn hide_label(w: &mut World, label: Entity) {
     );
 }
 
-fn shell_look(w: &mut World, s: &mut State, body: Entity) {
+fn shell_look(w: &mut World, s: &mut State, page: Entity) {
     use crate::shell_appearance::{self as shell, Adjustment, Edit, Effect, Finish};
     let Some(state) = w.resource::<shell::Appearance>() else {
         return;
@@ -888,19 +704,12 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
         .as_ref()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str());
-    if !summary(
+    let body = group(
         w,
-        body,
-        s,
-        "shell-appearance",
+        page,
         "Wallpaper & material",
-        file.unwrap_or("Theme background"),
-        prefs.finish.label(),
-        None,
-        true,
-    ) {
-        return;
-    }
+        "What sits behind the app, and how its panels are made. Saved on this device.",
+    );
     if w.resource::<rndr_ui::UiTheme>()
         .is_some_and(|t| t.contrast == rndr_ui::Contrast::High)
     {
@@ -912,7 +721,16 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
     }
     let framed = file.is_some() && shell::has_wallpaper(w);
     if framed {
-        shell::framer(w, body, (664., 300.));
+        let middle = panel(
+            w,
+            body,
+            Layout {
+                width: Size::Fill,
+                ..Layout::column()
+            },
+        );
+        w.insert(middle, Align::center());
+        shell::framer(w, middle, (636., 290.));
         quiet(
             w,
             body,
@@ -920,147 +738,82 @@ fn shell_look(w: &mut World, s: &mut State, body: Entity) {
         );
         shell::slider(w, body, Adjustment::Zoom);
     }
-    let row = appearance_row(w, body);
-    button(
-        w,
-        row,
-        s,
-        if busy {
-            "Loading image…"
-        } else {
-            "Choose image…"
-        },
-        Action::Appearance(Edit::Choose),
-        !busy,
-    );
-    if prefs.wallpaper.is_some() {
-        button(
-            w,
-            row,
-            s,
-            "Remove wallpaper",
-            Action::Appearance(Edit::Remove),
-            true,
-        );
-    }
+    let side = row(w, body, "Wallpaper", file.unwrap_or("Theme background"));
     if framed {
         // Always offered: a drag moves the framing without redrawing here.
-        button(
+        act(
             w,
-            row,
+            side,
             s,
             "Reset framing",
             Action::Appearance(Edit::ResetFraming),
             true,
         );
     }
+    if prefs.wallpaper.is_some() {
+        named_button(
+            w,
+            side,
+            s,
+            "Remove",
+            "Remove wallpaper".into(),
+            Action::Appearance(Edit::Remove),
+            true,
+        );
+    }
+    let (shown, spoken) = if busy {
+        ("Loading…", "Loading image…")
+    } else {
+        ("Choose…", "Choose image…")
+    };
+    named_button(
+        w,
+        side,
+        s,
+        shown,
+        spoken.into(),
+        Action::Appearance(Edit::Choose),
+        !busy,
+    );
     if !notice.is_empty() {
         quiet(w, body, &notice);
     }
     if prefs.wallpaper.is_some() {
-        label(w, body, "Image effect", Typography::Emphasis);
-        let row = appearance_row(w, body);
+        part(w, body);
+        label(w, body, "Image effect", Typography::Label);
+        let grid = tiles(w, body);
         for effect in Effect::ALL {
-            effect_tile(w, row, s, effect, effect == prefs.effect);
+            effect_tile(w, grid, s, effect, effect == prefs.effect);
         }
         shell::slider(w, body, Adjustment::Fade);
     }
-    label(w, body, "Panel material", Typography::Emphasis);
-    let row = appearance_row(w, body);
-    for finish in [Finish::Solid, Finish::Frosted, Finish::Glass] {
-        let h = button(
-            w,
-            row,
-            s,
-            finish.label(),
-            Action::Appearance(Edit::Finish(finish)),
-            true,
-        );
-        if finish == prefs.finish {
-            mark(w, h.root);
-        }
-    }
+    let side = row(
+        w,
+        body,
+        "Panel material",
+        if shell::legibility_boosted(w) {
+            "A little denser over this image so text stays readable"
+        } else {
+            "Sidebars, toolbars and cards"
+        },
+    );
+    let finishes = [Finish::Solid, Finish::Frosted, Finish::Glass]
+        .map(|f| {
+            (
+                f.label().to_string(),
+                Action::Appearance(Edit::Finish(f)),
+                f == prefs.finish,
+            )
+        })
+        .into();
+    segments(w, side, s, finishes, true);
     if prefs.finish != Finish::Solid {
         shell::slider(w, body, Adjustment::Strength);
     }
-    if shell::legibility_boosted(w) {
-        quiet(
-            w,
-            body,
-            "Panels are a little denser over this image so text stays readable.",
-        );
-    }
 }
-fn appearance_row(w: &mut World, body: Entity) -> Entity {
-    let row = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    w.insert(row, Wrap { line_gap: 6. });
-    row
-}
-
-/// One fact: a quiet name and its value on the same line.
-fn fact(w: &mut World, p: Entity, name: &str, value: &str) {
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 12.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        row,
-        Align {
-            items: Items::Center,
-            justify: Justify::Start,
-        },
-    );
-    let n = text(w, row, name, Typography::Secondary).unwrap();
-    w.get_mut::<Layout>(n).unwrap().width = Size::Px(180.);
-    w.insert(
-        n,
-        UiStyle {
-            foreground: Some(Token::Tertiary.into()),
-            ..Default::default()
-        },
-    );
-    let v = text(w, row, value, Typography::Label).unwrap();
-    w.get_mut::<Layout>(v).unwrap().width = Size::Fill;
-    w.get_mut::<Label>(v).unwrap().overflow = TextOverflow::Wrap;
-}
-
-fn connection(w: &mut World, s: &mut State, body: Entity) {
-    let top = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        top,
-        Align {
-            items: Items::Center,
-            justify: Justify::SpaceBetween,
-        },
-    );
-    let h = text(w, top, "Workshop", Typography::Emphasis).unwrap();
-    w.get_mut::<Layout>(h).unwrap().width = Size::Fill;
+fn connection(w: &mut World, s: &mut State, page: Entity) {
     let reading = !s.reading.is_empty();
-    button(w, top, s, "Refresh", Action::Refresh, !reading);
+    let body = group(w, page, "Workshop", "");
     match s.workshop.clone() {
         Some(ws) => {
             fact(w, body, "Name", &ws.label);
@@ -1082,7 +835,7 @@ fn connection(w: &mut World, s: &mut State, body: Entity) {
             quiet(w, body, "No active workshop is set up.");
         }
     }
-    heading(w, body, "Engine");
+    let body = group(w, page, "Engine", "");
     match s.health.clone() {
         Some(h) => {
             fact(w, body, "Status", &h.status);
@@ -1096,7 +849,7 @@ fn connection(w: &mut World, s: &mut State, body: Entity) {
             };
             fact(w, body, "Version", &build);
             let detail = format!("{} tools · {}", h.tool_registry_count, h.backend);
-            if more(w, body, s, "engine-more", "Engine details", &detail) {
+            if let Some(body) = more(w, body, s, "engine-more", "Engine details", &detail) {
                 if !h.active_profile_display_name.is_empty() {
                     fact(w, body, "Profile", &h.active_profile_display_name);
                 }
@@ -1118,47 +871,18 @@ fn connection(w: &mut World, s: &mut State, body: Entity) {
             );
         }
     }
-    heading(w, body, "This app");
-    fact(w, body, "Version", env!("CARGO_PKG_VERSION"));
+    fact(w, body, "This app", env!("CARGO_PKG_VERSION"));
     if w.resource::<crate::workshops::Workshops>().is_some() {
-        heading(w, body, "Connections");
-        crate::workshops::mount(w, body);
+        crate::workshops::mount(w, page);
     }
 }
 
-/// A titled choice with a hint, as medousa-home's preference choices.
-#[allow(clippy::too_many_arguments)]
-fn choice(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    name: &str,
-    hint: &str,
-    a: Action,
-    chosen: bool,
-    enabled: bool,
-) {
-    let h = button(w, p, s, name, a, enabled);
-    w.remove::<visual::FitLabel>(h.root);
-    w.get_mut::<Layout>(h.root).unwrap().width = Size::Px(200.);
-    if chosen {
-        mark(w, h.root);
-    }
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.description = if chosen {
-            format!("Selected. {hint}")
-        } else {
-            hint.to_string()
-        };
-    }
-}
-
-fn agent_section(w: &mut World, s: &mut State, body: Entity) {
+fn agent_section(w: &mut World, s: &mut State, page: Entity) {
     use super::agent::{self as a, Patch};
     let Some(defaults) = s.defaults.clone() else {
         quiet(
             w,
-            body,
+            page,
             if s.defaults_reading.is_some() {
                 "Reading…"
             } else {
@@ -1171,156 +895,78 @@ fn agent_section(w: &mut World, s: &mut State, body: Entity) {
     let depth = a::depth(&defaults);
     let stances = a::stances(&defaults);
     let main = a::role(&defaults, "main");
-    let stance_name = stances
-        .iter()
-        .find(|(id, ..)| *id == stance)
-        .map_or(stance.clone(), |(_, n, _)| n.clone());
-    let depth_name = a::DEPTHS
-        .iter()
-        .find(|(id, ..)| *id == depth)
-        .map_or(depth.clone(), |(_, n, _)| n.to_string());
-    let model_name = main
-        .as_ref()
-        .map_or("No model chosen".into(), |(_, m)| m.clone());
-    quiet(
-        w,
-        body,
-        &format!("{stance_name} · {depth_name} · {model_name}"),
-    );
     let idle = s.patching.is_none();
 
-    heading(w, body, "Answers");
-    quiet(
+    let body = group(
         w,
-        body,
+        page,
+        "Answers",
         "Stance and how deep she goes. Saved for this workshop.",
     );
-    let stance_hint = stances
+    let (name, hint) = stances
         .iter()
         .find(|(id, ..)| *id == stance)
-        .map(|(_, _, h)| h.clone())
-        .unwrap_or_default();
-    if summary(
-        w,
-        body,
-        s,
-        "stance",
-        "Stance",
-        &stance_name,
-        &stance_hint,
-        None,
-        idle,
-    ) {
-        let grid = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 6.,
-                ..Layout::row()
-            },
-        );
-        w.insert(grid, Wrap { line_gap: 6. });
-        for (id, name, hint) in &stances {
-            choice(
-                w,
-                grid,
-                s,
+        .map_or((stance.clone(), String::new()), |(_, n, h)| {
+            (n.clone(), h.clone())
+        });
+    let choices = stances
+        .iter()
+        .map(|(id, name, hint)| {
+            offer(
                 name,
                 hint,
                 Action::Agent(Patch::Stance(id.clone())),
                 *id == stance,
-                idle,
-            );
-        }
-    }
-    let depth_hint = a::DEPTHS
+            )
+        })
+        .collect();
+    pick_row(w, body, s, "Stance", &hint, &name, choices, idle);
+    let (name, hint) = a::DEPTHS
         .iter()
         .find(|(id, ..)| *id == depth)
-        .map_or("", |(_, _, h)| h)
-        .to_string();
-    if summary(
-        w,
-        body,
-        s,
-        "depth",
-        "Depth",
-        &depth_name,
-        &depth_hint,
-        None,
-        idle,
-    ) {
-        let grid = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 6.,
-                ..Layout::row()
-            },
-        );
-        w.insert(grid, Wrap { line_gap: 6. });
-        for (id, name, hint) in a::DEPTHS {
-            choice(
-                w,
-                grid,
-                s,
+        .map_or((depth.as_str(), ""), |(_, n, h)| (n, h));
+    let choices = a::DEPTHS
+        .iter()
+        .map(|(id, name, hint)| {
+            offer(
                 name,
                 hint,
-                Action::Agent(Patch::Depth(id.into())),
-                id == depth,
-                idle,
-            );
-        }
-    }
+                Action::Agent(Patch::Depth((*id).into())),
+                *id == depth,
+            )
+        })
+        .collect();
+    pick_row(w, body, s, "Depth", hint, name, choices, idle);
 
-    heading(w, body, "Models & providers");
-    quiet(
+    let body = group(
         w,
-        body,
+        page,
+        "Models & providers",
         "Who answers. The other roles follow it unless set apart.",
     );
-    let provider = main.as_ref().map_or(String::new(), |(p, _)| p.clone());
-    if summary(
+    let shown = main
+        .as_ref()
+        .map_or("No model chosen".into(), |(_, m)| m.clone());
+    let hint = match &main {
+        _ if crate::workshops::settings_models(w).is_empty() => {
+            "No models are available yet. Add a key under Provider keys."
+        }
+        Some((provider, _)) => provider,
+        None => "",
+    };
+    let side = row(w, body, "Conversation model", hint);
+    let list = models(w, s, vec![], main.as_ref(), |p, m| {
+        Action::Agent(Patch::Model(p, m))
+    });
+    popup(
         w,
-        body,
+        side,
         s,
-        "model",
-        "Conversation model",
-        &model_name,
-        &provider,
-        None,
+        &shown,
+        format!("Conversation model: {shown}"),
+        list,
         idle,
-    ) {
-        let models = crate::workshops::settings_models(w);
-        if models.is_empty() {
-            quiet(
-                w,
-                body,
-                "No models are available yet. Add a key under Provider keys below.",
-            );
-        }
-        for (provider, model) in models {
-            let chosen = main
-                .as_ref()
-                .is_some_and(|(p, m)| *p == provider && *m == model);
-            let h = button(
-                w,
-                body,
-                s,
-                &format!("{model} · {provider}"),
-                Action::Agent(Patch::Model(provider.clone(), model.clone())),
-                idle,
-            );
-            w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
-            w.remove::<visual::FitLabel>(h.root);
-            if chosen {
-                mark(w, h.root);
-            }
-        }
-    }
+    );
     let roles: Vec<(&str, String)> = [
         ("vision", "Sees images"),
         ("imageGeneration", "Makes images"),
@@ -1344,14 +990,12 @@ fn agent_section(w: &mut World, s: &mut State, body: Entity) {
         1 => "1 set apart".into(),
         k => format!("{k} set apart"),
     };
-    if more(w, body, s, "roles", "Other roles", &meta) {
+    if let Some(body) = more(w, body, s, "roles", "Other roles", &meta) {
         for (name, value) in &roles {
             fact(w, body, name, value);
         }
     }
-    if s.patching.is_some() {
-        quiet(w, body, "Saving…");
-    }
+    fallback_models(w, s, body, &defaults, idle);
     let keys = match s.providers.as_ref().map(|r| r.keyed()) {
         Some(0) => "No keys yet".to_string(),
         Some(1) => "1 provider with a key".into(),
@@ -1359,15 +1003,14 @@ fn agent_section(w: &mut World, s: &mut State, body: Entity) {
         None if s.providers_reading.is_some() => "Reading…".into(),
         None => String::new(),
     };
-    if more(w, body, s, "providers", "Provider keys", &keys) {
+    if let Some(body) = more(w, body, s, "providers", "Provider keys", &keys) {
         provider_keys(w, s, body);
     }
-    agent_extras(w, s, body, &defaults, idle);
+    agent_extras(w, s, page, &defaults, idle);
 }
 
-/// Fallback models, coding runtime, stage routing, mode suggestions and
-/// artifact cleanup, each behind its own disclosure.
-fn agent_extras(
+/// What answers when the conversation model can’t.
+fn fallback_models(
     w: &mut World,
     s: &mut State,
     body: Entity,
@@ -1375,81 +1018,52 @@ fn agent_extras(
     idle: bool,
 ) {
     use super::agent as a;
-    // Fallback models.
     let fallbacks = a::fallbacks(defaults);
     let meta = match fallbacks.len() {
         0 => "None".to_string(),
         n => format!("{n} set"),
     };
-    if more(w, body, s, "fallbacks", "Fallback models", &meta) {
-        quiet(
-            w,
-            body,
-            "Tried in order when the conversation model can’t answer.",
+    let Some(body) = more(w, body, s, "fallbacks", "Fallback models", &meta) else {
+        return;
+    };
+    quiet(
+        w,
+        body,
+        "Tried in order when the conversation model can’t answer.",
+    );
+    // A second fallback follows a first.
+    for (i, title) in ["First fallback", "Second fallback"]
+        .into_iter()
+        .enumerate()
+        .take(fallbacks.len() + 1)
+    {
+        let current = fallbacks.get(i);
+        let (shown, hint) = current.map_or(("None", ""), |(p, m)| (m, p));
+        let none = offer(
+            "None",
+            "",
+            Action::Agent(a::Patch::Fallback(i, None)),
+            current.is_none(),
         );
-        for (i, slot) in a::FALLBACK_SLOTS.iter().enumerate() {
-            // A second fallback follows a first.
-            if i > fallbacks.len() {
-                break;
-            }
-            let current = fallbacks.get(i);
-            let title = if i == 0 {
-                "First fallback"
-            } else {
-                "Second fallback"
-            };
-            let side = runtime_row(
-                w,
-                body,
-                title,
-                &current.map_or("None".to_string(), |(p, m)| format!("{m} · {p}")),
-            );
-            let open = s.open.contains(slot);
-            named_button(
-                w,
-                side,
-                s,
-                if open { "Close" } else { "Change" },
-                format!("Change {}", title.to_lowercase()),
-                Action::Toggle(slot),
-                idle,
-            );
-            if !open {
-                continue;
-            }
-            if current.is_some() {
-                let h = button(
-                    w,
-                    body,
-                    s,
-                    "None",
-                    Action::Agent(a::Patch::Fallback(i, None)),
-                    idle,
-                );
-                w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
-                w.remove::<visual::FitLabel>(h.root);
-            }
-            for (provider, model) in crate::workshops::settings_models(w) {
-                let h = button(
-                    w,
-                    body,
-                    s,
-                    &format!("{model} · {provider}"),
-                    Action::Agent(a::Patch::Fallback(
-                        i,
-                        Some((provider.clone(), model.clone())),
-                    )),
-                    idle,
-                );
-                w.get_mut::<Layout>(h.root).unwrap().width = Size::Fill;
-                w.remove::<visual::FitLabel>(h.root);
-                if current == Some(&(provider, model)) {
-                    mark(w, h.root);
-                }
-            }
-        }
+        let list = models(w, s, vec![none], current, |p, m| {
+            Action::Agent(a::Patch::Fallback(i, Some((p, m))))
+        });
+        let side = row(w, body, title, hint);
+        popup(w, side, s, shown, format!("{title}: {shown}"), list, idle);
     }
+}
 
+/// Coding runtime, stage routing, mode suggestions and
+/// artifact cleanup, each behind its own disclosure.
+fn agent_extras(
+    w: &mut World,
+    s: &mut State,
+    page: Entity,
+    defaults: &serde_json::Value,
+    idle: bool,
+) {
+    use super::agent as a;
+    let body = group(w, page, "How she works", "");
     // Coding runtime.
     let (preferred, coding_fallbacks) = a::coding(defaults);
     let all = a::coding_runtimes();
@@ -1458,7 +1072,7 @@ fn agent_extras(
             .find(|(i, _)| *i == id)
             .map_or(id.to_string(), |(_, l)| l.to_string())
     };
-    if more(w, body, s, "coding", "Coding runtime", &name(&preferred)) {
+    if let Some(body) = more(w, body, s, "coding", "Coding runtime", &name(&preferred)) {
         quiet(
             w,
             body,
@@ -1467,38 +1081,50 @@ fn agent_extras(
         let set = |p: &str, f: &[String]| {
             Action::Agent(a::Patch::Field("coding_runtime", a::coding_value(p, f)))
         };
-        let row = panel(
+        let choices = all
+            .iter()
+            .map(|(id, label_)| {
+                let rest: Vec<String> = coding_fallbacks
+                    .iter()
+                    .filter(|f| f != id)
+                    .cloned()
+                    .collect();
+                offer(label_, "", set(id, &rest), *id == preferred)
+            })
+            .collect();
+        pick_row(
             w,
             body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 6.,
-                ..Layout::row()
-            },
+            s,
+            "Preferred runtime",
+            "",
+            &name(&preferred),
+            choices,
+            idle,
         );
-        w.insert(row, Wrap { line_gap: 6. });
-        for (id, label_) in &all {
-            let rest: Vec<String> = coding_fallbacks
-                .iter()
-                .filter(|f| f != id)
-                .cloned()
-                .collect();
-            let h = button(w, row, s, label_, set(id, &rest), idle);
-            if *id == preferred {
-                mark(w, h.root);
-            }
-        }
-        label(w, body, "Fallbacks", Typography::Label);
-        quiet(
+        let side = row(
             w,
             body,
+            "Fallbacks",
             if coding_fallbacks.is_empty() {
                 "None — Medousa reports the blocker if the preferred runtime is unavailable."
             } else {
                 "Tried in order before work starts."
             },
         );
+        let remaining = all
+            .iter()
+            .filter(|(id, _)| *id != preferred && !coding_fallbacks.iter().any(|f| f == id))
+            .map(|(id, label_)| {
+                let mut next = coding_fallbacks.clone();
+                next.push(id.to_string());
+                offer(label_, "", set(&preferred, &next), false)
+            })
+            .collect::<Vec<_>>();
+        if !remaining.is_empty() {
+            let list = entries(s, vec![(String::new(), remaining)]);
+            popup(w, side, s, "Add", "Add fallback".into(), list, idle);
+        }
         for (i, f) in coding_fallbacks.iter().enumerate() {
             let (line, col) = split_row(w, body);
             label(
@@ -1520,61 +1146,34 @@ fn agent_extras(
                 .filter(|x| *x != f)
                 .cloned()
                 .collect();
-            named_button(
-                w,
-                line,
-                s,
-                "↑",
-                format!("Move {} earlier", name(f)),
-                set(&preferred, &up),
-                idle && i > 0,
-            );
-            named_button(
-                w,
-                line,
-                s,
-                "↓",
-                format!("Move {} later", name(f)),
-                set(&preferred, &down),
-                idle && i + 1 < coding_fallbacks.len(),
-            );
-            named_button(
-                w,
-                line,
-                s,
-                "Remove",
-                format!("Remove {} fallback", name(f)),
-                set(&preferred, &without),
-                idle,
-            );
-        }
-        let remaining: Vec<_> = all
-            .iter()
-            .filter(|(id, _)| *id != preferred && !coding_fallbacks.iter().any(|f| f == id))
-            .collect();
-        if !remaining.is_empty() {
-            let row = panel(
-                w,
-                body,
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Hug,
-                    gap: 6.,
-                    ..Layout::row()
-                },
-            );
-            w.insert(row, Wrap { line_gap: 6. });
-            for (id, label_) in remaining {
-                let mut more_f = coding_fallbacks.clone();
-                more_f.push(id.to_string());
-                named_button(
+            for (glyph, spoken, next, can) in [
+                (
+                    Icon::ArrowUp,
+                    format!("Move {} earlier", name(f)),
+                    &up,
+                    i > 0,
+                ),
+                (
+                    Icon::ArrowDown,
+                    format!("Move {} later", name(f)),
+                    &down,
+                    i + 1 < coding_fallbacks.len(),
+                ),
+                (
+                    Icon::X,
+                    format!("Remove {} fallback", name(f)),
+                    &without,
+                    true,
+                ),
+            ] {
+                icon(
                     w,
-                    row,
+                    line,
                     s,
-                    &format!("+ {label_}"),
-                    format!("Add {label_} fallback"),
-                    set(&preferred, &more_f),
-                    idle,
+                    glyph,
+                    &spoken,
+                    set(&preferred, next),
+                    idle && can,
                 );
             }
         }
@@ -1585,7 +1184,7 @@ fn agent_extras(
         .iter()
         .find(|(k, _)| *k == s.stage)
         .map_or("Lead", |(_, n)| n);
-    if more(w, body, s, "stages", "Stage routing", stage_name) {
+    if let Some(body) = more(w, body, s, "stages", "Stage routing", stage_name) {
         quiet(
             w,
             body,
@@ -1600,23 +1199,11 @@ fn agent_extras(
                 );
             }
             Some((provider, model, chain)) => {
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Fill,
-                        height: Size::Hug,
-                        gap: 6.,
-                        ..Layout::row()
-                    },
-                );
-                w.insert(row, Wrap { line_gap: 6. });
-                for (key, n) in a::STAGES {
-                    let h = button(w, row, s, n, Action::Stage(key), true);
-                    if key == s.stage {
-                        mark(w, h.root);
-                    }
-                }
+                let choices = a::STAGES
+                    .iter()
+                    .map(|(key, n)| offer(n, "", Action::Stage(key), *key == s.stage))
+                    .collect();
+                pick_row(w, body, s, "Stage", "", stage_name, choices, true);
                 s.drafts.entry("stage.provider").or_insert(provider);
                 s.drafts.entry("stage.model").or_insert(model);
                 s.drafts.entry("stage.chain").or_insert(chain.join(", "));
@@ -1657,23 +1244,12 @@ fn agent_extras(
         Some(Err(_)) => "Unavailable".into(),
         None => String::new(),
     };
-    if more(w, body, s, "modes", "Mode suggestions", &mode_meta) {
+    if let Some(body) = more(w, body, s, "modes", "Mode suggestions", &mode_meta) {
         match s.mode_policy.clone() {
             Some(Ok(policy)) => {
                 use medousa_types::AgentModeAutoAccept as Auto;
                 let free = s.mode_busy.is_none();
-                quiet(w, body, "How much transition authority Medousa has.");
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Fill,
-                        height: Size::Hug,
-                        gap: 6.,
-                        ..Layout::row()
-                    },
-                );
-                for (auto, name, hint) in [
+                let modes = [
                     (Auto::Never, "Never — ask me", "Every switch waits for you"),
                     (
                         Auto::Task,
@@ -1681,20 +1257,21 @@ fn agent_extras(
                         "Accepts switches inside a task",
                     ),
                     (Auto::All, "All suggestions", "Accepts every switch"),
-                ] {
-                    let mut next = policy.clone();
-                    next.auto_accept = auto;
-                    choice(
-                        w,
-                        row,
-                        s,
-                        name,
-                        hint,
-                        Action::ModePolicy(next),
-                        policy.auto_accept == auto,
-                        free,
-                    );
-                }
+                ];
+                let (_, shown, hint) = modes
+                    .iter()
+                    .find(|(auto, ..)| *auto == policy.auto_accept)
+                    .unwrap();
+                let choices = modes
+                    .iter()
+                    .map(|(auto, name, hint)| {
+                        let mut next = policy.clone();
+                        next.auto_accept = *auto;
+                        let on = policy.auto_accept == *auto;
+                        offer(name, hint, Action::ModePolicy(next), on)
+                    })
+                    .collect();
+                pick_row(w, body, s, "Accept suggestions", hint, shown, choices, free);
                 let secs = policy.proposal_ttl_seconds;
                 let step = |dir: i64| {
                     super::runtime::preset(&MODE_TTLS, secs as i64, dir).map(|v| {
@@ -1731,7 +1308,7 @@ fn agent_extras(
         Some(Err(_)) => "Unavailable".into(),
         None => String::new(),
     };
-    if more(w, body, s, "artifacts", "Artifacts", &art_meta) {
+    if let Some(body) = more(w, body, s, "artifacts", "Artifacts", &art_meta) {
         match s.artifacts.clone() {
             Some(Ok(status)) => {
                 let st = status.settings;
@@ -1807,49 +1384,6 @@ fn duration(secs: u64) -> String {
     }
 }
 
-/// A value with − and + buttons, which step to the given actions.
-#[allow(clippy::too_many_arguments)]
-fn stepper(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    title: &str,
-    hint: &str,
-    shown: &str,
-    less: Option<Action>,
-    more_: Option<Action>,
-    enabled: bool,
-) {
-    let side = runtime_row(w, p, title, hint);
-    let none = || Action::Toggle("");
-    let has_less = less.is_some();
-    let has_more = more_.is_some();
-    named_button(
-        w,
-        side,
-        s,
-        "−",
-        format!("Less {}", title.to_lowercase()),
-        less.unwrap_or_else(none),
-        enabled && has_less,
-    );
-    let v = label(w, side, shown, Typography::Label);
-    w.get_mut::<Layout>(v).unwrap().width = Size::Hug;
-    named_button(
-        w,
-        side,
-        s,
-        "+",
-        format!("More {}", title.to_lowercase()),
-        more_.unwrap_or_else(none),
-        enabled && has_more,
-    );
-}
-
-#[path = "settings_accounts_view.rs"]
-mod accounts_view;
-use accounts_view::{chatgpt_account, review_account};
-
 /// Each provider with its key and base URL; one opens at a time.
 fn provider_keys(w: &mut World, s: &mut State, body: Entity) {
     let Some(read) = s.providers.clone() else {
@@ -1873,15 +1407,16 @@ fn provider_keys(w: &mut World, s: &mut State, body: Entity) {
         }
         let name = super::providers::label(&e);
         let open = s.provider_open.as_deref() == Some(e.id.as_str());
-        let side = runtime_row(w, body, &name, &read.summary(&e));
-        named_button(
+        disclosure(
             w,
-            side,
+            body,
             s,
-            if open { "Close" } else { "Edit" },
+            &name,
             format!("{} {name}", if open { "Close" } else { "Edit" }),
+            &read.summary(&e),
+            None,
+            open,
             Action::Provider(e.id.clone()),
-            true,
         );
         if open {
             provider_form(w, s, body, &e, &read, &name);
@@ -1905,17 +1440,7 @@ fn provider_form(
     name: &str,
 ) {
     use super::providers as p;
-    let form = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            padding: 12.,
-            ..Layout::column()
-        },
-    );
+    let form = well(w, body);
     quiet(w, form, &e.blurb);
     let custom = e.id == p::CUSTOM;
     if custom {
@@ -1973,34 +1498,13 @@ fn provider_form(
         );
     }
     let idle = s.provider_busy.is_none();
-    let row = panel(
-        w,
-        form,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    named_button(
-        w,
-        row,
-        s,
-        if s.provider_busy.is_some() {
-            "Saving…"
-        } else {
-            "Save"
-        },
-        format!("Save {name}"),
-        Action::SaveProvider,
-        idle,
-    );
+    let side = actions(w, form);
     if p::allows_key(e) && has_key {
-        if s.provider_clear {
+        let asking = s.provider_clear;
+        if asking {
             named_button(
                 w,
-                row,
+                side,
                 s,
                 "Cancel",
                 format!("Keep {name} key"),
@@ -2008,24 +1512,31 @@ fn provider_form(
                 true,
             );
         }
-        named_button(
+        let (shown, spoken) = if asking {
+            ("Clear key?", format!("Confirm clearing {name} key"))
+        } else {
+            ("Clear key", format!("Clear {name} key"))
+        };
+        removal(
             w,
-            row,
+            side,
             s,
-            if s.provider_clear {
-                "Clear key?"
-            } else {
-                "Clear key"
-            },
-            if s.provider_clear {
-                format!("Confirm clearing {name} key")
-            } else {
-                format!("Clear {name} key")
-            },
+            asking,
+            shown,
+            spoken,
             Action::ClearProviderKey,
             idle,
         );
     }
+    primary(
+        w,
+        side,
+        s,
+        if idle { "Save" } else { "Saving…" },
+        format!("Save {name}"),
+        Action::SaveProvider,
+        idle,
+    );
     if !s.provider_note.is_empty() {
         let note = s.provider_note.clone();
         label(w, form, &note, Typography::Label);
@@ -2062,55 +1573,6 @@ fn accounts(w: &mut World, s: &mut State, body: Entity) {
     }
 }
 
-/// A row with its content column on the left and controls on the right.
-fn split_row(w: &mut World, p: Entity) -> (Entity, Entity) {
-    let line = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            padding: 6.,
-            gap: 12.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        line,
-        Align {
-            items: Items::Center,
-            justify: Justify::Start,
-        },
-    );
-    let col = panel(
-        w,
-        line,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 2.,
-            ..Layout::column()
-        },
-    );
-    (line, col)
-}
-
-/// A button whose spoken name says what it acts on.
-fn named_button(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    shown: &str,
-    spoken: String,
-    a: Action,
-    enabled: bool,
-) {
-    let h = button(w, p, s, shown, a, enabled);
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.name = Some(spoken);
-    }
-}
-
 fn agent_row(
     w: &mut World,
     s: &mut State,
@@ -2130,8 +1592,6 @@ fn agent_row(
         .as_ref()
         .is_some_and(|(_, who)| who == agent.account);
     let idle = s.agent_busy.is_none();
-    let (line, col) = split_row(w, p);
-    label(w, col, agent.label, Typography::Emphasis);
     let note = if status == Status::Missing {
         if local && agent.managed {
             format!(
@@ -2153,7 +1613,7 @@ fn agent_row(
     } else {
         agent.hint.into()
     };
-    quiet(w, col, &note);
+    let controls = row(w, p, agent.label, &note);
     let state = if waiting {
         "Waiting…"
     } else {
@@ -2164,35 +1624,7 @@ fn agent_row(
             Status::Unknown => "Installed",
         }
     };
-    // Status and controls sit in fixed columns so rows line up.
-    let pill = text(w, line, state, Typography::Secondary).unwrap();
-    w.get_mut::<Layout>(pill).unwrap().width = Size::Px(96.);
-    let controls = panel(
-        w,
-        line,
-        Layout {
-            width: Size::Px(200.),
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        controls,
-        Align {
-            items: Items::Center,
-            justify: Justify::End,
-        },
-    );
-    if status != Status::SignedIn {
-        w.insert(
-            pill,
-            UiStyle {
-                foreground: Some(Token::Tertiary.into()),
-                ..Default::default()
-            },
-        );
-    }
+    kit::status(w, controls, state, status == Status::SignedIn);
     let name = agent.label;
     if status == Status::Missing {
         if local && agent.managed {
@@ -2247,46 +1679,24 @@ fn agent_row(
     }
 }
 
-fn external_agents(w: &mut World, s: &mut State, body: Entity) {
+fn external_agents(w: &mut World, s: &mut State, page: Entity) {
     quiet(
         w,
-        body,
+        page,
         "Connect independent agent runtimes and provider-hosted conversations. Their accounts stay separate from the Medousa Agent and its model providers.",
     );
-    let top = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
-    button(
-        w,
-        top,
-        s,
-        if s.agents_reading.is_some() {
-            "Refreshing…"
-        } else {
-            "Refresh"
-        },
-        Action::Refresh,
-        s.agents_reading.is_none(),
-    );
     let Some(agents) = s.agents.clone() else {
-        quiet(w, body, "Loading external agents…");
+        quiet(w, page, "Loading external agents…");
         return;
     };
     if !s.local() && s.started && s.reading.is_empty() {
         quiet(
             w,
-            body,
+            page,
             "This workshop runs on another machine. Set agents up on its host, then refresh here.",
         );
     }
-    heading(w, body, "Coding agents");
+    let body = group(w, page, "Coding agents", "");
     // Agents Medousa can set up, and any the workshop has, lead; the rest
     // wait behind a disclosure.
     let (lead, rest): (Vec<_>, Vec<_>) = external::AGENTS
@@ -2297,7 +1707,7 @@ fn external_agents(w: &mut World, s: &mut State, body: Entity) {
     }
     if !rest.is_empty() {
         let meta = format!("{} not on this workshop", rest.len());
-        if more(w, body, s, "agents.more", "More agents", &meta) {
+        if let Some(body) = more(w, body, s, "agents.more", "More agents", &meta) {
             for agent in rest {
                 agent_row(w, s, body, &agents, agent);
             }
@@ -2308,7 +1718,7 @@ fn external_agents(w: &mut World, s: &mut State, body: Entity) {
         label(w, body, &n, Typography::Secondary);
     }
 
-    heading(w, body, "Connected conversations");
+    let body = group(w, page, "Connected conversations", "");
     if let Some((id, key)) = s.callback_key.clone() {
         label(
             w,
@@ -2331,18 +1741,9 @@ fn external_agents(w: &mut World, s: &mut State, body: Entity) {
                 ..Default::default()
             },
         );
-        let row = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 6.,
-                ..Layout::row()
-            },
-        );
-        button(w, row, s, "Copy key", Action::CopyCallbackKey, true);
-        button(w, row, s, "Done", Action::DismissCallbackKey, true);
+        let side = actions(w, body);
+        act(w, side, s, "Copy key", Action::CopyCallbackKey, true);
+        act(w, side, s, "Done", Action::DismissCallbackKey, true);
     }
     if let Some(e) = &agents.conversations_error {
         quiet(w, body, &format!("Couldn’t load conversations: {e}"));
@@ -2352,39 +1753,47 @@ fn external_agents(w: &mut World, s: &mut State, body: Entity) {
         1 => "1 connected".to_string(),
         n => format!("{n} connected"),
     };
-    if !more(
+    let Some(body) = more(
         w,
         body,
         s,
         "conversations",
         "Muse, Instinct, Dots & Grok",
         &meta,
-    ) {
+    ) else {
         return;
-    }
+    };
     let idle = s.agent_busy.is_none();
     for (provider, title, what) in external::PROVIDERS {
         let list = agents.of(provider);
-        let (_, col) = split_row(w, body);
-        label(w, col, title, Typography::Emphasis);
-        quiet(
-            w,
-            col,
-            &if list.is_empty() {
-                format!("{what} · none connected")
-            } else {
-                what.to_string()
-            },
-        );
+        let what = if list.is_empty() {
+            format!("{what} · none connected")
+        } else {
+            what.to_string()
+        };
+        let side = row(w, body, title, &what);
+        let form = s.conv_form.clone().filter(|f| f.provider == provider);
+        if form.is_none() {
+            named_button(
+                w,
+                side,
+                s,
+                if provider == ExternalProvider::GrokBot {
+                    "Add bot"
+                } else {
+                    "Add session"
+                },
+                format!("Add {title}"),
+                Action::ConversationAdd(provider),
+                true,
+            );
+        }
         for c in list {
-            let (line, col) = split_row(w, body);
-            w.get_mut::<Layout>(line).unwrap().padding = 6.;
-            label(w, col, &c.label, Typography::Label);
-            quiet(w, col, &external::place(c));
+            let side = row(w, body, &c.label, &external::place(c));
             if provider == ExternalProvider::GrokBot {
                 named_button(
                     w,
-                    line,
+                    side,
                     s,
                     "Rotate key",
                     format!("Rotate callback key for {}", c.label),
@@ -2392,58 +1801,26 @@ fn external_agents(w: &mut World, s: &mut State, body: Entity) {
                     idle,
                 );
             }
-            let confirming = s.conversation_confirm.as_deref() == Some(c.id.as_str());
-            named_button(
+            let asking = s.conversation_confirm.as_deref() == Some(c.id.as_str());
+            let (shown, verb) = if asking {
+                act(w, side, s, "Cancel", Action::CancelRemove, true);
+                ("Remove?", "Confirm removal of")
+            } else {
+                ("Remove", "Remove")
+            };
+            removal(
                 w,
-                line,
+                side,
                 s,
-                if confirming {
-                    "Confirm removal"
-                } else {
-                    "Remove"
-                },
-                format!(
-                    "{} {}",
-                    if confirming {
-                        "Confirm removal of"
-                    } else {
-                        "Remove"
-                    },
-                    c.label
-                ),
+                asking,
+                shown,
+                format!("{verb} {}", c.label),
                 Action::ConversationRemove(c.id.clone()),
                 idle,
             );
-            if confirming {
-                button(w, line, s, "Cancel", Action::CancelRemove, true);
-            }
         }
-        match s.conv_form.clone() {
-            Some(form) if form.provider == provider => conversation_form(w, s, body, &form, title),
-            _ => {
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Hug,
-                        height: Size::Hug,
-                        ..Layout::row()
-                    },
-                );
-                named_button(
-                    w,
-                    row,
-                    s,
-                    if provider == ExternalProvider::GrokBot {
-                        "Add bot"
-                    } else {
-                        "Add session"
-                    },
-                    format!("Add {title}"),
-                    Action::ConversationAdd(provider),
-                    true,
-                );
-            }
+        if let Some(form) = form {
+            conversation_form(w, s, body, &form, title);
         }
     }
 }
@@ -2457,17 +1834,7 @@ fn conversation_form(
     form: &super::external::ConvForm,
     title: &str,
 ) {
-    let p = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            padding: 12.,
-            ..Layout::column()
-        },
-    );
+    let p = well(w, body);
     let grok = form.provider == ExternalProvider::GrokBot;
     field(
         w,
@@ -2533,16 +1900,7 @@ fn conversation_form(
         }
         _ => whatsapp_part(w, s, p, form),
     }
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
+    let row = actions(w, p);
     let saving = form.saving.is_some();
     let ready = form.provider != ExternalProvider::Muse
         || form
@@ -2553,19 +1911,19 @@ fn conversation_form(
         w,
         row,
         s,
-        if saving { "Connecting…" } else { "Connect" },
-        format!("Connect {title}"),
-        Action::ConversationSave,
-        !saving && ready,
-    );
-    named_button(
-        w,
-        row,
-        s,
         "Cancel",
         format!("Cancel adding {title}"),
         Action::ConversationCancel,
         !saving,
+    );
+    primary(
+        w,
+        row,
+        s,
+        if saving { "Connecting…" } else { "Connect" },
+        format!("Connect {title}"),
+        Action::ConversationSave,
+        !saving && ready,
     );
     if !form.note.is_empty() {
         let note = form.note.clone();
@@ -2689,18 +2047,9 @@ fn whatsapp_part(w: &mut World, s: &mut State, p: Entity, form: &super::external
         );
         return;
     }
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
+    let row = actions(w, p);
     let looking = form.discovery_reading.is_none();
-    button(
+    act(
         w,
         row,
         s,
@@ -2714,7 +2063,7 @@ fn whatsapp_part(w: &mut World, s: &mut State, p: Entity, form: &super::external
     );
     if let Some(d) = form.discovery.clone() {
         if d.observed_chat_jid.is_none() {
-            button(w, row, s, "Check for code", Action::MuseCheck, looking);
+            act(w, row, s, "Check for code", Action::MuseCheck, looking);
         }
         let code = label(w, p, &d.challenge, Typography::Emphasis);
         w.insert(
@@ -2744,246 +2093,54 @@ fn whatsapp_part(w: &mut World, s: &mut State, p: Entity, form: &super::external
     }
 }
 
-fn mcp(w: &mut World, s: &mut State, body: Entity) {
-    quiet(
-        w,
-        body,
-        "Connect tools from MCP servers. Medousa reaches them through the gateway, which this Mac runs for a local workshop.",
-    );
+fn mcp(w: &mut World, s: &mut State, page: Entity) {
     let Some(status) = s.mcp.clone() else {
-        quiet(
-            w,
-            body,
-            if s.mcp_reading.is_some() {
-                "Checking the gateway…"
-            } else {
-                ""
-            },
-        );
+        if s.mcp_reading.is_some() {
+            quiet(w, page, "Checking the gateway…");
+        }
         return;
     };
     let idle = s.mcp_busy.is_none();
-    heading(w, body, "Gateway");
-    let row = panel(
+    let body = group(
         w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
+        page,
+        "Gateway",
+        "Medousa reaches tools through the gateway, which this Mac runs for a local workshop.",
     );
-    w.insert(
-        row,
-        Align {
-            items: Items::Center,
-            justify: Justify::Start,
-        },
-    );
-    let line = if status.reachable {
-        let mut parts = vec!["Running".to_string()];
-        if let Some(n) = status.connected_servers {
-            parts.push(format!("{n} connected"));
-        }
-        if let Some(n) = status.catalog_entries {
-            parts.push(format!("{n} tools"));
-        }
-        parts.join(" · ")
-    } else {
-        "Not running".to_string()
-    };
-    let v = text(w, row, &line, Typography::Emphasis).unwrap();
-    w.get_mut::<Layout>(v).unwrap().width = Size::Fill;
-    if status.local {
-        let verb = if status.reachable {
-            "Restart gateway"
-        } else {
-            "Start gateway"
-        };
-        button(w, row, s, verb, Action::McpRestart, idle);
+    let mut parts = vec![];
+    if let Some(n) = status.connected_servers {
+        parts.push(format!("{n} connected"));
     }
-    if !status.reachable && !status.message.is_empty() {
-        quiet(w, body, &status.message);
+    if let Some(n) = status.catalog_entries {
+        parts.push(format!("{n} tools"));
     }
-    if s.mcp_busy.is_some_and(|(_, restart)| restart) {
-        quiet(w, body, "Restarting… this can take a few seconds.");
+    let hint = if s.mcp_busy.is_some_and(|(_, restart)| restart) {
+        "Restarting… this can take a few seconds.".to_string()
+    } else if !status.reachable {
+        status.message.clone()
     } else if s.mcp_restart_needed {
-        quiet(w, body, "Restart the gateway to apply your changes.");
-    }
-    if !status.local {
-        quiet(w, body, "This workshop manages its own MCP servers.");
-    }
-
-    heading(w, body, "Your servers");
-    if status.servers.is_empty() {
-        quiet(w, body, "No servers yet.");
-    }
-    for server in &status.servers {
-        let line = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                padding: 6.,
-                gap: 12.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            line,
-            Align {
-                items: Items::Center,
-                justify: Justify::Start,
-            },
-        );
-        let col = panel(
-            w,
-            line,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 2.,
-                ..Layout::column()
-            },
-        );
-        label(w, col, &server.title, Typography::Emphasis);
-        let state = match (server.enabled, server.connected) {
-            (false, _) => "Off".to_string(),
-            (true, true) => format!("Connected · {} tools", server.tool_count),
-            (true, false) => "Not connected".to_string(),
-        };
-        let oauth = s.mcp_oauth.get(&server.id).cloned();
-        let state = match &oauth {
-            Some(o) if o.connected => format!("{state} · Signed in"),
-            _ => state,
-        };
-        quiet(w, col, &format!("{} · {state}", server.id));
-        // Sign-in runs through the engine, wherever the workshop is.
-        if let Some(o) = oauth {
-            let signing = s.mcp_signin.is_some();
-            let (face, spoken, a) = if o.connected {
-                (
-                    "Sign out",
-                    format!("Sign out of {}", server.title),
-                    Action::McpSignOut(server.id.clone()),
-                )
-            } else {
-                (
-                    "Sign in",
-                    format!("Sign in to {}", server.title),
-                    Action::McpSignIn(server.id.clone()),
-                )
-            };
-            named_button(w, line, s, face, spoken, a, !signing);
-        }
-        if !status.local {
-            continue;
-        }
-        let side = panel(
-            w,
-            line,
-            Layout {
-                width: Size::Hug,
-                height: Size::Hug,
-                gap: 4.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            side,
-            Align {
-                items: Items::Center,
-                justify: Justify::End,
-            },
-        );
-        let tools_open = s.mcp_tools_open.as_deref() == Some(server.id.as_str());
-        named_button(
-            w,
-            side,
-            s,
-            if tools_open { "Hide tools" } else { "Tools" },
-            format!("Tools for {}", server.title),
-            Action::McpTools(server.id.clone()),
-            true,
-        );
-        named_button(
-            w,
-            side,
-            s,
-            "Edit",
-            format!("Edit {}", server.title),
-            Action::McpEdit(server.id.clone()),
-            idle,
-        );
-        let verb = if server.enabled {
-            "Turn off"
-        } else {
-            "Turn on"
-        };
-        let h = button(
-            w,
-            side,
-            s,
-            verb,
-            Action::McpEnable(server.id.clone(), !server.enabled),
-            idle,
-        );
-        if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-            sem.name = Some(format!("{verb} {}", server.title));
-        }
-        let confirming = s.mcp_confirm.as_deref() == Some(server.id.as_str());
-        let h = button(
-            w,
-            side,
-            s,
-            if confirming { "Remove?" } else { "Remove" },
-            Action::McpRemove(server.id.clone()),
-            idle,
-        );
-        if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-            sem.name = Some(format!("Remove {}", server.title));
-            if confirming {
-                sem.description = "Press again to remove".into();
-            }
-        }
-        if confirming {
-            w.insert(
-                h.label,
-                UiStyle {
-                    foreground: Some(Token::DangerText.into()),
-                    ..Default::default()
-                },
-            );
-        }
-        if tools_open {
-            mcp_tools(w, s, body, &server.id, idle);
-        }
-    }
+        "Restart the gateway to apply your changes.".into()
+    } else if !status.local {
+        "This workshop manages its own MCP servers.".into()
+    } else {
+        parts.join(" · ")
+    };
+    let side = row(w, body, "MCP gateway", &hint);
+    let state = if status.reachable {
+        "Running"
+    } else {
+        "Not running"
+    };
+    kit::status(w, side, state, status.reachable);
     if status.local {
-        match s.mcp_form.clone() {
-            Some(form) => mcp_form(w, s, body, &form),
-            None => {
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Hug,
-                        height: Size::Hug,
-                        ..Layout::row()
-                    },
-                );
-                button(w, row, s, "Add a server", Action::McpAdd, idle);
-            }
-        }
-        quiet(
-            w,
-            body,
-            "Tools turn on or off per server; discovery hints teach Medousa the words you’d use to ask for one.",
-        );
+        let (shown, spoken) = if status.reachable {
+            ("Restart", "Restart gateway")
+        } else {
+            ("Start", "Start gateway")
+        };
+        named_button(w, side, s, shown, spoken.into(), Action::McpRestart, idle);
     }
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3004,21 +2161,158 @@ fn mcp(w: &mut World, s: &mut State, body: Entity) {
             );
         }
     }
+
+    let body = group(
+        w,
+        page,
+        "Your servers",
+        if status.local {
+            "Turn a server or one of its tools on or off. Discovery hints teach Medousa the words you’d use to ask for a tool."
+        } else {
+            ""
+        },
+    );
+    if status.servers.is_empty() {
+        quiet(w, body, "No servers yet.");
+    }
+    for server in &status.servers {
+        mcp_server(w, s, body, server, status.local, idle);
+    }
+    if status.local {
+        match s.mcp_form.clone() {
+            Some(form) => mcp_form(w, s, body, &form),
+            None => {
+                let side = actions(w, body);
+                named_button(
+                    w,
+                    side,
+                    s,
+                    "Add server…",
+                    "Add a server".into(),
+                    Action::McpAdd,
+                    idle,
+                );
+            }
+        }
+    }
+}
+
+/// One server: how it stands, a switch, its tools, and the rest in a menu.
+fn mcp_server(
+    w: &mut World,
+    s: &mut State,
+    body: Entity,
+    server: &medousa_desktop_host::mcp::Server,
+    local: bool,
+    idle: bool,
+) {
+    let title = &server.title;
+    let state = match (server.enabled, server.connected) {
+        (false, _) => "Off".to_string(),
+        (true, true) => format!("Connected · {} tools", server.tool_count),
+        (true, false) => "Not connected".to_string(),
+    };
+    let oauth = s.mcp_oauth.get(&server.id).cloned();
+    let state = match &oauth {
+        Some(o) if o.connected => format!("{state} · Signed in"),
+        _ => state,
+    };
+    let side = row(w, body, title, &format!("{} · {state}", server.id));
+    // Sign-in runs through the engine, wherever the workshop is.
+    let signing = s.mcp_signin.is_some();
+    let mut choices = vec![];
+    if let Some(o) = oauth {
+        if o.connected {
+            choices.push(offer(
+                "Sign out",
+                "",
+                Action::McpSignOut(server.id.clone()),
+                false,
+            ));
+        } else {
+            named_button(
+                w,
+                side,
+                s,
+                "Sign in",
+                format!("Sign in to {title}"),
+                Action::McpSignIn(server.id.clone()),
+                !signing,
+            );
+        }
+    }
+    let tools_open = s.mcp_tools_open.as_deref() == Some(server.id.as_str());
+    if local {
+        named_button(
+            w,
+            side,
+            s,
+            if tools_open { "Hide tools" } else { "Tools" },
+            format!("Tools for {title}"),
+            Action::McpTools(server.id.clone()),
+            true,
+        );
+        choices.push(offer("Edit", "", Action::McpEdit(server.id.clone()), false));
+        choices.push(offer(
+            "Remove…",
+            "",
+            Action::McpRemove(server.id.clone()),
+            false,
+        ));
+    }
+    if !choices.is_empty() {
+        overflow(
+            w,
+            side,
+            s,
+            &format!("Options for {title}"),
+            choices,
+            idle && !signing,
+        );
+    }
+    if !local {
+        return;
+    }
+    switch(
+        w,
+        side,
+        s,
+        title,
+        server.enabled,
+        Action::McpEnable(server.id.clone(), !server.enabled),
+        idle,
+    );
+    if s.mcp_confirm.as_deref() == Some(server.id.as_str()) {
+        let side = actions(w, body);
+        quiet(w, side, &format!("Remove {title} and its settings?"));
+        named_button(
+            w,
+            side,
+            s,
+            "Cancel",
+            format!("Keep {title}"),
+            Action::CancelRemove,
+            true,
+        );
+        removal(
+            w,
+            side,
+            s,
+            true,
+            "Remove",
+            format!("Remove {title}"),
+            Action::McpRemove(server.id.clone()),
+            idle,
+        );
+    }
+    if tools_open {
+        mcp_tools(w, s, body, &server.id, idle);
+    }
 }
 
 /// One server's tools: each on or off, with its discovery hints.
 fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: bool) {
-    let p = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 4.,
-            padding: 12.,
-            ..Layout::column()
-        },
-    );
+    let p = well(w, body);
     let Some((tools, note)) = s.mcp_tools.clone() else {
         quiet(w, p, "Loading tools…");
         return;
@@ -3042,7 +2336,7 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
         if !tool.hints.is_empty() {
             meta.push_str(&format!(" · {}", tool.hints.join(", ")));
         }
-        let side = runtime_row(w, p, &tool.title, &meta);
+        let side = row(w, p, &tool.title, &meta);
         let editing = s.mcp_hint_tool.as_deref() == Some(tool.name.as_str());
         named_button(
             w,
@@ -3053,27 +2347,15 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
             Action::McpHints(tool.name.clone()),
             idle,
         );
-        let h = button(
+        switch(
             w,
             side,
             s,
-            if tool.enabled { "On" } else { "Off" },
+            &tool.title,
+            tool.enabled,
             Action::McpTool(server.to_string(), tool.name.clone(), !tool.enabled),
             idle,
         );
-        w.remove::<visual::FitLabel>(h.root);
-        w.get_mut::<Layout>(h.root).unwrap().width = Size::Px(64.);
-        if tool.enabled {
-            mark(w, h.root);
-        }
-        if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-            sem.name = Some(tool.title.clone());
-            sem.description = if tool.enabled {
-                "On".into()
-            } else {
-                "Off".into()
-            };
-        }
         if editing {
             field(
                 w,
@@ -3085,18 +2367,10 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
                 "open a file, read notes",
                 false,
             );
-            let row = panel(
+            let side = actions(w, p);
+            primary(
                 w,
-                p,
-                Layout {
-                    width: Size::Hug,
-                    height: Size::Hug,
-                    ..Layout::row()
-                },
-            );
-            named_button(
-                w,
-                row,
+                side,
                 s,
                 "Save & restart",
                 format!("Save hints for {}", tool.title),
@@ -3110,18 +2384,7 @@ fn mcp_tools(w: &mut World, s: &mut State, body: Entity, server: &str, idle: boo
 /// Adds or edits one server: how it is reached, then saves and restarts.
 fn mcp_form(w: &mut World, s: &mut State, body: Entity, form: &super::McpForm) {
     use medousa_desktop_host::mcp::Transport;
-    let form_panel = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            padding: 12.,
-            ..Layout::column()
-        },
-    );
-    let p = form_panel;
+    let p = well(w, body);
     match &form.editing {
         Some(id) => {
             label(w, p, &format!("Edit {id}"), Typography::Emphasis);
@@ -3145,33 +2408,20 @@ fn mcp_form(w: &mut World, s: &mut State, body: Entity, form: &super::McpForm) {
         return;
     }
     field(w, p, s, "mcp.title", "Title", "", "Files", false);
-    label(w, p, "Connection", Typography::Label);
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    for (t, name, hint) in [
+    let ways = [
         (Transport::Stdio, "Local command", "Runs on this Mac"),
         (Transport::Http, "HTTP", "Streamable HTTP endpoint"),
         (Transport::Sse, "SSE", "Server-sent events endpoint"),
-    ] {
-        choice(
-            w,
-            row,
-            s,
-            name,
-            hint,
-            Action::McpTransport(t),
-            form.transport == t,
-            true,
-        );
-    }
+    ];
+    let hint = ways
+        .iter()
+        .find(|(t, ..)| *t == form.transport)
+        .map_or("", |x| x.2);
+    let side = row(w, p, "Connection", hint);
+    let ways = ways
+        .map(|(t, name, _)| (name.into(), Action::McpTransport(t), form.transport == t))
+        .into();
+    segments(w, side, s, ways, true);
     match form.transport {
         Transport::Stdio => {
             field(
@@ -3226,18 +2476,18 @@ fn mcp_form(w: &mut World, s: &mut State, body: Entity, form: &super::McpForm) {
             }
         }
     }
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
+    let row = actions(w, p);
     let saving = form.saving.is_some();
     named_button(
+        w,
+        row,
+        s,
+        "Cancel",
+        "Cancel server".into(),
+        Action::McpCancel,
+        !saving,
+    );
+    primary(
         w,
         row,
         s,
@@ -3250,23 +2500,13 @@ fn mcp_form(w: &mut World, s: &mut State, body: Entity, form: &super::McpForm) {
         Action::McpSave,
         s.mcp_busy.is_none(),
     );
-    named_button(
-        w,
-        row,
-        s,
-        "Cancel",
-        "Cancel server".into(),
-        Action::McpCancel,
-        !saving,
-    );
     if !form.note.is_empty() {
         let note = form.note.clone();
         label(w, p, &note, Typography::Label);
     }
 }
 
-/// A thin progress bar `percent` full.
-/// A picker over one runtime field: its summary, and its choices when open.
+/// A picker over one runtime field.
 #[allow(clippy::too_many_arguments)]
 fn runtime_pick(
     w: &mut World,
@@ -3274,86 +2514,27 @@ fn runtime_pick(
     s: &mut State,
     d: &serde_json::Value,
     pick: &super::runtime::Pick,
-    kicker: &str,
+    title: &str,
     meta: Option<&str>,
     idle: bool,
 ) {
     use super::agent::Patch;
     let (chosen, name, hint) = *pick.chosen(d);
-    if summary(
-        w,
-        p,
-        s,
-        pick.key,
-        kicker,
-        name,
-        meta.unwrap_or(hint),
-        None,
-        idle,
-    ) {
-        let grid = panel(
-            w,
-            p,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 6.,
-                ..Layout::row()
-            },
-        );
-        w.insert(grid, Wrap { line_gap: 6. });
-        for (id, name, hint) in pick.choices {
-            choice(
-                w,
-                grid,
-                s,
-                name,
-                hint,
-                Action::Agent(Patch::Field(pick.key, (*id).into())),
-                *id == chosen,
-                idle,
-            );
-        }
-    }
-}
-
-/// A setting's name and what it does, with its control on the right.
-fn runtime_row(w: &mut World, p: Entity, label_: &str, hint: &str) -> Entity {
-    let (line, col) = split_row(w, p);
-    label(w, col, label_, Typography::Label);
-    quiet(w, col, hint);
-    let side = panel(
-        w,
-        line,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        side,
-        Align {
-            items: Items::Center,
-            justify: Justify::End,
-        },
-    );
-    side
+    let choices = pick
+        .choices
+        .iter()
+        .map(|(id, name, hint)| {
+            let a = Action::Agent(Patch::Field(pick.key, (*id).into()));
+            offer(name, hint, a, *id == chosen)
+        })
+        .collect();
+    pick_row(w, p, s, title, meta.unwrap_or(hint), name, choices, idle);
 }
 
 /// A Save button for the stage routing form.
 fn save_row_stage(w: &mut World, p: Entity, s: &mut State, spoken: &str, enabled: bool) {
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            ..Layout::row()
-        },
-    );
-    named_button(w, row, s, "Save", spoken.into(), Action::SaveStage, enabled);
+    let row = actions(w, p);
+    primary(w, row, s, "Save", spoken.into(), Action::SaveStage, enabled);
 }
 
 /// A Save button for a runtime list field, under its text field.
@@ -3367,16 +2548,8 @@ fn save_row(
     draft: &'static str,
     enabled: bool,
 ) {
-    let row = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            ..Layout::row()
-        },
-    );
-    named_button(
+    let row = actions(w, p);
+    primary(
         w,
         row,
         s,
@@ -3385,31 +2558,6 @@ fn save_row(
         Action::SaveList(key, draft),
         enabled,
     );
-}
-
-/// An on/off setting: its name and hint, with an On/Off button.
-#[allow(clippy::too_many_arguments)]
-fn switch_row(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    label_: &str,
-    hint: &str,
-    on: bool,
-    a: Action,
-    enabled: bool,
-) {
-    let side = runtime_row(w, p, label_, hint);
-    let h = button(w, side, s, if on { "On" } else { "Off" }, a, enabled);
-    w.remove::<visual::FitLabel>(h.root);
-    w.get_mut::<Layout>(h.root).unwrap().width = Size::Px(64.);
-    if on {
-        mark(w, h.root);
-    }
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.name = Some(label_.into());
-        sem.description = if on { "On".into() } else { "Off".into() };
-    }
 }
 
 fn runtime_flag(
@@ -3441,52 +2589,28 @@ fn runtime_num(
     num: &super::runtime::Num,
     idle: bool,
 ) {
-    use super::agent::Patch;
-    let side = runtime_row(w, p, num.label, num.hint);
-    for (dir, glyph, verb) in [(-1, "−", "Lower"), (1, "+", "Raise")] {
-        let next = num.stepped(d, dir);
-        let enabled = idle && next.is_some();
-        let a = Action::Agent(Patch::Field(
-            num.key,
-            next.unwrap_or(serde_json::Value::Null),
-        ));
-        if dir == 1 {
-            let slot = panel(
-                w,
-                side,
-                Layout {
-                    width: Size::Px(84.),
-                    height: Size::Hug,
-                    ..Layout::row()
-                },
-            );
-            w.insert(
-                slot,
-                Align {
-                    items: Items::Center,
-                    justify: Justify::Center,
-                },
-            );
-            text(w, slot, &num.shown(d), Typography::Label).unwrap();
-        }
-        named_button(
-            w,
-            side,
-            s,
-            glyph,
-            format!("{verb} {}", num.label),
-            a,
-            enabled,
-        );
-    }
+    let step = |dir| {
+        num.stepped(d, dir)
+            .map(|v| Action::Agent(super::agent::Patch::Field(num.key, v)))
+    };
+    let side = row(w, p, num.label, num.hint);
+    steps(
+        w,
+        side,
+        s,
+        &num.shown(d),
+        (step(-1), format!("Lower {}", num.label)),
+        (step(1), format!("Raise {}", num.label)),
+        idle,
+    );
 }
 
-fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
+fn runtime_section(w: &mut World, s: &mut State, page: Entity) {
     use super::runtime as r;
     let Some(d) = s.defaults.clone() else {
         quiet(
             w,
-            body,
+            page,
             if s.defaults_reading.is_some() {
                 "Reading…"
             } else {
@@ -3495,11 +2619,9 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
         );
         return;
     };
-    quiet(w, body, &r::summary(&d));
     let idle = s.patching.is_none();
 
-    heading(w, body, "Reach");
-    quiet(w, body, "How she uses tools on a turn.");
+    let body = group(w, page, "Reach", "How she uses tools on a turn.");
     runtime_pick(w, body, s, &d, &r::POSTURE, "Tool posture", None, idle);
     runtime_pick(w, body, s, &d, &r::SPECIALIST, "Specialists", None, idle);
     runtime_pick(
@@ -3515,7 +2637,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
     runtime_flag(w, body, s, &d, &r::SEARCH_FALLBACKS, idle);
     runtime_num(w, body, s, &d, &r::TOOL_ROUNDS, idle);
     let modules = r::list(&d, "allowed_modules");
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3556,8 +2678,12 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
         );
     }
 
-    heading(w, body, "Shell");
-    quiet(w, body, "Process sandbox — locked down until you open it.");
+    let body = group(
+        w,
+        page,
+        "Shell",
+        "Process sandbox — locked down until you open it.",
+    );
     runtime_flag(w, body, s, &d, &r::SHELL_TOOLS, idle);
     if s.shell_confirm {
         label(
@@ -3566,25 +2692,18 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
             "No binaries are allowed-listed, so any command basename inside the jail can run. Turn agent shell tools on anyway?",
             Typography::Label,
         );
-        let row = panel(
+        let side = actions(w, body);
+        act(w, side, s, "Keep off", Action::KeepShellOff, true);
+        removal(
             w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 8.,
-                ..Layout::row()
-            },
-        );
-        button(
-            w,
-            row,
+            side,
             s,
+            true,
             "Turn on anyway",
+            "Turn on anyway".into(),
             Action::Agent(super::agent::Patch::Field(r::SHELL_TOOLS.key, true.into())),
             idle,
         );
-        button(w, row, s, "Keep off", Action::KeepShellOff, true);
     } else if r::shell_unguarded(&d) {
         quiet(
             w,
@@ -3597,7 +2716,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
     runtime_num(w, body, s, &d, &r::SHELL_OUTPUT, idle);
     let binaries = r::list(&d, "shell_allowed_binaries");
     let roots = r::list(&d, "shell_writable_roots");
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3651,13 +2770,17 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
         );
     }
 
-    heading(w, body, "Engine");
-    quiet(w, body, "Diagnostics and where working memory lives.");
+    let body = group(
+        w,
+        page,
+        "Engine",
+        "Diagnostics and where working memory lives.",
+    );
     runtime_flag(w, body, s, &d, &r::THINKING, idle);
     runtime_flag(w, body, s, &d, &r::TELEMETRY, idle);
     runtime_num(w, body, s, &d, &r::THINKING_LINES, idle);
     runtime_pick(w, body, s, &d, &r::BACKEND, "Host store", None, idle);
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3674,7 +2797,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
             runtime_num(w, body, s, &d, num, idle);
         }
     }
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3688,7 +2811,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
     }
     let env = d["env_overrides"].as_str().unwrap_or_default();
     let env_lines = env.lines().filter(|l| !l.trim().is_empty()).count();
-    if more(
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -3708,8 +2831,8 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
         for name in r::env_names(env) {
             let (line, col) = split_row(w, body);
             label(w, col, &name, Typography::Label);
-            let confirming = s.env_confirm.as_deref() == Some(name.as_str());
-            if confirming {
+            let asking = s.env_confirm.as_deref() == Some(name.as_str());
+            let (shown, verb) = if asking {
                 named_button(
                     w,
                     line,
@@ -3719,17 +2842,17 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
                     Action::KeepEnv,
                     true,
                 );
-            }
-            named_button(
+                ("Remove?", "Confirm removal of")
+            } else {
+                ("Remove", "Remove")
+            };
+            removal(
                 w,
                 line,
                 s,
-                if confirming { "Remove?" } else { "Remove" },
-                if confirming {
-                    format!("Confirm removal of {name}")
-                } else {
-                    format!("Remove {name}")
-                },
+                asking,
+                shown,
+                format!("{verb} {name}"),
                 Action::EnvRemove(name.clone()),
                 idle,
             );
@@ -3745,15 +2868,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
             false,
         );
         field(w, body, s, "rt.env.value", "Value", "", "value", true);
-        let row = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Hug,
-                height: Size::Hug,
-                ..Layout::row()
-            },
-        );
+        let row = actions(w, body);
         named_button(
             w,
             row,
@@ -3768,9 +2883,7 @@ fn runtime_section(w: &mut World, s: &mut State, body: Entity) {
             label(w, body, &note, Typography::Label);
         }
     }
-    if s.patching.is_some() {
-        quiet(w, body, "Saving…");
-    }
+    let body = group(w, page, "Workshop", "");
     runtime_more(w, s, body);
     computer_and_activity(w, s, body);
 }
@@ -3785,7 +2898,7 @@ fn computer_and_activity(w: &mut World, s: &mut State, body: Entity) {
         Some(Err(_)) => "Unavailable".into(),
         None => String::new(),
     };
-    if more(w, body, s, "runtime.computer", "Computer control", &meta) {
+    if let Some(body) = more(w, body, s, "runtime.computer", "Computer control", &meta) {
         quiet(
             w,
             body,
@@ -3809,7 +2922,7 @@ fn computer_and_activity(w: &mut World, s: &mut State, body: Entity) {
                     quiet(w, body, wd::control(&d));
                     for (id, name, ready) in wd::PERMISSIONS {
                         let (state, hint) = wd::permission(&d, id, ready);
-                        let side = runtime_row(w, body, name, &hint);
+                        let side = row(w, body, name, &hint);
                         let v = label(w, side, state, Typography::Label);
                         w.get_mut::<Layout>(v).unwrap().width = Size::Hug;
                     }
@@ -3836,7 +2949,7 @@ fn computer_and_activity(w: &mut World, s: &mut State, body: Entity) {
         Some(Err(_)) => "Unavailable".into(),
         None => String::new(),
     };
-    if more(w, body, s, "runtime.activity", "World activity", &meta) {
+    if let Some(body) = more(w, body, s, "runtime.activity", "World activity", &meta) {
         quiet(
             w,
             body,
@@ -3845,25 +2958,13 @@ fn computer_and_activity(w: &mut World, s: &mut State, body: Entity) {
         match s.world.clone() {
             Some(Ok(items)) => {
                 let evidence = items.iter().filter(|i| i.evidence).count();
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Hug,
-                        height: Size::Hug,
-                        gap: 6.,
-                        ..Layout::row()
-                    },
-                );
-                for (only, name) in [
+                let filters = [
                     (false, format!("All {}", items.len())),
                     (true, format!("Evidence {evidence}")),
-                ] {
-                    let h = button(w, row, s, &name, Action::WorldFilter(only), true);
-                    if s.world_evidence == only {
-                        mark(w, h.root);
-                    }
-                }
+                ]
+                .map(|(only, name)| (name, Action::WorldFilter(only), s.world_evidence == only))
+                .into();
+                segments(w, body, s, filters, true);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
@@ -3888,7 +2989,7 @@ fn computer_and_activity(w: &mut World, s: &mut State, body: Entity) {
                     if item.evidence {
                         title.push_str(" · Evidence");
                     }
-                    let side = runtime_row(w, body, &title, &format!("{summary}\n{meta}"));
+                    let side = row(w, body, &title, &format!("{summary}\n{meta}"));
                     let v = quiet(w, side, &wd::when(item.event.recorded_at_ms, now));
                     w.get_mut::<Layout>(v).unwrap().width = Size::Hug;
                 }
@@ -3912,7 +3013,7 @@ fn runtime_more(w: &mut World, s: &mut State, body: Entity) {
         (None, Some(Err(_))) => "Unavailable".into(),
         _ => String::new(),
     };
-    if more(w, body, s, "runtime.workers", "Worker capacity", &meta) {
+    if let Some(body) = more(w, body, s, "runtime.workers", "Worker capacity", &meta) {
         match (s.workers_draft, &s.workers) {
             (Some(d), _) => {
                 quiet(
@@ -3956,16 +3057,8 @@ fn runtime_more(w: &mut World, s: &mut State, body: Entity) {
                     .workers
                     .as_ref()
                     .is_some_and(|w| w.as_ref().ok() != Some(&d));
-                let row = panel(
-                    w,
-                    body,
-                    Layout {
-                        width: Size::Hug,
-                        height: Size::Hug,
-                        ..Layout::row()
-                    },
-                );
-                named_button(
+                let row = actions(w, body);
+                primary(
                     w,
                     row,
                     s,
@@ -4011,7 +3104,7 @@ fn runtime_more(w: &mut World, s: &mut State, body: Entity) {
         Some(Err(e)) => (None, super::sharing::missing_or(e, "Versions")),
         None => (None, String::new()),
     };
-    if more(w, body, s, "runtime.versions", "Versions", &meta) {
+    if let Some(body) = more(w, body, s, "runtime.versions", "Versions", &meta) {
         quiet(
             w,
             body,
@@ -4156,38 +3249,25 @@ fn pairing_qr(w: &mut World, s: &mut State, body: Entity) {
         column,
         "Open Medousa on your phone on the same Wi‑Fi and scan this code — or enter the short code manually. Off-LAN? Copy the link and paste it in the app.",
     );
-    let row = panel(
-        w,
-        column,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            gap: 8.,
-            ..Layout::row()
-        },
-    );
+    let row = actions(w, column);
     let idle = s.sharing_busy.is_none();
-    button(w, row, s, "Copy link", Action::CopyInvite, true);
-    button(w, row, s, "Rotate invite", Action::RotateInvite, idle);
+    act(w, row, s, "Copy link", Action::CopyInvite, true);
+    act(w, row, s, "Rotate invite", Action::RotateInvite, idle);
 }
 
-fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
+fn sharing_section(w: &mut World, s: &mut State, page: Entity) {
     let shared_on = s.shared.as_ref().is_some_and(|m| m.shared());
-    quiet(
-        w,
-        body,
-        &format!(
-            "{} · phone, peers & channels",
-            if shared_on { "Shared" } else { "Personal" }
-        ),
-    );
     let idle = s.sharing_busy.is_none();
     if s.sharing_reading.is_some() && s.shared.is_none() && s.devices.is_none() {
-        quiet(w, body, "Reading…");
+        quiet(w, page, "Reading…");
     }
 
-    heading(w, body, "Shared");
-    quiet(w, body, "Team seats on this brain — vault stays shared.");
+    let body = group(
+        w,
+        page,
+        "Shared",
+        "Team seats on this brain — vault stays shared.",
+    );
     let meta = match &s.shared {
         _ if !s.shared_note.is_empty() => s.shared_note.clone(),
         Some(m) if m.shared() => format!("Seats via Phone invites · admin {}", m.root_profile_id),
@@ -4204,10 +3284,14 @@ fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
         idle && s.shared.is_some(),
     );
 
-    heading(w, body, "Phone");
-    quiet(w, body, "Pair as a second portal on the same Wi‑Fi.");
+    let body = group(
+        w,
+        page,
+        "Phone",
+        "Pair as a second portal on the same Wi‑Fi.",
+    );
     let open = s.open.contains("pair.qr");
-    let side = runtime_row(w, body, "Pairing QR", "Same Wi‑Fi — generated when you ask");
+    let side = row(w, body, "Pairing QR", "Same Wi‑Fi — generated when you ask");
     named_button(
         w,
         side,
@@ -4230,31 +3314,29 @@ fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
         }
         Some(devices) => {
             for d in devices.clone() {
-                let (line, col) = split_row(w, body);
-                label(w, col, &d.phone_name, Typography::Label);
-                quiet(w, col, &super::sharing::device_meta(&d));
-                let confirming = s.device_confirm.as_deref() == Some(d.pairing_id.as_str());
-                if confirming {
+                let side = row(w, body, &d.phone_name, &super::sharing::device_meta(&d));
+                let asking = s.device_confirm.as_deref() == Some(d.pairing_id.as_str());
+                let (shown, verb) = if asking {
                     named_button(
                         w,
-                        line,
+                        side,
                         s,
                         "Cancel",
                         format!("Keep {}", d.phone_name),
                         Action::CancelDeviceRemove,
                         true,
                     );
-                }
-                named_button(
+                    ("Remove?", "Confirm removal of")
+                } else {
+                    ("Remove", "Remove")
+                };
+                removal(
                     w,
-                    line,
+                    side,
                     s,
-                    if confirming { "Remove?" } else { "Remove" },
-                    if confirming {
-                        format!("Confirm removal of {}", d.phone_name)
-                    } else {
-                        format!("Remove {}", d.phone_name)
-                    },
+                    asking,
+                    shown,
+                    format!("{verb} {}", d.phone_name),
                     Action::DeviceRemove(d.pairing_id.clone()),
                     idle,
                 );
@@ -4263,8 +3345,12 @@ fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
         None => {}
     }
 
-    heading(w, body, "Nearby");
-    quiet(w, body, "Wi‑Fi reachability, peers, and canvas backups.");
+    let body = group(
+        w,
+        page,
+        "Nearby",
+        "Wi‑Fi reachability, peers, and canvas backups.",
+    );
     match &s.lan {
         Some(Ok(lan)) => {
             let (on, message) = (lan.enabled, lan.message.clone());
@@ -4292,7 +3378,7 @@ fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
         }
         None => {}
     }
-    let side = runtime_row(
+    let side = row(
         w,
         body,
         "Peers & trusted workshops",
@@ -4313,79 +3399,19 @@ fn sharing_section(w: &mut World, s: &mut State, body: Entity) {
         "Canvas backups are still managed in the original Medousa app.",
     );
 
-    channels_part(w, s, body);
+    channels_part(w, s, page);
     if !s.sharing_note.is_empty() {
         let note = s.sharing_note.clone();
-        label(w, body, &note, Typography::Label);
+        label(w, page, &note, Typography::Label);
     }
-    let row = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            ..Layout::row()
-        },
-    );
-    button(
-        w,
-        row,
-        s,
-        "Refresh",
-        Action::Refresh,
-        s.sharing_reading.is_none(),
-    );
-}
-
-/// A one-line text field whose text is kept in `s.drafts` under `key`, so a
-/// rebuild keeps what was typed. A secure one shows bullets.
-#[allow(clippy::too_many_arguments)]
-fn field(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    key: &'static str,
-    title: &str,
-    hint: &str,
-    placeholder: &str,
-    secure: bool,
-) {
-    label(w, p, title, Typography::Label);
-    if !hint.is_empty() {
-        quiet(w, p, hint);
-    }
-    let value = s.drafts.get(key).cloned().unwrap_or_default();
-    let e = w.spawn((
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(32.),
-            padding: 8.,
-            ..Layout::column()
-        },
-        Label::new(value),
-        TextField,
-        Focusable,
-        Placeholder::new(placeholder),
-        Semantics {
-            name: Some(title.into()),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, e, p);
-    visual::plane(w, e, visual::raised());
-    w.insert(e, Radius(8.));
-    if secure {
-        w.insert(e, Secure);
-    }
-    s.fields.push((key, e));
 }
 
 /// Channels: how many are ready, then each with its form when opened.
-fn channels_part(w: &mut World, s: &mut State, body: Entity) {
-    heading(w, body, "Channels");
-    quiet(
+fn channels_part(w: &mut World, s: &mut State, page: Entity) {
+    let body = group(
         w,
-        body,
+        page,
+        "Channels",
         "Messaging doors — reach Medousa from Telegram, Discord, Slack and WhatsApp.",
     );
     if !s.local() {
@@ -4434,32 +3460,26 @@ fn channel(
     use medousa_desktop_host::channels::Status;
     let status = summary.status(c.id);
     let open = s.open.contains(channels::open_key(c.id));
-    let side = runtime_row(
+    let verb = match (open, status) {
+        (true, _) => "Close",
+        (false, Status::NeedsSetup) => "Set up",
+        (false, _) => "Edit",
+    };
+    disclosure(
         w,
         body,
+        s,
         c.name,
+        format!("{verb} {}", c.name),
         &format!("{} · {}", c.description, channels::status_label(status)),
+        None,
+        open,
+        Action::Channel(c.id),
     );
-    let (face, spoken) = match (open, status) {
-        (true, _) => ("Close", format!("Close {}", c.name)),
-        (false, Status::NeedsSetup) => ("Set up", format!("Set up {}", c.name)),
-        (false, _) => ("Edit", format!("Edit {}", c.name)),
-    };
-    named_button(w, side, s, face, spoken, Action::Channel(c.id), true);
     if !open {
         return;
     }
-    let form = panel(
-        w,
-        body,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            padding: 12.,
-            ..Layout::column()
-        },
-    );
+    let form = well(w, body);
     quiet(w, form, c.tagline);
     label(
         w,
@@ -4473,16 +3493,8 @@ fn channel(
     );
     quiet(w, form, c.blurb);
     if let Some((url, name)) = c.guide {
-        let row = panel(
-            w,
-            form,
-            Layout {
-                width: Size::Hug,
-                height: Size::Hug,
-                ..Layout::row()
-            },
-        );
-        button(w, row, s, name, Action::OpenGuide(url), true);
+        let row = actions(w, form);
+        act(w, row, s, name, Action::OpenGuide(url), true);
     }
     for t in c.tokens {
         let kept = channels::token_set(summary, t.key);
@@ -4523,6 +3535,7 @@ fn channel(
     };
     match c.id {
         "telegram" | "discord" | "slack" => {
+            part(w, form);
             label(w, form, who, Typography::Emphasis);
             quiet(w, form, copy);
         }
@@ -4580,6 +3593,7 @@ fn channel(
                 "user@s.whatsapp.net",
                 false,
             );
+            part(w, form);
             label(w, form, "Bridge extras", Typography::Emphasis);
             quiet(
                 w,
@@ -4608,7 +3622,7 @@ fn channel(
             );
         }
     }
-    if more(
+    if let Some(form) = more(
         w,
         form,
         s,
@@ -4666,16 +3680,8 @@ fn channel(
     }
     let busy = s.channel_busy.is_some();
     let saving = s.channel_busy.is_some_and(|(_, id)| id == c.id);
-    let row = panel(
-        w,
-        form,
-        Layout {
-            width: Size::Hug,
-            height: Size::Hug,
-            ..Layout::row()
-        },
-    );
-    named_button(
+    let row = actions(w, form);
+    primary(
         w,
         row,
         s,
@@ -4721,119 +3727,79 @@ fn bar(w: &mut World, p: Entity, percent: f32) {
     w.insert(fill, Radius(2.));
 }
 
-fn packages(w: &mut World, s: &mut State, body: Entity) {
-    quiet(
-        w,
-        body,
-        "Medousa already has the engine. Add optional workshop capabilities here — computer control, coding, offline brain, and channels. MCP lives under MCP.",
-    );
+fn packages(w: &mut World, s: &mut State, page: Entity) {
     let Some(catalog) = s.packages.clone() else {
         if s.listing.is_some() {
-            quiet(w, body, "Loading catalog…");
+            quiet(w, page, "Loading catalog…");
         }
         return;
     };
     let busy = s.busy.clone();
     let progress = s.progress.lock().unwrap().clone();
-    for row in &catalog.packages {
-        let line = panel(
-            w,
-            body,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                padding: 6.,
-                gap: 12.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            line,
-            Align {
-                items: Items::Start,
-                justify: Justify::Start,
-            },
-        );
-        let text_col = panel(
-            w,
-            line,
-            Layout {
-                width: Size::Fill,
-                height: Size::Hug,
-                gap: 2.,
-                ..Layout::column()
-            },
-        );
-        label(w, text_col, &row.display_name, Typography::Emphasis);
-        let mut meta = row.hint.clone();
-        if let Some(size) = medousa_desktop_host::packages::format_bytes(row.size_bytes) {
+    let body = group(
+        w,
+        page,
+        "Optional capabilities",
+        "Medousa already has the engine. Add computer control, coding, an offline brain and channels here.",
+    );
+    for item in &catalog.packages {
+        let mut meta = item.hint.clone();
+        if let Some(size) = medousa_desktop_host::packages::format_bytes(item.size_bytes) {
             meta.push_str(&format!(" · ~{size}"));
         }
-        if let (true, Some(v)) = (row.installed, &row.installed_version) {
+        if let (true, Some(v)) = (item.installed, &item.installed_version) {
             meta.push_str(&format!(" · v{v}"));
-        } else if let Some(v) = &row.available_version {
+        } else if let Some(v) = &item.available_version {
             meta.push_str(&format!(" · v{v}"));
         }
-        quiet(w, text_col, &meta);
-        let mine = busy.as_ref().is_some_and(|(_, id)| *id == row.id);
-        if mine && let Some(p) = progress.as_ref() {
-            bar(w, text_col, p.percent);
-            quiet(
-                w,
-                text_col,
-                &format!("{} · {} · {}", p.display_name, p.phase_label, p.message),
-            );
-        } else if mine {
-            quiet(w, text_col, "Starting…");
-        }
-        let side = panel(
-            w,
-            line,
-            Layout {
-                width: Size::Hug,
-                height: Size::Hug,
-                gap: 4.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            side,
-            Align {
-                items: Items::Center,
-                justify: Justify::End,
-            },
-        );
+        let name = &item.display_name;
+        let side = row(w, body, name, &meta);
         let idle = busy.is_none();
-        if row.installed && !row.update_available {
-            let done = text(w, side, "Installed", Typography::Secondary).unwrap();
-            w.get_mut::<Layout>(done).unwrap().width = Size::Hug;
-            w.insert(
-                done,
-                UiStyle {
-                    foreground: Some(Token::SuccessText.into()),
-                    ..Default::default()
-                },
-            );
-            if row.optional {
-                let name = format!("Remove {}", row.display_name);
-                let h = button(w, side, s, "Remove", Action::Remove(row.id.clone()), idle);
-                if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-                    sem.name = Some(name);
-                }
+        if item.installed && !item.update_available {
+            kit::status(w, side, "Installed", true);
+            if item.optional {
+                named_button(
+                    w,
+                    side,
+                    s,
+                    "Remove",
+                    format!("Remove {name}"),
+                    Action::Remove(item.id.clone()),
+                    idle,
+                );
             }
         } else {
-            let verb = if row.update_available {
+            let mine = busy.as_ref().is_some_and(|(_, id)| *id == item.id);
+            let verb = if item.update_available {
                 "Update"
             } else {
                 "Install"
             };
-            let h = button(w, side, s, verb, Action::Install(row.id.clone()), idle);
-            if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-                sem.name = Some(format!("{verb} {}", row.display_name));
+            named_button(
+                w,
+                side,
+                s,
+                if mine { "Installing…" } else { verb },
+                format!("{verb} {name}"),
+                Action::Install(item.id.clone()),
+                idle,
+            );
+        }
+        if busy.as_ref().is_some_and(|(_, id)| *id == item.id) {
+            if let Some(p) = progress.as_ref() {
+                bar(w, body, p.percent);
+                quiet(
+                    w,
+                    body,
+                    &format!("{} · {} · {}", p.display_name, p.phase_label, p.message),
+                );
+            } else {
+                quiet(w, body, "Starting…");
             }
         }
     }
-    if more(
+    let body = group(w, page, "", "");
+    if let Some(body) = more(
         w,
         body,
         s,
@@ -4842,12 +3808,18 @@ fn packages(w: &mut World, s: &mut State, body: Entity) {
         "Repair the app and engine",
     ) {
         if catalog.installer_available {
-            quiet(w, body, "Repair or change the app and engine themselves.");
-            button(
+            let side = row(
                 w,
                 body,
+                "Medousa Installer",
+                "Repair or change the app and engine themselves.",
+            );
+            named_button(
+                w,
+                side,
                 s,
-                "Open Medousa Installer",
+                "Open",
+                "Open Medousa Installer".into(),
                 Action::OpenInstaller,
                 busy.is_none(),
             );
@@ -4859,15 +3831,21 @@ fn packages(w: &mut World, s: &mut State, body: Entity) {
             );
         }
     }
-    let refresh = button(
-        w,
-        body,
-        s,
-        "Check for updates",
-        Action::Refresh,
-        s.listing.is_none() && busy.is_none(),
-    );
-    let _ = refresh;
+}
+
+/// The page's name and what it's for, with its Refresh at the trailing edge.
+fn header(w: &mut World, s: &mut State, page: Entity) {
+    let (line, col) = split_row(w, page);
+    label(w, col, s.section.label(), Typography::Title);
+    quiet(w, col, s.section.hint());
+    let (name, idle) = match s.section {
+        Section::Connection => ("Refresh", s.reading.is_empty()),
+        Section::ExternalAgents => ("Refresh", s.agents_reading.is_none()),
+        Section::Sharing => ("Refresh", s.sharing_reading.is_none()),
+        Section::Packages => ("Check for updates", s.listing.is_none() && s.busy.is_none()),
+        _ => return,
+    };
+    icon(w, line, s, Icon::RefreshCw, name, Action::Refresh, idle);
 }
 
 pub(super) fn render(w: &mut World, s: &mut State) {
@@ -4887,8 +3865,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     s.actions.clear();
     nav(w, s);
     let body = s.body;
-    label(w, body, s.section.label(), Typography::Title);
-    quiet(w, body, s.section.hint());
+    header(w, s, body);
     if !s.message.is_empty() {
         let m = s.message.clone();
         label(w, body, &m, Typography::Secondary);

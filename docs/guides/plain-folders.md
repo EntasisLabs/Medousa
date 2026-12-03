@@ -15,8 +15,8 @@ something inside it. Deleting moves it to the Trash on the workshop's machine.
 Renaming keeps any unsaved text; deleting asks you to save or close it first.
 
 Use **Quick Open** (`⌘P`) or **Find in files** (`⌘⇧F`) across opened folders.
-Autosave defaults to **Off**. Change it in native under Settings → Look → Plain
-folder autosave, or in the desktop app from the editor's status line. Delay and focus
+Autosave defaults to **Off**. Change it in native under Settings → Preferences →
+Files, or in the desktop app from the editor's status line. Delay and focus
 modes both use the same stale-save guard as `⌘S`. If the disk and draft diverge,
 compare them or reload explicitly. **Keep mine** acknowledges the latest disk
 version; it does not immediately overwrite the file.

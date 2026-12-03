@@ -27,6 +27,7 @@ pub(crate) mod runtime;
 pub(crate) mod sharing;
 #[path = "settings_view.rs"]
 mod view;
+pub(crate) use view::kit;
 #[path = "settings_world.rs"]
 pub(crate) mod world;
 
@@ -90,6 +91,19 @@ impl Section {
             Section::Connection => "Active workshop, engine & files",
         }
     }
+    fn icon(self) -> Icon {
+        match self {
+            Section::Preferences => Icon::SlidersHorizontal,
+            Section::Accounts => Icon::User,
+            Section::Agent => Icon::Sparkles,
+            Section::Runtime => Icon::Cpu,
+            Section::Sharing => Icon::Share2,
+            Section::ExternalAgents => Icon::Users,
+            Section::Packages => Icon::Download,
+            Section::Mcp => Icon::Zap,
+            Section::Connection => Icon::Globe,
+        }
+    }
     /// medousa-home's quiet groups: Medousa-wide, then this machine.
     pub(crate) fn machine(self) -> bool {
         matches!(self, Section::Packages | Section::Mcp | Section::Connection)
@@ -111,6 +125,8 @@ enum Action {
     Agent(agent::Patch),
     /// Opens or closes a disclosure: a picker or a "more" group.
     Toggle(&'static str),
+    /// Opens a menu under a control, or under the last one's.
+    Menu(Option<Entity>, Vec<rndr_ui::menu::MenuEntry>),
     McpEnable(String, bool),
     /// First press asks; a second on the same server removes it.
     McpRemove(String),
@@ -547,6 +563,8 @@ pub(crate) struct State {
     /// Disclosures open on this visit, by key.
     open: HashSet<&'static str>,
     actions: HashMap<u64, Action>,
+    /// The menu open over the page, and what it hangs from.
+    menu: Option<(rndr_ui::menu::MenuHandle, Entity)>,
     queue: Vec<Command>,
     redraw: bool,
     started: bool,
@@ -832,6 +850,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         wa_image: 0x5741_0000_0000,
         wa_loaded: 0,
         actions: HashMap::new(),
+        menu: None,
         queue: vec![],
         redraw: true,
         started: false,
@@ -914,6 +933,16 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             return;
         };
         match a {
+            Action::Menu(anchor, entries) => {
+                use rndr_ui::menu::{MenuAt, open_menu};
+                let Some(anchor) = anchor.or(s.menu.map(|m| m.1)) else {
+                    return;
+                };
+                s.menu = open_menu(w, anchor, MenuAt::Below, &entries)
+                    .ok()
+                    .map(|m| (m, anchor));
+                return;
+            }
             Action::Section(section) => {
                 s.shell_confirm = false;
                 if section == Section::Connection && s.reading.is_empty() {
@@ -1004,15 +1033,6 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     if let Some(d) = s.defaults.as_mut() {
                         agent::apply(d, &patch);
                     }
-                    // A pick closes its picker, as medousa-home's do.
-                    s.open.remove(match patch {
-                        agent::Patch::Stance(_) => "stance",
-                        agent::Patch::Depth(_) => "depth",
-                        agent::Patch::Model(..) => "model",
-                        // A runtime picker is keyed by its field.
-                        agent::Patch::Field(key, _) => key,
-                        agent::Patch::Fallback(i, _) => agent::FALLBACK_SLOTS[i.min(1)],
-                    });
                     let serial = s.enqueue(Kind::Patch(patch.clone()));
                     s.patching = Some((serial, patch));
                 }
@@ -1235,7 +1255,10 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     }
                 }
             }
-            Action::CancelRemove => s.conversation_confirm = None,
+            Action::CancelRemove => {
+                s.conversation_confirm = None;
+                s.mcp_confirm = None;
+            }
             Action::ConversationRotate(id) => {
                 if s.agent_busy.is_none() {
                     s.message.clear();
@@ -1688,7 +1711,26 @@ pub fn update(w: &mut World) {
     }
 }
 
+/// Switches and menus say what changed; each carries the action it asks for.
+fn changes(w: &mut World) {
+    let menu = state(w).and_then(|s| s.menu).map(|m| m.0.root);
+    let mut ids: Vec<u64> = events::<rndr_ui::menu::MenuPicked>(w)
+        .iter()
+        .filter(|e| Some(e.menu) == menu)
+        .map(|e| e.item)
+        .collect();
+    ids.extend(
+        events::<rndr_ui::SwitchChanged>(w)
+            .iter()
+            .filter_map(|e| Some(w.get::<view::SwitchAction>(e.entity)?.0)),
+    );
+    for id in ids {
+        action(w, &HostIntent::Command(id));
+    }
+}
+
 pub fn sync(w: &mut World) {
+    changes(w);
     let appearance_changed = crate::shell_appearance::update(w);
     let active = crate::surfaces::active(w) == crate::surfaces::SurfaceId::Settings;
     with_state(w, |w, s| {
@@ -1784,7 +1826,9 @@ pub fn sync(w: &mut World) {
                 f.next_poll = std::time::Instant::now() + PAIR_POLL;
             }
         }
-        if s.redraw && active {
+        // A redraw would take an open menu's anchor away; it waits.
+        let choosing = s.menu.is_some_and(|(m, _)| m.is_open(w)) || crate::workshops::choosing(w);
+        if s.redraw && active && !choosing {
             view::render(w, s);
             s.redraw = false;
         }
