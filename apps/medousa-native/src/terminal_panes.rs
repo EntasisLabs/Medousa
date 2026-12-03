@@ -303,6 +303,12 @@ pub(super) fn forget(d: &mut View, pane: u64) {
     }
 }
 
+/// A place to the right of the selected pane, with its neighbours in view.
+pub(super) fn beside(d: &mut View) -> Option<(u64, Edge)> {
+    let i = active_tab(d)?;
+    d.tabs_open[i].zoomed = false;
+    Some((d.tabs_open[i].focused, Edge::Right))
+}
 pub(super) fn run(w: &mut World, d: &mut View, pane: u64, command: Command) {
     match command {
         Command::Split(edge) => {
@@ -311,10 +317,7 @@ pub(super) fn run(w: &mut World, d: &mut View, pane: u64, command: Command) {
                 return;
             };
             select(d, pane);
-            if let Some(i) = active_tab(d) {
-                d.tabs_open[i].zoomed = false;
-            }
-            d.place = Some((pane, edge));
+            d.place = beside(d).map(|(pane, _)| (pane, edge));
             open_shell(w, d, work, folder);
             d.place = None;
         }
@@ -348,7 +351,7 @@ enum Key {
     Letter(char, char),
     Enter,
 }
-fn mac(w: &World) -> bool {
+pub(super) fn mac(w: &World) -> bool {
     w.resource::<Platform>()
         .copied()
         .unwrap_or_else(Platform::host)
@@ -364,21 +367,49 @@ pub fn install(app: &mut App) {
     app.add_system_front(Schedule::Input, lift_chords);
     let mac = mac(app.world());
     let keymap = app.world_mut().resource_mut::<Keymap>().unwrap();
-    for (name, key, shift) in BINDINGS {
-        let mut stroke = match key {
-            Key::Letter(on_mac, other) => Keystroke::character(if mac { on_mac } else { other }),
-            Key::Enter => Keystroke::named(NamedKey::Enter),
-        }
-        .primary();
-        if shift || !mac {
-            stroke = stroke.shift();
-        }
-        keymap.bind(KeyBinding::new(name, [stroke]).context("Terminal"));
+    for (name, ..) in BINDINGS {
+        keymap.bind(KeyBinding::new(name, [stroke(mac, name)]).context("Terminal"));
     }
+}
+pub(super) fn stroke(mac: bool, name: &str) -> Keystroke {
+    let (_, key, shift) = BINDINGS.iter().find(|b| b.0 == name).unwrap();
+    let stroke = match key {
+        Key::Letter(on_mac, other) => Keystroke::character(if mac { *on_mac } else { *other }),
+        Key::Enter => Keystroke::named(NamedKey::Enter),
+    }
+    .primary();
+    if *shift || !mac {
+        stroke.shift()
+    } else {
+        stroke
+    }
+}
+/// A copy or paste chord for the focused emulator's next frame.
+#[derive(Default)]
+struct Typed(Vec<KeyEvent>);
+pub(super) fn type_chord(w: &mut World, letter: char) {
+    let modifiers = if mac(w) {
+        Modifiers {
+            super_key: true,
+            ..Default::default()
+        }
+    } else {
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        }
+    };
+    w.insert_resource(Typed(vec![KeyEvent::character(letter, modifiers)]));
+    frame_wake(w).wake();
 }
 #[derive(Default)]
 struct Lifted(Vec<KeyEvent>);
 fn lift_chords(w: &mut World) {
+    let typed = w
+        .resource_mut::<Typed>()
+        .map(|t| std::mem::take(&mut t.0))
+        .unwrap_or_default();
     if !focused(w) {
         return;
     }
@@ -399,6 +430,7 @@ fn lift_chords(w: &mut World) {
     };
     let (lifted, kept) = std::mem::take(&mut input.keys).into_iter().partition(ours);
     input.keys = kept;
+    input.keys.extend(typed);
     w.insert_resource(Lifted(lifted));
 }
 fn return_chords(w: &mut World) {
@@ -512,6 +544,7 @@ fn card(w: &mut World, d: &mut View, parent: Entity, pane: u64, several: bool) {
     );
     w.insert(root, Radius(CARD_RADIUS));
     w.insert(root, crate::shell_appearance::TerminalWell);
+    crate::menus::attach(w, root, move |w| context::pane(w, pane));
     let header = bx(
         w,
         root,
@@ -928,6 +961,8 @@ pub(super) fn dress_tabs(w: &mut World, d: &View, strip: TabStripHandle) {
         let (Some(p), Some(e)) = (d.panes.get(&tab.focused), strip.tab(w, TabId(tab.id))) else {
             continue;
         };
+        let id = tab.id;
+        crate::menus::attach(w, e, move |w| context::tab(w, id));
         let face = face(p);
         let label = tab_label(tab, &face);
         let unseen = tab

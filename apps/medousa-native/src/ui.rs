@@ -1380,6 +1380,7 @@ fn update(world: &mut World) {
     crate::navigation::tick(world);
     crate::multiplexer::input(world);
     crate::terminal::tick(world);
+    crate::menus::tick(world);
     refresh_idle_chat(world);
     crate::surfaces::remember_focus(world);
     let chat_active = matches!(

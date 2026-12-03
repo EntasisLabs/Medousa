@@ -16,6 +16,7 @@ mod context;
 mod create;
 mod diff_presentation;
 mod media_preview;
+mod menus;
 mod multiplexer;
 mod multiplexer_model;
 mod multiplexer_storage;

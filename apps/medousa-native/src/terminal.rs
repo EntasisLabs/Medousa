@@ -38,6 +38,8 @@ const GENERAL: u64 = 0x5445_0006;
 #[path = "terminal_panes.rs"]
 mod panes;
 pub use panes::{fit_headings, install};
+#[path = "terminal_menus.rs"]
+mod context;
 const FONT: f32 = 13.5;
 /// A shell that ended the way people end one: its pane closes with it.
 const LEFT: &str = "Shell exited (0). Use New shell explicitly.";
@@ -82,6 +84,11 @@ enum Fact {
     },
     End(String),
     Catalog(Result<(Vec<Value>, Vec<Value>), String>),
+    /// A shell was asked to end, and whether it did.
+    Ended {
+        session: String,
+        done: bool,
+    },
 }
 struct Update {
     tab: u64,
@@ -92,6 +99,8 @@ struct Update {
 struct Service {
     tx: mpsc::Sender<Open>,
     discover: Option<mpsc::Sender<u64>>,
+    /// Shells to end, by session.
+    end: Option<mpsc::Sender<String>>,
     rx: Mutex<mpsc::Receiver<Update>>,
     _wake: Feed<Wake>,
 }
@@ -190,6 +199,7 @@ pub fn start(
 ) {
     let (tx, mut opens) = mpsc::channel::<Open>(8);
     let (discover, mut discoveries) = mpsc::channel::<u64>(1);
+    let (end, mut ends) = mpsc::channel::<String>(8);
     let (updates, rx) = mpsc::channel::<Update>(64);
     let (wake, sender) = feed::open(w, FeedConfig::latest());
     std::thread::spawn(move || {
@@ -212,6 +222,33 @@ pub fn start(
                             work: String::new(),
                             generation,
                             fact,
+                        },
+                    )
+                    .await;
+                }
+            });
+            let end_client = client.clone();
+            let end_updates = updates.clone();
+            let end_sender = sender.clone();
+            tokio::spawn(async move {
+                while let Some(session) = ends.recv().await {
+                    let route = format!(
+                        "/v1/sessions/shell/{}/signal",
+                        urlencoding::encode(&session)
+                    );
+                    let done = end_client
+                        .http()
+                        .post::<Value, _>(&route, &json!({"signal": "destroy"}))
+                        .await
+                        .is_ok();
+                    let _ = publish(
+                        &end_updates,
+                        &end_sender,
+                        Update {
+                            tab: 0,
+                            work: String::new(),
+                            generation: 0,
+                            fact: Fact::Ended { session, done },
                         },
                     )
                     .await;
@@ -247,6 +284,7 @@ pub fn start(
     });
     w.insert_resource(Service {
         discover: Some(discover),
+        end: Some(end),
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -488,6 +526,8 @@ struct Pane {
     title: String,
     /// Finished something or rang while out of sight.
     unseen: bool,
+    /// Its program took a mouse press this frame.
+    clicked: bool,
     entity: Entity,
     name: String,
     work: String,
@@ -785,6 +825,7 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
             here: None,
             title: String::new(),
             unseen: false,
+            clicked: false,
             entity: e,
             name,
             work,
@@ -886,6 +927,7 @@ pub(crate) fn disable(w: &mut World) {
     w.insert_resource(Service {
         tx,
         discover: None,
+        end: None,
         rx: Mutex::new(rx),
         _wake: wake,
     });
@@ -912,6 +954,20 @@ fn open_shell(w: &mut World, d: &mut View, work: String, start_in: Option<String
             p.start_in = start_in;
         }
         connect(w, d, id, true);
+    }
+}
+/// Bring up a running shell, attaching it if nothing here has.
+fn show_shell(w: &mut World, d: &mut View, work: String, session: String) {
+    let existing = d
+        .panes
+        .values()
+        .any(|p| p.work == work && p.session.as_deref() == Some(&session));
+    if d.panes.len() >= 32 && !existing {
+        d.status = "Detach a tab before opening more terminals (32 maximum).".into();
+        d.redraw = true;
+    } else {
+        let id = add_tab(w, d, work, Some(session));
+        connect(w, d, id, false);
     }
 }
 /// Steps a fresh shell into `folder`, then clears the line that did it.
@@ -957,17 +1013,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 true
             }
             Some(Action::Attach(work, session)) => {
-                let existing = d
-                    .panes
-                    .values()
-                    .any(|p| p.work == work && p.session.as_deref() == Some(&session));
-                if d.panes.len() >= 32 && !existing {
-                    d.status = "Detach a tab before opening more terminals (32 maximum).".into();
-                    d.redraw = true;
-                } else {
-                    let id = add_tab(w, &mut d, work, Some(session));
-                    connect(w, &mut d, id, false);
-                }
+                show_shell(w, &mut d, work, session);
                 true
             }
             None => match d.stage.commands.get(id).copied() {
@@ -1086,6 +1132,19 @@ pub fn tick(w: &mut World) {
             d.redraw = true;
             continue;
         }
+        if let Fact::Ended { session, done } = u.fact {
+            if done {
+                let of = |p: &Pane| p.session.as_ref() == Some(&session);
+                left.extend(d.panes.iter().filter(|(_, p)| of(p)).map(|(id, _)| *id));
+                d.sessions
+                    .retain(|s| s["session_id"].as_str() != Some(&session));
+                d.catalog_dirty = true;
+            } else {
+                d.status = "That shell did not confirm it ended. Refresh to check.".into();
+            }
+            d.redraw = true;
+            continue;
+        }
         let Some(p) = d
             .panes
             .get_mut(&u.tab)
@@ -1136,7 +1195,7 @@ pub fn tick(w: &mut World) {
                 }
                 p.status = message;
             }
-            Fact::Catalog(_) => unreachable!(),
+            Fact::Catalog(_) | Fact::Ended { .. } => unreachable!(),
         }
         d.redraw = true;
     }
@@ -1170,6 +1229,9 @@ pub fn tick(w: &mut World) {
         let focused = w.resource::<Focus>().and_then(|f| f.entity) == Some(p.entity);
         // Hidden/off-surface input is drained and dropped, never replayed.
         let bytes = rndr_term::take_terminal_bytes(w, p.entity).unwrap_or_default();
+        p.clicked = [&b"\x1b[<"[..], b"\x1b[M"]
+            .iter()
+            .any(|report| bytes.windows(3).any(|b| b == *report));
         if p.connected && interactive {
             let mut failed = false;
             let size = w.get::<MonoGrid>(p.entity).map(|g| (g.cols, g.rows));
@@ -1199,7 +1261,10 @@ pub fn tick(w: &mut World) {
             }
         }
     }
+    // An open menu keeps the keyboard, and the row it hangs from.
+    let menu_open = crate::menus::is_open(w);
     if active
+        && !menu_open
         && d.want_focus
         && let Some(p) = d.selected.and_then(|id| d.panes.get(&id))
         && p.connected
@@ -1212,7 +1277,7 @@ pub fn tick(w: &mut World) {
     } else {
         w.insert(d.empty, Hidden);
     }
-    if d.redraw {
+    if d.redraw && !menu_open {
         render(w, &mut d);
         d.redraw = false;
     }
@@ -1453,6 +1518,8 @@ fn render(w: &mut World, d: &mut View) {
         );
         let hint = format!("{name} · {project}\n{}\nSession: {shell}", face.place);
         visual::action_hint(w, h.root, &hint);
+        let (work, shell) = (work.to_owned(), shell.to_owned());
+        crate::menus::attach(w, h.root, move |w| context::running(w, &work, &shell));
         count += 1;
     }
     if count == 0 {
@@ -1482,9 +1549,10 @@ fn render(w: &mut World, d: &mut View) {
     }
     for (work, title) in open {
         let id = next();
-        d.actions.insert(id, Action::NewWork(work));
+        d.actions.insert(id, Action::NewWork(work.clone()));
         let h = sidebar_row(w, d.sidebar, id, Icon::Folder, &title, None, false, room);
         visual::action_hint(w, h.root, &format!("New terminal in {title}"));
+        crate::menus::attach(w, h.root, move |w| context::undertaking(w, &work));
     }
     landing(w, d, available);
     // The landing already says why there is nothing to open.

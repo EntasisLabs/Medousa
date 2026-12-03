@@ -78,6 +78,7 @@ fn fixture() -> (App, mpsc::Receiver<Open>, mpsc::Sender<Update>) {
     let (wake, _) = feed::open::<Wake>(app.world_mut(), FeedConfig::latest());
     app.world_mut().insert_resource(Service {
         discover: None,
+        end: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -367,6 +368,7 @@ pub(crate) fn preview(w: &mut World, work: &str) -> Entity {
     let (wake, _) = feed::open::<Wake>(w, FeedConfig::latest());
     w.insert_resource(Service {
         discover: None,
+        end: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -968,6 +970,7 @@ fn scene(w: &mut World) -> (mpsc::Receiver<Open>, mpsc::Sender<Update>, Vec<Open
     let (wake, _) = feed::open::<Wake>(w, FeedConfig::latest());
     w.insert_resource(Service {
         discover: None,
+        end: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -1247,5 +1250,196 @@ fn shortcuts_reach_the_app_from_a_focused_shell() {
     assert!(opens.try_recv().is_ok());
     while let Ok(frame) = open.frames.try_recv() {
         assert!(!matches!(frame, Frame::Input(_)), "the shell never sees it");
+    }
+}
+
+type Kept = (mpsc::Receiver<Open>, mpsc::Sender<Update>, Vec<Open>);
+/// The scene, laid out, with a line to whatever asks shells to end.
+fn menu_scene() -> (App, Kept, mpsc::Receiver<String>) {
+    let mut app = crate::ui::app();
+    app.world_mut().insert_resource(Viewport::new(1200., 800.));
+    app.update();
+    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Terminal);
+    let kept = scene(app.world_mut());
+    let (end, ends) = mpsc::channel(4);
+    app.world_mut().resource_mut::<Service>().unwrap().end = Some(end);
+    for _ in 0..4 {
+        app.update();
+    }
+    (app, kept, ends)
+}
+fn row_named(w: &World, name: &str) -> Entity {
+    let of = |e: &Entity| {
+        w.get::<Semantics>(*e)
+            .and_then(|s| s.name.as_deref())
+            .is_some_and(|n| n.starts_with(name))
+            && ancestor_with::<visual::SidebarPane>(w, *e).is_some()
+    };
+    let found = w.entities_with::<ContextTarget>().into_iter().find(of);
+    found.unwrap_or_else(|| panic!("no sidebar row {name}"))
+}
+
+#[test]
+fn pane_menu_acts_on_the_pane_under_the_pointer() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let (mut app, (mut opens, ..), _ends) = menu_scene();
+    let d = view(app.world());
+    let panes = panes::visible(d);
+    let other = *panes.iter().find(|id| d.selected != Some(**id)).unwrap();
+    let at = middle(app.world(), d.panes[&other].entity);
+    right_click(&mut app, at);
+    let shown = labels(app.world());
+    for label in [
+        "Copy",
+        "Paste",
+        "Split right",
+        "Expand pane",
+        "Close pane",
+        "End shell",
+    ] {
+        assert!(shown.iter().any(|l| l == label), "{label} in {shown:?}");
+    }
+    assert_eq!(view(app.world()).selected, Some(other));
+    assert!(crate::menus::tests::fits(app.world()));
+    pick(&mut app, "Split down");
+    assert!(opens.try_recv().is_ok(), "the split opens a shell");
+    assert_eq!(panes::visible(view(app.world())).len(), panes.len() + 1);
+}
+
+#[test]
+fn paste_reaches_the_shell_and_copy_waits_for_a_selection() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let (mut app, (_o, _u, mut kept), _ends) = menu_scene();
+    let d = view(app.world());
+    let id = d.selected.unwrap();
+    let at = middle(app.world(), d.panes[&id].entity);
+    crate::menus::copy(app.world_mut(), "from the clipboard".into());
+    right_click(&mut app, at);
+    let open = kept.iter_mut().find(|o| o.tab == id).unwrap();
+    while open.frames.try_recv().is_ok() {}
+    pick(&mut app, "Copy");
+    assert!(
+        crate::menus::is_open(app.world()),
+        "nothing is selected, so Copy does nothing"
+    );
+    pick(&mut app, "Paste");
+    app.update();
+    let mut typed = Vec::new();
+    while let Ok(frame) = open.frames.try_recv() {
+        if let Frame::Input(bytes) = frame {
+            typed.extend(bytes);
+        }
+    }
+    assert_eq!(String::from_utf8(typed).unwrap(), "from the clipboard");
+    let entity = view(app.world()).panes[&id].entity;
+    assert_eq!(
+        app.world().resource::<Focus>().unwrap().entity,
+        Some(entity)
+    );
+}
+
+#[test]
+fn programs_that_use_the_mouse_keep_their_right_click() {
+    use crate::menus::tests::{labels, middle, right_click};
+    let (mut app, _kept, _ends) = menu_scene();
+    let d = view(app.world());
+    let entity = d.panes[&d.selected.unwrap()].entity;
+    let at = middle(app.world(), entity);
+    rndr_term::feed_terminal(app.world_mut(), entity, b"\x1b[?1000h\x1b[?1006h");
+    right_click(&mut app, at);
+    assert!(labels(app.world()).is_empty());
+    app.world_mut().resource_mut::<Input>().unwrap().shift = true;
+    right_click(&mut app, at);
+    assert!(!labels(app.world()).is_empty(), "Shift asks for the menu");
+}
+
+#[test]
+fn ending_a_busy_shell_asks_first_and_closes_its_pane() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let (mut app, (_o, updates, _k), mut ends) = menu_scene();
+    let at = middle(app.world(), row_named(app.world(), "lazygit"));
+    right_click(&mut app, at);
+    // A redraw waits for the menu, whose row it would replace.
+    view_mut(app.world_mut()).redraw = true;
+    app.update();
+    assert!(crate::menus::is_open(app.world()));
+    pick(&mut app, "End shell…");
+    assert!(ends.try_recv().is_err());
+    assert_eq!(labels(app.world()), ["Cancel", "End shell"]);
+    pick(&mut app, "End shell");
+    let session = ends.try_recv().unwrap();
+    let has = |w: &World| {
+        view(w)
+            .panes
+            .values()
+            .any(|p| p.session.as_ref() == Some(&session))
+    };
+    assert!(has(app.world()));
+    for done in [false, true] {
+        let fact = Fact::Ended {
+            session: session.clone(),
+            done,
+        };
+        let update = Update {
+            tab: 0,
+            work: String::new(),
+            generation: 0,
+            fact,
+        };
+        assert!(updates.try_send(update).is_ok());
+        app.update();
+        assert_eq!(has(app.world()), !done);
+    }
+}
+
+#[test]
+fn tab_menu_closes_the_others_and_leaves_their_shells() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let (mut app, _kept, mut ends) = menu_scene();
+    let d = view(app.world());
+    let last = d.tabs_open.last().unwrap().id;
+    let tab = d.strip.unwrap().tab(app.world(), TabId(last)).unwrap();
+    let at = middle(app.world(), tab);
+    right_click(&mut app, at);
+    pick(&mut app, "Close other tabs");
+    let d = view(app.world());
+    assert_eq!(d.tabs_open.iter().map(|t| t.id).collect::<Vec<_>>(), [last]);
+    assert!(ends.try_recv().is_err());
+}
+
+#[test]
+#[ignore = "writes local visual acceptance PNGs"]
+fn terminal_menus_visual_acceptance() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let (mut app, _kept, _ends) = menu_scene();
+    crate::ui::visual_tests::render_dark(&mut app, "terminal-menu-none");
+    view_mut(app.world_mut()).redraw = true;
+    app.update();
+    let d = view(app.world());
+    let pane = d.panes[&d.selected.unwrap()].entity;
+    let tab = d.strip.unwrap().tab(app.world(), TabId(d.tabs_open[1].id));
+    let row = middle(app.world(), row_named(app.world(), "lazygit"));
+    for (name, at) in [
+        ("pane", middle(app.world(), pane)),
+        ("tab", middle(app.world(), tab.unwrap())),
+        ("row", row),
+    ] {
+        right_click(&mut app, at);
+        // Menus fade in.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::ui::visual_tests::render_dark(&mut app, &format!("terminal-menu-{name}"));
+        if name == "row" {
+            pick(&mut app, "End shell…");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            crate::ui::visual_tests::render_dark(&mut app, "terminal-menu-confirm");
+        }
+        pick(
+            &mut app,
+            if name == "row" {
+                "Cancel"
+            } else {
+                "Copy folder path"
+            },
+        );
     }
 }
