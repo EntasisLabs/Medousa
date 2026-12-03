@@ -1658,9 +1658,18 @@ fn plain_digest_conflict_reads_latest_without_retrying_and_requires_explicit_ack
     );
     assert_eq!(w.resource::<Code>().unwrap().buffers[&k].content, "draft");
     assert!(shortcut(w, "save"));
-    assert!(take_commands(w).is_empty());
-    sync(w);
-    let command = plain_command(w, |r| matches!(r, folders::Request::Read(key) if key == &k));
+    let commands = take_commands(w);
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c.operation, Operation::Plain(folders::Request::Write(..))))
+    );
+    let command = commands
+        .into_iter()
+        .find(
+            |c| matches!(&c.operation, Operation::Plain(folders::Request::Read(key)) if key == &k),
+        )
+        .expect("409 queues authoritative read");
     // The on-disk text can be identical while bytes (e.g. line endings) changed.
     apply(
         w,
