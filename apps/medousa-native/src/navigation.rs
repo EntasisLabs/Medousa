@@ -130,44 +130,48 @@ fn parse(href: &str, note: Option<&str>) -> Option<Target> {
 /// Read in Update, after RNDR's Input phase. The host calls this once per frame.
 pub fn tick(world: &mut World) {
     for event in events::<LinkActivated>(world).to_vec() {
-        let note = crate::notes::link_context(world, event.view);
-        let session = crate::timeline::owning_session(world, event.view);
-        let owner = if note.is_some() {
-            crate::workshops::binding(world, SurfaceId::Notes).map(|b| b.authority)
+        follow(world, event.view, &event.href);
+    }
+}
+/// Open `href` as if it had been clicked in `view`.
+pub fn follow(world: &mut World, view: Entity, href: &str) {
+    let note = crate::notes::link_context(world, view);
+    let session = crate::timeline::owning_session(world, view);
+    let owner = if note.is_some() {
+        crate::workshops::binding(world, SurfaceId::Notes).map(|b| b.authority)
+    } else if let Some(session) = session.as_deref() {
+        crate::workshops::owner(world, Some(session))
+    } else {
+        return;
+    };
+    let Some(target) = parse(href, note.as_deref()) else {
+        let message = "Cannot open this reference. Use a vault note link or a code location with an explicit work ID; device-file and unsafe links are not opened.";
+        if let Some(path) = note.as_deref() {
+            crate::notes::link_notice(world, path, message);
         } else if let Some(session) = session.as_deref() {
-            crate::workshops::owner(world, Some(session))
-        } else {
-            continue;
-        };
-        let Some(target) = parse(&event.href, note.as_deref()) else {
-            let message = "Cannot open this reference. Use a vault note link or a code location with an explicit work ID; device-file and unsafe links are not opened.";
-            if let Some(path) = note.as_deref() {
-                crate::notes::link_notice(world, path, message);
-            } else if let Some(session) = session.as_deref() {
-                crate::ui::link_notice(world, session, message);
-            }
-            continue;
-        };
-        if let Target::External(url) = target {
-            let _ = request_open_url(world, &url);
-            continue;
+            crate::ui::link_notice(world, session, message);
         }
-        let Some(owner) = owner else {
-            continue;
-        };
-        match target {
-            Target::Note(path, fragment) => {
-                if crate::workshops::navigate_binding(world, SurfaceId::Notes, &owner) {
-                    crate::notes::open_path(world, path, fragment);
-                }
+        return;
+    };
+    if let Target::External(url) = target {
+        let _ = request_open_url(world, &url);
+        return;
+    }
+    let Some(owner) = owner else {
+        return;
+    };
+    match target {
+        Target::Note(path, fragment) => {
+            if crate::workshops::navigate_binding(world, SurfaceId::Notes, &owner) {
+                crate::notes::open_path(world, path, fragment);
             }
-            Target::Code { work, path, line } => {
-                if crate::workshops::navigate_binding(world, SurfaceId::Code, &owner) {
-                    crate::code::open_location(world, &work, &path, line);
-                }
-            }
-            Target::External(_) => unreachable!(),
         }
+        Target::Code { work, path, line } => {
+            if crate::workshops::navigate_binding(world, SurfaceId::Code, &owner) {
+                crate::code::open_location(world, &work, &path, line);
+            }
+        }
+        Target::External(_) => unreachable!(),
     }
 }
 

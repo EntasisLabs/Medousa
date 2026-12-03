@@ -1286,7 +1286,20 @@ async fn fork_freezes_committed_range_and_unknown_derivation_is_not_replayed() {
         assert_eq!(v["target"]["catalog"], "single");
     });
     let (client, server) = fixture(vec![history_wire(true), derive]);
-    assert!(fork(&client, "s").await.is_err());
+    assert!(fork(&client, "s", None).await.is_err());
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn fork_from_a_message_ends_there() {
+    let mut derive = json_wire("POST", "/v1/sessions/derive", json!({}));
+    derive.status = 503;
+    derive.check = Some(|raw| {
+        let v: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(v["sources"][0]["through_entry_seq"], 1);
+    });
+    let (client, server) = fixture(vec![history_wire(true), derive]);
+    assert!(fork(&client, "s", Some(1)).await.is_err());
     server.join().unwrap();
 }
 

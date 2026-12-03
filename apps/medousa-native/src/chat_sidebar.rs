@@ -84,7 +84,7 @@ pub(super) fn input(world: &mut World) {
                 let value = !pinned(world, &menu.target.session);
                 set_pin(world, &menu.target.session, value);
             }
-            ROW_FORK => dispatch(world, Command::Fork(menu.target.session)),
+            ROW_FORK => dispatch(world, Command::Fork(menu.target.session, None)),
             ROW_RENAME | ROW_DELETE => {
                 dialog(world, menu.anchor, menu.target, event.item == ROW_RENAME)
             }

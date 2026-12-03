@@ -1251,6 +1251,10 @@ pub(crate) fn link_notice(world: &mut World, session: &str, message: &str) {
         world.resource_mut::<Model>().unwrap().chat.status = message.into();
     });
 }
+/// Start a new conversation from this one, through `entry`.
+pub(crate) fn fork(world: &mut World, session: String, entry: Option<u64>) {
+    dispatch(world, Command::Fork(session, entry));
+}
 fn dispatch(world: &mut World, command: Command) {
     if world.resource::<crate::workshops::Workshops>().is_some() {
         match &command {

@@ -1899,3 +1899,62 @@ fn popover_frost_visual_acceptance() {
     let (x, y) = ((rect.x + rect.w - 12.) as u32, (rect.y + rect.h / 2.) as u32);
     assert_ne!(solid.get_pixel(x, y), glass.get_pixel(x, y));
 }
+
+#[test]
+#[ignore = "Message menu Parley/GPU acceptance"]
+fn message_menu_visual_acceptance() {
+    use crate::menus::tests::{labels, pick, right_click};
+    let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    let (mut app, mut rx) = fixture();
+    app.world_mut().insert_resource(engine);
+    let m = app.world_mut().resource_mut::<Model>().unwrap();
+    let reply = "Read [the RNDR guide](https://example.org/guide) before changing layout.";
+    let turns = vec![
+        serde_json::json!({"entry_id":"u", "entry_seq":1, "role":"user", "content":"Where do I *start*?"}),
+        serde_json::json!({"entry_id":"a", "entry_seq":2, "role":"assistant", "content":reply}),
+        serde_json::json!({"entry_id":"v", "entry_seq":3, "role":"user", "content":"Thanks"}),
+    ];
+    m.chat
+        .hydrate("menu".into(), "a".into(), turns, None)
+        .unwrap();
+    for _ in 0..12 {
+        rndr_paint::frame(&mut app);
+    }
+    let w = app.world();
+    let label = w
+        .entities_with::<Label>()
+        .into_iter()
+        .find(|e| w.get::<Label>(*e).unwrap().text.starts_with("Read the RNDR"))
+        .unwrap();
+    let r = *w.get::<Rect>(label).unwrap();
+    right_click(&mut app, [r.x + 80., r.y + r.h / 2.]);
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        rndr_paint::frame(&mut app);
+    }
+    assert_eq!(
+        labels(app.world()),
+        ["Open link", "Copy link", "Copy message", "Fork from here"]
+    );
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 1200, 850, 1.)
+            .unwrap()
+    });
+    image::save_buffer(
+        "verification/native-message-menu.png",
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    while rx.try_recv().is_ok() {}
+    pick(&mut app, "Fork from here");
+    let sent = std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |r| matches!(r.command, Command::Fork(session, Some(2)) if session == "menu"),
+    );
+    assert!(sent);
+}

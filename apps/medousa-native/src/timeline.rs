@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub(super) mod code_blocks;
 #[path = "chat_table_copy.rs"]
 pub(super) mod table_copy;
+#[path = "timeline_menus.rs"]
+mod menus;
 #[path = "tool_activity.rs"]
 mod tool_activity;
 pub use tool_activity::ToolDock;
@@ -70,6 +72,8 @@ struct Row {
     parts: Vec<MountedPart>,
     copy: String,
     user: bool,
+    /// Where a fork from this message ends, once it is saved.
+    entry: Option<u64>,
     /// Holds the message's parts: the bubble for user turns, the reading
     /// column for assistant turns. Rebuilt with the row when it remounts.
     body: Option<Entity>,
@@ -612,6 +616,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
                 ..Layout::column()
             },));
             set_parent(world, entity, root);
+            menus::attach(world, root, entity);
             Row {
                 id: item.id.clone(),
                 entity,
@@ -620,6 +625,7 @@ pub fn sync(world: &mut World, root: Entity, snapshot: Option<&ChatSnapshot>) {
                 parts: vec![],
                 copy: String::new(),
                 user: item.role == ChatItemRole::User && !item.content.trim().is_empty(),
+                entry: None,
                 body: None,
             }
         });
@@ -762,6 +768,10 @@ fn sync_row(
     session: &str,
     speaker_changed: bool,
 ) {
+    let saved = item.transcript.as_ref();
+    row.entry = saved
+        .filter(|t| t.session_id == session)
+        .map(|t| t.entry_seq);
     let mut parts = project(item);
     // A two-party chat needs no speaker labels: alignment and the bubble say
     // who is talking. A collaboration exchange names both sides.

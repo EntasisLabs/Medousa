@@ -35,7 +35,8 @@ pub enum Command {
         title: String,
     },
     Delete(String),
-    Fork(String),
+    /// Through this entry, or the whole conversation.
+    Fork(String, Option<u64>),
     Open(String),
     Refresh(String, u64),
     Attach(String, ActiveSessionTurn),
@@ -254,7 +255,7 @@ impl Command {
             | Self::Refresh(s, _)
             | Self::Attach(s, _)
             | Self::Delete(s)
-            | Self::Fork(s)
+            | Self::Fork(s, _)
             | Self::SetMode(s, _) => s,
             Self::Rename { session, .. }
             | Self::Collaboration { session, .. }
@@ -271,7 +272,7 @@ impl Command {
             | Self::Refresh(s, _)
             | Self::Attach(s, _)
             | Self::Delete(s)
-            | Self::Fork(s)
+            | Self::Fork(s, _)
             | Self::SetMode(s, _) => Some(s),
             Self::Rename { session, .. }
             | Self::Collaboration { session, .. }
@@ -519,11 +520,16 @@ async fn discover_families(
     }
 }
 
-async fn fork(client: &MedousaClient, source: &str) -> Result<Update, medousa_sdk::SdkError> {
+async fn fork(
+    client: &MedousaClient,
+    source: &str,
+    through: Option<u64>,
+) -> Result<Update, medousa_sdk::SdkError> {
     // Freeze the exact committed range before mutation. No active/live text is
     // copied, and neither derivation nor an unknown admission is auto-replayed.
     let snapshot = client.sessions().history(source).await?;
-    let Some(through_entry_seq) = snapshot.turns.iter().map(|entry| entry.entry_seq).max() else {
+    let last = snapshot.turns.iter().map(|entry| entry.entry_seq).max();
+    let Some(through_entry_seq) = through.or(last) else {
         return Ok(Update::Notice("Cannot fork an empty conversation.".into()));
     };
     static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1125,7 +1131,7 @@ pub(crate) async fn serve(
         let metadata = matches!(command, Command::List(_) | Command::More { .. });
         let mutation = matches!(
             command,
-            Command::Rename { .. } | Command::Delete(_) | Command::Fork(_)
+            Command::Rename { .. } | Command::Delete(_) | Command::Fork(..)
         );
         let result = match command {
             Command::New => create_chat(&client, AgentModeId::Assistant).await,
@@ -1201,7 +1207,7 @@ pub(crate) async fn serve(
                         )
                     }
                 }),
-            Command::Fork(session) => fork(&client, &session).await,
+            Command::Fork(session, through) => fork(&client, &session, through).await,
             Command::Collaboration { .. }
             | Command::PeerCollaboration { .. }
             | Command::ThreadReply { .. } => {

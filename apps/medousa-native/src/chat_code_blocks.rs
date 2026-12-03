@@ -201,6 +201,10 @@ struct Card {
     metrics: Option<Metrics>,
 }
 impl Component for Card {}
+/// The whole code block `e` is in, folded lines included.
+pub(super) fn source_of(w: &World, e: Entity) -> Option<String> {
+    w.get::<Card>(e).map(|c| c.fence.source.clone())
+}
 struct Owner(Entity);
 impl Component for Owner {}
 

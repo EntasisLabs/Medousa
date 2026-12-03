@@ -213,14 +213,22 @@ pub(crate) fn sync(w: &mut World) {
     }
 }
 
-fn copy(w: &mut World, e: Entity, index: usize) {
-    let Some((text, html)) = w
-        .get::<Choices>(e)
-        .and_then(|c| c.0.get(index))
-        .and_then(|t| clipboard_data(w, t))
-    else {
-        return;
+/// The table holding `row` of `view`, ready for [`put`].
+pub(super) fn around(w: &World, view: Entity, row: usize) -> Option<(String, String)> {
+    let blocks = w.get::<MarkdownView>(view)?.blocks();
+    if blocks.get(row)?.cells.is_empty() {
+        return None;
+    }
+    let header = (0..=row).rev().find(|&i| blocks[i].table_header)?;
+    let caption = String::new();
+    let table = Table {
+        view,
+        header,
+        caption,
     };
+    clipboard_data(w, &table)
+}
+pub(super) fn put(w: &mut World, (text, html): (String, String)) {
     if w.resource::<Clipboard>().is_none() {
         w.insert_resource(Clipboard::default());
     }
@@ -229,6 +237,16 @@ fn copy(w: &mut World, e: Entity, index: usize) {
     clip.text = text;
     clip.html = html;
     clip.dirty = true;
+}
+fn copy(w: &mut World, e: Entity, index: usize) {
+    let Some(data) = w
+        .get::<Choices>(e)
+        .and_then(|c| c.0.get(index))
+        .and_then(|t| clipboard_data(w, t))
+    else {
+        return;
+    };
+    put(w, data);
     button(w, w.get::<Parent>(e).unwrap().entity, Icon::Check, "Copied");
     let now = w.resource::<Time>().map(|t| t.now).unwrap_or_default();
     w.insert(e, Copied(now + Duration::from_millis(1500)));
