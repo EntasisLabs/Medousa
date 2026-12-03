@@ -51,21 +51,22 @@ fn authentication_never_escapes_local_workshop() {
 fn protocol_preserves_raw_bytes_and_names_failures() {
     let raw = b"\x1b[31mred\x1b[0m\r\n\xff";
     assert!(
-        matches!(decode_text(&json!({"type":"stdout","data":STANDARD.encode(raw)}).to_string()).unwrap(),Some(Fact::Output(b)) if b==raw)
+        matches!(decode_text(&json!({"type":"stdout","data":STANDARD.encode(raw)}).to_string()).unwrap(),Some(ShellMessage::Live(Fact::Output(b))) if b==raw)
     );
     assert!(decode_text(r#"{"type":"stdout","data":"!!"}"#).is_err());
     assert!(decode_text("invalid").is_err());
     assert!(
-        matches!(decode_text(r#"{"type":"exit","exit_code":7}"#).unwrap(),Some(Fact::End(s)) if s.contains('7'))
+        matches!(decode_text(r#"{"type":"exit","exit_code":7}"#).unwrap(),Some(ShellMessage::Live(Fact::End(s))) if s.contains('7'))
     );
     assert!(
         decode_text(r#"{"type":"error","message":"read only"}"#)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("read only")
     );
     assert!(matches!(
         decode_text(r#"{"type":"resize","cols":80,"rows":24}"#).unwrap(),
-        Some(Fact::ResizeAck)
+        Some(ShellMessage::Live(Fact::ResizeAck))
     ));
 }
 fn fixture() -> (App, mpsc::Receiver<Open>, mpsc::Sender<Update>) {
@@ -127,7 +128,7 @@ fn tabs_retain_multiple_shells_per_work_and_close_only_detaches() {
     assert!(opens.try_recv().is_err());
     action(w, &HostIntent::Command(NEW));
     let mut one = opens.try_recv().unwrap();
-    assert!(one.create && one.fresh);
+    assert!(one.create && one.fresh && one.replay.is_none());
     connected(&updates, &one);
     tick(w);
     let entity = pane(w, "one").entity;
@@ -446,6 +447,7 @@ async fn websocket_bridge_orders_resize_and_stdin_and_preserves_output() {
     let (tx, mut updates) = mpsc::channel(4);
     let (_cancel, cancelled) = oneshot::channel();
     let mut open = Open {
+        replay: None,
         server: None,
         folder_cwd: None,
 
@@ -501,6 +503,88 @@ async fn websocket_bridge_orders_resize_and_stdin_and_preserves_output() {
 }
 
 #[tokio::test]
+async fn cold_attach_publishes_one_restored_screen_then_streams_live_output() {
+    let (mut app, mut opens, updates) = fixture();
+    let w = app.world_mut();
+    workspace_attach(w, "one".into(), "existing".into()).unwrap();
+    let mut open = opens.try_recv().unwrap();
+    let entity = pane(w, "one").entity;
+    let (_feed, wake) = feed::open(w, FeedConfig::latest());
+    let first_cell = |w: &World| w.get::<MonoGrid>(entity).unwrap().cells[0].ch;
+    let (tx, mut rx) = mpsc::channel(4);
+    let redraw = STANDARD.encode(b"old\r".repeat(128));
+    for sequence in 1..4096 {
+        let frame = json!({"type":"stdout","sequence":sequence,"data":redraw});
+        open.receive(
+            decode_text(&frame.to_string()).unwrap().unwrap(),
+            &tx,
+            &wake,
+        )
+        .await
+        .unwrap();
+    }
+    open.receive(ShellMessage::Sequenced(b"final\x1b[".to_vec()), &tx, &wake)
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(first_cell(w), ' ');
+    open.receive(
+        decode_text(r#"{"type":"ready","sequence":4096}"#)
+            .unwrap()
+            .unwrap(),
+        &tx,
+        &wake,
+    )
+    .await
+    .unwrap();
+    updates.try_send(rx.try_recv().unwrap()).unwrap();
+    tick(w);
+    assert_eq!(first_cell(w), 'f');
+    open.receive(
+        ShellMessage::Sequenced(b"2J\x1b[Hlive".to_vec()),
+        &tx,
+        &wake,
+    )
+    .await
+    .unwrap();
+    updates.try_send(rx.try_recv().unwrap()).unwrap();
+    tick(w);
+    assert_eq!(first_cell(w), 'l');
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn legacy_resize_ack_completes_replay_and_disconnect_discards_unfinished_history() {
+    let (mut app, mut opens, _) = fixture();
+    let w = app.world_mut();
+    let (_feed, wake) = feed::open(w, FeedConfig::latest());
+    let (tx, mut rx) = mpsc::channel(4);
+    workspace_attach(w, "one".into(), "cancelled".into()).unwrap();
+    let mut cancelled = opens.try_recv().unwrap();
+    cancelled
+        .receive(ShellMessage::Sequenced(b"cancelled".to_vec()), &tx, &wake)
+        .await
+        .unwrap();
+    drop(cancelled);
+    assert!(rx.try_recv().is_err());
+
+    workspace_attach(w, "one".into(), "legacy".into()).unwrap();
+    let mut open = opens.try_recv().unwrap();
+    open.receive(ShellMessage::Sequenced(b"legacy".to_vec()), &tx, &wake)
+        .await
+        .unwrap();
+    open.receive(ShellMessage::Live(Fact::ResizeAck), &tx, &wake)
+        .await
+        .unwrap();
+    assert!(matches!(rx.try_recv().unwrap().fact, Fact::Restored(_)));
+    assert!(matches!(rx.try_recv().unwrap().fact, Fact::ResizeAck));
+    open.receive(ShellMessage::Sequenced(b"live".to_vec()), &tx, &wake)
+        .await
+        .unwrap();
+    assert!(matches!(rx.try_recv().unwrap().fact, Fact::Output(bytes) if bytes == b"live"));
+}
+
+#[tokio::test]
 async fn cancellation_drops_queued_input_before_detach() {
     use tokio_tungstenite::tungstenite::protocol::Role;
     let mut app = App::new();
@@ -518,6 +602,7 @@ async fn cancellation_drops_queued_input_before_detach() {
         .unwrap();
     drop(cancel);
     let mut open = Open {
+        replay: None,
         server: None,
         folder_cwd: None,
 
@@ -579,7 +664,7 @@ pub(crate) fn preview(w: &mut World, work: &str) -> Entity {
     d.work = Some(work.into());
     d.redraw = true;
     tick(w);
-    w.insert_resource(Preview {
+    w.insert_local(Preview {
         _opens: opens,
         _open: open,
         _second: second,
@@ -1366,14 +1451,20 @@ fn a_shell_that_exits_cleanly_closes_its_pane() {
     let open = opens.try_recv().unwrap();
     connected(&updates, &open);
     let exit = decode_text(r#"{"type":"exit","exit_code":0}"#).unwrap();
-    fact(&updates, &open, exit.unwrap());
+    let Some(ShellMessage::Live(exit)) = exit else {
+        panic!("expected exit")
+    };
+    fact(&updates, &open, exit);
     tick(w);
     assert!(view(w).panes.is_empty() && view(w).tabs_open.is_empty());
     action(w, &HostIntent::Command(NEW));
     let open = opens.try_recv().unwrap();
     connected(&updates, &open);
     let exit = decode_text(r#"{"type":"exit","exit_code":2}"#).unwrap();
-    fact(&updates, &open, exit.unwrap());
+    let Some(ShellMessage::Live(exit)) = exit else {
+        panic!("expected exit")
+    };
+    fact(&updates, &open, exit);
     tick(w);
     assert_eq!(view(w).panes.len(), 1, "a failure stays to be read");
 }
@@ -1397,7 +1488,10 @@ fn panes_are_named_by_what_they_run_and_where() {
     let running = decode_text(
         r#"{"type":"foreground","foreground":{"program":"claude","cwd":"/srv/a/b/c/d"}}"#,
     );
-    fact(&updates, &open, running.unwrap().unwrap());
+    let Some(ShellMessage::Live(running)) = running.unwrap() else {
+        panic!("expected foreground")
+    };
+    fact(&updates, &open, running);
     tick(w);
     assert_eq!(named(w), ("claude".into(), "/…/c/d".into()));
     view_mut(w).panes.get_mut(&open.tab).unwrap().title = panes::plain_title("✳ Fix the tests");

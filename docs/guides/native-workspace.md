@@ -559,6 +559,9 @@ app device, and opening it does not take a Forge editing lease.
 
 The native terminal supports ANSI/full-screen programs, keyboard navigation,
 Ctrl-C, selection/copy, and bracketed paste through its terminal emulator.
+When you reopen a running shell, Medousa rebuilds its screen and scrollback
+from the output the workshop still has. The restored screen appears in one
+step, then live output continues. Historical bells and clipboard requests stay quiet.
 **Reconnect** reattaches the same known shell after a disconnect. Pending input is
 discarded, never replayed. If a write fails its delivery may be unconfirmed: inspect
 the shell before retyping. Failed shell creation is not automatically retried;

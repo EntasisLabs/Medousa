@@ -64,6 +64,7 @@ enum Frame {
     Resize(u16, u16),
 }
 struct Open {
+    replay: Option<rndr_term::TerminalReplay>,
     tab: u64,
     folder_cwd: Option<String>,
     /// The saved server a fresh session is for.
@@ -77,7 +78,6 @@ struct Open {
     frames: mpsc::Receiver<Frame>,
     cancelled: oneshot::Receiver<()>,
 }
-#[derive(Debug)]
 enum Fact {
     Bound {
         session: String,
@@ -88,6 +88,7 @@ enum Fact {
         cwd: String,
     },
     Output(Vec<u8>),
+    Restored(rndr_term::TerminalReplay),
     ResizeAck,
     Foreground {
         program: String,
@@ -484,44 +485,101 @@ where
             _ = &mut open.cancelled => return Ok(()),
             frame=open.frames.recv()=>{
                 let Some(frame)=frame else {let _=ws.close(None).await;return Ok(());};
+                if let Frame::Resize(cols, rows) = &frame
+                    && let Some(replay) = &mut open.replay
+                {
+                    replay.resize(*cols, *rows);
+                }
                 let value=match frame {Frame::Input(bytes)=>json!({"type":"stdin","data":STANDARD.encode(bytes)}), Frame::Resize(cols,rows)=>json!({"type":"resize","cols":cols.max(2),"rows":rows.max(1)})};
                 tokio::time::timeout(std::time::Duration::from_secs(10), ws.send(Message::Text(value.to_string().into()))).await.map_err(|_|"Terminal write timed out. Input will not be replayed.")?.map_err(|_|"Disconnected. Input delivery unconfirmed; it will not be replayed.")?;
             }
             message=ws.next()=>{
-                let fact=match message {
-                    Some(Ok(Message::Text(text)))=> match decode_text(&text)? {Some(f)=>f,None=>continue},
-                    Some(Ok(Message::Binary(bytes)))=>Fact::Output(bytes.to_vec()),
-                    Some(Ok(Message::Ping(bytes)))=>{ws.send(Message::Pong(bytes)).await.map_err(|_|"Terminal disconnected")?;continue;},
-                    Some(Ok(Message::Pong(_)))=>continue,
-                    _=>return Err("Disconnected — reconnect explicitly. Input is not replayed.".into()),
+                let message = match message {
+                    Some(Ok(Message::Text(text))) => match decode_text(&text)? {
+                        Some(message) => message,
+                        None => continue,
+                    },
+                    Some(Ok(Message::Binary(bytes))) => ShellMessage::Live(Fact::Output(bytes.to_vec())),
+                    Some(Ok(Message::Ping(bytes))) => { ws.send(Message::Pong(bytes)).await.map_err(|_| "Terminal disconnected")?; continue; }
+                    Some(Ok(Message::Pong(_))) => continue,
+                    _ => return Err("Disconnected — reconnect explicitly. Input is not replayed.".into()),
                 };
-                if let Fact::End(message)=fact {return Err(message);}
-                publish(tx,wake,Update{tab:open.tab,work:open.work.clone(),generation:open.generation,fact}).await?;
-
+                open.receive(message, tx, wake).await?;
             }
         }
     }
 }
-fn decode_text(text: &str) -> Result<Option<Fact>, String> {
+impl Open {
+    fn update(&self, fact: Fact) -> Update {
+        Update {
+            tab: self.tab,
+            work: self.work.clone(),
+            generation: self.generation,
+            fact,
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        message: ShellMessage,
+        tx: &mpsc::Sender<Update>,
+        wake: &feed::Sender<Wake>,
+    ) -> Result<(), String> {
+        // Current hosts send ready after history. Earlier hosts acknowledge the
+        // first resize after replay, and the oldest stream raw live output.
+        if !matches!(message, ShellMessage::Sequenced(_))
+            && let Some(replay) = self.replay.take()
+        {
+            publish(tx, wake, self.update(Fact::Restored(replay))).await?;
+        }
+        let fact = match message {
+            ShellMessage::Ready => return Ok(()),
+            ShellMessage::Sequenced(bytes) => {
+                if let Some(replay) = &mut self.replay {
+                    replay.feed(&bytes);
+                    return Ok(());
+                }
+                Fact::Output(bytes)
+            }
+            ShellMessage::Live(Fact::End(message)) => return Err(message),
+            ShellMessage::Live(fact) => fact,
+        };
+        publish(tx, wake, self.update(fact)).await
+    }
+}
+enum ShellMessage {
+    Ready,
+    Sequenced(Vec<u8>),
+    Live(Fact),
+}
+fn decode_text(text: &str) -> Result<Option<ShellMessage>, String> {
     let value: Value = serde_json::from_str(text).map_err(|_| "Malformed terminal message")?;
     Ok(match value["type"].as_str() {
-        Some("resize") => Some(Fact::ResizeAck),
-        Some("stdout") => Some(Fact::Output(
-            STANDARD
+        Some("ready") => Some(ShellMessage::Ready),
+        Some("resize") => Some(ShellMessage::Live(Fact::ResizeAck)),
+        Some("stdout") => {
+            let bytes = STANDARD
                 .decode(value["data"].as_str().ok_or("Missing terminal output")?)
-                .map_err(|_| "Invalid terminal output encoding")?,
-        )),
-        Some("foreground") => {
-            let now = &value["foreground"];
-            now["program"].as_str().map(|program| Fact::Foreground {
-                program: program.into(),
-                folder: now["cwd"].as_str().map(str::to_owned),
+                .map_err(|_| "Invalid terminal output encoding")?;
+            Some(if value["sequence"].as_u64().is_some() {
+                ShellMessage::Sequenced(bytes)
+            } else {
+                ShellMessage::Live(Fact::Output(bytes))
             })
         }
-        Some("exit") => Some(Fact::End(format!(
+        Some("foreground") => {
+            let now = &value["foreground"];
+            now["program"].as_str().map(|program| {
+                ShellMessage::Live(Fact::Foreground {
+                    program: program.into(),
+                    folder: now["cwd"].as_str().map(str::to_owned),
+                })
+            })
+        }
+        Some("exit") => Some(ShellMessage::Live(Fact::End(format!(
             "Shell exited ({}). Use New shell explicitly.",
             value["exit_code"]
-        ))),
+        )))),
         Some("error") => {
             return Err(format!(
                 "Terminal protocol error: {}",
@@ -966,6 +1024,13 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
     let (frames, rx) = mpsc::channel(32);
     let (cancel, cancelled) = oneshot::channel();
     let open = Open {
+        // A newly launched program can be waiting for a terminal reply from
+        // its very first byte. Only existing sessions have historical output.
+        replay: if new {
+            None
+        } else {
+            rndr_term::TerminalReplay::begin(w, p.entity)
+        },
         tab: id,
         work: p.work.clone(),
         folder_cwd: p.folder_cwd.clone(),
@@ -1266,6 +1331,10 @@ pub fn tick(w: &mut World) {
                 }
                 p.program = Some(program);
                 p.here = folder.or(p.here.take());
+            }
+            Fact::Restored(replay) => {
+                replay.present(w, p.entity);
+                continue;
             }
             Fact::Output(bytes) => {
                 rndr_term::feed_terminal(w, p.entity, &bytes);
