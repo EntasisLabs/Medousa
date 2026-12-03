@@ -144,7 +144,12 @@ pub async fn workshop_delete_json<T: DeserializeOwned>(
     path: &str,
 ) -> Result<T, String> {
     let response = workshop_request(config, "DELETE", path, RequestPayload::Empty, false).await?;
-    serde_json::from_str(&response).map_err(|err| err.to_string())
+    // A deletion may answer 204 without a body.
+    let response = match response.trim() {
+        "" => "null",
+        body => body,
+    };
+    serde_json::from_str(response).map_err(|err| err.to_string())
 }
 
 /// SDK adapters supply an already-resolved, immutable workshop config. This

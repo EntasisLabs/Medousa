@@ -1,7 +1,7 @@
 # Plain folders — a text editor without an undertaking
 
-> **Status:** F0–F5 implemented in native (2026-12-03). **Open File…** waits for a
-> single-file grant; F6 (Home) is not started
+> **Status:** F0–F5 implemented in native, F6 in Home (2026-12-03). **Open File…**
+> waits for a single-file grant
 > **Audience:** Engine + native/Home clients
 > **Related:** [code-surface-bridge-plan.md](code-surface-bridge-plan.md),
 > [v0.7.0-forge-plan.md](v0.7.0-forge-plan.md),

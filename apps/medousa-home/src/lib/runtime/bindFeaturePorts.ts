@@ -23,6 +23,7 @@ import { userProfiles } from "$lib/stores/userProfiles.svelte";
 import { vault } from "$lib/stores/vault.svelte";
 import { voicePresets } from "$lib/stores/voicePresets.svelte";
 import { workshopDefaults } from "$lib/stores/workshopDefaults.svelte";
+import { folderEditor } from "$lib/stores/folderEditor.svelte";
 import { workshops } from "$lib/stores/workshops.svelte";
 import { normalizeReasoningEffort } from "$lib/types/reasoningEffort";
 import { setActiveWorkshopIdPort } from "$lib/utils/workshopLocality";
@@ -38,7 +39,7 @@ import {
 
 function warnUnsavedFiles(event: BeforeUnloadEvent) {
   fileDocuments.flushAll();
-  if (fileDocuments.hasDirty()) { event.preventDefault(); event.returnValue = ""; }
+  if (fileDocuments.hasDirty() || folderEditor.hasDirty()) { event.preventDefault(); event.returnValue = ""; }
 }
 
 let stopDraftSync: (() => void) | null = null;
@@ -212,7 +213,10 @@ export function bindAllFeaturePorts(): void {
       },
     },
     code: {
-      resetForWorkshopSwitch: () => codeWorkspace.resetForWorkshopSwitch(),
+      resetForWorkshopSwitch: () => {
+        codeWorkspace.resetForWorkshopSwitch();
+        folderEditor.resetForWorkshopSwitch();
+      },
     },
   });
 }

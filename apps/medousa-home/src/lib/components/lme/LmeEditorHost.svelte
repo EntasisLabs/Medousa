@@ -13,6 +13,7 @@
   import { attachmentFileName } from "$lib/utils/vaultAttachments";
   import {
     loadArtifactLibraryPreview,
+    loadFolderEditor,
     loadLmeAgentEditor,
     loadLmeFlowEditor,
     loadLmeScheduleEditor,
@@ -200,6 +201,8 @@
             <div class="p-6 text-sm text-content-error" role="alert"><p>Couldn’t display this review.</p><button type="button" onclick={reset}>Retry</button></div>
           {/snippet}
           </svelte:boundary>
+        {:else if active.resource.kind === "folders"}
+        <LazyFeatureView loader={loadFolderEditor} {interactive} />
         {:else}
         <LazyFeatureView
           loader={loadUndertakingsPanel}

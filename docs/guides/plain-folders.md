@@ -1,6 +1,7 @@
 # Edit files in a plain folder
 
-In native **Code**, open a folder on the workshop. Local workshops offer the
+In **Code**, open a folder on the workshop. In the Medousa desktop app, choose
+**Folders** at the top of the Code rail first. Local workshops offer the
 system picker; remote workshops browse their own disk. A folder save writes
 there directly without creating an undertaking. Keep folder tabs and governed
 work distinct: undertaking edits go through Review.
@@ -10,10 +11,14 @@ something inside it. Deleting moves it to the Trash on the workshop's machine.
 Renaming keeps any unsaved text; deleting asks you to save or close it first.
 
 Use **Quick Open** (`⌘P`) or **Find in files** (`⌘⇧F`) across opened folders.
-Settings → Look → Plain folder autosave defaults to **Off**. Delay and focus
+Autosave defaults to **Off**. Change it in native under Settings → Look → Plain
+folder autosave, or in the desktop app from the editor's status line. Delay and focus
 modes both use the same stale-save guard as `⌘S`. If the disk and draft diverge,
 compare them or reload explicitly. **Keep mine** acknowledges the latest disk
 version; it does not immediately overwrite the file.
+
+The rest of this page covers native only. The desktop app doesn't have language
+actions, terminals, undertakings or chat references for plain folders yet.
 
 For supported languages, install workshop language packages and use the folder
 editor’s Hover, Definition, Symbols and Diagnostics actions. They query the

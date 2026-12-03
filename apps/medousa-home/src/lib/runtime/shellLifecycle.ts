@@ -80,7 +80,11 @@ export function startShellRootResources(): () => void {
       const { codeWorkspace } = await import("$lib/stores/codeWorkspace.svelte");
       const saved = await codeWorkspace.flushBeforeWorkshopSwitch();
       if (!saved) toast.show("Your latest Code draft couldn’t be preserved. Keep this workshop open and resolve the file before switching.");
-      return saved;
+      if (!saved) return false;
+      const { folderEditor } = await import("$lib/stores/folderEditor.svelte");
+      if (!folderEditor.hasDirty()) return true;
+      toast.show("Save or close your unsaved folder files before switching workshops.");
+      return false;
     },
     prepareForWorkshopSwitch,
     activateWorkshopScope,

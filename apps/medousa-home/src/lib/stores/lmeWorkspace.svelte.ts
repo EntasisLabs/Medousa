@@ -24,7 +24,7 @@ export type LmeExplorerMode =
   | "history";
 
 export type CodeWorkspaceResource =
-  | { kind: "workspace" }
+  | { kind: "workspace" | "folders" }
   | { kind: "file"; path: string; line: number | null }
   | { kind: "review" }
   | { kind: "hosted_review"; reference: HostedReviewRef; connectionId: string | null };
@@ -111,7 +111,7 @@ function isRestorableTab(value: unknown): value is LmeTab {
         const ref = resource.reference as Record<string, unknown> | undefined;
         return Boolean(ref && [ref.provider_id, ref.host, ref.repository, ref.native_id].every(isString) && (resource.connectionId === null || typeof resource.connectionId === "string"));
       }
-      return resource.kind === "workspace" || resource.kind === "review" || (
+      return resource.kind === "workspace" || resource.kind === "folders" || resource.kind === "review" || (
         resource.kind === "file" &&
         isString(resource.path) &&
         (resource.line === null || typeof resource.line === "number")
@@ -553,6 +553,15 @@ export class LmeWorkspaceStore {
     mirrorActiveTabToShell(tabId, existing?.title ?? title);
   }
 
+  /** Plain folders share one tab. Their files live in the folder editor. */
+  openFolders() {
+    this.setExplorerMode("code");
+    const tab: LmeTab = { tabId: "code-folders", kind: "code", workId: "folders", title: "Folders", resource: { kind: "folders" } };
+    if (!this.tabs.some((entry) => entry.tabId === tab.tabId)) this.tabs = [...this.tabs, tab].slice(-MAX_TABS);
+    this.activeTabId = tab.tabId;
+    mirrorActiveTabToShell(tab.tabId, tab.title);
+  }
+
   /** Review opens independently of the editable working copy. */
   async openCodeReview(workId: string, title?: string) {
     const id = workId.trim();
@@ -861,7 +870,7 @@ export class LmeWorkspaceStore {
       return;
     }
     if (tab.kind === "code") {
-      if (tab.resource.kind === "review" || tab.resource.kind === "hosted_review") return;
+      if (["review", "hosted_review", "folders"].includes(tab.resource.kind)) return;
       if (ports().undertakingDetailId() !== tab.workId) {
         await ports().selectUndertaking(tab.workId);
       }

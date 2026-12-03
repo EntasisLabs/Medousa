@@ -465,6 +465,19 @@ export function buildCodeCommands(): WorkshopCommand[] {
       },
     },
     {
+      id: "workbench.action.files.openFolder",
+      section: "do",
+      label: "Open Folder…",
+      subtitle: "Edit files where they are, without a project",
+      keywords: "open folder directory edit files plain vscode",
+      aliases: ["Open Folder", "File: Open Folder", "workbench.action.files.openFolder"],
+      run: (ctx) => {
+        lmeWorkspace.openFolders();
+        ctx.callbacks.close();
+        void import("$lib/code/openFolderPicker.svelte").then(({ openFolderPicker }) => openFolderPicker());
+      },
+    },
+    {
       id: "workbench.action.findInFiles",
       section: "do",
       label: "Search in Files",
