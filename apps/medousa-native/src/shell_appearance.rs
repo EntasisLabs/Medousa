@@ -18,6 +18,7 @@ const TEXTURE: u64 = 0x5741_4c4c_5041_5045;
 pub enum Effect {
     #[default]
     Original,
+    Tint,
     Duotone,
     Crt,
     Dither,
@@ -26,8 +27,9 @@ pub enum Effect {
     Grayscale,
 }
 impl Effect {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Original,
+        Self::Tint,
         Self::Duotone,
         Self::Crt,
         Self::Dither,
@@ -38,6 +40,7 @@ impl Effect {
     pub fn label(self) -> &'static str {
         match self {
             Self::Original => "Original",
+            Self::Tint => "Theme tint",
             Self::Duotone => "Theme duotone",
             Self::Crt => "CRT",
             Self::Dither => "Dither",
@@ -46,20 +49,81 @@ impl Effect {
             Self::Grayscale => "Grayscale",
         }
     }
+    /// The effect's filters. Everything but Original, Pixelate and Grayscale
+    /// draws in the theme's colours, so the wallpaper changes with the theme.
     fn filters(self, theme: &UiTheme) -> Vec<Filter> {
+        let accent = theme.color(Token::Accent);
         match self {
             Self::Original => vec![],
+            Self::Tint => vec![Filter::Tint {
+                color: accent,
+                amount: TINT,
+            }],
             Self::Duotone => vec![Filter::Duotone {
                 shadow: theme.color(Token::Content),
-                highlight: theme.color(Token::Accent),
+                highlight: accent,
             }],
-            Self::Crt => vec![Filter::chromatic_aberration(1.5), Filter::scanlines(3.)],
-            Self::Dither => vec![Filter::dither(5)],
-            Self::Halftone => vec![Filter::halftone(5.)],
+            Self::Crt => vec![
+                Filter::Tint {
+                    color: accent,
+                    amount: PHOSPHOR,
+                },
+                Filter::chromatic_aberration(1.5),
+                Filter::scanlines(3.),
+            ],
+            Self::Dither => vec![
+                Filter::Tint {
+                    color: accent,
+                    amount: INK,
+                },
+                Filter::dither(5),
+            ],
+            Self::Halftone => vec![
+                Filter::Tint {
+                    color: accent,
+                    amount: INK,
+                },
+                Filter::Halftone {
+                    cell: 5.,
+                    angle: std::f32::consts::FRAC_PI_4,
+                    paper: Some(paper(theme)),
+                },
+            ],
             Self::Pixelate => vec![Filter::pixelate(6.)],
             Self::Grayscale => vec![Filter::grayscale()],
         }
     }
+}
+
+/// How far Theme tint pulls the image toward the accent.
+const TINT: f32 = 0.55;
+/// The accent glow under CRT scanlines.
+const PHOSPHOR: f32 = 0.3;
+/// How far Dither and Halftone ink takes the accent.
+const INK: f32 = 0.45;
+
+/// Halftone paper: the theme's lighter end (dots size by darkness, so the
+/// paper has to be the light tone), warmed a little toward the accent.
+fn paper(theme: &UiTheme) -> Color {
+    let (canvas, text) = (theme.color(Token::Canvas), theme.color(Token::Text));
+    let light = if luminance(text) > luminance(canvas) {
+        text
+    } else {
+        canvas
+    };
+    crate::theme::over(theme.color(Token::Accent), light, 0.12).with_alpha(1.)
+}
+
+/// Brightness as the filter shader weighs it: Rec. 709 over sRGB values.
+fn luma(c: Color) -> f32 {
+    c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+}
+
+/// The shader's Tint: toward `tint` by `amount`, keeping brightness.
+fn tinted(c: Color, tint: Color, amount: f32) -> Color {
+    let k = luma(c) / luma(tint).max(0.05);
+    let mix = |v: f32, t: f32| v + ((t * k).clamp(0., 1.) - v) * amount;
+    Color::rgba(mix(c.r, tint.r), mix(c.g, tint.g), mix(c.b, tint.b), c.a)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,19 +464,31 @@ impl Tones {
         }
     }
 
-    /// The tones as an effect redraws them.
+    /// The tones as an effect redraws them, on average over a blurred
+    /// block. Dither keeps the mean; scanlines and chromatic split only
+    /// darken or shift a little, so CRT counts its tint alone.
     fn through(self, effect: Effect, theme: &UiTheme) -> Self {
+        let accent = theme.color(Token::Accent);
         let map = |c: Color| match effect {
+            Effect::Tint => tinted(c, accent, TINT),
+            Effect::Crt => tinted(c, accent, PHOSPHOR),
+            Effect::Dither => tinted(c, accent, INK),
+            Effect::Halftone => {
+                let ink = tinted(c, accent, INK);
+                // A dot's radius is √dark·cell/√2, so it covers π/2·dark.
+                let cover = (std::f32::consts::FRAC_PI_2 * (1. - luma(ink))).min(1.);
+                crate::theme::over(ink, paper(theme), cover).with_alpha(c.a)
+            }
             Effect::Duotone => {
-                let l = luminance(c).clamp(0., 1.);
-                let (lo, hi) = (theme.color(Token::Content), theme.color(Token::Accent));
+                let l = luma(c).clamp(0., 1.);
+                let (lo, hi) = (theme.color(Token::Content), accent);
                 crate::theme::over(hi, lo, l).with_alpha(c.a)
             }
             Effect::Grayscale => {
-                let l = luminance(c);
+                let l = luma(c);
                 Color::rgba(l, l, l, c.a)
             }
-            _ => c,
+            Effect::Original | Effect::Pixelate => c,
         };
         Self {
             light: map(self.light),
@@ -440,7 +516,11 @@ fn over_linear(color: Color, base: Color, alpha: f32) -> Color {
         }
     };
     let mix = |top: f32, bottom: f32| from(to(top) * alpha + to(bottom) * (1. - alpha));
-    Color::rgb(mix(color.r, base.r), mix(color.g, base.g), mix(color.b, base.b))
+    Color::rgb(
+        mix(color.r, base.r),
+        mix(color.g, base.g),
+        mix(color.b, base.b),
+    )
 }
 
 /// Relative luminance of an sRGB color, ignoring alpha.
@@ -482,7 +562,10 @@ fn legible(
                 .all(|p| reads(*p) && reads(over(tint, *p, inset_alpha(alpha, extra)))),
         };
         if ok || alpha >= 1. {
-            return (alpha, inset.map_or(1., |(_, extra)| inset_alpha(alpha, extra)));
+            return (
+                alpha,
+                inset.map_or(1., |(_, extra)| inset_alpha(alpha, extra)),
+            );
         }
         alpha = (alpha + 0.02).min(1.);
     }
@@ -495,7 +578,9 @@ fn inset_alpha(plane: f32, base: f32) -> f32 {
         1.
     } else {
         // A quarter of the way from a dense plane to opaque, at least.
-        (base + 0.35 * plane).max(plane + 0.25 * (1. - plane)).min(1.)
+        (base + 0.35 * plane)
+            .max(plane + 0.25 * (1. - plane))
+            .min(1.)
     }
 }
 
@@ -619,12 +704,10 @@ pub(crate) fn recipes(w: &World, shell_tint: Color) -> Recipes {
 
 /// Whether the current wallpaper made panels denser than the look asked for.
 pub fn legibility_boosted(w: &World) -> bool {
-    let tint = w
-        .resource::<crate::theme::NavigationColors>()
-        .map_or_else(
-            || w.resource::<UiTheme>().unwrap().color(Token::Raised),
-            |c| c.panel,
-        );
+    let tint = w.resource::<crate::theme::NavigationColors>().map_or_else(
+        || w.resource::<UiTheme>().unwrap().color(Token::Raised),
+        |c| c.panel,
+    );
     recipes(w, tint).boosted
 }
 
@@ -776,10 +859,7 @@ fn apply_chrome(w: &mut World, recipes: &Recipes) {
                 Token::Selected,
                 inset_alpha(recipes.shell_alpha, INSET_BASE),
             ),
-            (
-                Token::Overlay,
-                if floating { OVERLAY_ALPHA } else { 1. },
-            ),
+            (Token::Overlay, if floating { OVERLAY_ALPHA } else { 1. }),
         ],
     );
     // Zero frost draws no blur.
@@ -973,7 +1053,11 @@ pub(crate) mod tests {
             let plane = over(theme.color(Token::Content), behind, r.content_alpha);
             let inset = over(theme.color(Token::Raised).with_alpha(1.), plane, r.inset);
             for fill in [plane, inset] {
-                for (ink, min) in [(Token::Text, 4.5), (Token::Secondary, 4.5), (Token::Quiet, 3.)] {
+                for (ink, min) in [
+                    (Token::Text, 4.5),
+                    (Token::Secondary, 4.5),
+                    (Token::Quiet, 3.),
+                ] {
                     let got = ratio(theme.color(ink), fill);
                     assert!(got >= min, "{tag} {ink:?} {got:.2}");
                 }
@@ -984,14 +1068,22 @@ pub(crate) mod tests {
     #[test]
     fn tones_are_the_wallpapers_lightest_and_darkest_blocks() {
         let pixels = image::RgbaImage::from_fn(400, 200, |x, _| {
-            image::Rgba(if x < 200 { [250, 250, 250, 255] } else { [5, 5, 5, 255] })
+            image::Rgba(if x < 200 {
+                [250, 250, 250, 255]
+            } else {
+                [5, 5, 5, 255]
+            })
         });
         let tones = Tones::measure(&pixels);
         assert!(luminance(tones.light) > 0.9, "{:?}", tones.light);
         assert!(luminance(tones.dark) < 0.01, "{:?}", tones.dark);
         // A single bright speck does not decide the look.
         let speck = image::RgbaImage::from_fn(480, 480, |x, y| {
-            image::Rgba(if x < 10 && y < 10 { [255; 4] } else { [10, 10, 10, 255] })
+            image::Rgba(if x < 10 && y < 10 {
+                [255; 4]
+            } else {
+                [10, 10, 10, 255]
+            })
         });
         assert!(luminance(Tones::measure(&speck).light) < 0.01);
     }
@@ -1025,14 +1117,60 @@ pub(crate) mod tests {
                 for (name, tones) in [
                     ("white", flat([255, 255, 255])),
                     ("black", flat([0, 0, 0])),
-                    ("busy", Tones {
-                        light: Color::rgb(1., 0.9, 0.4),
-                        dark: Color::rgb(0.05, 0.1, 0.4),
-                    }),
+                    (
+                        "busy",
+                        Tones {
+                            light: Color::rgb(1., 0.9, 0.4),
+                            dark: Color::rgb(0.05, 0.1, 0.4),
+                        },
+                    ),
                 ] {
                     for strength in [0, 55, 100] {
                         let r = glass(strength).legible(&theme, tones, 1., tint);
                         let tag = format!("{} {appearance:?} {name} {strength}", swatch.id);
+                        assert_reads(&theme, tones, &r, &tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn theme_effects_redraw_in_the_themes_colours() {
+        let dark = rndr_ui::Appearance::Dark;
+        let (a, b) = (themed("medousa", dark), themed("solarized", dark));
+        assert_ne!(a.color(Token::Accent), b.color(Token::Accent));
+        for effect in Effect::ALL {
+            let follows = !matches!(
+                effect,
+                Effect::Original | Effect::Pixelate | Effect::Grayscale
+            );
+            let differ = effect.filters(&a) != effect.filters(&b);
+            assert_eq!(differ, follows, "{effect:?}");
+        }
+        // Tint keeps brightness up to a channel clipping at full, so a pale
+        // wallpaper stays pale.
+        let sky = Color::rgb(0.7, 0.8, 0.95);
+        let toned = tinted(sky, a.color(Token::Accent), TINT);
+        assert!((luma(toned) - luma(sky)).abs() < 0.08, "{toned:?}");
+        // Halftone paper shows through light areas; dark areas fill with ink.
+        let t = flat([255, 255, 255]).through(Effect::Halftone, &a);
+        assert!((luma(t.light) - luma(paper(&a))).abs() < 0.02);
+        let t = flat([0, 0, 0]).through(Effect::Halftone, &a);
+        assert!(luma(t.dark) < 0.05);
+    }
+
+    #[test]
+    fn every_effect_reads_over_white_and_black_wallpapers() {
+        for swatch in crate::theme::swatches() {
+            for appearance in [rndr_ui::Appearance::Dark, rndr_ui::Appearance::Light] {
+                let theme = themed(&swatch.id, appearance);
+                let tint = theme.color(Token::Navigation);
+                for effect in Effect::ALL {
+                    for raw in [flat([255; 3]), flat([0; 3])] {
+                        let tones = raw.through(effect, &theme);
+                        let r = glass(55).legible(&theme, tones, 1., tint);
+                        let tag = format!("{} {appearance:?} {effect:?}", swatch.id);
                         assert_reads(&theme, tones, &r, &tag);
                     }
                 }
@@ -1084,7 +1222,10 @@ pub(crate) mod tests {
             ..UiTheme::default()
         };
         assert_eq!(terminal_fill(&high, 0.5), rndr_core::tokens::MONO_SURFACE);
-        assert_eq!(terminal_palette(&high), rndr_term::TerminalPalette::default());
+        assert_eq!(
+            terminal_palette(&high),
+            rndr_term::TerminalPalette::default()
+        );
     }
 
     #[test]
@@ -1109,7 +1250,10 @@ pub(crate) mod tests {
         );
         let solid = Recipes::resolve(&Preferences::default(), true, false);
         apply_chrome(w, &solid);
-        assert_eq!((alpha(w, Token::Selected), alpha(w, Token::Overlay)), (1., 1.));
+        assert_eq!(
+            (alpha(w, Token::Selected), alpha(w, Token::Overlay)),
+            (1., 1.)
+        );
         assert_eq!(
             w.resource::<rndr_ui::OverlayFrost>(),
             Some(&rndr_ui::OverlayFrost(0.))
@@ -1181,6 +1325,9 @@ pub(crate) mod tests {
             (Effect::Original, Finish::Glass, "wallpaper-glass"),
             (Effect::Crt, Finish::Glass, "wallpaper-crt-glass"),
             (Effect::Duotone, Finish::Frosted, "wallpaper-duotone"),
+            (Effect::Tint, Finish::Glass, "wallpaper-tint-glass"),
+            (Effect::Dither, Finish::Frosted, "wallpaper-dither"),
+            (Effect::Halftone, Finish::Glass, "wallpaper-halftone-glass"),
         ] {
             edit(app.world_mut(), Edit::Finish(finish));
             edit(app.world_mut(), Edit::Effect(effect));
@@ -1236,5 +1383,13 @@ pub(crate) mod tests {
         // Sample an empty area of the desktop and a bare patch of expanded nav.
         assert_ne!(frosted.get_pixel(1000, 600), duotone.get_pixel(1000, 600));
         assert_ne!(original.get_pixel(200, 650), frosted.get_pixel(200, 650));
+        // Theme effects recolour the exposed margin away from the original.
+        for name in ["wallpaper-tint-glass", "wallpaper-halftone-glass"] {
+            assert_ne!(
+                original.get_pixel(3, 410),
+                read(name).get_pixel(3, 410),
+                "{name}"
+            );
+        }
     }
 }

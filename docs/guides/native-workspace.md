@@ -54,8 +54,10 @@ there or choose it again after moving it. The image fills the window behind a sh
 content panel. Workspace uses the same panel as Chat, including when panes
 are empty or split. **Remove wallpaper** restores the theme background.
 
-Preview **Theme duotone**, **CRT**, **Dither**, **Halftone**, **Pixelate**, or
-**Grayscale**, and adjust **Wallpaper fade** to reveal more of the theme color.
+Preview **Theme tint**, **Theme duotone**, **CRT**, **Dither**, **Halftone**,
+**Pixelate**, or **Grayscale**, and adjust **Wallpaper fade** to reveal more of
+the theme color. Theme tint, Theme duotone, CRT, Dither and Halftone draw the
+image in your theme's accent, so switching themes recolors the wallpaper too.
 **Panel material** applies to navigation and to content panels over the wallpaper.
 **Frosted** softens the image behind a panel. **Glass** bends it at the edge.
 Adjust the material strength or choose **Solid** for an opaque reading surface.

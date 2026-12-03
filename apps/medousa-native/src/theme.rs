@@ -126,7 +126,11 @@ pub(crate) fn terminal_palette(theme: &UiTheme) -> rndr_term::TerminalPalette {
     let hue = |token| readable(dark(token), 4.5);
     let accent = dark(Token::Accent);
     let leaning = |r: u8, g: u8, b: u8| {
-        let c = Color::rgb(f32::from(r) / 255., f32::from(g) / 255., f32::from(b) / 255.);
+        let c = Color::rgb(
+            f32::from(r) / 255.,
+            f32::from(g) / 255.,
+            f32::from(b) / 255.,
+        );
         readable(over(accent, c, 0.2), 4.5)
     };
     let bright = |c: Color| readable(over(white, c, 0.25), 4.5);
