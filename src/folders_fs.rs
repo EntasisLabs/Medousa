@@ -554,6 +554,13 @@ impl Folder<'_> {
         rules.build().ok()
     }
 
+    pub(super) fn language_document(&self, path: &str) -> Result<(PathBuf, PathBuf)> {
+        let rel = Rel::parse(path, false)?;
+        self.verify_existing(&rel, false)?;
+        let _file = self.held.open_regular_read_file(&rel)?;
+        Ok((self.path.to_owned(), rel.append_to(self.path)))
+    }
+
     pub(super) fn watch_root(&self) -> &Path {
         self.path
     }

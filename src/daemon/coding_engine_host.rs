@@ -29,17 +29,28 @@ use crate::grapheme_script::store::GraphemeScriptStore;
 use crate::paths::medousa_data_dir;
 
 const DEFAULT_BIND: &str = "127.0.0.1:7861";
-const EXPECTED_API_REVISION: u32 = 2;
+const EXPECTED_API_REVISION: u32 = 3;
 /// Windows Defender / cold start often exceeds the old 1s probe window.
 const HEALTH_WAIT_ATTEMPTS: u32 = 100;
 const HEALTH_WAIT_INTERVAL_MS: u64 = 50;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CodingEngineHost {
     child: Mutex<Option<Child>>,
+    folder_secret: std::sync::OnceLock<String>,
 }
 
+impl std::fmt::Debug for CodingEngineHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodingEngineHost").finish_non_exhaustive()
+    }
+}
 impl CodingEngineHost {
+    fn folder_secret(&self) -> &str {
+        self.folder_secret
+            .get_or_init(|| format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()))
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -306,6 +317,7 @@ pub async fn ensure_coding_engine(host: &CodingEngineHost) -> CodingEngineInfo {
                 .arg(&workspace_root)
                 .arg("--forge-root")
                 .arg(&forge_root)
+                .env("MEDOUSA_INTERNAL_FOLDER_LSP", host.folder_secret())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
@@ -478,6 +490,8 @@ pub async fn coding_engine_info(State(state): State<AppState>) -> Json<CodingEng
 
 #[derive(Debug, serde::Deserialize)]
 pub struct CodeLspQuery {
+    folder_id: Option<String>,
+    path: Option<String>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
@@ -497,12 +511,33 @@ pub async fn code_lsp_ws(
     State(state): State<AppState>,
     Query(q): Query<CodeLspQuery>,
     lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
 ) -> axum::response::Response {
     let host = state.coding_engine.clone().unwrap_or_default();
     let info = wait_for_coding_engine(&host).await;
     if !info.available {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, info.message).into_response();
     }
+    let folder = match q.folder_id {
+        Some(id)
+            if !folder_principal(principal.as_ref())
+                || lease.is_some()
+                || q.work_id.is_some()
+                || q.attempt_id.is_some() =>
+        {
+            let _ = id;
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                "Folder language sessions require native authority and cannot use a Forge lease",
+            )
+                .into_response();
+        }
+        Some(id) => match folder_scope(id, q.path).await {
+            Ok(folder) => Some(folder),
+            Err(error) => return error.into_response(),
+        },
+        None => None,
+    };
     ws.on_upgrade(move |socket| {
         proxy_lsp_socket(
             socket,
@@ -510,8 +545,13 @@ pub async fn code_lsp_ws(
             q.language,
             q.work_id,
             q.attempt_id,
-            q.document_uri,
+            if folder.is_some() {
+                None
+            } else {
+                q.document_uri
+            },
             lease.map(|Extension(lease)| lease),
+            folder,
         )
     })
     .into_response()
@@ -525,6 +565,7 @@ async fn proxy_lsp_socket(
     attempt_id: Option<String>,
     document_uri: Option<String>,
     lease: Option<CredentialLease>,
+    folder: Option<FolderScope>,
 ) {
     let host = state.coding_engine.clone().unwrap_or_default();
     let info = wait_for_coding_engine(&host).await;
@@ -550,9 +591,22 @@ async fn proxy_lsp_socket(
         work_id.as_deref(),
         attempt_id.as_deref(),
     );
+    let upstream = if let Some(folder) = &folder {
+        let Ok(mut url) = reqwest::Url::parse(&upstream) else {
+            return;
+        };
+        url.query_pairs_mut()
+            .append_pair("folder_id", &folder.id)
+            .append_pair("workspace_root", &folder.root.to_string_lossy())
+            .append_pair("document_uri", &folder.uri)
+            .append_pair("folder_token", host.folder_secret());
+        url.to_string()
+    } else {
+        upstream
+    };
 
     let Ok((upstream_ws, _)) = connect_async(&upstream).await else {
-        tracing::warn!(%upstream, "failed to connect to medousa-code LSP");
+        tracing::warn!("failed to connect to medousa-code LSP");
         return;
     };
 
@@ -646,79 +700,167 @@ fn lsp_upstream_url(
 
 pub async fn code_hover(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/hover", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/hover",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_definition(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/definition", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/definition",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_diagnostics(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/diagnostics", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/diagnostics",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_symbols(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/symbols", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/symbols",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_workspace_diagnostics(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/workspace-diagnostics", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/workspace-diagnostics",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_workspace_symbols(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/workspace-symbols", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/workspace-symbols",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_capabilities(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/capabilities", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/capabilities",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_conventions(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/conventions", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/conventions",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_language_root(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/language-root", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/language-root",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_language_sessions(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/language-sessions", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/language-sessions",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_language_matrix(
     State(state): State<AppState>,
+    lease: Option<Extension<CredentialLease>>,
+    principal: Option<Extension<crate::request_principal::RequestPrincipal>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    proxy_agent_get(&state, "/v1/code/language-matrix", &q).await
+    proxy_agent_get(
+        &state,
+        "/v1/code/language-matrix",
+        &q,
+        lease.is_some() || !folder_principal(principal.as_ref()),
+    )
+    .await
 }
 
 pub async fn code_request(
@@ -728,10 +870,51 @@ pub async fn code_request(
     proxy_agent_post(&state, "/v1/code/request", body).await
 }
 
+fn folder_principal(
+    principal: Option<&Extension<crate::request_principal::RequestPrincipal>>,
+) -> bool {
+    use crate::request_principal::PrincipalKind;
+    principal.is_some_and(|p| {
+        matches!(
+            p.kind(),
+            PrincipalKind::LocalApp
+                | PrincipalKind::Root
+                | PrincipalKind::Portal
+                | PrincipalKind::Peer
+        )
+    })
+}
+
+struct FolderScope {
+    id: String,
+    root: PathBuf,
+    uri: String,
+}
+async fn folder_scope(
+    id: String,
+    path: Option<String>,
+) -> Result<FolderScope, (axum::http::StatusCode, String)> {
+    let missing = || {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            "folder_id requires an existing root-relative path".into(),
+        )
+    };
+    let (root, doc) =
+        crate::folders_handlers::language_document(id.clone(), path.ok_or_else(missing)?)
+            .await
+            .map_err(|_| missing())?;
+    let uri = reqwest::Url::from_file_path(doc)
+        .map_err(|_| missing())?
+        .to_string();
+    Ok(FolderScope { id, root, uri })
+}
+
 async fn proxy_agent_get(
     state: &AppState,
     path: &str,
     q: &std::collections::HashMap<String, String>,
+    leased: bool,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let host = state.coding_engine.clone().unwrap_or_default();
     let info = wait_for_coding_engine(&host).await;
@@ -741,7 +924,35 @@ async fn proxy_agent_get(
     let mut forwarded = q.clone();
     // Workshop paths are daemon authority, never caller authority.
     forwarded.remove("workspace_root");
+    forwarded.remove("folder_token");
+    let folder = forwarded.remove("folder_id");
     let attempt_id = forwarded.remove("attempt_id");
+    if let Some(id) = folder {
+        if leased || forwarded.contains_key("work_id") || attempt_id.is_some() {
+            return Err((
+                axum::http::StatusCode::FORBIDDEN,
+                "Plain folders cannot use Forge authority".into(),
+            ));
+        }
+        if !matches!(
+            path,
+            "/v1/code/hover" | "/v1/code/definition" | "/v1/code/diagnostics" | "/v1/code/symbols"
+        ) {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Unsupported folder language operation".into(),
+            ));
+        }
+        let folder = folder_scope(id, forwarded.remove("path")).await?;
+        forwarded.insert("uri".into(), folder.uri);
+        forwarded.insert(
+            "workspace_root".into(),
+            folder.root.to_string_lossy().into_owned(),
+        );
+        forwarded.insert("folder_id".into(), folder.id);
+        forwarded.insert("folder_token".into(), host.folder_secret().to_owned());
+    }
+
     if attempt_id
         .as_deref()
         .is_some_and(|value| value.trim().is_empty())
@@ -789,7 +1000,10 @@ async fn proxy_agent_get(
         let response = reqwest::Client::new().get(url.clone()).send().await;
         let result = match response {
             Ok(response) => decode_upstream_response(response).await,
-            Err(err) => Err((axum::http::StatusCode::BAD_GATEWAY, err.to_string())),
+            Err(err) => Err((
+                axum::http::StatusCode::BAD_GATEWAY,
+                err.without_url().to_string(),
+            )),
         };
         match result {
             Ok(body) => return Ok(body),
@@ -811,6 +1025,12 @@ async fn proxy_agent_post(
     path: &str,
     mut body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    if body.get("folder_id").is_some() || body.get("folder_token").is_some() {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "Folder RPC is not available".into(),
+        ));
+    }
     let host = state.coding_engine.clone().unwrap_or_default();
     let info = wait_for_coding_engine(&host).await;
     if !info.available {

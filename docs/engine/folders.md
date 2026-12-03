@@ -128,3 +128,14 @@ case-insensitive literal matches. Optional `glob`, `case=true`, and
 Search returns at most 500 rows; both endpoints report when traversal is limited.
 Neither follows symlinks or reads protected storage. Scans have independent
 visit, duration, and payload/byte budgets.
+
+### Language intelligence
+
+Native clients with the existing Code execution permission can use `folder_id`
+and root-relative `path` instead of a Forge `work_id`, attempt, or file URI on
+`/v1/code/hover`, `/v1/code/definition`, `/v1/code/diagnostics`,
+`/v1/code/symbols`, and `/v1/code/lsp`. The daemon chooses the root and URI;
+folder sessions are separate from Forge sessions, and the socket is scoped to
+its authorized document. Language servers are optional workshop packages.
+Native toolbar queries use saved content; generic Code RPC/agent writes are
+not authorized by a folder grant.

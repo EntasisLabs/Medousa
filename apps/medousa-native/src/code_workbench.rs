@@ -532,7 +532,7 @@ fn safe_path(path: &str) -> bool {
             .split('/')
             .all(|s| !s.is_empty() && s != "." && s != "..")
 }
-fn position(text: &str, head: usize) -> (usize, usize) {
+pub(super) fn position(text: &str, head: usize) -> (usize, usize) {
     let mut end = head.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -793,7 +793,7 @@ fn bounded(w: &mut World, p: Entity, text: &str) {
 fn result<'a>(value: &'a Value) -> &'a Value {
     value.get("result").unwrap_or(value)
 }
-fn location_path(uri: &str, root: &str) -> Option<String> {
+pub(super) fn location_path(uri: &str, root: &str) -> Option<String> {
     let encoded = uri.strip_prefix("file://")?;
     if encoded.to_ascii_lowercase().contains("%2f") || encoded.to_ascii_lowercase().contains("%5c")
     {

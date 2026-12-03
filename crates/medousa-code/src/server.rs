@@ -137,6 +137,8 @@ pub struct HealthResponse {
 
 #[derive(Deserialize)]
 pub struct LspQuery {
+    pub folder_id: Option<String>,
+    pub folder_token: Option<String>,
     /// Language id for this client connection (default grapheme).
     #[serde(default = "default_language")]
     pub language: String,
@@ -244,8 +246,63 @@ async fn lsp_ws(
             query.document_uri,
             query.work_id,
             query.attempt_id,
+            query.folder_id,
+            query.folder_token,
         )
     })
+}
+
+async fn scoped_workspace_root(
+    state: &OrchestratorState,
+    root: Option<PathBuf>,
+    work: Option<String>,
+    attempt: Option<String>,
+    folder: Option<&str>,
+    token: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(id) = folder {
+        anyhow::ensure!(
+            !id.is_empty() && work.is_none() && attempt.is_none(),
+            "invalid folder scope"
+        );
+        let expected = std::env::var("MEDOUSA_INTERNAL_FOLDER_LSP").ok();
+        anyhow::ensure!(
+            expected
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty() && Some(secret) == token),
+            "folder scope requires daemon admission"
+        );
+        let root = root.ok_or_else(|| anyhow::anyhow!("missing admitted folder root"))?;
+        anyhow::ensure!(
+            tokio::fs::canonicalize(&root).await? == root,
+            "folder root changed"
+        );
+        Ok(root)
+    } else {
+        requested_workspace_root(state, root, work, attempt).await
+    }
+}
+
+fn folder_message_allowed(value: &Value, uri: Option<&str>) -> bool {
+    match value.get("method").and_then(Value::as_str) {
+        Some("initialize" | "initialized" | "shutdown" | "exit") => true,
+        Some(
+            "textDocument/didOpen"
+            | "textDocument/didChange"
+            | "textDocument/didClose"
+            | "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/documentSymbol"
+            | "textDocument/diagnostic",
+        ) => {
+            uri.is_some()
+                && value
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    == uri
+        }
+        _ => false,
+    }
 }
 
 async fn requested_workspace_root(
@@ -491,16 +548,26 @@ async fn handle_client(
     document_uri: Option<String>,
     work_id: Option<String>,
     attempt_id: Option<String>,
+    folder_id: Option<String>,
+    folder_token: Option<String>,
 ) {
     let language = LanguageId::new(language);
-    let project_root =
-        match requested_workspace_root(&state, requested_root, work_id, attempt_id).await {
-            Ok(root) => root,
-            Err(err) => {
-                tracing::warn!(error = %err, "rejected coding workspace root");
-                return;
-            }
-        };
+    let project_root = match scoped_workspace_root(
+        &state,
+        requested_root,
+        work_id,
+        attempt_id,
+        folder_id.as_deref(),
+        folder_token.as_deref(),
+    )
+    .await
+    {
+        Ok(root) => root,
+        Err(err) => {
+            tracing::warn!(error = %err, "rejected coding workspace root");
+            return;
+        }
+    };
     let language_root =
         match resolve_language_root(&state, &project_root, &language, document_uri.as_deref()) {
             Ok(root) => root,
@@ -546,10 +613,16 @@ async fn handle_client(
         .initializing(format!("Initializing {language}"))
         .await;
     state.editor_sessions.fetch_add(1, Ordering::Relaxed);
-    let diagnostic_session_id = state
-        .workspace_diagnostics
-        .begin_session(project_root.clone(), language.to_string())
-        .await;
+    let diagnostic_session_id = if folder_id.is_none() {
+        Some(
+            state
+                .workspace_diagnostics
+                .begin_session(project_root.clone(), language.to_string())
+                .await,
+        )
+    } else {
+        None
+    };
     tracing::info!(
         %language,
         project_root = %project_root.display(),
@@ -613,10 +686,7 @@ async fn handle_client(
                         }
                     }
                 }
-                state
-                    .workspace_diagnostics
-                    .record_message(diagnostic_session_id, &message)
-                    .await;
+                if let Some(id) = diagnostic_session_id { state.workspace_diagnostics.record_message(id, &message).await; }
                 if ws_tx.send(Message::Text(message.into())).await.is_err() {
                     client_disconnected = true;
                     break;
@@ -647,18 +717,23 @@ async fn handle_client(
                 let mut outbound = text;
                 let mut initialized = false;
                 if let Ok(mut value) = serde_json::from_str::<Value>(&outbound) {
-                    track_document(&state, &value).await;
+                    if folder_id.is_some() {
+                        if !folder_message_allowed(&value, document_uri.as_deref()) { break; }
+                    } else {
+                        track_document(&state, &value).await;
+                    }
                     let initializing = value.get("method").and_then(Value::as_str)
                         == Some("initialize");
                     initialized = value.get("method").and_then(Value::as_str)
                         == Some("initialized");
                     if initializing {
                         if let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) {
+                            if folder_id.is_some() { params.remove("initializationOptions"); }
                             rewrite_initialize_params(params, &language, &language_root);
                         }
                         outbound = value.to_string();
                     }
-                }
+                } else if folder_id.is_some() { break; }
                 if let Err(err) = backend.write_message(&outbound).await {
                     tracing::warn!(error = %err, %language, "backend write failed");
                     lifecycle
@@ -689,10 +764,9 @@ async fn handle_client(
     } else {
         lifecycle.stopped("Language session stopped").await;
     }
-    state
-        .workspace_diagnostics
-        .end_session(diagnostic_session_id)
-        .await;
+    if let Some(id) = diagnostic_session_id {
+        state.workspace_diagnostics.end_session(id).await;
+    }
     state.editor_sessions.fetch_sub(1, Ordering::Relaxed);
     tracing::info!(
         %language,
@@ -766,6 +840,8 @@ async fn track_document(state: &OrchestratorState, value: &Value) {
 
 #[derive(Deserialize)]
 pub struct AgentDocQuery {
+    pub folder_id: Option<String>,
+    pub folder_token: Option<String>,
     pub uri: String,
     #[serde(default)]
     pub line: Option<u32>,
@@ -913,23 +989,45 @@ async fn session_for_doc(
     q: &AgentDocQuery,
 ) -> anyhow::Result<Arc<crate::session::LiveSession>> {
     let language = language_for_uri(&q.uri, q.language.as_deref());
-    let project_root = requested_workspace_root(
+    let project_root = scoped_workspace_root(
         state,
         q.workspace_root.clone(),
         q.work_id.clone(),
         q.attempt_id.clone(),
+        q.folder_id.as_deref(),
+        q.folder_token.as_deref(),
     )
     .await?;
     let language_root = resolve_language_root(state, &project_root, &language, Some(&q.uri))?;
     let session = state
         .pool
-        .get_or_spawn(project_root, language_root.clone(), language)
+        .get_or_spawn_scoped(
+            project_root.clone(),
+            language_root.clone(),
+            language.clone(),
+            q.folder_id.clone(),
+        )
         .await?;
     session
         .ensure_initialized(&path_to_file_uri(&language_root))
         .await?;
     // Sync open doc from orchestrator store if present (notification, not request).
-    if let Some(doc) = state.documents.get(&q.uri).await {
+    if q.folder_id.is_some() {
+        let path = document_path_for_project(&q.uri, &project_root)?;
+        use tokio::io::AsyncReadExt as _;
+        let mut text = String::new();
+        let limit = 8 * 1024 * 1024;
+        tokio::fs::File::open(path)
+            .await?
+            .take(limit + 1)
+            .read_to_string(&mut text)
+            .await?;
+        anyhow::ensure!(
+            text.len() as u64 <= limit && !text.contains('\0'),
+            "unsupported folder text document"
+        );
+        session.write_raw(&json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{"textDocument":{"uri":q.uri,"languageId":language.to_string(),"version":1,"text":text}}}).to_string()).await?;
+    } else if let Some(doc) = state.documents.get(&q.uri).await {
         session
             .write_raw(
                 &json!({
@@ -1002,6 +1100,15 @@ async fn agent_diagnostics(
     State(state): State<Arc<OrchestratorState>>,
     Query(q): Query<AgentDocQuery>,
 ) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
+    if q.folder_id.is_some() {
+        let session = session_for_doc(&state, &q)
+            .await
+            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let cached = session.diagnostics.read().await.get(&q.uri).cloned();
+        return Ok(Json(
+            json!({"ok":true,"uri":q.uri,"diagnostics":cached.and_then(|v| v.get("diagnostics").cloned()).unwrap_or(json!([]))}),
+        ));
+    }
     let language = language_for_uri(&q.uri, q.language.as_deref());
     let project_root =
         requested_workspace_root(&state, q.workspace_root.clone(), q.work_id, q.attempt_id)
@@ -1281,6 +1388,8 @@ async fn agent_request(
     Json(request): Json<AgentRequest>,
 ) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
     let query = AgentDocQuery {
+        folder_id: None,
+        folder_token: None,
         uri: request.uri.clone(),
         line: request.line,
         character: request.character,
@@ -1652,6 +1761,8 @@ mod tests {
         let response = language_root(
             axum::extract::State(state),
             axum::extract::Query(AgentDocQuery {
+                folder_id: None,
+                folder_token: None,
                 uri: path_to_file_uri(&file),
                 line: None,
                 character: None,
@@ -1706,6 +1817,8 @@ mod tests {
         let response = language_sessions(
             axum::extract::State(state),
             axum::extract::Query(AgentDocQuery {
+                folder_id: None,
+                folder_token: None,
                 uri: path_to_file_uri(&file),
                 line: None,
                 character: None,
@@ -1763,5 +1876,25 @@ mod tests {
             .expect("grapheme row");
         assert_eq!(grapheme["usable"], true);
         assert!(grapheme["command"].is_null());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn folder_socket_disallows_other_documents_and_mutating_methods() {
+    let uri = "file:///work/allowed.rs";
+    for (method, path, allowed) in [
+        ("textDocument/hover", uri, true),
+        ("textDocument/hover", "file:///other.rs", false),
+        ("workspace/executeCommand", uri, false),
+        ("textDocument/rename", uri, false),
+    ] {
+        assert_eq!(
+            folder_message_allowed(
+                &json!({"method":method,"params":{"textDocument":{"uri":path}}}),
+                Some(uri)
+            ),
+            allowed
+        );
     }
 }

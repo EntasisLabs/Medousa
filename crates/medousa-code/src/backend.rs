@@ -299,6 +299,7 @@ impl StdioBackend {
         child_cmd
             .args(args)
             .current_dir(workspace_root)
+            .env_remove("MEDOUSA_INTERNAL_FOLDER_LSP")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

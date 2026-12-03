@@ -505,3 +505,18 @@ async fn search(
     .await
     .map(Json)
 }
+
+/// Resolve only an existing regular document under a current folder grant.
+pub(crate) async fn language_document(
+    id: String,
+    path: String,
+) -> std::result::Result<(PathBuf, PathBuf), DeclaredApiError> {
+    let state = FolderState::for_daemon(
+        crate::paths::medousa_data_dir(),
+        crate::daemon::forge_host::forge_root(),
+    );
+    run(state, HeaderMap::new(), VaultIoClass::Scan, move |s| {
+        with_root(s, &id, |f| f.language_document(&path))
+    })
+    .await
+}

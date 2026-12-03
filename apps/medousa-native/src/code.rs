@@ -1944,10 +1944,18 @@ pub fn keyboard(w: &mut World) {
                 for (key, name) in [
                     (NamedKey::Enter, "folder-enter"),
                     (NamedKey::Escape, "folder-escape"),
+                    (NamedKey::F(12), "folder-definition"),
                 ] {
                     if Keystroke::named(key).matches(&event, platform) {
                         return Some(name);
                     }
+                }
+                if Keystroke::character('o')
+                    .primary()
+                    .shift()
+                    .matches(&event, platform)
+                {
+                    return Some("folder-symbols");
                 }
                 if Keystroke::character('f')
                     .primary()
@@ -1998,6 +2006,15 @@ pub fn shortcut(w: &mut World, command: &str) -> bool {
     }
     let requested = match command {
         "find" if c.key().is_some_and(|key| c.views.contains_key(&key)) => Action::Find,
+        "folder-definition" | "folder-symbols" if matches!(c.origin(), Some(Origin::Folder(_))) => {
+            Action::Plain(folders::Action::Language(
+                if command == "folder-definition" {
+                    folders::LanguageAction::Definition
+                } else {
+                    folders::LanguageAction::Symbols
+                },
+            ))
+        }
         "folder-enter" | "folder-escape" => {
             match folders::finder_key(w, c, command == "folder-enter") {
                 Some(action) => action,

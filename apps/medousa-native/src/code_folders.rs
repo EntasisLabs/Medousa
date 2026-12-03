@@ -31,6 +31,7 @@ pub(super) struct State {
     autosaves: HashMap<Key, Instant>,
     autosave_wake: Option<(Instant, TimerHandle)>,
     focused: Option<Key>,
+    language_status: String,
 }
 #[derive(Default)]
 struct Browser {
@@ -53,6 +54,7 @@ pub(super) enum Request {
     Tree(String, String),
     Read(Key),
     Watch(String),
+    Language(Key, LanguageAction, usize, usize),
     Index(String),
     Search(String, String),
     Write(Key, String, String),
@@ -71,6 +73,7 @@ impl Request {
             Self::Tree(root, path) => format!("plain:tree:{root:?}:{path:?}"),
             Self::Index(id) => format!("plain:index:{id:?}"),
             Self::Search(id, q) => format!("plain:search:{id:?}:{q:?}"),
+            Self::Language(k, action, _, _) => format!("plain:language:{k:?}:{action:?}"),
             Self::Watch(id) => format!("plain:stream:{id:?}"),
             Self::Read(key) => file_tag("load", key),
             Self::Write(key, ..) | Self::Create { draft: key, .. } => file_tag("save", key),
@@ -96,6 +99,7 @@ pub(super) enum Action {
     Reload(Key),
     Compare(Key),
     Finder(bool),
+    Language(LanguageAction),
     Search,
     CloseFinder,
     Hit(Key, usize),
@@ -166,6 +170,25 @@ pub(super) async fn execute(
             )
             .await
         }
+        Request::Language((Origin::Folder(id), path), action, line, character) => {
+            let op = match action {
+                LanguageAction::Hover => ops::CODE_HOVER_GET,
+                LanguageAction::Definition => ops::CODE_DEFINITION_GET,
+                LanguageAction::Symbols => ops::CODE_SYMBOLS_GET,
+                LanguageAction::Diagnostics => ops::CODE_DIAGNOSTICS_GET,
+            };
+            http.get_query(
+                op.path,
+                &[
+                    ("folder_id", id.clone()),
+                    ("path", path.clone()),
+                    ("line", line.to_string()),
+                    ("character", character.to_string()),
+                ],
+            )
+            .await
+        }
+        Request::Language(..) => unreachable!("folder language request without a folder"),
         Request::Watch(id) => {
             use futures_util::StreamExt as _;
             use medousa_sdk::streaming::{SseLineStream, decode_sse_json};
@@ -371,6 +394,14 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             }
             Err(e) => c.plain.notice = format!("Could not load folder: {e}"),
         },
+        Request::Language(key, action, _, _) => {
+            if c.key().as_ref() == Some(&key) {
+                match result {
+                    Ok(value) => show_language(w, c, key, action, value),
+                    Err(error) => c.plain.language_status = error,
+                }
+            }
+        }
         Request::Index(id) => match parse::<FolderIndexResponse>(result) {
             Ok(index) => {
                 c.plain.indexes.insert(id, index);
@@ -880,6 +911,19 @@ pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
             ),
         );
     }
+    if c.key().is_some_and(|k| matches!(k.0, Origin::Folder(_))) {
+        for (name, action) in [
+            ("Hover", LanguageAction::Hover),
+            ("Definition", LanguageAction::Definition),
+            ("Symbols", LanguageAction::Symbols),
+            ("Diagnostics", LanguageAction::Diagnostics),
+        ] {
+            button(w, header, c, name, Action::Language(action), true);
+        }
+        if !c.plain.language_status.is_empty() {
+            notice(w, p, &c.plain.language_status);
+        }
+    }
     finder(w, p, c);
     if let Some(key) = c.key()
         && let Some(b) = c.buffers.get(&key)
@@ -1002,6 +1046,30 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
     }
     c.plain.notice.clear();
     match action {
+        Action::Language(action) => {
+            if let Some(key) = c.key().filter(|k| matches!(k.0, Origin::Folder(_)))
+                && let Some(b) = c.buffers.get(&key)
+            {
+                let head = c
+                    .views
+                    .get(&key)
+                    .and_then(|v| {
+                        w.resource::<SourceDocuments>()?.get(v.document).map(|d| {
+                            d.view_selection(v.handle.editor)
+                                .unwrap_or_else(|| d.selection())
+                                .head
+                        })
+                    })
+                    .unwrap_or(0);
+                let (line, character) = workbench::position(&b.content, head);
+                c.plain.language_status = if b.dirty() {
+                    "Language results use the saved copy.".into()
+                } else {
+                    String::new()
+                };
+                send(c, Request::Language(key, action, line, character));
+            }
+        }
         Action::Finder(search) => {
             c.plain.finder = Some(search);
             c.plain.query.clear();
@@ -1363,4 +1431,78 @@ pub(super) fn finder_key(w: &World, c: &Code, enter: bool) -> Option<super::Acti
         return Some(super::Action::Plain(Action::Hit(key.clone(), *line)));
     }
     search.then_some(super::Action::Plain(Action::Search))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LanguageAction {
+    Hover,
+    Definition,
+    Symbols,
+    Diagnostics,
+}
+
+fn show_language(w: &mut World, c: &mut Code, key: Key, action: LanguageAction, value: Value) {
+    let rows = value
+        .get("result")
+        .or_else(|| value.get("diagnostics"))
+        .unwrap_or(&value);
+    match action {
+        LanguageAction::Definition => {
+            let row = rows
+                .as_array()
+                .and_then(|rows| rows.first())
+                .unwrap_or(rows);
+            let uri = row
+                .get("targetUri")
+                .or_else(|| row.get("uri"))
+                .and_then(Value::as_str);
+            let root = c
+                .plain
+                .roots
+                .iter()
+                .find(|root| matches!(&key.0, Origin::Folder(id) if *id == root.id));
+            if let Some(path) = uri
+                .zip(root)
+                .and_then(|(uri, root)| workbench::location_path(uri, &root.path))
+            {
+                let line = row
+                    .pointer("/targetSelectionRange/start/line")
+                    .or_else(|| row.pointer("/range/start/line"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let target = (key.0, path);
+                open(w, c, target.clone());
+                workbench::queue_jump(c, target, line + 1);
+                workbench::apply_jump(w, c);
+            } else {
+                c.plain.language_status = "No definition within this folder.".into();
+            }
+        }
+        _ => {
+            let rendered = if let Some(text) = rows
+                .pointer("/contents/value")
+                .or_else(|| rows.get("contents"))
+                .and_then(Value::as_str)
+            {
+                text.to_owned()
+            } else if let Some(rows) = rows.as_array() {
+                rows.iter()
+                    .take(12)
+                    .filter_map(|row| {
+                        row.get("message")
+                            .or_else(|| row.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            } else {
+                String::new()
+            };
+            c.plain.language_status = if rendered.is_empty() {
+                "No language results.".into()
+            } else {
+                rendered.chars().take(1200).collect()
+            };
+        }
+    }
 }

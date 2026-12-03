@@ -22,6 +22,7 @@ use crate::registry::{LanguageId, ServerRegistry};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey {
+    pub folder_id: Option<String>,
     pub project_root: PathBuf,
     pub language_root: PathBuf,
     pub language: LanguageId,
@@ -480,7 +481,18 @@ impl SessionPool {
         language_root: PathBuf,
         language: LanguageId,
     ) -> anyhow::Result<Arc<LiveSession>> {
+        self.get_or_spawn_scoped(project_root, language_root, language, None)
+            .await
+    }
+    pub async fn get_or_spawn_scoped(
+        &self,
+        project_root: PathBuf,
+        language_root: PathBuf,
+        language: LanguageId,
+        folder_id: Option<String>,
+    ) -> anyhow::Result<Arc<LiveSession>> {
         let key = SessionKey {
+            folder_id,
             project_root,
             language_root: language_root.clone(),
             language: language.clone(),
@@ -563,6 +575,7 @@ impl SessionPool {
         language: LanguageId,
     ) -> Option<Arc<LiveSession>> {
         let key = SessionKey {
+            folder_id: None,
             project_root,
             language_root,
             language,
@@ -583,7 +596,11 @@ impl SessionPool {
             .read()
             .await
             .values()
-            .filter(|session| !session.is_closed() && session.key.project_root == project_root)
+            .filter(|session| {
+                !session.is_closed()
+                    && session.key.folder_id.is_none()
+                    && session.key.project_root == project_root
+            })
             .map(|session| {
                 session.touch();
                 Arc::clone(session)
@@ -602,6 +619,7 @@ impl SessionPool {
             .values()
             .filter(|session| {
                 !session.is_closed()
+                    && session.key.folder_id.is_none()
                     && session.key.project_root == project_root
                     && &session.key.language == language
             })
