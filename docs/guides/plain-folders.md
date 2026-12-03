@@ -6,6 +6,10 @@ system picker; remote workshops browse their own disk. A folder save writes
 there directly without creating an undertaking. Keep folder tabs and governed
 work distinct: undertaking edits go through Review.
 
+In native, the Explorer shows one folder at a time. Press its name to switch to
+another folder or an undertaking, **+** to create something, or filter by name to
+find a file anywhere in the folder.
+
 Right-click a file or folder in the explorer to rename it, delete it or create
 something inside it. Deleting moves it to the Trash on the workshop's machine.
 Renaming keeps any unsaved text; deleting asks you to save or close it first.
@@ -21,16 +25,19 @@ The rest of this page covers native only. The desktop app doesn't have language
 actions, terminals, undertakings or chat references for plain folders yet.
 
 For supported languages, install workshop language packages and use the folder
-editor’s Hover, Definition, Symbols and Diagnostics actions. They query the
+editor’s **Problems** icon, or Outline, Hover and Definition in its **…** menu. They query the
 current editor buffer, including unsaved changes, without writing it to disk.
+Answers open in a panel under the editor. Click a problem or a symbol to go to it.
+Open problems are checked again after each save.
 
-**Open in Terminal** uses the native co-located shell. For Git folders,
-**Start undertaking here** asks before registering an isolated undertaking.
+The **Terminal** icon opens the folder in this machine's shell, so it only shows
+when the workshop is on this machine. For Git folders, **Start undertaking here**
+in the **…** menu asks before registering an isolated undertaking.
 After **Begin editing**, explicitly copy eligible drafts into its editor; copying
 never saves to either checkout. A draft whose saved base does not match the
 undertaking file stays in the folder.
 
-Unlike language actions, **Reference saved file in Chat** uses only saved bytes.
+Unlike language actions, **Reference saved file in Chat** (also in the **…** menu) uses only saved bytes.
 It adds a removable read-only reference to the composer. At send time the daemon
 reads a bounded excerpt from disk with the sender’s content-read permission.
 The reference never includes unsaved text or grants filesystem access.

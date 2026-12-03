@@ -549,7 +549,11 @@ pub(super) fn position(text: &str, head: usize) -> (usize, usize) {
     )
 }
 pub(super) fn navigate_to(w: &mut World, c: &mut Code, key: Key, line: usize) {
-    c.workbench.jump = Some((key, line.saturating_sub(1), 0));
+    jump_to(w, c, key, line.saturating_sub(1), 0);
+}
+/// Put the caret at a zero-based position, as language servers report it.
+pub(super) fn jump_to(w: &mut World, c: &mut Code, key: Key, line: usize, character: usize) {
+    c.workbench.jump = Some((key, line, character));
     apply_jump(w, c);
 }
 pub(super) fn queue_jump(c: &mut Code, key: Key, line: usize) {

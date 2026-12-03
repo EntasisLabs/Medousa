@@ -576,7 +576,10 @@ impl LiveSession {
                                 }
                             }
                         },
-                        "documentSymbol": {},
+                        // Nested symbols carry the position of the name itself.
+                        "documentSymbol": {
+                            "hierarchicalDocumentSymbolSupport": self.for_editor()
+                        },
                         "publishDiagnostics": {}
                     },
                     "workspace": {

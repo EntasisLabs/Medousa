@@ -202,6 +202,8 @@ enum Action {
     CopyRelative(Key),
     Reveal(Key),
     More,
+    Add,
+    Collapse,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum ExplorerPicker {
@@ -221,6 +223,8 @@ struct Code {
     context_menu: Option<(rndr_ui::menu::MenuHandle, Key, HashMap<u64, Action>)>,
     // Overflow anchor and the commands it offers, rebuilt with the toolbar.
     more: Option<(Entity, Vec<Command>)>,
+    /// The Explorer's "+" button and what it can create.
+    add: Option<(Entity, Vec<Command>)>,
     explorer_actions: Option<Entity>,
     workbench: workbench::Workbench,
     rows: Option<Entity>,
@@ -229,6 +233,8 @@ struct Code {
     find_tools: Option<Entity>,
     /// Quiet editor-scoped status under the source: caret and language.
     status_line: Option<Entity>,
+    /// Problems and outline above the status line: the panel, its heading, its rows.
+    results: Option<(Entity, Entity, Entity)>,
     find_open: HashSet<Key>,
     tabs: Option<Entity>,
     strip: Option<TabStripHandle>,
@@ -450,7 +456,14 @@ fn button(w: &mut World, p: Entity, c: &mut Code, s: &str, a: Action, enabled: b
     visual::document_action(w, p, id, s, enabled);
     c.actions.insert(id, a);
 }
-fn tree_row(w: &mut World, p: Entity, c: &mut Code, s: &str, a: Action, selected: bool) {
+fn tree_row(
+    w: &mut World,
+    p: Entity,
+    c: &mut Code,
+    s: &str,
+    a: Action,
+    selected: bool,
+) -> controls::ControlHandle {
     let id = next();
     let h = controls::NavigationRow::mount(
         w,
@@ -472,12 +485,8 @@ fn tree_row(w: &mut World, p: Entity, c: &mut Code, s: &str, a: Action, selected
         w.insert(h.root, ContextTarget);
         c.context_targets.insert(h.root, key.clone());
     }
-    if let Action::Plain(folders::Action::Expand(id, path)) = &a {
-        w.insert(h.root, ContextTarget);
-        c.context_targets
-            .insert(h.root, (Origin::Folder(id.clone()), path.clone()));
-    }
     c.actions.insert(id, a);
+    h
 }
 /// Explorer rows are rebuilt on redraw. A folder's chevron records which
 /// folder it shows, so the rebuilt chevron starts at the presented angle.
@@ -499,22 +508,31 @@ fn presented_turns(w: &World) -> HashMap<String, f32> {
 }
 
 struct Folder<'a> {
+    /// The undertaking or plain folder it belongs to.
     work: &'a str,
     path: &'a str,
     name: &'a str,
     depth: usize,
     expanded: bool,
+    action: Action,
 }
 
 /// A folder row: indentation, one right-pointing chevron turned a quarter
 /// when expanded, then the name. The row keeps its name and Folder action.
-fn folder_row(w: &mut World, p: Entity, c: &mut Code, f: Folder<'_>, turns: &HashMap<String, f32>) {
+fn folder_row(
+    w: &mut World,
+    p: Entity,
+    c: &mut Code,
+    f: Folder<'_>,
+    turns: &HashMap<String, f32>,
+) -> Entity {
     let Folder {
         work,
         path: folder,
         name,
         depth,
         expanded,
+        action,
     } = f;
     let id = next();
     let h = controls::NavigationRow::mount(
@@ -526,12 +544,18 @@ fn folder_row(w: &mut World, p: Entity, c: &mut Code, f: Folder<'_>, turns: &Has
     )
     .expect("folder row");
     compact(w, h, Size::Fill);
-    c.actions.insert(id, Action::Folder(folder.into()));
+    if let Action::Plain(folders::Action::Expand(id, path)) = &action {
+        w.insert(h.root, ContextTarget);
+        c.context_targets
+            .insert(h.root, (Origin::Folder(id.clone()), path.clone()));
+    }
+    c.actions.insert(id, action);
     let Some(face) = w.get::<Parent>(h.label).map(|p| p.entity) else {
-        return;
+        return h.label;
     };
     if let Some(l) = w.get_mut::<Layout>(face) {
         l.axis = Axis::Row;
+        l.gap = 0.;
     }
     w.insert(
         face,
@@ -540,9 +564,8 @@ fn folder_row(w: &mut World, p: Entity, c: &mut Code, f: Folder<'_>, turns: &Has
             ..Default::default()
         },
     );
-    // Same leading inset and indentation as a file row's text, so the
-    // chevron sits where a file icon would at this depth.
-    let inset = w.get::<LabelBox>(h.label).map_or(0., |b| b.inset_x);
+    // Indented like a file row's text, so the chevron sits where a file icon
+    // would at this depth.
     let typography = UiStyle {
         typography: Some(Typography::Label),
         ..Default::default()
@@ -551,7 +574,7 @@ fn folder_row(w: &mut World, p: Entity, c: &mut Code, f: Folder<'_>, turns: &Has
         Layout::column(),
         Label::new(INDENT.repeat(depth)),
         LabelBox {
-            inset_x: inset * 0.5,
+            inset_x: 0.,
             ..LabelBox::CONTENT
         },
         typography.clone(),
@@ -583,6 +606,7 @@ fn folder_row(w: &mut World, p: Entity, c: &mut Code, f: Folder<'_>, turns: &Has
         b.inset_x = 1.;
     }
     visual::ease(w, chevron, motion::Prop::Rotate, angle);
+    h.label
 }
 fn row(w: &mut World, p: Entity) -> Entity {
     // Measured actions flow onto another line instead of clipping or eliding.
@@ -660,9 +684,9 @@ pub fn mount(w: &mut World, parent: Entity) {
             ..Default::default()
         },
     );
+    let explorer_context = column(w, heading, Size::Fill, Size::Hug);
     let explorer_actions = w.spawn((Layout::row(),));
     set_parent(w, explorer_actions, heading);
-    let explorer_context = column(w, sidebar, Size::Fill, Size::Hug);
     let filter = w.spawn((
         Layout {
             width: Size::Fill,
@@ -711,6 +735,13 @@ pub fn mount(w: &mut World, parent: Entity) {
     // Shown instead of the editors while no file is open.
     let landing = column(w, content, Size::Fill, Size::Fill);
     w.insert(landing, Hidden);
+    // Below the editor, so opening it leaves the text where it was.
+    let results = column(w, content, Size::Fill, Size::Hug);
+    visual::rule(w, results);
+    let heading = column(w, results, Size::Fill, Size::Hug);
+    let list = column(w, results, Size::Fill, Size::Px(0.));
+    w.insert(list, Scroll::default());
+    w.insert(results, Hidden);
     // Editor status lives with the editor rather than in a window-wide bar,
     // and only while a file is open.
     let status_line = text(w, content, "", Typography::Caption).unwrap();
@@ -742,6 +773,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         editors: Some(editors),
         find_tools: Some(find_tools),
         status_line: Some(status_line),
+        results: Some((results, heading, list)),
         tabs: Some(tabs),
         redraw: true,
         ..Default::default()
@@ -897,19 +929,13 @@ fn render_projects(w: &mut World, parent: Entity, c: &mut Code) {
         Some(ExplorerPicker::Undertakings(id)) => Some(id.clone()),
         _ => None,
     };
-    let heading = scope
-        .as_ref()
-        .map(|id| {
-            let label = c
-                .repositories
-                .values()
-                .find(|r| &r.0 == id)
-                .map(|r| r.1.as_str())
-                .unwrap_or("Project");
-            format!("{label} / Choose an undertaking")
-        })
-        .unwrap_or_else(|| "Choose a project".into());
-    caption(w, parent, &heading);
+    if scope.is_some() {
+        let label = format!("{} All folders and projects", Icon::ChevronLeft.scalar());
+        tree_row(w, parent, c, &label, Action::ChooseProjects, false);
+    }
+    if !c.projects.is_empty() {
+        visual::landing_section(w, parent, "Undertakings");
+    }
     let mut shown = HashSet::new();
     let mut count = 0;
     for p in c.projects.clone() {
@@ -979,76 +1005,98 @@ fn render_projects(w: &mut World, parent: Entity, c: &mut Code) {
         caption(w, parent, "No matches. Try a different filter.");
     }
 }
-fn render_explorer_context(w: &mut World, c: &mut Code) {
+/// What the Explorer is showing. Pressing a name switches to something else.
+fn render_explorer_context(w: &mut World, c: &mut Code, picking: bool) {
     let Some(parent) = c.explorer_context else {
         return;
     };
     for child in children_of(w, parent) {
         despawn(w, child);
     }
-    // Fixed context stays above the scrolling tree. Both segments are real,
-    // keyboard-accessible controls; full names remain available in tooltips.
-    let breadcrumb = row(w, parent);
-    w.remove::<Wrap>(breadcrumb);
-    let selected = c.selected.clone();
-    let (project, undertaking) = selected
-        .as_ref()
-        .map(|work| {
-            let (_, label) = repository(c, work);
-            let title = c
-                .projects
+    if picking {
+        let title = match &c.explorer_picker {
+            Some(ExplorerPicker::Undertakings(id)) => c
+                .repositories
+                .values()
+                .find(|r| &r.0 == id)
+                .map_or("Project".into(), |r| r.1.clone()),
+            Some(ExplorerPicker::Projects) => "Switch to…".into(),
+            None => "Open".into(),
+        };
+        caption(w, parent, &title);
+        return;
+    }
+    let (name, action) = match &c.selected {
+        Some(work) => (
+            c.projects
                 .iter()
                 .find(|p| &p.id == work)
-                .map(|p| p.title.clone())
-                .unwrap_or_else(|| "Undertaking".into());
-            (label, title)
-        })
-        .unwrap_or_else(|| ("Choose project".into(), "Choose undertaking".into()));
-    for (label, action, enabled, description) in [
-        (
-            format!("{project}  {}", Icon::ChevronDown.scalar()),
-            Action::ChooseProjects,
-            true,
-            "Switch project",
-        ),
-        (
-            format!("/  {undertaking}  {}", Icon::ChevronDown.scalar()),
+                .map_or_else(|| "Undertaking".into(), |p| p.title.clone()),
             Action::ChooseUndertakings,
-            selected.is_some(),
-            "Switch undertaking within project",
         ),
-    ] {
-        let id = next();
-        let mut props = ButtonProps::new(&label, HostIntent::Command(id));
-        props.enabled = enabled;
-        props.variant = controls::ButtonVariant::Quiet;
-        let h = controls::Button::mount(w, breadcrumb, UiId(id), props).unwrap();
-        compact(w, h, Size::Fill);
-        // The project hugs its name; the undertaking takes what remains, so
-        // the separator sits beside the project rather than mid-row.
-        if matches!(action, Action::ChooseProjects) {
-            w.insert(
-                h.root,
-                visual::FitLabel {
-                    label: h.label,
-                    extra: 4.,
-                    min: 48.,
-                    max: 160.,
-                },
-            );
-        }
-        w.insert(
-            h.root,
-            Semantics {
-                name: Some(format!("{description}: {label}")),
-                ..Default::default()
-            },
-        );
-        rndr_ui::inputs::Tooltip::attach(w, h.root, &format!("{description}: {label}")).unwrap();
-        c.actions.insert(id, action);
+        None => (
+            folders::current_label(c).unwrap_or_else(|| "Folder".into()),
+            Action::ChooseProjects,
+        ),
+    };
+    // Shortened here so the arrow after it is never the part that's cut off.
+    let mut short: String = name.chars().take(17).collect();
+    if short.len() < name.len() {
+        short.push('…');
     }
-    if c.explorer_picker.is_some() && selected.is_some() {
-        button(w, parent, c, "Back to files", Action::ClosePicker, true);
+    let label = format!("{short}  {}", Icon::ChevronDown.scalar());
+    let id = next();
+    let mut props = ButtonProps::new(&label, HostIntent::Command(id));
+    props.variant = controls::ButtonVariant::Quiet;
+    let h = controls::Button::mount(w, parent, UiId(id), props).unwrap();
+    compact(w, h, Size::Fill);
+    w.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 4.,
+            min: 32.,
+            max: 208.,
+        },
+    );
+    let hint = format!("{name} · switch");
+    w.insert(
+        h.root,
+        Semantics {
+            name: Some(hint.clone()),
+            ..Default::default()
+        },
+    );
+    rndr_ui::inputs::Tooltip::attach(w, h.root, &hint).unwrap();
+    c.actions.insert(id, action);
+}
+fn render_explorer_actions(w: &mut World, c: &mut Code, picking: bool) {
+    let Some(parent) = c.explorer_actions else {
+        return;
+    };
+    for child in children_of(w, parent) {
+        despawn(w, child);
+    }
+    c.add = None;
+    let refresh = !c.pending.contains_key("projects");
+    let mut icons = Vec::new();
+    if picking || c.selected.is_some() {
+        icons.push((Icon::RefreshCw, "Refresh", Action::Refresh, refresh));
+    } else {
+        icons.push((Icon::Plus, "New…", Action::Add, true));
+    }
+    if !picking {
+        icons.push((Icon::ChevronsUp, "Collapse all", Action::Collapse, true));
+    } else if c.explorer_picker.is_some() && c.origin().is_some() {
+        icons.push((Icon::X, "Back to files", Action::ClosePicker, true));
+    }
+    for (icon, label, action, enabled) in icons {
+        let id = next();
+        let h = visual::icon_action(w, parent, id, icon, label, enabled);
+        if matches!(action, Action::Add) {
+            c.add = Some((h.root, folders::create_commands(c)));
+        }
+        c.actions.insert(id, action);
     }
 }
 /// No file open: pick up a project, or jump straight to one of its files.
@@ -1177,43 +1225,32 @@ fn render(w: &mut World, c: &mut Code) {
     c.actions.clear();
     c.context_targets.clear();
     landing(w, c);
-    if let Some(actions) = c.explorer_actions {
-        for child in children_of(w, actions) {
-            despawn(w, child);
-        }
-        let id = next();
-        visual::icon_action(
-            w,
-            actions,
-            id,
-            Icon::RefreshCw,
-            "Refresh projects",
-            !c.pending.contains_key("projects"),
-        );
-        c.actions.insert(id, Action::Refresh);
-    }
-    render_explorer_context(w, c);
     let plain = c.selected.is_none();
-    folders::explorer(w, rows, c);
-    let picking = c.explorer_picker.is_some() || (plain && c.plain.origin.is_none());
+    let picking = c.explorer_picker.is_some()
+        || (plain && !matches!(c.plain.origin, Some(Origin::Folder(_))));
+    render_explorer_context(w, c, picking);
+    render_explorer_actions(w, c, picking);
+    if !picking && plain {
+        folders::explorer(w, rows, c, &turns);
+    }
+    if picking && !matches!(c.explorer_picker, Some(ExplorerPicker::Undertakings(_))) {
+        folders::switcher(w, rows, c);
+    }
     if let Some(filter) = c.explorer_filter {
         w.insert(
             filter,
             Placeholder::new(if picking {
-                "Filter choices…"
+                "Filter…"
             } else {
                 "Filter files…"
             }),
         );
     }
-    if c.pending.contains_key("projects") {
-        caption(w, rows, "Loading projects…");
-    }
     if picking {
         render_projects(w, rows, c);
-    }
-    if c.projects.is_empty() && c.started && !c.pending.contains_key("projects") {
-        caption(w, rows, "No projects loaded. Refresh to retry.");
+        if c.pending.contains_key("projects") {
+            caption(w, rows, "Loading undertakings…");
+        }
     }
     let project = c
         .selected
@@ -1224,15 +1261,6 @@ fn render(w: &mut World, c: &mut Code) {
         if c.pending.contains_key(&format!("tree:{work}")) {
             caption(w, rows, "Loading source tree…");
         }
-        let heading = text(w, rows, "FILES", Typography::Overline).unwrap();
-        w.insert(
-            heading,
-            LabelBox {
-                inset_x: 8.,
-                inset_y: 8.,
-                min_height: 0.,
-            },
-        );
         let files = c.files.get(&work).cloned().unwrap_or_default();
         let mut shown = HashSet::new();
         let query = c.explorer_query.trim().to_lowercase();
@@ -1261,6 +1289,7 @@ fn render(w: &mut World, c: &mut Code) {
                         name: parts[i - 1],
                         depth: i - 1,
                         expanded,
+                        action: Action::Folder(folder.clone()),
                     };
                     folder_row(w, rows, c, f, &turns);
                 }
@@ -1297,9 +1326,9 @@ fn render(w: &mut World, c: &mut Code) {
     let header = w.spawn((
         Layout {
             width: Size::Fill,
-            height: Size::Px(40.),
+            height: Size::Px(36.),
             gap: 2.,
-            padding: 4.,
+            padding: 2.,
             ..Layout::row()
         },
         Align {
@@ -1308,12 +1337,14 @@ fn render(w: &mut World, c: &mut Code) {
         },
     ));
     set_parent(w, header, toolbar);
-    // The file name must survive narrowing: the explorer already shows the
-    // project, so a file location is its path, collapsed from the left.
+    // The file name must survive narrowing, so the location collapses from the left.
     let segments: Vec<String> = match (&project, c.key()) {
-        (_, Some(key)) => key.1.split('/').map(String::from).collect(),
+        (_, Some(key)) => folders::root_label(c, &key)
+            .into_iter()
+            .chain(key.1.split('/').map(String::from))
+            .collect(),
         (Some(p), None) => vec![p.title.clone()],
-        (None, None) => vec!["Select a folder or undertaking".into()],
+        (None, None) => Vec::new(),
     };
     let crumb =
         text(w, header, &segments.join("  ›  "), Typography::Label).expect("source location");
@@ -1343,7 +1374,6 @@ fn render(w: &mut World, c: &mut Code) {
         Some(b) if b.readonly => "Read-only",
         Some(b) if b.remote.is_some() => "Changed on workshop",
         Some(b) if b.uncertain => "Save unconfirmed",
-        Some(b) if b.dirty => "Unsaved",
         _ if editing => "Editing",
         _ => "",
     };
@@ -1358,16 +1388,38 @@ fn render(w: &mut World, c: &mut Code) {
         );
         w.get_mut::<Layout>(status).unwrap().width = Size::Hug;
     }
-    visual::icon_action(
-        w,
-        header,
-        0x5445_0001,
-        Icon::Terminal,
-        "Terminal",
-        c.selected.is_some(),
-    );
+    // Save comes first and only when there is something to save, so it marks
+    // unsaved work without moving the other icons.
+    if let Some(key) = c.key()
+        && let Some(file) = &buffer
+    {
+        let saving = c.busy("save", &key);
+        let untitled = key.0 == Origin::Untitled;
+        let allowed = key.0.work().is_none_or(|work| {
+            !c.busy("load", &key)
+                && c.sessions
+                    .get(work)
+                    .is_some_and(|s| s.checked.elapsed() < Duration::from_secs(45))
+        });
+        if (editing || plain) && (file.dirty || untitled || saving) {
+            let id = next();
+            let label = if saving {
+                "Saving…"
+            } else if untitled {
+                "Save As…"
+            } else {
+                "Save"
+            };
+            let enabled = !saving && allowed && (untitled || file.saveable);
+            visual::icon_action(w, header, id, Icon::Save, label, enabled);
+            c.actions.insert(id, Action::Save);
+        }
+    }
+    if !plain {
+        visual::icon_action(w, header, 0x5445_0001, Icon::Terminal, "Terminal", true);
+    }
     let commands = if plain {
-        Vec::new()
+        folders::commands(w, c)
     } else {
         workbench::commands(c)
     };
@@ -1375,6 +1427,7 @@ fn render(w: &mut World, c: &mut Code) {
     let has_editor = c.key().is_some_and(|k| c.views.contains_key(&k));
     for (label, action, enabled) in commands {
         let icon = match label {
+            "Terminal" => Icon::Terminal,
             "Search" => Icon::Search,
             "Changes" => Icon::GitBranch,
             "Problems" => Icon::CircleAlert,
@@ -1387,44 +1440,22 @@ fn render(w: &mut World, c: &mut Code) {
         visual::icon_action(w, header, id, icon, label, enabled);
         c.actions.insert(id, action);
     }
-    overflow.push(("Find in file", Action::Find, has_editor));
-    if plain {
-        folders::toolbar(w, header, toolbar, c);
-    }
+    overflow.insert(
+        overflow.len().min(1),
+        ("Find in file", Action::Find, has_editor),
+    );
+    folders::notes(w, toolbar, c);
+    folders::results(w, c);
     folders::finder(w, toolbar, c);
     folders::forms(w, toolbar, c);
     folders::drop_unused_fields(w, c);
     folders::transfer_toolbar(w, toolbar, c);
     if let Some(key) = c.key()
-        && let Some(work) = key.0.work()
         && buffer.is_some()
+        && key.0 != Origin::Untitled
     {
-        let saveable = buffer.as_ref().is_some_and(|b| b.saveable)
-            && c.sessions
-                .get(work)
-                .is_some_and(|s| s.checked.elapsed() < Duration::from_secs(45))
-            && !c.busy("load", &key)
-            && !c.busy("save", &key);
-        if editing {
-            let id = next();
-            let label = if c.busy("save", &key) {
-                "Saving…"
-            } else {
-                "Save"
-            };
-            visual::icon_action(w, header, id, Icon::Save, label, saveable);
-            c.actions.insert(id, Action::Save);
-        }
-        let id = next();
-        visual::icon_action(
-            w,
-            header,
-            id,
-            Icon::RefreshCw,
-            "Check latest",
-            !c.busy("load", &key) && !c.busy("save", &key),
-        );
-        c.actions.insert(id, Action::Check);
+        let idle = !c.busy("load", &key) && !c.busy("save", &key);
+        overflow.push(("Check latest", Action::Check, idle));
     }
     if let (Some(p), false) = (&project, editing) {
         let id = next();
@@ -1448,7 +1479,12 @@ fn render(w: &mut World, c: &mut Code) {
     let more = visual::icon_action(w, header, id, Icon::Ellipsis, "More actions", true);
     c.actions.insert(id, Action::More);
     c.more = Some((more.root, overflow));
-    visual::rule(w, toolbar);
+    let rule = visual::rule(w, toolbar);
+    // Nothing open: the landing page already says what to do.
+    if c.origin().is_none() {
+        w.insert(header, Hidden);
+        w.insert(rule, Hidden);
+    }
     if let Some(key) = c.key() {
         if let Some(b) = buffer {
             if b.readonly {
@@ -1462,6 +1498,14 @@ fn render(w: &mut World, c: &mut Code) {
                     w,
                     toolbar,
                     "Save not confirmed · check latest before another save",
+                );
+                button(
+                    w,
+                    toolbar,
+                    c,
+                    "Check latest",
+                    Action::Check,
+                    !c.busy("load", &key) && !c.busy("save", &key),
                 );
             }
             if let Some(remote) = b.remote {
@@ -1683,6 +1727,7 @@ pub fn sync(w: &mut World) {
     {
         if c.explorer_query != query {
             c.explorer_query = query;
+            folders::index_for_filter(&mut c);
             c.redraw = true;
         }
     }
@@ -1779,7 +1824,12 @@ pub fn sync(w: &mut World) {
             (at, after(w, delay, LeaseWake))
         });
     }
-    if c.redraw {
+    // A redraw replaces the row or button an open menu hangs from, closing it.
+    let menu_open = c
+        .context_menu
+        .as_ref()
+        .is_some_and(|(menu, _, _)| menu.is_open(w));
+    if c.redraw && !menu_open {
         c.redraw = false;
         render(w, &mut c);
     }
@@ -2022,6 +2072,24 @@ pub fn keyboard(w: &mut World) {
         input.keys = kept;
     }
 }
+/// The chord `keyboard` answers for a menu command.
+fn shortcut_hint(action: &Action, platform: Platform) -> Option<String> {
+    use folders::{Action as Plain, LanguageAction};
+    let stroke = match action {
+        Action::Find => Keystroke::character('f').primary(),
+        Action::Workbench(workbench::Action::QuickOpen) | Action::Plain(Plain::Finder(false)) => {
+            Keystroke::character('p').primary()
+        }
+        Action::Plain(Plain::Language(LanguageAction::Definition)) => {
+            Keystroke::named(NamedKey::F(12))
+        }
+        Action::Plain(Plain::Language(LanguageAction::Symbols)) => {
+            Keystroke::character('o').primary().shift()
+        }
+        _ => return None,
+    };
+    Some(stroke.display(platform))
+}
 pub fn shortcut(w: &mut World, command: &str) -> bool {
     let Some(c) = w.resource::<Code>() else {
         return false;
@@ -2119,6 +2187,28 @@ pub(crate) fn open_location(w: &mut World, work: &str, path: &str, line: Option<
     }
 }
 
+/// Hang a menu of labelled commands from the button that opened it.
+fn open_commands(w: &mut World, c: &mut Code, anchor: Entity, commands: Vec<Command>) {
+    use rndr_ui::menu::{MenuAt, MenuItem, open_menu};
+    let Some(origin) = c.origin() else { return };
+    let platform = w
+        .resource::<Platform>()
+        .copied()
+        .unwrap_or_else(Platform::host);
+    let mut actions = HashMap::new();
+    let mut entries = Vec::new();
+    for (label, action, enabled) in commands {
+        let id = next();
+        let mut item = MenuItem::new(id, label).enabled(enabled);
+        item.shortcut = shortcut_hint(&action, platform);
+        entries.push(item.into());
+        actions.insert(id, action);
+    }
+    let key = c.key().unwrap_or((origin, String::new()));
+    if let Ok(menu) = open_menu(w, anchor, MenuAt::Below, &entries) {
+        c.context_menu = Some((menu, key, actions));
+    }
+}
 pub fn action(w: &mut World, host: &HostIntent) -> bool {
     if *host == HostIntent::Command(0x5445_0001) {
         let selected = w.resource::<Code>().and_then(|c| c.selected.clone());
@@ -2153,21 +2243,19 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     capture(w, &mut c);
     match a {
         Action::More => {
-            use rndr_ui::menu::{MenuAt, MenuItem, open_menu};
-            if let (Some((anchor, commands)), Some(work)) = (c.more.clone(), c.origin()) {
-                let mut actions = HashMap::new();
-                let mut entries = Vec::new();
-                for (label, action, enabled) in commands {
-                    let id = next();
-                    entries.push(MenuItem::new(id, label).enabled(enabled).into());
-                    actions.insert(id, action);
-                }
-                let key = c.key().unwrap_or((work, String::new()));
-                if let Ok(menu) = open_menu(w, anchor, MenuAt::Below, &entries) {
-                    c.context_menu = Some((menu, key, actions));
-                }
+            if let Some((anchor, commands)) = c.more.clone() {
+                open_commands(w, &mut c, anchor, commands);
             }
         }
+        Action::Add => {
+            if let Some((anchor, commands)) = c.add.clone() {
+                open_commands(w, &mut c, anchor, commands);
+            }
+        }
+        Action::Collapse => match &c.selected {
+            Some(work) => c.expanded.retain(|(id, _)| id != work),
+            None => folders::collapse(&mut c),
+        },
         Action::Plain(a) => folders::action(w, &mut c, a),
         Action::Workbench(a) => workbench::action(w, &mut c, a),
         Action::Find => {

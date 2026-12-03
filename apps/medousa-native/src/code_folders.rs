@@ -41,7 +41,7 @@ pub(super) struct State {
     parked: Option<Entity>,
     naming: Option<Naming>,
     trash: Option<Key>,
-    language_status: String,
+    language: Option<LanguageNote>,
     undertaking_confirm: Option<String>,
     // Only newly created isolated undertakings have a folder bridge.
     transfer_sources: HashMap<String, String>,
@@ -69,6 +69,16 @@ pub(super) enum Name {
     File,
     Folder,
     Rename,
+}
+impl Name {
+    /// The field's placeholder and the button that confirms it.
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Name::File => ("File name", "Create file"),
+            Name::Folder => ("Folder name", "Create folder"),
+            Name::Rename => ("New name", "Rename"),
+        }
+    }
 }
 struct Naming {
     kind: Name,
@@ -154,9 +164,12 @@ pub(super) enum Action {
     Finder(bool),
     Terminal(String),
     Undertake(String, bool),
+    CancelUndertake,
     CopyDrafts,
     Reference(Key),
     Language(LanguageAction),
+    CloseLanguage,
+    Jump(Key, usize, usize),
     Search,
     CloseFinder,
     Hit(Key, usize),
@@ -580,8 +593,16 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
             {
                 match result {
                     Ok(value) => show_language(w, c, key, action, value),
-                    Err(error) => c.plain.language_status = error,
+                    Err(error) => say(c, key, error),
                 }
+            } else if c
+                .plain
+                .language
+                .as_ref()
+                .is_some_and(|note| note.key == key && matches!(note.answer, Answer::Status(_)))
+            {
+                // The text changed while it was being read, so ask again.
+                c.plain.language = None;
             }
         }
         Request::Undertake(root) => match result {
@@ -726,6 +747,7 @@ pub(super) fn apply(w: &mut World, c: &mut Code, request: Request, result: Resul
                                 readonly: b.baseline.readonly,
                             },
                         );
+                        recheck(c, &key);
                     }
                     outcome => {
                         let reason = outcome
@@ -1022,6 +1044,9 @@ pub(super) fn park_fields(w: &mut World, c: &mut Code) {
         .parked
         .get_or_insert_with(|| w.spawn((Layout::row(),)));
     w.insert(parked, Hidden);
+    if let Some(form) = &mut c.plain.naming {
+        form.field = None;
+    }
     for field in c.plain.fields.values() {
         set_parent(w, *field, parked);
     }
@@ -1110,52 +1135,135 @@ pub(super) fn recent(w: &mut World, p: Entity, c: &mut Code) {
             .insert(id, super::Action::Plain(Action::Select(root.id)));
     }
 }
-pub(super) fn explorer(w: &mut World, p: Entity, c: &mut Code) {
-    button(
-        w,
-        p,
-        c,
-        "Open Folder…",
-        Action::OpenFolder,
-        !c.pending.contains_key("plain:register"),
-    );
-    button(w, p, c, "New File", Action::New, true);
-    let root = match &c.plain.origin {
-        Some(Origin::Folder(id)) if c.selected.is_none() => Some(id.clone()),
-        _ => None,
+/// The name of the folder the Explorer shows.
+pub(super) fn current_label(c: &Code) -> Option<String> {
+    root_label(c, &(c.plain.origin.clone()?, String::new()))
+}
+pub(super) fn create_commands(c: &Code) -> Vec<super::Command> {
+    let Some(origin @ Origin::Folder(_)) = c.plain.origin.clone() else {
+        return Vec::new();
     };
-    if let Some(id) = root {
-        let label = c
-            .plain
-            .roots
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.label.clone())
-            .unwrap_or_else(|| "Folder".into());
-        caption(w, p, &label);
-        button(
+    let named = |kind| Action::StartName(kind, (origin.clone(), String::new()));
+    [
+        ("New File…", named(Name::File)),
+        ("New Folder…", named(Name::Folder)),
+        ("Open Folder…", Action::OpenFolder),
+    ]
+    .into_iter()
+    .map(|(label, action)| (label, super::Action::Plain(action), true))
+    .collect()
+}
+pub(super) fn collapse(c: &mut Code) {
+    if let Some(Origin::Folder(id)) = &c.plain.origin {
+        c.plain.expanded.retain(|(root, _)| root != id);
+    }
+}
+/// Folders to open or go back to, and files not saved anywhere yet.
+pub(super) fn switcher(w: &mut World, p: Entity, c: &mut Code) {
+    let query = c.explorer_query.trim().to_lowercase();
+    let shown = |text: &str| text.to_lowercase().contains(&query);
+    if query.is_empty() {
+        for (icon, label, action) in [
+            (Icon::FolderOpen, "Open Folder…", Action::OpenFolder),
+            (Icon::File, "New File", Action::New),
+        ] {
+            let label = format!("{} {label}", icon.scalar());
+            tree_row(w, p, c, &label, super::Action::Plain(action), false);
+        }
+    }
+    let drafts: Vec<_> = c
+        .open_tabs
+        .iter()
+        .filter(|k| k.0 == Origin::Untitled && shown(&k.1))
+        .cloned()
+        .collect();
+    let roots: Vec<_> = c
+        .plain
+        .roots
+        .iter()
+        .filter(|root| shown(&root.label) || shown(&root.path))
+        .take(20)
+        .cloned()
+        .collect();
+    if !drafts.is_empty() || !roots.is_empty() {
+        visual::landing_section(w, p, "Folders");
+    }
+    for key in drafts {
+        let label = key.1.clone();
+        let id = next();
+        visual::landing_row(w, p, id, &label, Some("Not saved yet".into()));
+        c.actions
+            .insert(id, super::Action::Plain(Action::Open(key)));
+    }
+    for root in roots {
+        let id = next();
+        // The path only needs the room when the name alone is ambiguous.
+        let twin = |r: &&FolderRoot| r.label == root.label;
+        let path = (c.plain.roots.iter().filter(twin).count() > 1).then(|| root.path.clone());
+        let row = visual::landing_row(w, p, id, &root.label, path);
+        rndr_ui::inputs::Tooltip::attach(w, row.root, &root.path).unwrap();
+        c.actions
+            .insert(id, super::Action::Plain(Action::Select(root.id)));
+    }
+}
+pub(super) fn index_for_filter(c: &mut Code) {
+    let Some(Origin::Folder(id)) = c.origin() else {
+        return;
+    };
+    if c.explorer_query.trim().is_empty()
+        || c.explorer_picker.is_some()
+        || (c.plain.indexes.contains_key(&id) && !c.plain.stale.contains(&id))
+        || pending(c, &Request::Index(id.clone()))
+    {
+        return;
+    }
+    send(c, Request::Index(id));
+}
+pub(super) fn explorer(w: &mut World, p: Entity, c: &mut Code, turns: &HashMap<String, f32>) {
+    let Some(Origin::Folder(id)) = c.plain.origin.clone() else {
+        return;
+    };
+    let query = c.explorer_query.trim().to_lowercase();
+    if query.is_empty() {
+        tree(w, p, c, &id, "", 0, &mut 500, turns);
+        return;
+    }
+    let Some(index) = c.plain.indexes.get(&id) else {
+        caption(w, p, "Looking for files…");
+        return;
+    };
+    let mut found: Vec<_> = index
+        .paths
+        .iter()
+        .filter(|path| path.to_lowercase().contains(&query))
+        .take(201)
+        .cloned()
+        .collect();
+    let more = found.len() > 200;
+    found.truncate(200);
+    if found.is_empty() {
+        caption(w, p, "No matching files.");
+    }
+    for path in found {
+        let key = (Origin::Folder(id.clone()), path.clone());
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let selected = c.key().as_ref() == Some(&key);
+        let label = format!("{} {name}", Icon::FileCode.scalar());
+        let row = tree_row(
             w,
             p,
             c,
-            "New Folder…",
-            Action::StartName(Name::Folder, (Origin::Folder(id.clone()), String::new())),
-            true,
+            &label,
+            super::Action::Plain(Action::Open(key)),
+            selected,
         );
-        tree(w, p, c, &id, "", 0, &mut 500);
+        rndr_ui::inputs::Tooltip::attach(w, row.root, &path).unwrap();
     }
-    if c.selected.is_none() {
-        let drafts: Vec<_> = c
-            .open_tabs
-            .iter()
-            .filter(|k| k.0 == Origin::Untitled)
-            .cloned()
-            .collect();
-        for key in drafts {
-            button(w, p, c, &key.1.clone(), Action::Open(key), true);
-        }
+    if more {
+        caption(w, p, "Showing the first 200 matches.");
     }
-    recent(w, p, c);
 }
+#[allow(clippy::too_many_arguments)]
 fn tree(
     w: &mut World,
     p: Entity,
@@ -1164,150 +1272,210 @@ fn tree(
     path: &str,
     depth: usize,
     budget: &mut usize,
+    turns: &HashMap<String, f32>,
 ) {
-    let scope = (id.into(), path.into());
-    if pending(c, &Request::Tree(id.into(), path.into())) {
-        caption(w, p, "Loading folder…");
+    let naming = c
+        .plain
+        .naming
+        .as_ref()
+        .filter(|form| matches!(&form.key.0, Origin::Folder(root) if root == id))
+        .map(|form| (form.kind, form.key.1.clone()));
+    if let Some((kind, parent)) = &naming
+        && *kind != Name::Rename
+        && parent == path
+    {
+        name_row(w, p, c, depth);
     }
+    let scope = (id.into(), path.into());
     let Some(list) = c.plain.trees.get(&scope).cloned() else {
+        if pending(c, &Request::Tree(id.into(), path.into())) {
+            caption(w, p, "Loading folder…");
+        }
         return;
     };
+    if list.entries.is_empty() && depth == 0 {
+        caption(w, p, "This folder is empty.");
+    }
     for entry in list.entries {
         if *budget == 0 {
             break;
         }
         *budget -= 1;
-        let expanded = c.plain.expanded.contains(&(id.into(), entry.path.clone()));
-        let key = (Origin::Folder(id.into()), entry.path.clone());
-        let dirty = c.buffers.get(&key).is_some_and(Buffer::dirty);
-        let (icon, action) = match entry.kind {
-            FolderEntryKind::Directory => (
-                if expanded {
-                    Icon::FolderOpen
-                } else {
-                    Icon::ChevronRight
-                },
-                Action::Expand(id.into(), entry.path.clone()),
-            ),
-            FolderEntryKind::File => (Icon::FileCode, Action::Open(key.clone())),
+        if naming == Some((Name::Rename, entry.path.clone())) {
+            name_row(w, p, c, depth);
+            continue;
+        }
+        let label = match entry.kind {
+            FolderEntryKind::Directory => {
+                let expanded = c.plain.expanded.contains(&(id.into(), entry.path.clone()));
+                let action = Action::Expand(id.into(), entry.path.clone());
+                let folder = Folder {
+                    work: id,
+                    path: &entry.path,
+                    name: &entry.name,
+                    depth,
+                    expanded,
+                    action: super::Action::Plain(action),
+                };
+                folder_row(w, p, c, folder, turns)
+            }
+            FolderEntryKind::File => {
+                let key = (Origin::Folder(id.into()), entry.path.clone());
+                let dirty = c.buffers.get(&key).is_some_and(Buffer::dirty);
+                let label = format!(
+                    "{}{} {}{}",
+                    INDENT.repeat(depth),
+                    Icon::FileCode.scalar(),
+                    entry.name,
+                    if dirty { " •" } else { "" },
+                );
+                let selected = c.key().as_ref() == Some(&key);
+                tree_row(
+                    w,
+                    p,
+                    c,
+                    &label,
+                    super::Action::Plain(Action::Open(key)),
+                    selected,
+                )
+                .label
+            }
             _ => continue,
         };
-        let label = format!(
-            "{}{} {}{}{}",
-            INDENT.repeat(depth),
-            icon.scalar(),
-            entry.name,
-            if dirty { " •" } else { "" },
-            if entry.ignored { " · ignored" } else { "" }
-        );
-        tree_row(
-            w,
-            p,
-            c,
-            &label,
-            super::Action::Plain(action),
-            c.key().as_ref() == Some(&key),
-        );
-        if entry.kind == FolderEntryKind::Directory && expanded && depth < 63 {
-            tree(w, p, c, id, &entry.path, depth + 1, budget);
+        if entry.ignored {
+            w.insert(
+                label,
+                UiStyle {
+                    foreground: Some(rndr_ui::Token::Tertiary.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        if entry.kind == FolderEntryKind::Directory
+            && depth < 63
+            && c.plain.expanded.contains(&(id.into(), entry.path.clone()))
+        {
+            tree(w, p, c, id, &entry.path, depth + 1, budget, turns);
         }
     }
     if list.truncated || *budget == 0 {
-        caption(w, p, "Bounded folder listing · not all entries are shown.");
+        caption(w, p, "Not every file is listed. Filter to find the rest.");
     }
 }
-pub(super) fn toolbar(w: &mut World, header: Entity, p: Entity, c: &mut Code) {
-    if let Some((Origin::Folder(id), path)) = c.key() {
+/// Type a new name where the file or folder will be.
+fn name_row(w: &mut World, p: Entity, c: &mut Code, depth: usize) {
+    let Some(form) = &c.plain.naming else { return };
+    let (hint, _) = form.kind.labels();
+    let name = form.name.clone();
+    let row = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(32.),
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+        Padding {
+            left: 8. + 14. * depth as f32,
+            ..Default::default()
+        },
+    ));
+    set_parent(w, row, p);
+    let input = field(w, row, c, hint, &name, true);
+    w.get_mut::<Layout>(input).unwrap().padding = 6.;
+    w.insert(
+        input,
+        UiStyle {
+            typography: Some(Typography::Label),
+            ..Default::default()
+        },
+    );
+    w.insert(input, visual::SemanticBorder(visual::stroke()));
+    w.insert(input, Radius(visual::CONTROL_RADIUS));
+    let color = visual::color(w, visual::stroke());
+    w.insert(input, Border { color, width: 1. });
+    c.plain.naming.as_mut().unwrap().field = Some(input);
+    let id = next();
+    visual::icon_action(w, row, id, Icon::X, "Cancel", true);
+    c.actions
+        .insert(id, super::Action::Plain(Action::CancelName));
+}
+/// The opened folder's name, which leads the location of its files.
+pub(super) fn root_label(c: &Code, key: &Key) -> Option<String> {
+    let Origin::Folder(id) = &key.0 else {
+        return None;
+    };
+    let root = c.plain.roots.iter().find(|root| &root.id == id)?;
+    Some(root.label.clone())
+}
+/// Header commands for a plain folder; the header decides which become icons.
+pub(super) fn commands(w: &World, c: &Code) -> Vec<super::Command> {
+    let Some(origin) = c.origin() else {
+        return Vec::new();
+    };
+    let root = match &origin {
+        Origin::Folder(id) => c.plain.roots.iter().find(|root| &root.id == id),
+        _ => None,
+    };
+    let key = c.key().filter(|key| matches!(key.0, Origin::Folder(_)));
+    let mut out = Vec::new();
+    // A folder terminal is this machine's own shell.
+    if let Some(root) = root
+        && crate::workshops::colocated(w, crate::surfaces::SurfaceId::Code)
+    {
+        out.push(("Terminal", Action::Terminal(root.id.clone()), true));
+    }
+    out.push(("Open file", Action::Finder(false), has_open(c)));
+    out.push(("Search", Action::Finder(true), has_open(c)));
+    if let Some(key) = &key {
+        for (label, action) in [
+            ("Problems", LanguageAction::Diagnostics),
+            ("Outline", LanguageAction::Symbols),
+            ("Hover", LanguageAction::Hover),
+            ("Definition", LanguageAction::Definition),
+        ] {
+            out.push((label, Action::Language(action), true));
+        }
+        out.push((
+            "Reference saved file in Chat",
+            Action::Reference(key.clone()),
+            c.buffers.contains_key(key),
+        ));
+    }
+    if let Some(root) = root.filter(|root| root.git) {
+        out.push((
+            "Start undertaking here…",
+            Action::Undertake(root.id.clone(), false),
+            !pending(c, &Request::Undertake(root.clone())),
+        ));
+    }
+    out.into_iter()
+        .map(|(label, action, enabled)| (label, super::Action::Plain(action), enabled))
+        .collect()
+}
+/// Questions that belong under the header.
+pub(super) fn notes(w: &mut World, p: Entity, c: &mut Code) {
+    if let Some(Origin::Folder(id)) = c.origin()
+        && c.plain.undertaking_confirm.as_ref() == Some(&id)
+        && let Some(root) = c.plain.roots.iter().find(|root| root.id == id).cloned()
+    {
         notice(
             w,
             p,
-            &format!(
-                "{} › {}",
-                c.plain
-                    .roots
-                    .iter()
-                    .find(|root| root.id == id)
-                    .map_or(id.as_str(), |root| &root.label),
-                path.replace('/', " › ")
-            ),
+            "Create a separate governed checkout from Git? Unsaved drafts stay here. After beginning an editing session, you can copy them into the undertaking editor without saving.",
         );
-    }
-    if c.key().is_some_and(|k| matches!(k.0, Origin::Folder(_))) {
-        for (name, action) in [
-            ("Hover", LanguageAction::Hover),
-            ("Definition", LanguageAction::Definition),
-            ("Symbols", LanguageAction::Symbols),
-            ("Diagnostics", LanguageAction::Diagnostics),
-        ] {
-            button(w, header, c, name, Action::Language(action), true);
-        }
-        if !c.plain.language_status.is_empty() {
-            notice(w, p, &c.plain.language_status);
-        }
-    }
-    if let Some(Origin::Folder(id)) = c.origin()
-        && let Some(root) = c.plain.roots.iter().find(|r| r.id == id).cloned()
-    {
+        let idle = !pending(c, &Request::Undertake(root));
         button(
             w,
-            header,
+            p,
             c,
-            "Open in Terminal",
-            Action::Terminal(id.clone()),
-            crate::workshops::colocated(w, crate::surfaces::SurfaceId::Code),
+            "Create separate undertaking",
+            Action::Undertake(id, true),
+            idle,
         );
-        if root.git {
-            let pending = pending(c, &Request::Undertake(root));
-            let confirmed = c.plain.undertaking_confirm.as_ref() == Some(&id);
-            if confirmed {
-                notice(
-                    w,
-                    p,
-                    "Create a separate governed checkout from Git? Unsaved drafts stay here. After beginning an editing session, you can copy them into the undertaking editor without saving.",
-                );
-            }
-            button(
-                w,
-                header,
-                c,
-                if confirmed {
-                    "Create separate undertaking"
-                } else {
-                    "Start undertaking here…"
-                },
-                Action::Undertake(id, confirmed),
-                !pending,
-            );
-        }
-        if let Some(key) = c.key() {
-            button(
-                w,
-                header,
-                c,
-                "Reference saved file in Chat",
-                Action::Reference(key.clone()),
-                c.buffers.contains_key(&key),
-            );
-        }
-    }
-    if let Some(key) = c.key()
-        && let Some(b) = c.buffers.get(&key)
-    {
-        let busy = c.busy("save", &key) || c.busy("load", &key);
-        let untitled = key.0 == Origin::Untitled;
-        let id = next();
-        visual::icon_action(
-            w,
-            header,
-            id,
-            Icon::Save,
-            if untitled { "Save As…" } else { "Save" },
-            !c.busy("save", &key) && (untitled || b.saveable()),
-        );
-        c.actions.insert(id, super::Action::Save);
-        if !untitled {
-            super::button(w, p, c, "Check latest", super::Action::Check, !busy);
-        }
+        button(w, p, c, "Cancel", Action::CancelUndertake, true);
     }
 }
 pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
@@ -1406,19 +1574,11 @@ pub(super) fn forms(w: &mut World, p: Entity, c: &mut Code) {
     }
 }
 fn naming_form(w: &mut World, p: Entity, c: &mut Code) {
-    if let Some(form) = &c.plain.naming {
-        let (kind, name) = (form.kind, form.name.clone());
-        let (title, hint, confirm) = match kind {
-            Name::File => ("New file", "File name", "Create file"),
-            Name::Folder => ("New folder", "Folder name", "Create folder"),
-            Name::Rename => ("Rename", "New name", "Rename"),
-        };
-        let place = if form.key.1.is_empty() {
-            title.to_owned()
-        } else {
-            format!("{title} · {}", form.key.1)
-        };
-        caption(w, p, &place);
+    // Usually typed in the Explorer; here when its row isn't listed.
+    if let Some(form) = c.plain.naming.as_ref().filter(|form| form.field.is_none()) {
+        let name = form.name.clone();
+        let (hint, confirm) = form.kind.labels();
+        caption(w, p, &format!("{hint} · {}", form.key.1));
         let input = field(w, p, c, hint, &name, true);
         c.plain.naming.as_mut().unwrap().field = Some(input);
         button(w, p, c, confirm, Action::FinishName, true);
@@ -1520,12 +1680,11 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                     .unwrap_or(0);
                 let (line, character) = workbench::position(&b.content, head);
                 if b.content.len() > 512 * 1024 {
-                    c.plain.language_status =
-                        "Language queries work on files up to 512 KiB.".into();
+                    say(c, key, "Language queries work on files up to 512 KiB.");
                     return;
                 }
                 let draft = DraftQuery(b.content.clone());
-                c.plain.language_status = "Querying language server…".into();
+                say(c, key.clone(), "Querying language server…");
                 send(c, Request::Language(key, action, line, character, draft));
             }
         }
@@ -1562,6 +1721,9 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                 c.plain.undertaking_confirm = Some(id);
             }
         }
+        Action::CancelUndertake => c.plain.undertaking_confirm = None,
+        Action::CloseLanguage => c.plain.language = None,
+        Action::Jump(key, line, character) => workbench::jump_to(w, c, key, line, character),
         Action::CopyDrafts => copy_drafts(w, c),
         Action::Reference(key) => {
             if let Origin::Folder(id) = &key.0
@@ -1650,6 +1812,15 @@ pub(super) fn action(w: &mut World, c: &mut Code, action: Action) {
                 _ => String::new(),
             };
             c.plain.trash = None;
+            c.explorer_picker = None;
+            reset_explorer_query(w, c);
+            if let (Origin::Folder(id), true) = (&key.0, kind != Name::Rename) {
+                let scope = (id.clone(), key.1.clone());
+                if !c.plain.trees.contains_key(&scope) {
+                    send(c, Request::Tree(scope.0.clone(), scope.1.clone()));
+                }
+                c.plain.expanded.insert(scope);
+            }
             c.plain.naming = Some(Naming {
                 kind,
                 key,
@@ -1876,10 +2047,18 @@ pub(super) fn has_open(c: &Code) -> bool {
     !c.plain.watched.is_empty()
 }
 pub(super) fn status(c: &Code, key: &Key) -> Option<String> {
-    c.plain
-        .metadata
-        .get(key)
-        .map(|(enc, ending)| format!("{} · {}", ending.to_uppercase(), enc.to_uppercase()))
+    let mut parts = Vec::new();
+    if let Some((encoding, ending)) = c.plain.metadata.get(key) {
+        parts.push(ending.to_uppercase());
+        parts.push(encoding.to_uppercase());
+    }
+    if let Some(note) = &c.plain.language
+        && let Answer::Status(text) = &note.answer
+        && &note.key == key
+    {
+        parts.push(text.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn submit(c: &mut Code) {
@@ -2048,6 +2227,178 @@ pub(super) enum LanguageAction {
     Diagnostics,
 }
 
+/// What the language server last said, shown only with the file it was asked about.
+struct LanguageNote {
+    key: Key,
+    answer: Answer,
+}
+enum Answer {
+    /// Progress and one-line outcomes, for the status line.
+    Status(String),
+    Text(String),
+    Problems(Vec<Spot>),
+    Outline(Vec<Spot>),
+}
+/// A place in the file worth going to. Positions are zero-based.
+struct Spot {
+    icon: Option<Icon>,
+    text: String,
+    depth: usize,
+    line: usize,
+    character: usize,
+}
+fn note(c: &mut Code, key: Key, answer: Answer) {
+    c.plain.language = Some(LanguageNote { key, answer });
+}
+fn say(c: &mut Code, key: Key, text: impl Into<String>) {
+    note(c, key, Answer::Status(text.into()));
+}
+/// Language servers list symbols nested or flat, and diagnostics flat.
+fn spots(rows: &Value, depth: usize, out: &mut Vec<(u64, Spot)>) {
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(text) = row["message"].as_str().or_else(|| row["name"].as_str()) else {
+            continue;
+        };
+        let start = ["/selectionRange", "/location/range", "/range"]
+            .iter()
+            .find_map(|range| row.pointer(range))
+            .map_or(&Value::Null, |range| &range["start"]);
+        let severity = row["severity"].as_u64().unwrap_or(1);
+        out.push((
+            severity,
+            Spot {
+                icon: row.get("message").map(|_| match severity {
+                    1 => Icon::CircleX,
+                    2 => Icon::CircleAlert,
+                    _ => Icon::Info,
+                }),
+                text: text.into(),
+                depth,
+                line: start["line"].as_u64().unwrap_or(0) as usize,
+                character: start["character"].as_u64().unwrap_or(0) as usize,
+            },
+        ));
+        if depth < 12 {
+            spots(&row["children"], depth + 1, out);
+        }
+    }
+}
+/// Open problems follow the file: look again after each save.
+fn recheck(c: &mut Code, key: &Key) {
+    let open = c
+        .plain
+        .language
+        .as_ref()
+        .is_some_and(|note| &note.key == key && matches!(note.answer, Answer::Problems(_)));
+    if let Some(b) = c.buffers.get(key).filter(|_| open) {
+        let draft = DraftQuery(b.content.clone());
+        let action = LanguageAction::Diagnostics;
+        send(c, Request::Language(key.clone(), action, 0, 0, draft));
+    }
+}
+/// The panel above the status line.
+pub(super) fn results(w: &mut World, c: &mut Code) {
+    const SHOWN: usize = 200;
+    const ROW: f32 = 28.;
+    let Some((panel, heading, list)) = c.results else {
+        return;
+    };
+    for part in [heading, list] {
+        for child in children_of(w, part) {
+            despawn(w, child);
+        }
+    }
+    // Taken while its rows are built, and put back either way.
+    let found = match c.plain.language.take() {
+        Some(note)
+            if !matches!(note.answer, Answer::Status(_)) && c.key().as_ref() == Some(&note.key) =>
+        {
+            note
+        }
+        other => {
+            c.plain.language = other;
+            w.insert(panel, Hidden);
+            return;
+        }
+    };
+    w.remove::<Hidden>(panel);
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let (title, rows): (String, &[Spot]) = match &found.answer {
+        Answer::Problems(rows) => (count(rows.len(), "problem"), rows),
+        Answer::Outline(rows) => ("Outline".into(), rows),
+        Answer::Text(_) | Answer::Status(_) => ("Hover".into(), &[]),
+    };
+    let bar = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(32.),
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    ));
+    set_parent(w, bar, heading);
+    let title = text(w, bar, &title, Typography::Caption).unwrap();
+    w.get_mut::<Layout>(title).unwrap().width = Size::Fill;
+    w.insert(
+        title,
+        LabelBox {
+            inset_x: 12.,
+            ..LabelBox::CONTENT
+        },
+    );
+    let id = next();
+    visual::icon_action(w, bar, id, Icon::X, "Close", true);
+    c.actions
+        .insert(id, super::Action::Plain(Action::CloseLanguage));
+    for spot in rows.iter().take(SHOWN) {
+        let id = next();
+        let first = spot.text.lines().next().unwrap_or("");
+        let icon = spot
+            .icon
+            .map_or(String::new(), |i| format!("{} ", i.scalar()));
+        let label = format!("{}{icon}{first}", INDENT.repeat(spot.depth));
+        let row = controls::NavigationRow::mount(
+            w,
+            list,
+            UiId(id),
+            ButtonProps::new(&label, HostIntent::Command(id)),
+            controls::NavigationMeta {
+                secondary: Some(format!("Ln {}", spot.line + 1)),
+                ..Default::default()
+            },
+        )
+        .expect("language row");
+        compact(w, row, Size::Fill);
+        visual::trailing_meta(w, row);
+        if spot.icon.is_some() {
+            rndr_ui::inputs::Tooltip::attach(w, row.root, &spot.text).unwrap();
+        }
+        c.actions.insert(
+            id,
+            super::Action::Plain(Action::Jump(found.key.clone(), spot.line, spot.character)),
+        );
+    }
+    if rows.len() > SHOWN {
+        caption(w, list, &format!("Showing the first {SHOWN}."));
+    }
+    let height = if let Answer::Text(text) = &found.answer {
+        // Servers answer in Markdown; the fences around a signature say nothing here.
+        let plain: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("```"))
+            .collect();
+        notice(w, list, plain.join("\n").trim());
+        ROW * 5.
+    } else {
+        ROW * rows.len().min(7) as f32
+    };
+    w.get_mut::<Layout>(list).unwrap().height = Size::Px(height);
+    c.plain.language = Some(found);
+}
+
 fn show_language(w: &mut World, c: &mut Code, key: Key, action: LanguageAction, value: Value) {
     let rows = value
         .get("result")
@@ -2061,40 +2412,39 @@ fn show_language(w: &mut World, c: &mut Code, key: Key, action: LanguageAction, 
                 .unwrap_or(rows);
             if let Some(path) = row["path"].as_str().map(str::to_owned) {
                 let line = row["line"].as_u64().unwrap_or(0) as usize;
-                c.plain.language_status.clear();
+                c.plain.language = None;
                 let target = (key.0, path);
                 open(w, c, target.clone());
                 workbench::queue_jump(c, target, line + 1);
                 workbench::apply_jump(w, c);
             } else {
-                c.plain.language_status = "No definition within this folder.".into();
+                say(c, key, "No definition within this folder.");
             }
         }
-        _ => {
-            let rendered = if let Some(text) = rows
-                .pointer("/contents/value")
-                .or_else(|| rows.get("contents"))
-                .and_then(Value::as_str)
-            {
-                text.to_owned()
-            } else if let Some(rows) = rows.as_array() {
-                rows.iter()
-                    .take(12)
-                    .filter_map(|row| {
-                        row.get("message")
-                            .or_else(|| row.get("name"))
-                            .and_then(Value::as_str)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            } else {
-                String::new()
-            };
-            c.plain.language_status = if rendered.is_empty() {
-                "No language results.".into()
-            } else {
-                rendered.chars().take(1200).collect()
-            };
+        LanguageAction::Hover => {
+            let contents = &rows["contents"];
+            match contents["value"].as_str().or_else(|| contents.as_str()) {
+                Some(text) if !text.trim().is_empty() => {
+                    let text = text.chars().take(4000).collect();
+                    note(c, key, Answer::Text(text));
+                }
+                _ => say(c, key, "Nothing to show here"),
+            }
+        }
+        LanguageAction::Symbols | LanguageAction::Diagnostics => {
+            let problems = matches!(action, LanguageAction::Diagnostics);
+            let mut found = Vec::new();
+            spots(rows, 0, &mut found);
+            if problems {
+                found.sort_by_key(|(severity, spot)| (*severity, spot.line));
+            }
+            let found: Vec<_> = found.into_iter().map(|(_, spot)| spot).collect();
+            match (found.is_empty(), problems) {
+                (true, true) => say(c, key, "No problems"),
+                (true, false) => say(c, key, "No symbols"),
+                (false, true) => note(c, key, Answer::Problems(found)),
+                (false, false) => note(c, key, Answer::Outline(found)),
+            }
         }
     }
 }

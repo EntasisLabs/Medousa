@@ -1137,7 +1137,7 @@ fn integrated_code_band_retains_editor_and_fits_actions() {
             assert!(r.x + r.w <= width + 1., "code action clipped: {r:?}");
         }
         // One header row at every width; the file name survives narrowing.
-        assert_eq!(w.get::<Rect>(actions).unwrap().h, 40.);
+        assert_eq!(w.get::<Rect>(actions).unwrap().h, 36.);
         let crumb = w
             .query::<crate::native_style::PathCrumb>()
             .iter()
@@ -1615,6 +1615,16 @@ fn plain_file(w: &mut World, root: &str, path: &str, content: &str, digest: &str
     );
     key
 }
+fn plain_root(w: &mut World, root: Value) {
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    folders::apply(
+        w,
+        &mut c,
+        folders::Request::List,
+        Ok(json!({"roots": [root]})),
+    );
+    *w.resource_mut::<Code>().unwrap() = c;
+}
 fn plain_payload(content: &str, digest: &str) -> Value {
     json!({"content":content,"digest":digest,"encoding":"utf-8","line_ending":"lf","readonly":false})
 }
@@ -2075,5 +2085,294 @@ fn focus_autosave_waits_for_the_save_under_way() {
     plain_command(
         w,
         |r| matches!(r, folders::Request::Write(_, text, digest) if text == "two" && digest == "d2"),
+    );
+}
+
+#[test]
+fn a_folder_file_keeps_its_header_to_icons_and_one_menu() {
+    let mut app = crate::ui::app();
+    app.update();
+    crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Code);
+    let w = app.world_mut();
+    plain_root(
+        w,
+        json!({"id":"f","path":"/demo","label":"demo","git":true}),
+    );
+    let file = plain_file(w, "f", "src/main.rs", "fn main() {}", "v1");
+    app.world_mut().insert_resource(Viewport::new(760., 540.));
+    for _ in 0..8 {
+        app.update();
+    }
+    let w = app.world_mut();
+    let c = w.resource::<Code>().unwrap();
+    let header = children_of(w, c.toolbar.unwrap())[0];
+    assert_eq!(w.get::<Rect>(header).unwrap().h, 36.);
+    // The location, then Search, Problems and More.
+    assert_eq!(children_of(w, header).len(), 4);
+    let menu: Vec<_> = c.more.as_ref().unwrap().1.iter().map(|x| x.0).collect();
+    assert_eq!(
+        menu,
+        [
+            "Open file",
+            "Find in file",
+            "Outline",
+            "Hover",
+            "Definition",
+            "Reference saved file in Chat",
+            "Start undertaking here…",
+            "Check latest",
+        ]
+    );
+    let (_, start, _) = c.more.as_ref().unwrap().1[6].clone();
+    let below = children_of(w, c.toolbar.unwrap()).len();
+    let id = next();
+    w.resource_mut::<Code>().unwrap().actions.insert(id, start);
+    take_commands(w);
+    assert!(action(w, &HostIntent::Command(id)));
+    sync(w);
+    assert!(take_commands(w).is_empty(), "asks before creating anything");
+    let c = w.resource::<Code>().unwrap();
+    assert!(children_of(w, c.toolbar.unwrap()).len() > below);
+
+    // Save joins the icons once there is something to save.
+    edit(w, &file, "fn main() { run() }");
+    sync(w);
+    let toolbar = w.resource::<Code>().unwrap().toolbar.unwrap();
+    assert_eq!(children_of(w, children_of(w, toolbar)[0]).len(), 5);
+
+    // The menu outlives the redraws that follow the click and later updates.
+    click(w, Action::More);
+    for _ in 0..3 {
+        app.world_mut().resource_mut::<Code>().unwrap().redraw = true;
+        app.update();
+    }
+    let w = app.world();
+    let (menu, _, _) = w.resource::<Code>().unwrap().context_menu.as_ref().unwrap();
+    assert!(menu.is_open(w));
+}
+
+fn plain_reply(w: &mut World, request: folders::Request, value: Value) {
+    let mut c = std::mem::take(w.resource_mut::<Code>().unwrap());
+    folders::apply(w, &mut c, request, Ok(value));
+    c.redraw = true;
+    *w.resource_mut::<Code>().unwrap() = c;
+    sync(w);
+}
+fn explorer_text(w: &World) -> String {
+    fn collect(w: &World, e: Entity, out: &mut String) {
+        if let Some(label) = w.get::<Label>(e) {
+            out.push_str(&label.text);
+            out.push('\n');
+        }
+        for child in children_of(w, e) {
+            collect(w, child, out);
+        }
+    }
+    let mut out = String::new();
+    collect(w, w.resource::<Code>().unwrap().rows.unwrap(), &mut out);
+    out
+}
+fn demo_folder(w: &mut World) -> Key {
+    plain_root(
+        w,
+        json!({"id":"f","path":"/work/therapy-booking","label":"therapy-booking","git":true}),
+    );
+    let file = plain_file(w, "f", "src/main.rs", "fn main() {}\n", "v1");
+    let entry = |path: &str, kind: &str, ignored: bool| {
+        let name = path.rsplit('/').next().unwrap();
+        json!({"name":name,"path":path,"kind":kind,"ignored":ignored})
+    };
+    plain_reply(
+        w,
+        folders::Request::Tree("f".into(), String::new()),
+        json!({"truncated":false,"entries":[
+            entry("src", "directory", false),
+            entry("target", "directory", true),
+            entry("Cargo.toml", "file", false),
+        ]}),
+    );
+    plain_reply(
+        w,
+        folders::Request::Tree("f".into(), "src".into()),
+        json!({"truncated":false,"entries":[
+            entry("src/lib.rs", "file", false),
+            entry("src/main.rs", "file", false),
+        ]}),
+    );
+    file
+}
+#[test]
+fn the_explorer_shows_one_folder_and_names_new_files_in_place() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let (folder, _) = demo_folder(w);
+    assert!(explorer_text(w).contains("Cargo.toml"));
+    assert!(!explorer_text(w).contains("main.rs"));
+    let plain = |a| Action::Plain(a);
+
+    // Naming opens the folder it happens in and stays out of the header.
+    click(
+        w,
+        plain(folders::Action::StartName(
+            folders::Name::File,
+            (folder.clone(), "src".into()),
+        )),
+    );
+    assert!(explorer_text(w).contains("main.rs"));
+    let field = field_named(w, "File name").unwrap();
+    assert_eq!(focused(w), Some(field));
+    fill(w, "File name", "new.rs");
+    assert!(shortcut(w, "folder-enter"));
+    plain_command(
+        w,
+        |r| matches!(r, folders::Request::Make((_, path), _) if path == "src/new.rs"),
+    );
+
+    // Collapsing and filtering only affect what is listed.
+    click(w, Action::Collapse);
+    assert!(!explorer_text(w).contains("main.rs"));
+    let filter = w.resource::<Code>().unwrap().explorer_filter.unwrap();
+    w.get_mut::<Label>(filter).unwrap().text = "MAIN".into();
+    sync(w);
+    plain_command(w, |r| matches!(r, folders::Request::Index(_)));
+    plain_reply(
+        w,
+        folders::Request::Index("f".into()),
+        json!({"paths":["src/lib.rs","src/main.rs"],"truncated":false}),
+    );
+    let shown = explorer_text(w);
+    assert!(shown.contains("main.rs") && !shown.contains("lib.rs"));
+
+    // The switcher replaces the files, and leaving it brings them back.
+    click(w, Action::ChooseProjects);
+    let shown = explorer_text(w);
+    assert!(shown.contains("Open Folder…") && shown.contains("therapy-booking"));
+    assert!(!shown.contains("Cargo.toml"));
+    click(w, Action::ClosePicker);
+    assert!(explorer_text(w).contains("Cargo.toml"));
+}
+
+#[test]
+fn problems_and_outline_list_places_to_go() {
+    let mut app = fixture();
+    let w = app.world_mut();
+    let (folder, path) = demo_folder(w);
+    let file = (folder, path);
+    let source = "/// Runs.\nfn main() {\n    missing();\n}\n";
+    edit(w, &file, source);
+    sync(w);
+    let ask = |w: &mut World, action, answer: Value| {
+        click(w, Action::Plain(folders::Action::Language(action)));
+        let command = plain_command(w, |r| matches!(r, folders::Request::Language(..)));
+        apply(
+            w,
+            CodeUpdate {
+                command,
+                result: Ok(json!({"result": answer})),
+            },
+        );
+    };
+    let results = |w: &World| {
+        let (panel, _, list) = w.resource::<Code>().unwrap().results.unwrap();
+        (!w.has::<Hidden>(panel)).then(|| children_of(w, list).len())
+    };
+    let go = |w: &mut World, line: usize| {
+        let c = w.resource::<Code>().unwrap();
+        let id = *c
+            .actions
+            .iter()
+            .find(|(_, a)| matches!(a, Action::Plain(folders::Action::Jump(_, l, _)) if *l == line))
+            .unwrap()
+            .0;
+        assert!(action(w, &HostIntent::Command(id)));
+        let c = w.resource::<Code>().unwrap();
+        let view = &c.views[&file];
+        let doc = w
+            .resource::<SourceDocuments>()
+            .unwrap()
+            .get(view.document)
+            .unwrap();
+        doc.view_selection(view.handle.editor).unwrap().head
+    };
+    let at = |line: u64, character: u64| json!({"start":{"line":line,"character":character}});
+
+    ask(
+        w,
+        folders::LanguageAction::Diagnostics,
+        json!([
+            {"message":"unused","severity":2,"range":at(1, 3)},
+            {"message":"cannot find function `missing`\nhelp","severity":1,"range":at(2, 4)},
+        ]),
+    );
+    assert_eq!(results(w), Some(2));
+    assert_eq!(go(w, 2), source.find("missing").unwrap());
+    assert_eq!(results(w), Some(2), "stays open to visit the next one");
+
+    // Another file hides the list; coming back shows it again.
+    let other = plain_file(w, "f", "src/lib.rs", "", "v1");
+    assert_eq!(results(w), None);
+    click(w, Action::Plain(folders::Action::Open(file.clone())));
+    assert_eq!(results(w), Some(2));
+    assert_ne!(other, file);
+
+    // Saving looks again, and a clean file closes the list.
+    click(w, Action::Save);
+    let command = plain_command(w, |r| matches!(r, folders::Request::Write(..)));
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"digest":"v2"})),
+        },
+    );
+    let command = plain_command(w, |r| matches!(r, folders::Request::Language(..)));
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"result":[]})),
+        },
+    );
+    assert_eq!(results(w), None);
+
+    // Nested symbols go to the name; flat ones to where the symbol starts.
+    ask(
+        w,
+        folders::LanguageAction::Symbols,
+        json!([{"name":"main","range":at(0, 0),"selectionRange":at(1, 3),
+            "children":[{"name":"inner","range":at(2, 4),"selectionRange":at(2, 4)}]}]),
+    );
+    assert_eq!(results(w), Some(2));
+    assert_eq!(go(w, 1), source.find("main").unwrap());
+    ask(
+        w,
+        folders::LanguageAction::Symbols,
+        json!([{"name":"main","location":{"uri":"file:///x","range":at(1, 0)}}]),
+    );
+    assert_eq!(results(w), Some(1));
+
+    // An answer about text that has since changed doesn't leave a spinner.
+    click(
+        w,
+        Action::Plain(folders::Action::Language(folders::LanguageAction::Hover)),
+    );
+    let command = plain_command(w, |r| matches!(r, folders::Request::Language(..)));
+    assert!(
+        folders::status(w.resource::<Code>().unwrap(), &file)
+            .unwrap()
+            .contains("Querying")
+    );
+    edit(w, &file, "fn main() {}");
+    apply(
+        w,
+        CodeUpdate {
+            command,
+            result: Ok(json!({"result":null})),
+        },
+    );
+    assert!(
+        !folders::status(w.resource::<Code>().unwrap(), &file)
+            .unwrap()
+            .contains("Querying")
     );
 }
