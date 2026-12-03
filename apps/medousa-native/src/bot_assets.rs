@@ -216,11 +216,7 @@ pub fn refresh(world: &mut World, entity: Entity, key: &str, size: f32) {
     if !world.has::<ImageView>(entity) || !world.has::<Layout>(entity) {
         return;
     }
-    let asset = lookup(key).unwrap_or_else(|| lookup(DEFAULT_KEY).expect("bundled default avatar"));
-    let index = CATALOG
-        .iter()
-        .position(|entry| entry.key == asset.key)
-        .unwrap();
+    let asset = resolve(key);
     world.insert(
         entity,
         Artwork {
@@ -228,6 +224,24 @@ pub fn refresh(world: &mut World, entity: Entity, key: &str, size: f32) {
             size: logical_size(size),
         },
     );
+    let id = texture(world, asset.key, size);
+    world.get_mut::<ImageView>(entity).unwrap().image = id;
+    let layout = world.get_mut::<Layout>(entity).unwrap();
+    layout.width = Size::Px(logical_size(size));
+    layout.height = Size::Px(logical_size(size));
+}
+
+fn resolve(key: &str) -> &'static Asset {
+    lookup(key).unwrap_or_else(|| lookup(DEFAULT_KEY).expect("bundled default avatar"))
+}
+
+/// Image id of an avatar at `size` logical points, uploaded on first use.
+pub fn texture(world: &mut World, key: &str, size: f32) -> u64 {
+    let asset = resolve(key);
+    let index = CATALOG
+        .iter()
+        .position(|entry| entry.key == asset.key)
+        .unwrap();
     let px = pixel_size(world, size);
     let id = image_id(index, px);
     if !world.has_resource::<Loaded>() {
@@ -239,10 +253,7 @@ pub fn refresh(world: &mut World, entity: Entity, key: &str, size: f32) {
             .expect("valid bundled mascot raster");
         world.resource_mut::<Loaded>().unwrap().0.insert(id);
     }
-    world.get_mut::<ImageView>(entity).unwrap().image = id;
-    let layout = world.get_mut::<Layout>(entity).unwrap();
-    layout.width = Size::Px(logical_size(size));
-    layout.height = Size::Px(logical_size(size));
+    id
 }
 
 #[cfg(test)]

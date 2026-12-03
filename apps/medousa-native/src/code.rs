@@ -2181,6 +2181,29 @@ pub(crate) fn open_file(w: &mut World, work: &str, path: &str) {
     let _ = workspace_open(w, work, path);
 }
 /// Reopen exactly this undertaking file, retaining all other buffers and navigation.
+/// Show an undertaking's files without opening one.
+pub(crate) fn open_work(w: &mut World, work: &str) {
+    if !can_deactivate(w) {
+        return;
+    }
+    let Some(mut c) = w.resource_mut::<Code>().map(std::mem::take) else {
+        return;
+    };
+    if c.selected.as_deref() != Some(work) {
+        show_work(w, &mut c, work);
+    }
+    c.redraw = true;
+    *w.resource_mut::<Code>().unwrap() = c;
+    sync(w);
+}
+fn show_work(w: &mut World, c: &mut Code, work: &str) {
+    c.selected = Some(work.to_owned());
+    c.explorer_picker = None;
+    reset_explorer_query(w, c);
+    if !c.files.contains_key(work) {
+        c.enqueue(Operation::Tree(work.to_owned()));
+    }
+}
 pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
     if work.is_empty() || path.is_empty() || !can_deactivate(w) {
         return false;
@@ -2189,12 +2212,7 @@ pub(crate) fn workspace_open(w: &mut World, work: &str, path: &str) -> bool {
         return false;
     };
     if c.selected.as_deref() != Some(work) {
-        c.selected = Some(work.to_owned());
-        c.explorer_picker = None;
-        reset_explorer_query(w, &mut c);
-        if !c.files.contains_key(work) {
-            c.enqueue(Operation::Tree(work.to_owned()));
-        }
+        show_work(w, &mut c, work);
     }
     let key = undertaking(work, path);
     c.open_tab(&key);

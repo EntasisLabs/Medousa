@@ -274,7 +274,7 @@ mod tests {
         );
         crate::notes::complete_identity_fixture(app.world_mut());
         assert_eq!(
-            crate::notes::selected_path_fixture(app.world()).as_deref(),
+            crate::notes::selected_path(app.world()).as_deref(),
             Some("target.md")
         );
     }

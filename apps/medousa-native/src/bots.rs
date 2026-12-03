@@ -952,6 +952,21 @@ pub(crate) fn is_bot_session(w: &World, session: &str) -> bool {
             })
         })
 }
+/// Bots of the current workshop, for the command palette.
+pub(crate) fn roster(w: &World) -> Vec<BotProfile> {
+    w.resource::<Slot>()
+        .and_then(|slot| slot.0.as_ref())
+        .map(|s| s.bots.clone())
+        .unwrap_or_default()
+}
+#[cfg(test)]
+pub(crate) fn set_roster(w: &mut World, bots: Vec<BotProfile>) {
+    with(w, |_, s| s.bots = bots);
+}
+/// Open a bot's conversation, as its rail shortcut does.
+pub(crate) fn open_chat(w: &mut World, bot_id: String) {
+    with(w, |_, s| queue(s, api::Command::Open { bot_id }));
+}
 pub(crate) fn has_active_identity(w: &World) -> bool {
     let Some(s) = w.resource::<Slot>().and_then(|slot| slot.0.as_ref()) else {
         return false;

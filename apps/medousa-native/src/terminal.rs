@@ -41,6 +41,11 @@ pub use panes::{fit_headings, install};
 #[path = "terminal_menus.rs"]
 mod context;
 pub use context::workspace_menu;
+#[path = "terminal_servers.rs"]
+mod servers;
+#[cfg(test)]
+pub use servers::set_servers;
+pub use servers::{Server, Servers, load_servers, servers, workspace_server};
 const FONT: f32 = 13.5;
 /// A shell that ended the way people end one: its pane closes with it.
 const LEFT: &str = "Shell exited (0). Use New shell explicitly.";
@@ -59,6 +64,8 @@ enum Frame {
 struct Open {
     tab: u64,
     folder_cwd: Option<String>,
+    /// The saved server a fresh session is for.
+    server: Option<String>,
     // Empty means a daemon-root shell, never an implicit Forge undertaking.
     work: String,
     generation: u64,
@@ -85,6 +92,7 @@ enum Fact {
     },
     End(String),
     Catalog(Result<(Vec<Value>, Vec<Value>), String>),
+    Servers(Result<Vec<Server>, String>),
     /// A shell was asked to end, and whether it did.
     Ended {
         session: String,
@@ -102,10 +110,17 @@ struct Service {
     discover: Option<mpsc::Sender<u64>>,
     /// Shells to end, by session.
     end: Option<mpsc::Sender<String>>,
+    /// Asks for the saved SSH servers.
+    servers: Option<mpsc::Sender<()>>,
     rx: Mutex<mpsc::Receiver<Update>>,
     _wake: Feed<Wake>,
 }
 
+/// A session a pane may hold. Discovery only ever picks human shells; an SSH
+/// session is reached by the exact id its own pane was given.
+fn bindable(v: &Value, work: &str) -> bool {
+    human(v, work) || work.is_empty() && servers::remote(v)
+}
 /// Matches only human workspace shells, never Forge/task/SSH sessions.
 fn human(v: &Value, work: &str) -> bool {
     (if work.is_empty() {
@@ -151,7 +166,7 @@ fn choose(list: &Value, work: &str, bound: Option<&str>) -> Result<Option<Value>
         return sessions
             .iter()
             .find(|v| v["session_id"].as_str() == Some(id))
-            .filter(|v| human(v, work))
+            .filter(|v| bindable(v, work))
             .cloned()
             .map(Some)
             .ok_or_else(|| {
@@ -201,6 +216,7 @@ pub fn start(
     let (tx, mut opens) = mpsc::channel::<Open>(8);
     let (discover, mut discoveries) = mpsc::channel::<u64>(1);
     let (end, mut ends) = mpsc::channel::<String>(8);
+    let (servers, mut server_asks) = mpsc::channel::<()>(1);
     let (updates, rx) = mpsc::channel::<Update>(64);
     let (wake, sender) = feed::open(w, FeedConfig::latest());
     std::thread::spawn(move || {
@@ -255,6 +271,25 @@ pub fn start(
                     .await;
                 }
             });
+            let server_client = client.clone();
+            let server_updates = updates.clone();
+            let server_sender = sender.clone();
+            tokio::spawn(async move {
+                while server_asks.recv().await.is_some() {
+                    let fact = Fact::Servers(servers::list(&server_client).await);
+                    let _ = publish(
+                        &server_updates,
+                        &server_sender,
+                        Update {
+                            tab: 0,
+                            work: String::new(),
+                            generation: 0,
+                            fact,
+                        },
+                    )
+                    .await;
+                }
+            });
             while let Some(open) = opens.recv().await {
                 let client = client.clone();
                 let origin = origin.clone();
@@ -286,6 +321,7 @@ pub fn start(
     w.insert_resource(Service {
         discover: Some(discover),
         end: Some(end),
+        servers: Some(servers),
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -318,10 +354,16 @@ async fn attach(
     ) {
         return Ok(());
     }
+    let started = match &open.server {
+        Some(server) if open.fresh => Some(servers::begin(client, server).await?),
+        _ => None,
+    };
     let list: Value = client.http().get("/v1/sessions/shell").await.map_err(
         |_| "Could not discover workshop shells. Check Connection and session host availability.",
     )?;
-    let session = match if open.fresh {
+    let session = match if started.is_some() {
+        choose(&list, &open.work, started.as_deref())?
+    } else if open.fresh {
         None
     } else {
         choose(&list, &open.work, open.session.as_deref())?
@@ -342,7 +384,7 @@ async fn attach(
     ) {
         return Ok(());
     }
-    if !human(&session, &open.work) {
+    if !bindable(&session, &open.work) {
         return Err("Workshop returned a different shell authority".into());
     }
     if session["exited"].as_bool() == Some(true) {
@@ -518,6 +560,8 @@ async fn discover_catalog(client: &MedousaClient) -> Result<(Vec<Value>, Vec<Val
 }
 struct Pane {
     folder_cwd: Option<String>,
+    /// The saved server it was opened on.
+    server: Option<String>,
     /// Where a new shell should step to once it answers.
     start_in: Option<String>,
     /// What it runs and where, as the session host reports it.
@@ -565,6 +609,7 @@ struct View {
     work: Option<String>,
     projects: Vec<Value>,
     sessions: Vec<Value>,
+    servers: Servers,
     names: HashMap<String, String>,
     next_shell: usize,
     actions: HashMap<u64, Action>,
@@ -635,6 +680,7 @@ pub fn mount_view(w: &mut World, parent: Entity) {
         work: None,
         projects: Vec::new(),
         sessions: Vec::new(),
+        servers: Servers::Unknown,
         names: HashMap::new(),
         next_shell: 1,
         actions: HashMap::new(),
@@ -821,6 +867,7 @@ fn add_tab(w: &mut World, d: &mut View, work: String, session: Option<String>) -
         id,
         Pane {
             folder_cwd: None,
+            server: None,
             start_in: None,
             program: None,
             here: None,
@@ -886,6 +933,7 @@ fn connect(w: &mut World, d: &mut View, id: u64, new: bool) {
         tab: id,
         work: p.work.clone(),
         folder_cwd: p.folder_cwd.clone(),
+        server: p.server.clone(),
         generation: p.generation,
         session: p.session.clone(),
         create: new,
@@ -929,6 +977,7 @@ pub(crate) fn disable(w: &mut World) {
         tx,
         discover: None,
         end: None,
+        servers: None,
         rx: Mutex::new(rx),
         _wake: wake,
     });
@@ -937,6 +986,7 @@ pub(crate) fn disable(w: &mut World) {
         d.catalog_dirty = false;
         d.projects.clear();
         d.sessions.clear();
+        d.servers = Servers::Unknown;
         d.work = None;
         d.status="Terminal unavailable for this workshop. Local authenticated workshop connection required.".into();
         d.redraw = true;
@@ -1133,6 +1183,10 @@ pub fn tick(w: &mut World) {
             d.redraw = true;
             continue;
         }
+        if let Fact::Servers(result) = u.fact {
+            d.servers = result.map_or_else(Servers::Failed, Servers::Ready);
+            continue;
+        }
         if let Fact::Ended { session, done } = u.fact {
             if done {
                 let of = |p: &Pane| p.session.as_ref() == Some(&session);
@@ -1196,7 +1250,7 @@ pub fn tick(w: &mut World) {
                 }
                 p.status = message;
             }
-            Fact::Catalog(_) | Fact::Ended { .. } => unreachable!(),
+            Fact::Catalog(_) | Fact::Servers(_) | Fact::Ended { .. } => unreachable!(),
         }
         d.redraw = true;
     }

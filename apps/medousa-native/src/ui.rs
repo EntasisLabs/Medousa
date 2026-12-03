@@ -26,6 +26,8 @@ use rndr_ui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+#[path = "activity_tree.rs"]
+mod activity_tree;
 #[path = "chat_sidebar.rs"]
 mod chat_sidebar;
 pub(crate) use chat_sidebar::receive_family as receive_session_family;
@@ -33,12 +35,20 @@ pub(crate) use chat_sidebar::receive_family as receive_session_family;
 pub(crate) mod chrome;
 #[path = "collaboration.rs"]
 pub(crate) mod collaboration;
+#[path = "command_catalog.rs"]
+mod command_catalog;
+#[path = "command_memory.rs"]
+pub(crate) mod command_memory;
 #[path = "command_palette.rs"]
 mod command_palette;
+#[path = "command_preview.rs"]
+mod command_preview;
 #[path = "conversations.rs"]
 pub(crate) mod conversations;
 #[path = "model_picker.rs"]
 mod model_picker;
+#[path = "workshop_activity.rs"]
+mod workshop_activity;
 #[path = "workshop_status.rs"]
 pub(crate) mod workshop_status;
 
@@ -1448,11 +1458,13 @@ fn update(world: &mut World) {
         composer_file_drops(world);
     }
     // Canonical FindBar consumes its source-edit intents before app routing.
-    if crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Code {
-        crate::code::keyboard(world);
-    }
-    if crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes {
-        crate::notes::keyboard(world);
+    // The command center's shortcuts win while it is up.
+    if !command_palette::is_open(world) {
+        match crate::surfaces::effective(world) {
+            crate::surfaces::SurfaceId::Code => crate::code::keyboard(world),
+            crate::surfaces::SurfaceId::Notes => crate::notes::keyboard(world),
+            _ => {}
+        }
     }
     rndr_ui::source_tools::apply_find_bars(world);
     for intent in take_action_intents(world) {
@@ -1463,6 +1475,7 @@ fn update(world: &mut World) {
                 || crate::workshops::action(world, h)
                 || crate::surfaces::action(world, h)
                 || workshop_status::action(world, h)
+                || command_palette::action(world, h)
                 || crate::multiplexer::action(world, h)
         }) {
             continue;

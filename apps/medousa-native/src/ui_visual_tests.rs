@@ -49,7 +49,10 @@ fn retained_composer_follows_live_appearance_without_pinning_mount_color() {
         let w = app.world();
         let expected = visual::color(w, visual::raised());
         // The editor stays clear so the card's fill is drawn once.
-        assert_eq!(w.get::<Color>(ui.composer.editor), Some(&Color::TRANSPARENT));
+        assert_eq!(
+            w.get::<Color>(ui.composer.editor),
+            Some(&Color::TRANSPARENT)
+        );
         // `compose` is the unpainted column wrapper, not the Raised surface.
         assert!(
             children_of(w, ui.compose)
@@ -763,10 +766,7 @@ fn composer_scrollbar_is_narrow_and_keeps_the_native_target() {
     assert_eq!(w.get::<Scrollbar>(bar).unwrap().target, ui.composer.editor);
     assert_eq!(w.get::<Layout>(bar).unwrap().width, Size::Px(8.));
     assert!(w.has::<Focusable>(bar));
-    assert_eq!(
-        w.get::<Color>(bar),
-        Some(&Color::TRANSPARENT)
-    );
+    assert_eq!(w.get::<Color>(bar), Some(&Color::TRANSPARENT));
 }
 
 #[test]
@@ -1092,14 +1092,123 @@ fn empty_presence_visual_acceptance() {
     }
 }
 
+/// A workshop with something of every kind.
+fn command_center_fixture(w: &mut World) {
+    use crate::multiplexer_model::{Edge, Multiplexer, Resource};
+    use medousa_types::WorkBoardColumn;
+    let note = |path: &str, title: &str, date: &str| {
+        serde_json::from_value(
+            serde_json::json!({"path":path,"title":title,"modified_at_utc":date}),
+        )
+        .unwrap()
+    };
+    crate::notes::set_list(
+        w,
+        vec![
+            note(
+                "plans/launch.md",
+                "Launch checklist",
+                "2026-11-30T09:00:00Z",
+            ),
+            note("ideas/ranking.md", "Ranking ideas", "2026-11-24T09:00:00Z"),
+        ],
+    );
+    let bot = |id: char, name: &str, about: &str, avatar: &str| {
+        serde_json::from_value(serde_json::json!({"schema_version":3,"bot_id":format!("bot_{}", id.to_string().repeat(32)),"owner_profile_id":"user:default","display_name":name,"role_description":about,"avatar_ref":avatar,"primary_manuscript_id":"m","additional_manuscript_ids":[],"memory_scope_id":"memory","revision":7,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"})).unwrap()
+    };
+    crate::bots::set_roster(
+        w,
+        vec![
+            bot(
+                'a',
+                "Ada",
+                "Your thoughtful coding companion",
+                "jellyfish-default",
+            ),
+            bot(
+                'b',
+                "Nori",
+                "Keeps release notes up to date",
+                "starfish-happy",
+            ),
+        ],
+    );
+    let work = |title: &str, column, status: &str| workshop_status::Work {
+        title: title.into(),
+        column,
+        status: status.into(),
+        session: Some("other".into()),
+    };
+    workshop_status::set_work(
+        w,
+        vec![
+            work("Index vault notes", WorkBoardColumn::InFlight, "Running"),
+            work("Nightly sync", WorkBoardColumn::Blocked, "Needs approval"),
+        ],
+    );
+    let mut m = Multiplexer::default();
+    let chat = |id: &str| Resource::Chat {
+        session_id: id.into(),
+        workshop_id: "a".into(),
+    };
+    let note = |path: &str| Resource::Note {
+        path: path.into(),
+        workshop_id: "a".into(),
+    };
+    m.create_desktop("Research").unwrap();
+    m.open(chat("s"), "Native app polish").unwrap();
+    m.open(chat("other"), "RNDR performance").unwrap();
+    let group = m.active().focused_group;
+    m.split_group(group, Edge::Right).unwrap();
+    m.open(note("plans/launch.md"), "Launch checklist").unwrap();
+    let group = m.active().focused_group;
+    m.split_group(group, Edge::Bottom).unwrap();
+    m.open(note("ideas/ranking.md"), "Ranking ideas").unwrap();
+    m.create_desktop("Launch").unwrap();
+    crate::multiplexer::set_desktops(w, m);
+    let server = |name: &str, address: &str| crate::terminal::Server {
+        id: name.into(),
+        name: name.into(),
+        address: address.into(),
+    };
+    crate::terminal::set_servers(
+        w,
+        crate::terminal::Servers::Ready(vec![
+            server("Build box", "ada@build.local"),
+            server("Media server", "ada@media.local:2222"),
+        ]),
+    );
+    use command_catalog::Target;
+    command_memory::toggle(w, &Target::Chat("other".into()), "RNDR performance");
+    command_memory::toggle(
+        w,
+        &Target::Note("plans/launch.md".into()),
+        "Launch checklist",
+    );
+}
+
 #[test]
 #[ignore = "Command palette Parley/GPU acceptance"]
 fn command_palette_visual_acceptance() {
     let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
     let mut exporter = rndr_render::Exporter::new().unwrap();
     std::fs::create_dir_all("verification").unwrap();
-    for (width, height, dark, suffix) in [(1200, 850, true, "dark"), (1200, 850, false, "light")] {
+    let cases = [
+        (1200, 850, true, None, "dark"),
+        (1200, 850, false, None, "light"),
+        (1200, 850, true, Some("no"), "search"),
+        (1200, 850, true, Some(""), "desktop"),
+        (760, 540, true, None, "small"),
+        (1200, 850, true, Some("Quarterly plan"), "prompt"),
+        (1200, 850, false, Some("ran"), "notes"),
+        (1200, 850, true, Some(""), "servers"),
+        (1200, 850, true, None, "activity"),
+        (760, 540, false, None, "activity-small"),
+        (1200, 850, false, Some("task"), "activity-search"),
+    ];
+    for (width, height, dark, query, suffix) in cases {
         let (mut app, _rx) = fixture();
+        command_center_fixture(app.world_mut());
         app.world_mut()
             .insert_resource(rndr_ui::InteractionMotion::snap());
         app.world_mut().insert_resource(engine.clone());
@@ -1115,7 +1224,34 @@ fn command_palette_visual_acceptance() {
         for _ in 0..8 {
             rndr_paint::frame(&mut app);
         }
-        command_palette::open(app.world_mut());
+        if suffix.starts_with("activity") {
+            workshop_activity::set(app.world_mut(), activity_tree::tests::busy());
+            for row in ["session:plan", "card:research"] {
+                workshop_activity::expand(app.world_mut(), row, Some(true));
+            }
+            command_palette::open_activity(app.world_mut());
+        } else {
+            command_palette::open(app.world_mut());
+        }
+        use command_catalog::{Prompt, Step};
+        let step = match suffix {
+            "prompt" => Some(Step::Prompt(Prompt::Note)),
+            "notes" => Some(Step::Notes),
+            "servers" => Some(Step::Servers),
+            _ => None,
+        };
+        if let Some(step) = step.clone() {
+            command_palette::enter(app.world_mut(), step);
+        }
+        match query {
+            Some("") if step.is_some() => {}
+            Some("") => command_palette::search_desktop(app.world_mut(), 1),
+            Some(text) => {
+                let palette = command_palette::handle(app.world());
+                palette.set_query(app.world_mut(), text).unwrap();
+            }
+            None => {}
+        }
         // Let RNDR's popup entrance ease finish so the capture is settled.
         for _ in 0..8 {
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -1854,10 +1990,7 @@ fn popover_frost_visual_acceptance() {
     use rndr_ui::menu::{MenuAt, MenuEntry, MenuItem, open_menu_with};
     let dir = tempfile::tempdir().unwrap();
     let mut captures = vec![];
-    for (finish, name) in [
-        (Finish::Solid, "menu-solid"),
-        (Finish::Glass, "menu-glass"),
-    ] {
+    for (finish, name) in [(Finish::Solid, "menu-solid"), (Finish::Glass, "menu-glass")] {
         let (mut app, _rx) = fixture();
         shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
         shell_appearance::edit(app.world_mut(), Edit::Finish(finish));
@@ -1884,7 +2017,10 @@ fn popover_frost_visual_acceptance() {
         }
         render_dark(&mut app, name);
         let rect = *app.world().get::<Rect>(menu.root).unwrap();
-        let blur = app.world().get::<BackdropBlur>(menu.root).map(|b| b.sigma());
+        let blur = app
+            .world()
+            .get::<BackdropBlur>(menu.root)
+            .map(|b| b.sigma());
         let image = image::open(format!("verification/{name}.png"))
             .unwrap()
             .to_rgb8();
@@ -1896,7 +2032,10 @@ fn popover_frost_visual_acceptance() {
     assert!(solid_blur.is_none_or(|s| s == 0.), "{solid_blur:?}");
     assert!(glass_blur.is_some_and(|s| s > 0.), "{glass_blur:?}");
     // Inside the menu, the frost lets the wallpaper's colors in.
-    let (x, y) = ((rect.x + rect.w - 12.) as u32, (rect.y + rect.h / 2.) as u32);
+    let (x, y) = (
+        (rect.x + rect.w - 12.) as u32,
+        (rect.y + rect.h / 2.) as u32,
+    );
     assert_ne!(solid.get_pixel(x, y), glass.get_pixel(x, y));
 }
 
@@ -1926,7 +2065,12 @@ fn message_menu_visual_acceptance() {
     let label = w
         .entities_with::<Label>()
         .into_iter()
-        .find(|e| w.get::<Label>(*e).unwrap().text.starts_with("Read the RNDR"))
+        .find(|e| {
+            w.get::<Label>(*e)
+                .unwrap()
+                .text
+                .starts_with("Read the RNDR")
+        })
         .unwrap();
     let r = *w.get::<Rect>(label).unwrap();
     right_click(&mut app, [r.x + 80., r.y + r.h / 2.]);
@@ -1953,8 +2097,7 @@ fn message_menu_visual_acceptance() {
     .unwrap();
     while rx.try_recv().is_ok() {}
     pick(&mut app, "Fork from here");
-    let sent = std::iter::from_fn(|| rx.try_recv().ok()).any(
-        |r| matches!(r.command, Command::Fork(session, Some(2)) if session == "menu"),
-    );
+    let sent = std::iter::from_fn(|| rx.try_recv().ok())
+        .any(|r| matches!(r.command, Command::Fork(session, Some(2)) if session == "menu"));
     assert!(sent);
 }

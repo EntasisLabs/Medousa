@@ -159,6 +159,34 @@ pub(crate) fn workspace_catalog(world: &World) -> Vec<(String, String)> {
         .map(|m| m.sessions.clone())
         .unwrap_or_default()
 }
+/// The last messages of a conversation that is already loaded, oldest first,
+/// as (from the user, text). Nothing is fetched.
+pub(super) fn latest_messages(world: &World, session: &str, count: usize) -> Vec<(bool, String)> {
+    use medousa_app_core::ChatItemRole::{System, User};
+    let parked = world
+        .resource::<Deck>()
+        .into_iter()
+        .flat_map(|d| d.parked.values().map(|p| &p.model));
+    let Some(chat) = world
+        .resource::<Model>()
+        .into_iter()
+        .chain(parked)
+        .filter(|m| m.chat.session() == Some(session))
+        .find_map(|m| m.chat.snapshot())
+    else {
+        return Vec::new();
+    };
+    let mut messages: Vec<_> = chat
+        .items
+        .iter()
+        .rev()
+        .filter(|i| i.role != System && !i.content.trim().is_empty())
+        .take(count)
+        .map(|i| (i.role == User, i.content.clone()))
+        .collect();
+    messages.reverse();
+    messages
+}
 pub(crate) fn workspace_items(world: &World) -> Vec<WorkspaceChat> {
     let Some(deck) = world.resource::<Deck>() else {
         return Vec::new();

@@ -4,13 +4,10 @@
 //! not fine. Silent otherwise, so the rail never carries standing chrome.
 use super::*;
 use medousa_types::WorkBoardColumn;
-use rndr_ui::menu::{MenuAt, MenuHandle, MenuItem, MenuPicked, open_menu};
 use std::time::{Duration, Instant};
 
 const ACTIVITY: u64 = 0x5753_0001;
 const CONNECTION: u64 = 0x5753_0002;
-/// Menu item ids are this plus the work's index in the current list.
-const WORK_ITEM: u64 = 0x5753_1000;
 /// Re-read the workshop's active work this often while connected.
 const REFRESH: Duration = Duration::from_secs(10);
 /// Enough to cover a busy workshop without an unbounded detail fan-out.
@@ -25,7 +22,7 @@ pub(crate) struct Work {
     pub session: Option<String>,
 }
 impl Work {
-    fn attention(&self) -> bool {
+    pub(super) fn attention(&self) -> bool {
         self.column == WorkBoardColumn::Blocked
     }
     fn active(&self) -> bool {
@@ -41,8 +38,12 @@ impl Work {
 
 pub(crate) enum Command {
     Refresh,
+    Activity(workshop_activity::Command),
 }
-pub(crate) struct Update(Result<Vec<Work>, String>);
+pub(crate) enum Update {
+    Work(Result<Vec<Work>, String>),
+    Activity(workshop_activity::Update),
+}
 
 struct State {
     work: Vec<Work>,
@@ -52,7 +53,8 @@ struct State {
     activity: rndr_ui::controls::ControlHandle,
     badge: Entity,
     connection: rndr_ui::controls::ControlHandle,
-    menu: Option<(MenuHandle, Vec<Work>)>,
+    /// The workshop this is about.
+    binding: Option<crate::routing::Binding>,
 }
 
 fn icon_button(
@@ -118,8 +120,9 @@ pub(super) fn mount(world: &mut World, rail: Entity) {
         activity,
         badge,
         connection,
-        menu: None,
+        binding: None,
     });
+    workshop_activity::mount(world);
 }
 
 fn connected(world: &World) -> bool {
@@ -129,12 +132,23 @@ fn connected(world: &World) -> bool {
 }
 
 /// Each frame after UI reconciliation: queue a refresh when due, present the
-/// signals, and route the work menu.
+/// signals.
 pub(super) fn update(world: &mut World) {
     if world.resource::<State>().is_none() {
         return;
     }
     let online = connected(world);
+    let binding = crate::workshops::binding(world, crate::surfaces::SurfaceId::Settings);
+    if world.resource::<State>().unwrap().binding != binding {
+        let state = world.resource_mut::<State>().unwrap();
+        state.binding = binding;
+        // Answers still on their way are from the last workshop and won't be
+        // delivered.
+        state.work.clear();
+        state.fetched = None;
+        state.inflight = false;
+        workshop_activity::reset(world);
+    }
     {
         let state = world.resource_mut::<State>().unwrap();
         let due = state.fetched.is_none_or(|at| at.elapsed() >= REFRESH);
@@ -147,28 +161,6 @@ pub(super) fn update(world: &mut World) {
         }
     }
     present(world, online);
-    for event in rndr_core::events::<MenuPicked>(world).to_vec() {
-        let state = world.resource_mut::<State>().unwrap();
-        if !state
-            .menu
-            .as_ref()
-            .is_some_and(|(m, _)| m.root == event.menu)
-        {
-            continue;
-        }
-        let (_, work) = state.menu.take().unwrap();
-        let Some(item) = event
-            .item
-            .checked_sub(WORK_ITEM)
-            .and_then(|i| work.get(i as usize))
-        else {
-            continue;
-        };
-        if let Some(session) = item.session.clone() {
-            crate::surfaces::select(world, crate::surfaces::SurfaceId::Chat);
-            conversations::open(world, Some(session));
-        }
-    }
 }
 
 fn present(world: &mut World, online: bool) {
@@ -232,52 +224,25 @@ fn set_name(world: &mut World, root: Entity, name: &str) {
     }
 }
 
-/// Active work right now, for other entry points such as the palette.
-pub(super) fn active_count(world: &World) -> usize {
-    world
+/// Active work right now, attention first, then the most recently created.
+pub(super) fn active_work(world: &World) -> Vec<Work> {
+    let mut work = world
         .resource::<State>()
-        .map_or(0, |s| s.work.iter().filter(|w| w.active()).count())
-}
-/// Open the activity menu from somewhere other than the rail button.
-pub(super) fn open_activity(world: &mut World) {
-    action(world, &HostIntent::Command(ACTIVITY));
+        .map(|s| s.work.iter().filter(|w| w.active()).cloned().collect())
+        .unwrap_or_else(Vec::new);
+    work.sort_by_key(|w| !w.attention());
+    work
 }
 
 /// Host routes native button intents here before surface actions.
 pub(super) fn action(world: &mut World, intent: &HostIntent) -> bool {
-    let Some(state) = world.resource::<State>() else {
-        return false;
-    };
     match intent {
         HostIntent::Command(CONNECTION) => {
             crate::settings::show_connection(world);
             true
         }
         HostIntent::Command(ACTIVITY) => {
-            let anchor = state.activity.root;
-            // Attention first, then the most recently created.
-            let mut work = state
-                .work
-                .iter()
-                .filter(|w| w.active())
-                .cloned()
-                .collect::<Vec<_>>();
-            work.sort_by_key(|w| !w.attention());
-            let entries = work
-                .iter()
-                .enumerate()
-                .map(|(i, w)| {
-                    MenuItem::new(WORK_ITEM + i as u64, format!("{} · {}", w.title, w.status))
-                        .enabled(w.session.is_some())
-                        .into()
-                })
-                .collect::<Vec<_>>();
-            let at = world
-                .get::<Rect>(anchor)
-                .map_or(MenuAt::Below, |r| MenuAt::Point([r.x + r.w + 4., r.y]));
-            if let Ok(handle) = open_menu(world, anchor, at, &entries) {
-                world.resource_mut::<State>().unwrap().menu = Some((handle, work));
-            }
+            command_palette::open_activity(world);
             true
         }
         _ => false,
@@ -285,14 +250,19 @@ pub(super) fn action(world: &mut World, intent: &HostIntent) -> bool {
 }
 
 pub(crate) fn take_commands(world: &mut World) -> Vec<Command> {
-    world
+    let mut commands = world
         .resource_mut::<State>()
         .map(|s| std::mem::take(&mut s.pending))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let activity = workshop_activity::take_commands(world);
+    commands.extend(activity.into_iter().map(Command::Activity));
+    commands
 }
 
 pub(crate) async fn execute(client: &medousa_sdk::MedousaClient, command: Command) -> Update {
-    let Command::Refresh = command;
+    if let Command::Activity(command) = command {
+        return Update::Activity(workshop_activity::execute(client, command).await);
+    }
     use futures_util::{StreamExt, stream};
     let page = match client
         .workspace()
@@ -304,7 +274,7 @@ pub(crate) async fn execute(client: &medousa_sdk::MedousaClient, command: Comman
         .await
     {
         Ok(page) => page,
-        Err(_) => return Update(Err("Workshop activity could not be refreshed.".into())),
+        Err(_) => return Update::Work(Err("Workshop activity could not be refreshed.".into())),
     };
     // Details carry the owning conversation; a card that can't be read keeps
     // its place in the count without a destination.
@@ -325,17 +295,27 @@ pub(crate) async fn execute(client: &medousa_sdk::MedousaClient, command: Comman
     .buffered(4)
     .collect::<Vec<_>>()
     .await;
-    Update(Ok(work))
+    Update::Work(Ok(work))
 }
 
 pub(crate) fn apply(world: &mut World, update: Update) {
+    let authority = crate::workshops::binding(world, crate::surfaces::SurfaceId::Settings)
+        .map(|b| b.authority)
+        .unwrap_or_default();
+    let work = match update {
+        Update::Activity(update) => return workshop_activity::apply(world, update, &authority),
+        Update::Work(work) => work,
+    };
     let Some(state) = world.resource_mut::<State>() else {
         return;
     };
     state.inflight = false;
     state.fetched = Some(Instant::now());
     // A failed refresh keeps the last known work rather than flashing empty.
-    if let Ok(work) = update.0 {
+    if let Ok(mut work) = work {
+        for session in work.iter_mut().filter_map(|w| w.session.as_mut()) {
+            *session = crate::routing::qualify(&authority, session);
+        }
         state.work = work;
     }
 }
@@ -401,7 +381,7 @@ mod tests {
             app.update();
         }
         assert!(state(&app).inflight && state(&app).pending.is_empty());
-        apply(app.world_mut(), Update(Err("offline".into())));
+        apply(app.world_mut(), Update::Work(Err("offline".into())));
         assert!(!state(&app).inflight && state(&app).fetched.is_some());
     }
 
@@ -449,42 +429,29 @@ mod tests {
     }
 
     #[test]
-    fn picking_work_opens_its_conversation_in_chat() {
+    fn the_rail_opens_the_activity_page() {
+        let mut app = app(true);
+        assert!(action(app.world_mut(), &HostIntent::Command(ACTIVITY)));
+        assert!(command_palette::is_open(app.world()));
+        let asked = take_commands(app.world_mut());
+        let load = |c: &Command| matches!(c, Command::Activity(workshop_activity::Command::Load));
+        assert!(asked.iter().any(load));
+    }
+
+    #[test]
+    fn another_workshop_starts_over() {
         let mut app = app(true);
         set_work(
             app.world_mut(),
-            vec![
-                work("Index repo", WorkBoardColumn::InFlight, "first"),
-                work("Approve deploy", WorkBoardColumn::Blocked, "second"),
-            ],
+            vec![work("Index repo", WorkBoardColumn::InFlight, "a")],
         );
+        // A reply from the last workshop never comes.
+        let s = app.world_mut().resource_mut::<State>().unwrap();
+        s.inflight = true;
+        s.binding = Some(crate::routing::Binding::new("other".into()));
+        s.pending.clear();
         app.update();
-        let root = state(&app).activity.root;
-        assert!(action(app.world_mut(), &HostIntent::Command(ACTIVITY)));
-        let (menu, listed) = state(&app).menu.clone().unwrap();
-        // Attention leads the list.
-        assert_eq!(listed[0].title, "Approve deploy");
-        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Notes);
-        send(
-            app.world_mut(),
-            MenuPicked {
-                menu: menu.root,
-                item: WORK_ITEM,
-            },
-        );
-        app.update();
-        assert_eq!(
-            crate::surfaces::active(app.world()),
-            crate::surfaces::SurfaceId::Chat
-        );
-        assert_eq!(
-            app.world()
-                .resource::<Model>()
-                .unwrap()
-                .requested_session
-                .as_deref(),
-            Some("second")
-        );
-        let _ = root;
+        assert!(active_work(app.world()).is_empty());
+        assert_eq!(state(&app).pending.len(), 1);
     }
 }

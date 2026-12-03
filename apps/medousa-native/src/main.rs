@@ -72,6 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.world_mut(),
         medousa_desktop_host::paths::medousa_config_dir().join("native-desktops.json"),
     );
+    let pins = ui::command_memory::install(
+        app.world_mut(),
+        medousa_desktop_host::paths::medousa_config_dir().join("native-command-center.json"),
+    );
     workshops::install(app.world_mut());
     let layouts = multiplexer::storage(app.world());
     rndr_render::Session::new(app)
@@ -82,6 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = layouts.flush(std::time::Duration::from_secs(2)) {
             eprintln!("Desktop layout was not saved: {error}");
         }
+    }
+    if let Some(Err(error)) = pins.map(|p| p.flush(std::time::Duration::from_secs(2))) {
+        eprintln!("Pins were not saved: {error}");
     }
     Ok(())
 }

@@ -44,6 +44,7 @@ enum Action {
     NewChat,
     NewShell,
     Desktop(u64),
+    Tab(u64),
     NewDesktop,
     Duplicate,
     Rename,
@@ -744,6 +745,81 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     run(w, a);
     true
 }
+/// The arrangement, for the command palette's scopes and previews.
+pub(crate) fn desktops(w: &World) -> Option<&Multiplexer> {
+    w.resource::<State>().map(|s| &s.model)
+}
+#[cfg(test)]
+pub(crate) fn set_desktops(w: &mut World, model: Multiplexer) {
+    w.resource_mut::<State>().unwrap().model = model;
+}
+/// What the command palette asks of the Workspace.
+pub(crate) enum Ask {
+    Desktop(u64),
+    Tab {
+        desktop: u64,
+        tab: u64,
+    },
+    /// A new desktop with this name.
+    NewDesktop(String),
+    Rename(u64, String),
+    NewShell,
+    Server(crate::terminal::Server),
+}
+/// Show the Workspace and do `ask` there.
+pub(crate) fn ask(w: &mut World, ask: Ask) {
+    crate::surfaces::select(w, SurfaceId::Workspace);
+    if crate::surfaces::active(w) != SurfaceId::Workspace {
+        return;
+    }
+    match ask {
+        Ask::Desktop(id) => run(w, Action::Desktop(id)),
+        Ask::Tab { desktop, tab } => {
+            run(w, Action::Desktop(desktop));
+            run(w, Action::Tab(tab));
+        }
+        Ask::NewDesktop(name) => arrange(w, |m| m.create_desktop(name).map(|_| ())),
+        Ask::Rename(id, name) => arrange(w, |m| m.rename_desktop(id, name)),
+        Ask::NewShell => run(w, Action::NewShell),
+        Ask::Server(server) => {
+            if can_deactivate(w) {
+                let pane = crate::terminal::workspace_server(w, &server);
+                place_terminal(w, pane);
+                redraw(w);
+            }
+        }
+    }
+}
+/// Give a terminal pane a tab in the focused group.
+fn place_terminal(w: &mut World, pane: Option<u64>) {
+    let item = pane.and_then(|id| {
+        items(w)
+            .into_iter()
+            .find(|i| i.local == Local::Terminal(id))
+    });
+    if let Some(item) = item {
+        let _ = w
+            .resource_mut::<State>()
+            .unwrap()
+            .model
+            .open(item.resource, item.title);
+    }
+}
+fn arrange(w: &mut World, change: impl FnOnce(&mut Multiplexer) -> Result<(), String>) {
+    if can_deactivate(w) {
+        let mut s = std::mem::take(w.resource_mut::<State>().unwrap());
+        let result = change(&mut s.model);
+        settle(w, s, result);
+        redraw(w);
+    }
+}
+fn redraw(w: &mut World) {
+    if let Some(s) = w.resource_mut::<State>() {
+        s.rendered.clear();
+        s.catalog_key.clear();
+    }
+    sync(w);
+}
 fn run(w: &mut World, a: Action) {
     if !can_deactivate(w) {
         return;
@@ -777,18 +853,8 @@ fn run(w: &mut World, a: Action) {
             }
         }
         Action::NewShell => {
-            if let Some(id) = crate::terminal::workspace_new(w) {
-                if let Some(item) = items(w)
-                    .into_iter()
-                    .find(|i| i.local == Local::Terminal(id))
-                {
-                    let _ = w
-                        .resource_mut::<State>()
-                        .unwrap()
-                        .model
-                        .open(item.resource, item.title);
-                }
-            }
+            let pane = crate::terminal::workspace_new(w);
+            place_terminal(w, pane);
         }
         Action::Reopen(resource) => {
             if let Some(s) = w.resource_mut::<State>() {
@@ -843,6 +909,7 @@ fn run(w: &mut World, a: Action) {
                     }
                 }
                 Action::Desktop(id) => s.model.select_desktop(id),
+                Action::Tab(id) => s.model.activate_tab(id),
                 Action::NewDesktop => {
                     let name = if name == s.model.active().name {
                         s.model.free_name()
@@ -885,11 +952,7 @@ fn run(w: &mut World, a: Action) {
             settle(w, s, result);
         }
     }
-    if let Some(s) = w.resource_mut::<State>() {
-        s.rendered.clear();
-        s.catalog_key.clear();
-    }
-    sync(w);
+    redraw(w);
 }
 fn settle(w: &mut World, mut s: State, result: Result<(), String>) {
     if let Err(e) = result {

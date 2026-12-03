@@ -139,6 +139,16 @@ pub(super) fn plain_title(title: &str) -> String {
         .to_owned()
 }
 pub(super) fn face(p: &Pane) -> Face {
+    if p.server.is_some() {
+        // Its folder and program are the server's, which nothing here reports.
+        let (icon, tone) = family("ssh");
+        return Face {
+            icon,
+            tone,
+            title: p.name.clone(),
+            place: String::new(),
+        };
+    }
     let home = std::env::var("HOME").ok();
     let titled = prompt_folder(&p.title);
     let folder = p.here.as_deref().or(titled).unwrap_or(&p.cwd);

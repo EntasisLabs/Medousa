@@ -586,7 +586,7 @@ pub fn take_commands(w: &mut World) -> Vec<Command> {
 fn route(op: ops::Operation, work: &str) -> String {
     op.path.replace("{work_id}", &urlencoding::encode(work))
 }
-async fn queue(client: &MedousaClient) -> Result<Value, medousa_sdk::SdkError> {
+pub(crate) async fn queue(client: &MedousaClient) -> Result<Value, medousa_sdk::SdkError> {
     let mut items = Vec::new();
     let mut cursor = None;
     let mut seen = HashSet::new();

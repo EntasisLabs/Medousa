@@ -269,6 +269,21 @@ fn destination(raw: &str) -> Result<String, &'static str> {
     }
     Ok(url.into())
 }
+/// Show the browser and open an address, or search for anything else.
+pub(crate) fn open(w: &mut World, raw: &str) {
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
+        return;
+    }
+    let used = |s: &State| s.tabs.iter().any(|t| t.id == s.active && !t.url.is_empty());
+    if w.resource::<State>().is_some_and(used) {
+        perform(w, Action::New);
+    }
+    if let Some(address) = w.resource::<State>().map(|s| s.address) {
+        replace_field_text(w, address, raw);
+        perform(w, Action::Go);
+    }
+}
 fn activate(w: &mut World, e: Entity) {
     if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
         return;

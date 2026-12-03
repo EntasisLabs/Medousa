@@ -1194,7 +1194,10 @@ fn menu_app() -> App {
 }
 fn labelled(w: &World, text: &str) -> Entity {
     let found = |e: &Entity| {
-        w.get::<Label>(*e).unwrap().text == text && w.get::<Rect>(*e).is_some_and(|r| r.w > 0.)
+        // A closed tooltip can hold the same text.
+        w.get::<Label>(*e).unwrap().text == text
+            && w.get::<Rect>(*e).is_some_and(|r| r.w > 0.)
+            && rndr_core::interaction_visible(w, *e)
     };
     w.entities_with::<Label>().into_iter().find(found).unwrap()
 }

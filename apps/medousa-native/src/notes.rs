@@ -5,7 +5,7 @@ use medousa_app_core::{NoteBufferFact, VaultBufferCommand, VaultBufferCore};
 use medousa_sdk::MedousaClient;
 use medousa_types::{
     VaultNoteContentResponse, VaultNoteSummary, VaultNotesListResponse, VaultNotesQuery,
-    VaultPutQuery, VaultWriteResponse,
+    VaultPutQuery, VaultSearchHit, VaultSearchQuery, VaultSearchResponse, VaultWriteResponse,
 };
 use rndr_core::{
     editing::{DocumentId, EditOrigin, Revision, SourceBatch, SourceChange, SourceDocuments},
@@ -47,6 +47,7 @@ enum Operation {
         cursor: Option<String>,
         generation: Option<u64>,
     },
+    Find(String),
     Load(String),
     Save {
         path: String,
@@ -63,6 +64,7 @@ pub struct NoteUpdate {
 enum Response {
     Managed(serde_json::Value),
     List(VaultNotesListResponse),
+    Found(VaultSearchResponse),
     Loaded(VaultNoteContentResponse),
     Saved(VaultWriteResponse),
 }
@@ -151,6 +153,10 @@ struct Notes {
     started: bool,
     initializing: bool,
     pending_navigation: Option<String>,
+    pending_create: Option<String>,
+    /// The command center's search in flight, and the last one answered.
+    finding: Option<(u64, String)>,
+    found: Option<(String, Vec<VaultSearchHit>)>,
     pending_heading: Option<(String, String)>,
     list: Vec<VaultNoteSummary>,
     cursor: Option<String>,
@@ -1120,6 +1126,24 @@ pub fn workspace_catalog(world: &World) -> Vec<(String, String)> {
         })
         .unwrap_or_default()
 }
+/// Known notes, recently opened first, then most recently changed.
+pub(crate) fn recent_notes(world: &World) -> Vec<VaultNoteSummary> {
+    let Some(n) = world.resource::<Notes>() else {
+        return Vec::new();
+    };
+    let rank = |p: &str| n.recent.iter().position(|r| r == p).unwrap_or(usize::MAX);
+    let mut notes = n.list.clone();
+    notes.sort_by(|a, b| {
+        rank(&a.path)
+            .cmp(&rank(&b.path))
+            .then(b.modified_at_utc.cmp(&a.modified_at_utc))
+    });
+    notes
+}
+/// Text of a note that is already open; nothing is fetched.
+pub(crate) fn open_text(world: &World, path: &str) -> Option<String> {
+    Some(world.resource::<Notes>()?.core.get(path)?.content.clone())
+}
 pub fn workspace_items(world: &World) -> Vec<WorkspaceItem> {
     let Some(n) = world.resource::<Notes>() else {
         return Vec::new();
@@ -1208,7 +1232,10 @@ pub(crate) fn complete_identity_fixture(world: &mut World) {
     );
 }
 #[cfg(test)]
-pub(crate) fn selected_path_fixture(world: &World) -> Option<String> {
+pub(crate) fn set_list(world: &mut World, list: Vec<VaultNoteSummary>) {
+    world.resource_mut::<Notes>().unwrap().list = list;
+}
+pub(crate) fn selected_path(world: &World) -> Option<String> {
     world.resource::<Notes>()?.selected.clone()
 }
 pub(crate) fn open_path(world: &mut World, path: String, heading: Option<String>) {
@@ -1217,6 +1244,65 @@ pub(crate) fn open_path(world: &mut World, path: String, heading: Option<String>
         return;
     }
     let _ = open_path_retained(world, path, heading);
+}
+/// A name a new note could take.
+pub(crate) fn valid_title(title: &str) -> bool {
+    management::path_for(title).is_some()
+}
+/// Show Notes and start a note called `title` there.
+pub(crate) fn create_titled(world: &mut World, title: &str) {
+    crate::surfaces::select(world, crate::surfaces::SurfaceId::Notes);
+    if crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Notes
+        && let Some(n) = world.resource_mut::<Notes>()
+    {
+        n.pending_create = management::path_for(title);
+    }
+}
+/// What the vault's own search finds for `query`, or `None` while it looks.
+/// One search runs at a time, so typing asks no faster than it answers.
+pub(crate) fn find(world: &mut World, query: &str) -> Option<Vec<VaultSearchHit>> {
+    let n = world.resource_mut::<Notes>()?;
+    if let Some((_, hits)) = n.found.as_ref().filter(|f| f.0 == query) {
+        return Some(hits.clone());
+    }
+    if n.finding.is_none() {
+        let serial = n.enqueue(Operation::Find(query.to_owned()));
+        n.finding = Some((serial, query.to_owned()));
+    }
+    None
+}
+/// Answer the search in `command` with (path, title, snippet) hits.
+#[cfg(test)]
+pub(crate) fn answer_find(world: &mut World, command: NoteCommand, hits: &[(&str, &str, &str)]) {
+    let hits: Vec<_> = hits
+        .iter()
+        .map(|(path, title, snippet)| {
+            serde_json::json!({"note": {"path": path, "title": title, "tags": [], "modified_at_utc": chrono::Utc::now(), "size_bytes": 1, "content_hash": ""}, "score": 1., "matched_terms": [], "snippet": snippet})
+        })
+        .collect();
+    let found = serde_json::json!({"query": "", "hits": hits});
+    let found = serde_json::from_value(found).expect("search response");
+    apply(
+        world,
+        NoteUpdate {
+            command,
+            result: Ok(Response::Found(found)),
+        },
+    );
+}
+/// Whether the list of notes is still on its way.
+pub(crate) fn listing(world: &World) -> bool {
+    world
+        .resource::<Notes>()
+        .is_some_and(|n| n.initializing || n.list_pending.is_some())
+}
+/// Let searches be asked again, so edits made since are found and one that
+/// was never answered isn't waited for.
+pub(crate) fn forget_found(world: &mut World) {
+    if let Some(n) = world.resource_mut::<Notes>() {
+        n.found = None;
+        n.finding = None;
+    }
 }
 /// Request an exact existing note without selecting the dedicated Notes view.
 /// The caller must verify the workshop binding before entering this loader.
@@ -1516,6 +1602,9 @@ pub fn tick(world: &mut World) {
     }
     capture(world, &mut n);
     capture_rich(world, &mut n);
+    if n.pending_create.is_some() && can_deactivate_views(world, &n) {
+        management::create_pending(&mut n);
+    }
     if let Some(s) = n
         .search
         .and_then(|s| world.get::<Label>(s))
@@ -1805,6 +1894,15 @@ pub async fn execute(client: &MedousaClient, c: NoteCommand) -> NoteUpdate {
             })
             .await
             .map(Response::List),
+        Operation::Find(query) => client
+            .vault()
+            .search(&VaultSearchQuery {
+                q: Some(query.clone()),
+                limit: Some(24),
+                ..Default::default()
+            })
+            .await
+            .map(Response::Found),
         Operation::Load(path) => client.vault().get_note(path).await.map(Response::Loaded),
         Operation::Save {
             path,
@@ -1862,6 +1960,9 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
             n.initializing = false;
             // Invalid/failed identity must not replay navigation against an unknown vault.
             n.pending_navigation = None;
+            if n.core.workshop_scope_id() == "connected-workshop" {
+                n.pending_create = None;
+            }
             if n.selected.is_none() {
                 n.pending_heading = None;
             }
@@ -1874,6 +1975,7 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
     let valid = match &c.operation {
         Operation::Manage(_) => false,
         Operation::List { .. } => n.list_pending == Some(c.serial),
+        Operation::Find(_) => n.finding.as_ref().is_some_and(|f| f.0 == c.serial),
         Operation::Load(path) => n.loads.get(path) == Some(&c.serial),
         Operation::Save { path, .. } => n.saves.get(path) == Some(&c.serial),
     };
@@ -1913,6 +2015,14 @@ pub fn apply(world: &mut World, u: NoteUpdate) {
                 Err(e) => n.list_error = format!("Could not list notes: {e}"),
                 _ => {}
             }
+        }
+        Operation::Find(query) => {
+            n.finding = None;
+            let hits = match result {
+                Ok(Response::Found(r)) => r.hits,
+                _ => vec![],
+            };
+            n.found = Some((query, hits));
         }
         Operation::Load(path) => {
             n.loads.remove(&path);

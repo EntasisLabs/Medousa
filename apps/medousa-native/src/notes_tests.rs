@@ -1679,6 +1679,35 @@ fn navigation_waits_for_confirmed_identity_and_failure_drops_deferred_open() {
 }
 
 #[test]
+fn a_titled_note_waits_for_the_vault_then_is_created_once() {
+    for known in [true, false] {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        create_titled(w, "Plans/Launch");
+        tick(w);
+        let mut asked = drain_commands(w);
+        assert_eq!(asked.len(), 1, "only the vault's identity");
+        let roots = serde_json::json!({"activeRootId": "vault", "roots": []});
+        let result = if known {
+            Ok(Response::Managed(roots))
+        } else {
+            Err("offline".into())
+        };
+        let command = asked.remove(0);
+        apply(w, NoteUpdate { command, result });
+        tick(w);
+        let created = drain_commands(w)
+            .into_iter()
+            .filter(|c| {
+                matches!(&c.operation, Operation::Manage(management::Command::Create(p)) if p == "Plans/Launch.md")
+            })
+            .count();
+        assert_eq!(created, usize::from(known));
+    }
+}
+
+#[test]
 fn navigation_rich_editor_link_event_opens_relative_note_without_losing_draft() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = crate::ui::app();

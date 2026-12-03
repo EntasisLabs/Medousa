@@ -79,6 +79,7 @@ fn fixture() -> (App, mpsc::Receiver<Open>, mpsc::Sender<Update>) {
     app.world_mut().insert_resource(Service {
         discover: None,
         end: None,
+        servers: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -270,6 +271,7 @@ async fn websocket_bridge_orders_resize_and_stdin_and_preserves_output() {
     let (tx, mut updates) = mpsc::channel(4);
     let (_cancel, cancelled) = oneshot::channel();
     let mut open = Open {
+        server: None,
         folder_cwd: None,
 
         tab: 11,
@@ -341,6 +343,7 @@ async fn cancellation_drops_queued_input_before_detach() {
         .unwrap();
     drop(cancel);
     let mut open = Open {
+        server: None,
         folder_cwd: None,
 
         tab: 11,
@@ -369,6 +372,7 @@ pub(crate) fn preview(w: &mut World, work: &str) -> Entity {
     w.insert_resource(Service {
         discover: None,
         end: None,
+        servers: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -971,6 +975,7 @@ fn scene(w: &mut World) -> (mpsc::Receiver<Open>, mpsc::Sender<Update>, Vec<Open
     w.insert_resource(Service {
         discover: None,
         end: None,
+        servers: None,
         tx,
         rx: Mutex::new(rx),
         _wake: wake,
@@ -1459,4 +1464,37 @@ fn terminal_menus_visual_acceptance() {
             },
         );
     }
+}
+
+#[test]
+fn saved_servers_attach_only_by_the_session_they_were_given() {
+    let ssh = json!({"session_id":"remote","work_id":null,"root_kind":"ssh","argv":["ssh","h"],"exited":false});
+    assert!(!active_human(&ssh));
+    let list = json!({"sessions":[ssh]});
+    assert!(choose(&list, "", None).unwrap().is_none());
+    assert!(choose(&list, "", Some("remote")).unwrap().is_some());
+    assert!(choose(&list, "one", Some("remote")).is_err());
+}
+#[test]
+fn a_saved_server_opens_a_named_pane() {
+    let (mut app, mut opens, _) = fixture();
+    let w = app.world_mut();
+    let server = Server {
+        id: "t1".into(),
+        name: "Build box".into(),
+        address: "me@build".into(),
+    };
+    // Without a workshop that keeps servers there is nothing to open.
+    assert_eq!(workspace_server(w, &server), None);
+    let (asks, mut asked) = mpsc::channel(1);
+    w.resource_mut::<Service>().unwrap().servers = Some(asks);
+    load_servers(w);
+    assert_eq!(servers(w), Servers::Loading);
+    assert!(asked.try_recv().is_ok());
+    let id = workspace_server(w, &server).unwrap();
+    let open = opens.try_recv().unwrap();
+    assert_eq!(open.server.as_deref(), Some("t1"));
+    assert!(open.fresh && open.session.is_none());
+    let pane = workspace_panes(w).into_iter().find(|p| p.0 == id).unwrap();
+    assert_eq!(pane.1, "SSH · Build box");
 }

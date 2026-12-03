@@ -305,6 +305,20 @@ pub(super) fn action(w: &mut World, n: &mut Notes, a: Action) {
     }
     n.redraw = true;
 }
+/// Where a note called `title` goes, in the folders it names if any.
+pub(super) fn path_for(title: &str) -> Option<String> {
+    let path = format!("{}.md", title.trim().trim_end_matches(".md").trim_end());
+    valid_path(&path).then_some(path)
+}
+/// Start the note asked for elsewhere, once nothing else is being asked of
+/// the vault.
+pub(super) fn create_pending(n: &mut Notes) {
+    if n.management.pending.is_none()
+        && let Some(path) = n.pending_create.take()
+    {
+        enqueue(n, Command::Create(path));
+    }
+}
 fn valid_path(path: &str) -> bool {
     path.ends_with(".md")
         && !path.contains(['\\', '\0', ':'])
