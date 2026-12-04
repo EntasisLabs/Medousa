@@ -407,6 +407,9 @@ pub(crate) fn apply(
         (AskKind::Start(_), Ok(AskReply::Job(view))) => {
             s.ask.pending = None;
             s.ask.draft.clear();
+            if let Some(label) = s.ask.field.and_then(|e| w.get_mut::<Label>(e)) {
+                label.text.clear();
+            }
             s.ask.view = Some(view);
             s.ask.polled = Some(std::time::Instant::now());
         }

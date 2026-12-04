@@ -658,6 +658,28 @@ the daemon. Hosted provider PR inboxes, reviewer requests and provider merge
 actions remain separate follow-up work; this workspace is Forge Reviews.
 
 
+## Draw and compose in Create
+
+Create holds the workshop's canvases. The sidebar lists pinned and recent ones,
+with a search above them; **+** starts a new one, blank or from a starter.
+Right-click a canvas to rename, pin or delete it. Its name over the canvas opens
+the same menu. Deleting asks first and cannot be undone.
+
+A canvas opens fitted to the view. Tools are along the bottom, and their letters
+work while no text field has the keys. **Shapes** holds rectangle, ellipse, line,
+arrow and frame. With something selected, its actions appear above the tools, and
+right-clicking it offers the same and more: cut, copy and paste, grouping, order,
+locking, and asking Medousa about it. The dot at the top right sets color, size
+and fill. **Layers**, beside the canvas's name, lists everything on it.
+
+Scroll or pinch to move around. The percentage at the bottom left opens fitting
+and zoom choices. When part of the canvas is out of view and there is room, an
+overview appears in the corner; drag on it to move there.
+
+Edits save as you make them. If one cannot be saved, the canvas says so and keeps
+it until you choose **Retry**. An arrow drawn between two shapes is saved where it
+lies: it does not follow them when they move later, and lines are saved straight.
+
 ## Calendar
 
 The native Calendar surface reads and writes `calendar/personal.ics` through the

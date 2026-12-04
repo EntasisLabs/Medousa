@@ -437,6 +437,10 @@ fn create_visual_acceptance() {
             rndr_paint::frame(&mut app);
         }
         let mut shoot = |app: &mut App, name: &str| {
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                rndr_paint::frame(app);
+            }
             let (_, image) = rndr_paint::frame_with_snapshot_frame(app, |world, frame| {
                 exporter
                     .render_frame(Some(world), frame, 1400, 900, 1.)
@@ -1056,12 +1060,13 @@ fn canvas_controls_answer_real_clicks() {
         shown(app.world()).iter().any(|n| n == "Blue"),
         "palette opened"
     );
+    let zoom = editor(app.world()).camera.zoom;
     click_named(&mut app, "Zoom in");
-    assert!(editor(app.world()).camera.zoom > 1.0);
+    assert!(editor(app.world()).camera.zoom > zoom);
     click_named(&mut app, "Shapes (R)");
     click_named(&mut app, "Ellipse");
     assert_eq!(editor(app.world()).tool(), Tool::Ellipse);
-    click_named(&mut app, "Details");
+    click_named(&mut app, "Layers");
     assert!(shown(app.world()).iter().any(|n| n == "Hide layer"));
     click_named(&mut app, "Ask Medousa");
     assert!(state(app.world()).unwrap().ask.open);
@@ -1193,4 +1198,269 @@ fn create_landing_visual_acceptance() {
     );
     sync(w);
     crate::ui::visual_tests::render_dark(&mut app, "native-landing-create-recent");
+}
+
+/// Create over a wallpaper, with a board open.
+fn glass(select: &[&str]) -> (App, tempfile::TempDir) {
+    use crate::shell_appearance::{self, Edit, Finish};
+    let mut app = opened();
+    let dir = tempfile::tempdir().unwrap();
+    shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+    shell_appearance::edit(app.world_mut(), Edit::Finish(Finish::Glass));
+    let shape = |id: &str, shape: ShapeKind, fill: &str, x: f64| {
+        Operation::put(Node::new(
+            id,
+            Content::Shape {
+                shape,
+                fill: fill.into(),
+                stroke: "#393e33".into(),
+                stroke_width: 2.,
+                line: None,
+            },
+            Transform {
+                x,
+                y: 160.,
+                width: 220.,
+                height: 140.,
+                rotation: 0.,
+            },
+        ))
+    };
+    let w = app.world_mut();
+    let projects = vec![
+        summary("doc", "Launch board", true, "2026-11-20T00:00:00Z"),
+        summary("ui", "UI concept", false, "2026-11-18T00:00:00Z"),
+    ];
+    state_mut(w).unwrap().projects = projects;
+    state_mut(w).unwrap().redraw = true;
+    let v = w.resource_mut::<CanvasView>().unwrap();
+    v.editor.commit(
+        "Seed",
+        vec![
+            shape("idea", ShapeKind::Rectangle, "#ffd166", 120.),
+            shape("plan", ShapeKind::Ellipse, "#8ecae6", 480.),
+            shape("ship", ShapeKind::Rectangle, "#b7e4c7", 840.),
+        ],
+    );
+    let ids: Vec<String> = select.iter().map(|s| s.to_string()).collect();
+    v.editor.select(&ids);
+    v.editor.camera = rndr_canvas::Camera {
+        pan_x: 60.,
+        pan_y: 90.,
+        zoom: 0.58,
+    };
+    for _ in 0..6 {
+        app.update();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    (app, dir)
+}
+#[test]
+#[ignore = "GPU capture of Create over a wallpaper"]
+fn create_glass_visual_acceptance() {
+    let (mut app, _dir) = glass(&["plan"]);
+    crate::ui::visual_tests::render_dark(&mut app, "native-create-glass");
+    for open in [canvas::Do::Palette, canvas::Do::Details, canvas::Do::Ask] {
+        run(app.world_mut(), open);
+    }
+    let v = app.world_mut().resource_mut::<CanvasView>().unwrap();
+    v.editor.camera.pan_x = -200.;
+    v.editor.camera.zoom = 1.;
+    for _ in 0..4 {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    crate::ui::visual_tests::render_dark(&mut app, "native-create-glass-open");
+    // Little room, an edit that will not save, and a name being changed.
+    run(app.world_mut(), canvas::Do::Ask);
+    run(app.world_mut(), canvas::Do::Palette);
+    run(app.world_mut(), canvas::Do::Details);
+    // A pop-up closes when the window changes size.
+    crate::ui::visual_tests::render_sized(&mut app, "native-create-glass-narrow", 820, 640);
+    let w = app.world_mut();
+    with_state(w, |w, s| {
+        s.message = "The image was not added: Choose an image under 25 MiB".into();
+        let p = s.projects[0].clone();
+        projects::rename(w, s, &p, children_of(w, s.list_body)[1]);
+    });
+    for _ in 0..4 {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    crate::ui::visual_tests::render_sized(&mut app, "native-create-glass-narrow", 820, 640);
+}
+
+fn press(app: &mut App, letter: char) {
+    let input = app.world_mut().resource_mut::<Input>().unwrap();
+    input.keys = vec![KeyEvent::character(letter, Modifiers::default())];
+    app.update();
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .keys
+        .clear();
+}
+
+#[test]
+fn every_tool_on_offer_draws_something_the_workshop_can_save() {
+    let mut app = opened();
+    for _ in 0..3 {
+        app.update();
+    }
+    // RNDR's own keys for shapes the workshop has no name for.
+    for letter in ['g', 'd', 's', 'x', 'k'] {
+        press(&mut app, letter);
+        assert_eq!(editor(app.world()).tool(), Tool::Select, "{letter}");
+    }
+    let slot = state(app.world()).unwrap().slot;
+    let r = *app.world().get::<Rect>(slot).unwrap();
+    let at = |x: f32, y: f32| [r.x + r.w * x, r.y + r.h * y];
+    let tools = Tool::ALL.into_iter().filter(|t| {
+        canvas::offered(*t) && !matches!(t, Tool::Select | Tool::Hand | Tool::Eraser | Tool::Text)
+    });
+    let before = editor(app.world()).nodes().len();
+    let mut drawn = 0;
+    for tool in tools {
+        run(app.world_mut(), canvas::Do::Tool(tool));
+        // The last ones start and end on the first rectangle, where an arrow
+        // attaches itself.
+        pointer(&mut app, at(0.3, 0.3), true, true, false);
+        pointer(&mut app, at(0.5, 0.45), false, true, false);
+        pointer(&mut app, at(0.6, 0.6), false, true, false);
+        pointer(&mut app, at(0.6, 0.6), false, false, true);
+        pointer(&mut app, at(0.6, 0.6), false, false, false);
+        drawn += 1;
+    }
+    assert!(drawn >= 7);
+    assert_eq!(editor(app.world()).nodes().len(), before + drawn);
+    let attached = editor(app.world()).nodes().into_iter().any(
+        |n| matches!(n.content, Content::Shape { line: Some(l), .. } if l.start_binding.is_some()),
+    );
+    assert!(attached, "an arrow holds on to a shape");
+    let nodes = editor(app.world()).nodes();
+    let all = Transaction {
+        id: "all".into(),
+        expected_revision: 0,
+        label: "All".into(),
+        operations: nodes.into_iter().map(Operation::put).collect(),
+    };
+    convert::<_, CreativeTransaction>(&savable(all)).unwrap();
+}
+
+#[test]
+fn controls_stay_put_while_the_canvas_changes_and_give_the_keys_back() {
+    let mut app = opened();
+    let find = |w: &World, name: &str| {
+        w.entities_with::<Semantics>()
+            .into_iter()
+            .filter(|e| !hidden(w, *e) && w.has::<Focusable>(*e))
+            .find(|e| w.get::<Semantics>(*e).unwrap().name.as_deref() == Some(name))
+    };
+    for _ in 0..3 {
+        app.update();
+    }
+    let draw = find(app.world(), "Draw (P)").unwrap();
+    click_named(&mut app, "Zoom in");
+    click_named(&mut app, "Style");
+    click_named(&mut app, "Draw (P)");
+    assert_eq!(find(app.world(), "Draw (P)"), Some(draw), "the same button");
+    press(&mut app, 'r');
+    assert_eq!(editor(app.world()).tool(), Tool::Rectangle);
+}
+
+#[test]
+fn right_clicking_the_canvas_takes_what_is_there_and_offers_edits() {
+    use crate::menus::tests::{labels, right_click};
+    let mut app = opened();
+    for _ in 0..3 {
+        app.update();
+    }
+    let slot = state(app.world()).unwrap().slot;
+    let r = *app.world().get::<Rect>(slot).unwrap();
+    let v = app.world_mut().resource_mut::<CanvasView>().unwrap();
+    v.editor.commit("Add rectangle", vec![rectangle("r")]);
+    let at = v
+        .editor
+        .camera
+        .scene_to_view(rndr_canvas::Vec2::new(100., 80.));
+    right_click(&mut app, [r.x + at.x as f32, r.y + at.y as f32]);
+    assert_eq!(editor(app.world()).selection(), ["r"]);
+    let offered = labels(app.world());
+    for item in ["Copy", "Duplicate", "Ask Medousa…", "Delete"] {
+        assert!(offered.iter().any(|l| l == item), "{item} in {offered:?}");
+    }
+}
+
+#[test]
+fn a_project_is_renamed_pinned_and_deleted_from_its_menu() {
+    use crate::menus::tests::{labels, middle, pick, right_click};
+    let mut app = opened();
+    let w = app.world_mut();
+    state_mut(w).unwrap().projects = vec![
+        summary("doc", "Board", false, "2026-06-02T00:00:00Z"),
+        summary("other", "Other", false, "2026-06-01T00:00:00Z"),
+    ];
+    state_mut(w).unwrap().redraw = true;
+    for _ in 0..3 {
+        app.update();
+    }
+    take_commands(app.world_mut());
+    let row = |w: &World, title: &str| {
+        let list = state(w).unwrap().list_body;
+        let named = |e: &Entity| {
+            w.get::<Semantics>(*e)
+                .and_then(|s| s.name.as_deref())
+                .is_some_and(|n| n.starts_with(title))
+        };
+        children_of(w, list).into_iter().find(named).unwrap()
+    };
+    let at = middle(app.world(), row(app.world(), "Other"));
+    right_click(&mut app, at);
+    assert_eq!(labels(app.world()), ["Open", "Rename…", "Pin", "Delete…"]);
+    // Deleting asks first.
+    pick(&mut app, "Delete…");
+    assert_eq!(labels(app.world()), ["Cancel", "Delete"]);
+    pick(&mut app, "Cancel");
+    // The open one is renamed with the canvas, like any other edit.
+    let at = middle(app.world(), row(app.world(), "Board"));
+    right_click(&mut app, at);
+    pick(&mut app, "Rename…");
+    app.update();
+    assert!(
+        state(app.world()).unwrap().rename.is_some(),
+        "asks for the name"
+    );
+    let w = app.world_mut();
+    let field = w.resource::<Focus>().unwrap().entity.unwrap();
+    let text = "Launch".into();
+    send(
+        w,
+        Submitted {
+            entity: field,
+            text,
+        },
+    );
+    app.update();
+    app.update();
+    assert!(state(app.world()).unwrap().rename.is_none());
+    assert_eq!(editor(app.world()).mutation().document.title, "Launch");
+    // Any other goes out on its own, against the revision the list read.
+    let w = app.world_mut();
+    let pin = Operation::Pin { pinned: true };
+    with_state(w, |w, s| projects::change(w, s, "other", "Pin", pin));
+    let sent = take_commands(w);
+    let Some(Kind::Change(id, t)) = sent.last().map(|c| &c.kind) else {
+        panic!("{sent:?}")
+    };
+    assert_eq!((id.as_str(), t.expected_revision), ("other", 0));
+    for id in ["other", "doc"] {
+        let gone = Command {
+            serial: next(),
+            kind: Kind::Delete(id.into(), 0),
+        };
+        reply(w, &gone, Ok(Response::Deleted));
+    }
+    let s = state(w).unwrap();
+    assert!(s.projects.is_empty() && s.open.is_none());
+    assert!(w.has::<Hidden>(s.editor));
 }

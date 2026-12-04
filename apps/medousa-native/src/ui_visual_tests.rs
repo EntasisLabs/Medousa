@@ -1829,7 +1829,10 @@ fn user_bubble_alignment_visual_acceptance() {
 
 /// Settle `app` in dark mode and save `verification/{name}.png` at 1200×800.
 pub(crate) fn render_dark(app: &mut App, name: &str) {
-    app.world_mut().insert_resource(Viewport::new(1200., 800.));
+    render_sized(app, name, 1200, 800);
+}
+pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
+    app.world_mut().insert_resource(Viewport::new(width as f32, height as f32));
     app.world_mut()
         .insert_resource(rndr_ui::InteractionMotion::snap());
     app.world_mut()
@@ -1848,7 +1851,7 @@ pub(crate) fn render_dark(app: &mut App, name: &str) {
     std::fs::create_dir_all("verification").unwrap();
     let (_, image) = rndr_paint::frame_with_snapshot_frame(app, |world, frame| {
         exporter
-            .render_frame(Some(world), frame, 1200, 800, 1.)
+            .render_frame(Some(world), frame, width, height, 1.)
             .unwrap()
     });
     image::save_buffer(

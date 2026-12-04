@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod ask;
 #[path = "create_canvas.rs"]
 mod canvas;
+#[path = "create_projects.rs"]
+mod projects;
 #[path = "create_view.rs"]
 mod view;
 
@@ -153,6 +155,10 @@ enum Kind {
     Create(CreativeCreateRequest),
     Get(String),
     Transact(String, Transaction),
+    /// The same for a project that is not open.
+    Change(String, Transaction),
+    /// Delete project `0` at revision `1`.
+    Delete(String, u64),
     History(String, HistoryRequest),
     Asset(String, String),
     /// Pick an image, add it to project `0`, and read the project again.
@@ -177,6 +183,7 @@ enum Response {
     Ask(ask::AskReply),
     /// The picker was dismissed.
     Cancelled,
+    Deleted,
 }
 pub struct Imported {
     asset: String,
@@ -190,6 +197,8 @@ pub struct Imported {
 enum Action {
     Open(String),
     New(Starter),
+    /// The starters, under the New button.
+    Starters,
     Refresh,
     Retry,
     Canvas(canvas::Do),
@@ -197,13 +206,19 @@ enum Action {
 
 pub(crate) struct State {
     sidebar: Entity,
+    search: Entity,
+    query: String,
+    /// The New button.
+    new: u64,
+    list_body: Entity,
+    /// What the sidebar and landing last drew.
+    shown: String,
+    rename: Option<projects::Rename>,
     /// Toolbar, canvas and side panels; hidden until a project is open.
     editor: Entity,
     empty: Entity,
     slot: Entity,
     chrome: canvas::Chrome,
-    /// The open Align or Arrange menu and what its items do.
-    menu: Option<(rndr_ui::menu::MenuHandle, HashMap<u64, Action>)>,
     projects: Vec<CreativeProjectSummary>,
     open: Option<String>,
     queue: Vec<Command>,
@@ -216,7 +231,7 @@ pub(crate) struct State {
     message: String,
     started: bool,
     redraw: bool,
-    /// Save status last drawn, so the sidebar redraws when it changes.
+    /// Saving, and stalled.
     status: (bool, bool),
     /// The last idle re-read of the open project, and the one in flight.
     polled: std::time::Instant,
@@ -263,11 +278,16 @@ pub fn mount(w: &mut World, parent: Entity) {
     let parts = view::mount(w, root, SLOT);
     w.insert_resource(Host(Some(State {
         sidebar: parts.sidebar,
+        search: parts.search,
+        query: String::new(),
+        new: parts.new,
+        list_body: parts.list,
+        shown: String::new(),
+        rename: None,
         editor: parts.editor,
         empty: parts.empty,
         slot: parts.slot,
         chrome: parts.chrome,
-        menu: None,
         projects: vec![],
         open: None,
         queue: vec![],
@@ -275,7 +295,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         creating: None,
         opening: None,
         assets: HashSet::new(),
-        actions: HashMap::new(),
+        actions: HashMap::from([(parts.new, Action::Starters)]),
         message: String::new(),
         started: false,
         redraw: true,
@@ -350,6 +370,15 @@ impl State {
     fn refresh(&mut self) {
         self.list = Some(self.enqueue(Kind::List));
     }
+    /// The project list follows what was saved.
+    fn saved(&mut self, m: &Mutation) {
+        let d = &m.document;
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == d.id) {
+            (p.title, p.updated_at) = (d.title.clone(), d.updated_at.clone());
+            (p.revision, p.pinned) = (d.revision, d.pinned);
+        }
+        projects::sort(&mut self.projects);
+    }
     fn open(&mut self, id: String) {
         self.open = Some(id.clone());
         self.opening = Some(self.enqueue(Kind::Get(id)));
@@ -373,6 +402,11 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     let Some(a) = state(w).and_then(|s| s.actions.get(id).cloned()) else {
         return false;
     };
+    perform(w, a);
+    true
+}
+
+fn perform(w: &mut World, a: Action) {
     with_state(w, |w, s| {
         match a {
             Action::Open(id) => {
@@ -392,25 +426,45 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     s.message.clear();
                 }
             }
-            Action::Refresh => s.refresh(),
+            Action::Starters => {
+                let button = children_of(w, s.sidebar)
+                    .first()
+                    .and_then(|top| children_of(w, *top).last().copied());
+                let Some((button, r)) = button.and_then(|e| Some((e, w.get::<Rect>(e).copied()?)))
+                else {
+                    return;
+                };
+                let mut menu = crate::menus::Menu::default();
+                for starter in Starter::ALL {
+                    menu = menu
+                        .item(starter.label(), move |w| perform(w, Action::New(starter)))
+                        .enabled(s.creating.is_none());
+                }
+                crate::menus::open_at(w, button, [r.x, r.y + r.h + 4.], menu);
+            }
+            Action::Refresh => {
+                s.message.clear();
+                s.refresh();
+            }
             Action::Canvas(a) => {
                 canvas::run(w, s, a);
                 return;
             }
-            Action::Retry => {
-                if let Some(v) = w.resource_mut::<CanvasView>() {
-                    v.editor.retry();
-                }
-                if let Some((_, request)) = s.creating.clone() {
-                    // Same id: a create that did land is returned, not doubled.
-                    let serial = s.enqueue(Kind::Create(request.clone()));
-                    s.creating = Some((serial, request));
-                }
-            }
+            Action::Retry => retry(w, s),
         }
         s.redraw = true;
     });
-    true
+}
+
+fn retry(w: &mut World, s: &mut State) {
+    if let Some(v) = w.resource_mut::<CanvasView>() {
+        v.editor.retry();
+    }
+    if let Some((_, request)) = s.creating.clone() {
+        // Same id: a create that did land is returned, not doubled.
+        let serial = s.enqueue(Kind::Create(request.clone()));
+        s.creating = Some((serial, request));
+    }
 }
 
 /// Canvas input only while Create is showing, and keys only while nothing
@@ -445,15 +499,15 @@ pub fn sync(w: &mut World) {
             f.entity = None;
         }
         // Follow the theme, including a switch from Settings or the system.
-        let backdrop = crate::native_style::color(w, crate::native_style::canvas());
         let overlay = w
             .resource::<rndr_ui::UiTheme>()
             .map(rndr_canvas_ui::overlay::OverlayTheme::from_theme);
-        if let Some(v) = w.resource_mut::<CanvasView>() {
-            v.backdrop = backdrop;
-            if let Some(overlay) = overlay {
-                v.overlay = overlay;
-            }
+        if let Some(v) = w.resource_mut::<CanvasView>()
+            && let Some(mut overlay) = overlay
+        {
+            // Quiet enough to sit behind the work.
+            overlay.grid.a *= 0.5;
+            v.overlay = overlay;
         }
         let elsewhere = w.resource::<Focus>().and_then(|f| f.entity).is_some();
         let held = if elsewhere {
@@ -462,7 +516,13 @@ pub fn sync(w: &mut World) {
         } else {
             None
         };
+        let tool = w.resource::<CanvasView>().map(|v| v.editor.tool());
         canvas_view::update(w);
+        if let (Some(tool), Some(v)) = (tool, w.resource_mut::<CanvasView>())
+            && !canvas::offered(v.editor.tool())
+        {
+            v.editor.set_tool(tool);
+        }
         if let (Some((keys, chars)), Some(i)) = (held, w.resource_mut::<Input>()) {
             i.keys = keys;
             i.chars = chars;
@@ -476,7 +536,7 @@ pub fn sync(w: &mut World) {
             for request in v.editor.take_outgoing() {
                 let kind = match request {
                     Outgoing::Get => Kind::Get(id.clone()),
-                    Outgoing::Transact(t) => Kind::Transact(id.clone(), t),
+                    Outgoing::Transact(t) => Kind::Transact(id.clone(), savable(t)),
                     Outgoing::History(h) => Kind::History(id.clone(), h),
                 };
                 s.enqueue(kind);
@@ -502,16 +562,20 @@ pub fn sync(w: &mut World) {
                 s.poll = Some(s.enqueue(Kind::Get(id.clone())));
             }
             let status = (v.editor.is_saving(), v.editor.is_stalled());
-            if status != s.status {
-                s.status = status;
-                s.redraw = true;
-            }
+            s.status = status;
             for asset in missing {
                 s.assets.insert(asset.clone());
                 s.enqueue(Kind::Asset(id.clone(), asset));
             }
         }
-        if s.redraw && active {
+        if let Some(query) = w.get::<Label>(s.search).map(|l| l.text.trim())
+            && query != s.query
+        {
+            s.query = query.into();
+            s.redraw = true;
+        }
+        // A redraw would take an open menu or name field with its row.
+        if s.redraw && active && s.rename.is_none() && !crate::menus::is_open(w) {
             view::render(w, s);
             s.redraw = false;
         }
@@ -530,7 +594,7 @@ pub fn sync(w: &mut World) {
             }
             ask::tick(w, s);
             ask::sync_preview(w, s);
-            canvas::picks(w, s);
+            projects::tick(w, s);
             canvas::render(w, s);
             canvas::place(w, s);
         }
@@ -579,6 +643,21 @@ fn convert<A: serde::Serialize, B: serde::de::DeserializeOwned>(
         .map_err(|e| CanvasError::Invalid(e.to_string()))
 }
 
+/// Medousa's format has no attached or bent lines. An arrow drawn between two
+/// shapes is saved where it lies.
+fn savable(mut t: Transaction) -> Transaction {
+    for op in &mut t.operations {
+        if let rndr_canvas::Operation::PutNode { node } = op
+            && let Content::Shape {
+                line: Some(line), ..
+            } = &mut node.content
+        {
+            (line.start_binding, line.end_binding, line.bend) = (None, None, 0.);
+        }
+    }
+    t
+}
+
 fn mutation(response: CreativeMutationResponse) -> Result<Response, CanvasError> {
     convert::<_, Mutation>(&response).map(|m| Response::Document(Box::new(m)))
 }
@@ -603,7 +682,17 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
             Ok(m) => mutation(m),
             Err(e) => Err(canvas_error(e)),
         },
-        Kind::Transact(id, t) => match convert::<_, CreativeTransaction>(t) {
+        Kind::Delete(id, revision) => api
+            .delete(
+                id,
+                &medousa_types::CreativeDeleteRequest {
+                    expected_revision: *revision,
+                },
+            )
+            .await
+            .map_err(canvas_error)
+            .map(|_| Response::Deleted),
+        Kind::Transact(id, t) | Kind::Change(id, t) => match convert::<_, CreativeTransaction>(t) {
             Ok(t) => match api.transact(id, &t).await {
                 Ok(m) => mutation(m),
                 Err(e) => Err(canvas_error(e)),
@@ -765,11 +854,14 @@ fn install(w: &mut World, s: &mut State, document: Mutation) {
     // medousa-home's default ink, legible on the workspace and on artboards.
     editor.style.stroke = canvas::COLORS[0].1.into();
     let mut view = CanvasView::new(editor, SLOT);
-    view.backdrop = crate::native_style::color(w, crate::native_style::canvas());
+    // The window's own surface shows around the boards.
+    view.backdrop = Color::TRANSPARENT;
+    view.grid = true;
     if let Some(theme) = w.resource::<rndr_ui::UiTheme>() {
         view.overlay = rndr_canvas_ui::overlay::OverlayTheme::from_theme(theme);
     }
     canvas_view::install(w, view);
+    s.chrome.fit = true;
     s.assets.clear();
     // A new project starts with its own requests and proposals.
     s.ask = ask::Ask {
@@ -794,11 +886,7 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
             match result {
                 Ok(Response::Listed(r)) => {
                     s.projects = r.projects;
-                    s.projects.sort_by(|a, b| {
-                        b.pinned
-                            .cmp(&a.pinned)
-                            .then_with(|| b.updated_at.cmp(&a.updated_at))
-                    });
+                    projects::sort(&mut s.projects);
                 }
                 Err(e) => s.message = format!("Projects could not be loaded: {e}"),
                 _ => {}
@@ -867,11 +955,8 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
             }
             match result {
                 Ok(Response::Document(m)) => {
-                    let summary = (m.document.title.clone(), m.document.updated_at.clone());
+                    s.saved(&m);
                     v.editor.confirm(&request, *m);
-                    if let Some(p) = s.projects.iter_mut().find(|p| p.id == id) {
-                        (p.title, p.updated_at) = summary;
-                    }
                 }
                 Err(e) => {
                     v.editor.fail(&request, e);
@@ -879,6 +964,28 @@ fn apply_update(w: &mut World, s: &mut State, u: Update) {
                 _ => {}
             }
         }
+        Kind::Change(..) => match result {
+            Ok(Response::Document(m)) => s.saved(&m),
+            Err(e) => {
+                s.message = format!("The project was not changed: {e}");
+                s.refresh();
+            }
+            _ => {}
+        },
+        Kind::Delete(id, _) => match result {
+            Ok(_) => {
+                s.projects.retain(|p| p.id != id);
+                if s.open.as_deref() == Some(id.as_str()) {
+                    s.open = None;
+                    s.ask = ask::Ask::default();
+                    reset_source(w);
+                }
+            }
+            Err(e) => {
+                s.message = format!("The project was not deleted: {e}");
+                s.refresh();
+            }
+        },
         Kind::Ask(project, kind) => {
             let result = match result {
                 Ok(Response::Ask(reply)) => Ok(reply),
