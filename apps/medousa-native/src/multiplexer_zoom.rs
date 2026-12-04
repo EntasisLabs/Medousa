@@ -20,6 +20,31 @@ pub(super) struct Glide {
     full: Rect,
     from: Rect,
     to: Rect,
+    /// The frame as of this update, which layout has yet to see.
+    now: Rect,
+    slot: Rect,
+    neighbours: Vec<Neighbour>,
+    /// The top left corner, with the traffic lights and the sidebar toggle.
+    /// It holds still while headers move past it.
+    corner: Rect,
+}
+/// A pane, or the sash beside it, that keeps its distance from the edge it
+/// shares with the gliding one.
+struct Neighbour {
+    entity: Entity,
+    row: bool,
+    /// It comes before the gliding pane.
+    before: bool,
+}
+impl Neighbour {
+    fn edge(&self, r: Rect) -> f32 {
+        match (self.row, self.before) {
+            (true, true) => r.x,
+            (true, false) => r.x + r.w,
+            (false, true) => r.y,
+            (false, false) => r.y + r.h,
+        }
+    }
 }
 /// A glide whose panes are still to be built.
 pub(super) struct Start {
@@ -83,26 +108,50 @@ pub(super) fn launch(w: &mut World, s: &mut State, body: Entity, start: Start) {
         rect(w, if second { h.trailing } else { h.leading })
     });
     let to = if zoomed { full } else { slot };
-    for (h, second) in splits.iter().zip(&path) {
-        let neighbour = if *second { h.leading } else { h.trailing };
+    let mut neighbours = vec![];
+    for (h, before) in splits.iter().zip(path) {
         let row = w.get::<Layout>(h.root).is_some_and(|l| l.axis == Axis::Row);
-        // The neighbour keeps its distance from the edge it shares.
-        let edge = |r: Rect| match (row, *second) {
-            (true, true) => r.x,
-            (true, false) => r.x + r.w,
-            (false, true) => r.y,
-            (false, false) => r.y + r.h,
-        };
-        let prop = if row { Prop::X } else { Prop::Y };
-        for e in [neighbour, h.sash] {
-            motion::set(w, e, prop, edge(from) - edge(slot));
-            motion::animate(w, e, prop, edge(to) - edge(slot), anim::MOVE);
-        }
+        let pane = if before { h.leading } else { h.trailing };
+        neighbours.extend([pane, h.sash].map(|entity| Neighbour {
+            entity,
+            row,
+            before,
+        }));
     }
     let progress = w.spawn((Transform::IDENTITY,));
     motion::set(w, progress, Prop::X, 0.);
     motion::animate(w, progress, Prop::X, WHOLE, anim::MOVE);
-    let glide = Glide {
+    let toggles: Vec<_> = s.chrome.as_mut().map_or(vec![], |c| {
+        c.groups
+            .iter_mut()
+            .filter_map(|g| g.toggle.take())
+            .collect()
+    });
+    let lights = crate::ui::chrome::titlebar_overlay(w);
+    let lights = lights.map_or(0., |band| (band.x + band.w - full.x).max(0.));
+    let mut corner = Rect {
+        w: lights,
+        h: HEADER,
+        ..full
+    };
+    for (i, toggle) in toggles.into_iter().enumerate() {
+        if i > 0 {
+            despawn(w, toggle);
+            continue;
+        }
+        set_parent(w, toggle, stage);
+        w.insert(
+            toggle,
+            Absolute {
+                left: Some(lights + 4.),
+                top: Some(4.),
+                ..Default::default()
+            },
+        );
+        // Its own width, and the gap after it.
+        corner.w += HEADER - 8. + 2.;
+    }
+    let mut glide = Glide {
         group,
         stage,
         frame,
@@ -110,6 +159,10 @@ pub(super) fn launch(w: &mut World, s: &mut State, body: Entity, start: Start) {
         full,
         from,
         to,
+        now: from,
+        slot,
+        neighbours,
+        corner,
     };
     glide.place(w, s);
     s.glide = Some(glide);
@@ -117,7 +170,7 @@ pub(super) fn launch(w: &mut World, s: &mut State, body: Entity, start: Start) {
 
 /// Move the pane's frame on. Once it arrives the panes are built in place.
 pub(super) fn advance(w: &mut World, s: &mut State) {
-    let Some(glide) = s.glide.take() else {
+    let Some(mut glide) = s.glide.take() else {
         return;
     };
     if w.get::<Rect>(glide.stage) == Some(&glide.full) && !glide.place(w, s) {
@@ -126,6 +179,35 @@ pub(super) fn advance(w: &mut World, s: &mut State) {
     }
     despawn(w, glide.progress);
     s.rendered.clear();
+}
+/// Padding that keeps a moving pane's header clear of the corner.
+pub(super) fn clear(w: &mut World, s: &State, pane: &GroupView) -> Option<f32> {
+    let glide = s.glide.as_ref()?;
+    let corner = glide.corner;
+    // A header rising to the corner moves aside on the way up.
+    let left = |r: Rect| {
+        let beside = ((corner.y + 2. * corner.h - r.y) / corner.h).clamp(0., 1.);
+        (4. + beside * (corner.x + corner.w - r.x).max(0.)).round()
+    };
+    if glide.group == pane.id {
+        return Some(left(glide.now));
+    }
+    let resting = *w.get::<Rect>(pane.root)?;
+    let mut drawn = resting;
+    let mut e = pane.root;
+    while let Some(parent) = w.get::<Parent>(e) {
+        e = parent.entity;
+        if let Some(t) = w.get::<Transform>(e) {
+            drawn.x += t.translate[0];
+            drawn.y += t.translate[1];
+        }
+    }
+    // Its tabs keep their room, and slide out of sight.
+    let width = Size::Px(resting.w + left(drawn) - left(resting));
+    if let Some(l) = w.get_mut::<Layout>(pane.header) {
+        l.width = width;
+    }
+    Some(left(drawn))
 }
 /// Forget the glide; its panes are being replaced.
 pub(super) fn stop(w: &mut World, s: &mut State) {
@@ -136,16 +218,24 @@ pub(super) fn stop(w: &mut World, s: &mut State) {
 
 impl Glide {
     /// Put the frame where it belongs now. True once that is its destination.
-    fn place(&self, w: &mut World, s: &State) -> bool {
+    fn place(&mut self, w: &mut World, s: &State) -> bool {
         let t = motion::value(w, self.progress, Prop::X).map_or(1., |x| x / WHOLE);
         let (from, to, full) = (self.from, self.to, self.full);
-        let mix = |a: f32, b: f32| a + (b - a) * t;
+        // Layout draws whole points, so everything moves by them.
+        let mix = |a: f32, b: f32| (a + (b - a) * t).round();
+        let (x, y) = (mix(from.x, to.x), mix(from.y, to.y));
         let now = Rect {
-            x: mix(from.x, to.x),
-            y: mix(from.y, to.y),
-            w: mix(from.w, to.w),
-            h: mix(from.h, to.h),
+            x,
+            y,
+            w: mix(from.x + from.w, to.x + to.w) - x,
+            h: mix(from.y + from.h, to.y + to.h) - y,
         };
+        self.now = now;
+        for n in &self.neighbours {
+            let by = n.edge(now) - n.edge(self.slot);
+            let (x, y) = if n.row { (by, 0.) } else { (0., by) };
+            w.insert(n.entity, Transform::translate(x, y));
+        }
         w.insert(
             self.frame,
             Absolute {
@@ -174,7 +264,7 @@ impl Glide {
         }
         frame_wake(w).wake();
         let left = [now.x - to.x, now.y - to.y, now.w - to.w, now.h - to.h];
-        left.iter().all(|d| d.abs() < 0.5)
+        left.iter().all(|d| d.abs() < 1.)
     }
 }
 fn size(w: &mut World, e: Entity, width: f32, height: f32) {

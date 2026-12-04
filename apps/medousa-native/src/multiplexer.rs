@@ -72,6 +72,8 @@ struct GroupView {
     context: Option<Entity>,
     /// Header row; doubles as the window's drag region up in the titlebar.
     header: Entity,
+    /// The sidebar toggle, in the top-left pane.
+    toggle: Option<Entity>,
     body: Entity,
     strip: Option<TabStripHandle>,
 }
@@ -1461,6 +1463,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
             );
             w.insert(header, WindowDrag);
             // The top-left pane holds the sidebar toggle, inside its own tile.
+            let mut toggle = None;
             if path.iter().all(|second| !second) && crate::sidebars::available(w) {
                 s.next += 1;
                 let id = s.next;
@@ -1476,6 +1479,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                 layout.width = Size::Px(HEADER - 8.);
                 layout.height = Size::Px(HEADER - 8.);
                 s.group_actions.insert(id, Action::ToggleSidebar);
+                toggle = Some(h.root);
             }
             let mut actions = vec![];
             let mut context = None;
@@ -1710,6 +1714,7 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                 root,
                 context,
                 header,
+                toggle,
                 body,
                 strip,
             });
@@ -1942,19 +1947,26 @@ pub fn sync(w: &mut World) {
         };
         match start {
             Some(start) => zoom::launch(w, &mut s, body, start),
-            None => build(w, &mut s, body, &tree, vec![]),
+            None => {
+                build(w, &mut s, body, &tree, vec![]);
+                // Headers are placed below, before their first frame.
+                if crate::ui::chrome::titlebar_overlay(w).is_some() {
+                    layout_propagate(w);
+                }
+            }
         }
         s.rendered = render_key;
     }
     let overlay = crate::ui::chrome::titlebar_overlay(w);
     for g in &s.chrome.as_ref().unwrap().groups {
-        // Clear the traffic lights and sidebar toggle where they overlap.
-        let left = match (overlay, w.get::<Rect>(g.header).copied()) {
+        // Clear the traffic lights where they overlap.
+        let left = match (overlay, w.get::<Rect>(g.header)) {
             (Some(band), Some(r)) if r.y < band.y + band.h && r.x < band.x + band.w => {
                 band.x + band.w - r.x + 4.
             }
             _ => 4.,
         };
+        let left = zoom::clear(w, &s, g).unwrap_or(left);
         if w.get::<Padding>(g.header).is_some_and(|p| p.left != left) {
             w.get_mut::<Padding>(g.header).unwrap().left = left;
         }

@@ -1807,3 +1807,65 @@ fn zoom_glide_visual_acceptance() {
             .unwrap();
     }
 }
+/// Left edge of every sidebar toggle drawn over the panes.
+fn toggles(app: &App) -> Vec<f32> {
+    let w = app.world();
+    let body = w.resource::<State>().unwrap().chrome.as_ref().unwrap().body;
+    let mut found = vec![];
+    let mut stack = vec![(body, 0.)];
+    while let Some((e, x)) = stack.pop() {
+        let x = x + w.get::<Transform>(e).map_or(0., |t| t.translate[0]);
+        let name = w.get::<Semantics>(e).and_then(|s| s.name.as_deref());
+        if name == Some("Toggle sidebar") {
+            found.push(w.get::<Rect>(e).unwrap().x + x);
+        }
+        stack.extend(children_of(w, e).into_iter().map(|e| (e, x)));
+    }
+    found
+}
+
+#[test]
+fn headers_stay_clear_of_the_traffic_lights_while_a_pane_glides() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "left");
+    let b = chat(&mut app, "chat-b", "right");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(b.resource.clone()));
+    command(&mut app, Action::ToggleSidebar);
+    let clock = ManualClock::handle();
+    app.set_clock(clock.clone());
+    let right = model(&app).active().focused_group;
+    pane_frames(&mut app, &clock, right, 60);
+    let Some(band) = crate::ui::chrome::titlebar_overlay(app.world()) else {
+        return; // Only macOS keeps its controls over the panes.
+    };
+    let home = toggles(&app)[0];
+    assert!(home >= band.x + band.w);
+    for resource in [&b.resource, &a.resource] {
+        let tab = tab(app.world(), resource);
+        command(&mut app, Action::Tab(tab));
+        pane_frames(&mut app, &clock, right, 2);
+        for _ in 0..2 {
+            command(&mut app, Action::Zoom);
+            let group = model(&app).active().focused_group;
+            for frame in 0..60 {
+                pane_frames(&mut app, &clock, group, 1);
+                assert_eq!(toggles(&app), [home], "frame {frame}");
+                let w = app.world();
+                let groups = &w
+                    .resource::<State>()
+                    .unwrap()
+                    .chrome
+                    .as_ref()
+                    .unwrap()
+                    .groups;
+                for g in groups {
+                    let tabs = w.get::<Rect>(g.strip.unwrap().scroll).unwrap();
+                    assert!(tabs.w > 170., "frame {frame}: tabs were squeezed, {tabs:?}");
+                }
+            }
+        }
+    }
+}
