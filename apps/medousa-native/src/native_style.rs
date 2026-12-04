@@ -1301,6 +1301,49 @@ pub fn landing_tile(
     h
 }
 
+/// Quiet tabs under a palette's field, each at most `max` wide. They are
+/// reused in place; spare ones from a longer row hide.
+pub fn palette_tabs(
+    world: &mut World,
+    parent: Entity,
+    first: u64,
+    names: &[(&str, bool)],
+    max: f32,
+) {
+    use rndr_ui::controls::{ButtonProps, HostIntent, NavigationMeta, NavigationRow};
+    for (i, (name, selected)) in names.iter().enumerate() {
+        let id = first + i as u64;
+        let h = NavigationRow::mount(
+            world,
+            parent,
+            rndr_ui::UiId(id),
+            ButtonProps::new(*name, HostIntent::Command(id)),
+            NavigationMeta {
+                selected: *selected,
+                ..Default::default()
+            },
+        )
+        .expect("palette tab");
+        let layout = world.get_mut::<Layout>(h.root).unwrap();
+        layout.height = Size::Px(28.);
+        layout.padding = 0.;
+        world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        world.insert(
+            h.root,
+            FitLabel {
+                label: h.label,
+                extra: 0.,
+                min: 40.,
+                max,
+            },
+        );
+        world.remove::<Hidden>(h.root);
+    }
+    for spare in children_of(world, parent).into_iter().skip(names.len()) {
+        world.insert(spare, Hidden);
+    }
+}
+
 /// Heading over a landing list ("Recent", "Active", …), with breathing room above.
 pub fn landing_section(world: &mut World, list: Entity, title: &str) {
     node(

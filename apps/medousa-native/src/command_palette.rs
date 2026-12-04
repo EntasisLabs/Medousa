@@ -727,39 +727,8 @@ fn header(world: &mut World, known: &[(Option<u64>, String)]) {
     world.resource_mut::<Palette>().unwrap().offered = shown.iter().map(|o| o.0).collect();
 }
 
-/// Quiet tabs, reused in place; spare ones from a longer row hide.
 fn tabs(world: &mut World, parent: Entity, first: u64, names: &[(&str, bool)]) {
-    for (i, (name, selected)) in names.iter().enumerate() {
-        let id = first + i as u64;
-        let h = controls::NavigationRow::mount(
-            world,
-            parent,
-            UiId(id),
-            ButtonProps::new(*name, HostIntent::Command(id)),
-            NavigationMeta {
-                selected: *selected,
-                ..Default::default()
-            },
-        )
-        .expect("command center tab");
-        let layout = world.get_mut::<Layout>(h.root).unwrap();
-        layout.height = Size::Px(28.);
-        layout.padding = 0.;
-        world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-        world.insert(
-            h.root,
-            visual::FitLabel {
-                label: h.label,
-                extra: 0.,
-                min: 40.,
-                max: SCOPE_ROOM - 4.,
-            },
-        );
-        world.remove::<Hidden>(h.root);
-    }
-    for spare in children_of(world, parent).into_iter().skip(names.len()) {
-        world.insert(spare, Hidden);
-    }
+    visual::palette_tabs(world, parent, first, names, SCOPE_ROOM - 4.);
 }
 
 /// The preview card follows the active row.

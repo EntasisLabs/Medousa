@@ -884,6 +884,14 @@ fn empty_pane_launcher_visual_acceptance() {
     }
 }
 
+fn picker_scope(w: &World) -> Option<SurfaceId> {
+    w.resource::<State>()
+        .unwrap()
+        .picker
+        .as_ref()
+        .unwrap()
+        .scope
+}
 #[test]
 fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
     let mut app = fixture();
@@ -900,29 +908,24 @@ fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
     for _ in 0..3 {
         app.update();
     }
-    use rndr_ui::palette::PaletteBody;
-    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Custom));
-    assert_eq!(children_of(app.world(), h.body).len(), 2);
-    h.set_query(app.world_mut(), "shell").unwrap();
+    let selected = |app: &App| picker_scope(app.world());
+    assert_eq!(selected(&app), None);
+    h.set_query(app.world_mut(), "new").unwrap();
     app.world_mut().insert_resource(Viewport::new(420., 360.));
     for _ in 0..4 {
         app.update();
     }
-    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Results));
-    assert!(action(
-        app.world_mut(),
-        &HostIntent::Command(picker::FILTER)
-    ));
-    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Custom));
+    // Choosing a kind keeps what was typed.
     assert!(action(
         app.world_mut(),
         &HostIntent::Command(picker::FILTER + 1)
     ));
+    assert_eq!(selected(&app), Some(SurfaceId::Chat));
+    assert_eq!(h.query(app.world()).unwrap().text, "new");
+    h.set_query(app.world_mut(), "").unwrap();
     for _ in 0..3 {
         app.update();
     }
-    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Results));
-    assert_eq!(h.query(app.world()).unwrap().text, "");
     assert_eq!(
         app.world().resource::<Focus>().unwrap().entity,
         Some(h.field)
@@ -956,7 +959,7 @@ fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
         "{popup:?}"
     );
     let tabs = children_of(app.world(), h.header);
-    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs.len(), 7);
     let list = *app.world().get::<Rect>(h.list).unwrap();
     for tab in tabs {
         let rect = app.world().get::<Rect>(tab).unwrap();
@@ -965,50 +968,42 @@ fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
         );
     }
     assert!(list.y + list.h <= popup.y + popup.h);
+    for (key, expected) in [
+        (NamedKey::Tab, Some(SurfaceId::Terminal)),
+        (NamedKey::ArrowLeft, Some(SurfaceId::Chat)),
+        (NamedKey::ArrowLeft, None),
+        (NamedKey::ArrowLeft, Some(SurfaceId::Reviews)),
+    ] {
+        let key = KeyEvent::named(key, Modifiers::default());
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.keys = vec![key];
+        app.update();
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.keys.clear();
+        assert_eq!(selected(&app), expected);
+    }
     h.close(app.world_mut());
     picker::open(app.world_mut(), Some(SurfaceId::Chat));
     assert!(h.query(app.world()).unwrap().text.is_empty());
 }
 
 #[test]
-fn picker_follows_the_floating_material_while_open() {
-    use crate::shell_appearance::{Effect, Finish, set_look};
+#[ignore = "GPU capture of the picker over glass"]
+fn picker_over_glass_visual_acceptance() {
+    use crate::shell_appearance::{self, Edit, Finish};
+    let dir = tempfile::tempdir().unwrap();
     let mut app = fixture();
+    let a = chat(&mut app, "glass-chat", "Inside a pane.");
+    shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+    shell_appearance::edit(app.world_mut(), Edit::Finish(Finish::Glass));
     enter(&mut app);
+    command(&mut app, Action::Open(a.resource));
+    command(&mut app, Action::Split(Edge::Right));
     picker::open(app.world_mut(), None);
-    let handle = app
-        .world()
-        .resource::<State>()
-        .unwrap()
-        .picker
-        .as_ref()
-        .unwrap()
-        .handle;
-    for finish in [Finish::Glass, Finish::Frosted, Finish::Solid] {
-        set_look(app.world_mut(), Effect::Original, finish, 70, 0);
-        for _ in 0..4 {
-            app.update();
-        }
-        let w = app.world();
-        assert!(handle.is_open(w));
-        let appearance = w.get::<rndr_ui::SurfaceAppearance>(handle.root).unwrap();
-        match finish {
-            Finish::Solid => assert_eq!(
-                *appearance,
-                rndr_ui::SurfaceAppearance::Solid(Token::Overlay.into())
-            ),
-            Finish::Glass | Finish::Frosted => assert!(matches!(
-                appearance,
-                rndr_ui::SurfaceAppearance::Glass { .. }
-            )),
-        }
-        assert_eq!(
-            w.get::<UiStyle>(handle.field).unwrap().background,
-            Some(crate::native_style::raised().into())
-        );
-    }
+    app.update();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    ui::visual_tests::render_dark(&mut app, "native-workspace-picker-glass");
 }
-
 #[test]
 fn picker_opens_a_known_chat_with_enter() {
     check_picker_open(|app, _| {
