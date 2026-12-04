@@ -133,7 +133,7 @@ pub struct SchedulerHeartbeatContext {
     pub last_tick_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     pub last_heartbeat_report: Arc<RwLock<Option<TickReport>>>,
     pub heartbeat_metrics: Arc<RwLock<HeartbeatDeliveryMetrics>>,
-    pub default_runtime_config: session_mapping::IngestSessionRuntimeConfig,
+    pub forge_execution: Arc<medousa_forge::execution::ForgeExecutionService>,
     pub resolve_agent_routing: AgentRoutingResolver,
 }
 
@@ -209,15 +209,23 @@ pub async fn run_scheduler_loop(
                 };
 
                 if dispatch_decision == HeartbeatDispatchDecision::Dispatch {
-                    let (provider, model) =
-                        (ctx.resolve_agent_routing)(None, &ctx.default_runtime_config);
-                    let agent = HeartbeatAgentDispatchContext {
-                        backend: ctx.backend.clone(),
-                        provider,
-                        model,
-                        response_depth_mode: ctx.default_runtime_config.response_depth_mode.clone(),
-                        agent_runtime: ctx.platform.agent_handle(),
-                    };
+                    let agent =
+                        match super::ingest::workshop_runtime_config(&ctx.forge_execution).await {
+                            Ok(config) => {
+                                let (provider, model) = (ctx.resolve_agent_routing)(None, &config);
+                                Some(HeartbeatAgentDispatchContext {
+                                    backend: ctx.backend.clone(),
+                                    provider,
+                                    model,
+                                    response_depth_mode: config.response_depth_mode,
+                                    agent_runtime: ctx.platform.agent_handle(),
+                                })
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "heartbeat model settings unavailable");
+                                None
+                            }
+                        };
                     dispatch_heartbeat_notifications(
                         &ctx.heartbeat_notify,
                         ctx.webhook_client.as_ref(),
@@ -225,7 +233,7 @@ pub async fn run_scheduler_loop(
                         &ctx.backend,
                         &ctx.worker_id,
                         &report,
-                        Some(&agent),
+                        agent.as_ref(),
                     )
                     .await;
                 } else if report.heartbeat_action == HeartbeatAction::Notify {

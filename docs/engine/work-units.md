@@ -163,6 +163,10 @@ attempts, candidate commits and sealed evidence; old decisions remain in history
 but are invalidated. Query review again and record a fresh approval before native
 application. It does not move refs, approve, merge, or grant executor authority.
 
+A local native Coder handoff saves the assigning turn’s provider, model, stage routes, depth and reasoning effort. Delayed dispatch uses that snapshot. Older handoffs without a snapshot use the owner session’s override or the current workshop main target. A saved change to the workshop’s main target applies to new admissions immediately.
+
+A completed one-shot ACP assignment releases its own Forge attempt after recording the result. Its workspace remains available for the Assistant to inspect and prepare for merge. An ordinary interactive ACP chat keeps custody across prompts.
+
 Preparation refuses a running coder/provider. It can complete the editor's
 human lease, or create and seal a short Assistant attempt; failed capture
 releases an Assistant-created lease. Exact approval retries retain the original

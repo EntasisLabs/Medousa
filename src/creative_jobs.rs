@@ -490,6 +490,10 @@ async fn tick(
         {
             continue;
         }
+        let config =
+            crate::daemon::ingest::resolve_session_runtime_config(state, &dispatch.session_id)
+                .await
+                .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
         let id = dispatch.document_id.clone();
         let job_id = dispatch.job_id.clone();
         let Json(Some(job)) = run(api()?, move |store| store.claim_job(&id, &job_id)).await? else {
@@ -509,8 +513,6 @@ async fn tick(
             .await?;
             continue;
         }
-        let config =
-            crate::daemon::ingest::resolve_session_runtime_config(state, &job.session_id).await;
         let mut request = crate::session_mapping::build_interactive_turn_request_for_ingest(
             &job.session_id,
             prompt(&job),

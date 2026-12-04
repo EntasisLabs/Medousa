@@ -69,7 +69,6 @@ pub struct AppState {
     pub last_agent_turn_latency_ms: Arc<RwLock<Option<u64>>>,
     pub agent_tool_registry_count: usize,
     pub agent_turn_jobs: Arc<RwLock<HashMap<String, AgentTurnJobRecord>>>,
-    pub default_runtime_config: session_mapping::IngestSessionRuntimeConfig,
     pub cancelled_ingest_streams: Arc<RwLock<BoundedDedupSet>>,
     pub cancelled_interactive_turns: Arc<RwLock<BoundedDedupSet>>,
     pub turn_tickets: TurnTicketRegistry,

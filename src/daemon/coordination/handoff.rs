@@ -173,6 +173,12 @@ impl LocalPeerDispatcher {
         if turn.cancellation().is_cancelled() {
             bail!("cancelled owner turn cannot admit a handoff");
         }
+        let route = (record.request.target.runtime == ExternalPeerRuntime::Medousa
+            && record.request.target.execution_runtime_id == self.local_runtime_id)
+            .then(|| {
+                turn.route()
+                    .native_coder_route(&turn.legacy_scope().response_depth_mode)
+            });
         let saved = record.clone();
         let store = self.store.clone();
         let explicit_unit = requested_unit.clone();
@@ -202,11 +208,7 @@ impl LocalPeerDispatcher {
                         }
                         return Ok(previous);
                     }
-                    if direct {
-                        store.record_continued_handoff(&saved)?;
-                    } else {
-                        store.record_handoff(&saved)?;
-                    }
+                    store.record_handoff_snapshot(&saved, direct, route)?;
                     Ok(saved)
                 })())
             })

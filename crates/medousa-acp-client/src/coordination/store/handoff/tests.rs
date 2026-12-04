@@ -22,6 +22,19 @@ fn fixture_with_admission(
     PeerHandoffRecord,
     ExternalPeerAssignmentBinding,
 ) {
+    fixture_with_route(path, policy, admission, None)
+}
+
+fn fixture_with_route(
+    path: &std::path::Path,
+    policy: PeerHandoffPolicy,
+    admission: PeerHandoffAdmission,
+    route: Option<NativeCoderRoute>,
+) -> (
+    CoordinationStore,
+    PeerHandoffRecord,
+    ExternalPeerAssignmentBinding,
+) {
     let store = CoordinationStore::open(path).unwrap();
     let authority = format!("auth_{}", "a".repeat(64)).parse().unwrap();
     let owner_session = SessionRef {
@@ -101,7 +114,9 @@ fn fixture_with_admission(
         sender_bot_id: None,
         expires_at: proposal.expires_at,
     };
-    store.record_handoff(&record).unwrap();
+    store
+        .record_handoff_snapshot(&record, false, route)
+        .unwrap();
     let binding = ExternalPeerAssignmentBinding {
         assignment_id: request.assignment_id.clone(),
         owner_principal_id: "owner".into(),
@@ -135,6 +150,47 @@ fn fixture_with_admission(
     }
     (store, record, binding)
 }
+#[test]
+fn native_route_survives_reopen_and_conflicting_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let route = NativeCoderRoute {
+        provider: "openai-codex".into(),
+        model: "sol".into(),
+        response_depth_mode: "deep".into(),
+        reasoning_effort: "high".into(),
+        stage_routing: medousa_types::StageRoutingMatrix::default_for("openai-codex", "sol"),
+    };
+    let (_, record, _) = fixture_with_route(
+        root.path(),
+        PeerHandoffPolicy::default(),
+        PeerHandoffAdmission::Delegate,
+        Some(route.clone()),
+    );
+    let store = CoordinationStore::open(root.path()).unwrap();
+    assert!(
+        !store
+            .record_handoff_snapshot(&record, false, Some(route.clone()))
+            .unwrap()
+    );
+    let mut changed = route.clone();
+    changed.model = "different".into();
+    assert!(
+        store
+            .record_handoff_snapshot(&record, false, Some(changed))
+            .is_err()
+    );
+    let request = &record.request;
+    let saved = store
+        .handoff_with_route(&request.channel, &request.assignment_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, (record.clone(), Some(route)));
+    // An older daemon can still deserialize the unmodified public handoff.
+    let path = object_path(&request.channel, "handoff", &request.assignment_id).unwrap();
+    let legacy: PeerHandoffRecord = store.read(&path).unwrap();
+    assert_eq!(legacy, record);
+}
+
 #[test]
 fn aged_proposal_handoff_callbacks_use_the_fresh_approved_execution_window() {
     let root = tempfile::tempdir().unwrap();

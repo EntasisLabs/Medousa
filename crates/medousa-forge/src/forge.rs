@@ -1920,6 +1920,29 @@ impl Forge {
         Ok(item)
     }
 
+    /// Return workspace custody after a delegated executor has delivered its
+    /// result. Review and sealing belong to the owner and may happen later.
+    pub fn return_attempt(&self, lease: &ExecutionLease, actor: &ActorRef) -> Result<WorkItem> {
+        let _item_lock = self.store.lock_item(&lease.work_id)?;
+        let mut item = self.load(&lease.work_id)?;
+        if item
+            .attempt(&lease.attempt_id)
+            .is_some_and(|a| a.state == AttemptState::Completed && a.lease.is_none())
+        {
+            return Ok(item);
+        }
+        self.fence(&item, lease)?;
+        self.end_attempt(
+            &mut item,
+            &lease.attempt_id,
+            AttemptState::Completed,
+            RecoveryDisposition::NotResumable,
+            actor,
+        )?;
+        self.transition_to_attempt_state(&mut item, None, actor)?;
+        Ok(item)
+    }
+
     /// Fail a running attempt (executor reported an error outcome).
     pub fn fail_attempt(
         &self,
@@ -3629,6 +3652,37 @@ mod tests {
                 "turn_id": turn_id,
             }),
         }
+    }
+
+    #[test]
+    fn returned_assignment_releases_only_its_fenced_attempt_without_sealing() {
+        let fx = fixture();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("returns", "work", &fx.repo, "main", "user-1", &actor())
+            .unwrap();
+        forge.provision(&item.id, &actor()).unwrap();
+        let (_, first) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let (_, second) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let mut stale = first.clone();
+        stale.generation += 1;
+        assert!(forge.return_attempt(&stale, &actor()).is_err());
+        for _ in 0..2 {
+            let item = forge.return_attempt(&first, &actor()).unwrap();
+            assert_eq!(item.active_attempt_ids(), vec![&second.attempt_id]);
+            assert_eq!(item.state, WorkState::Executing);
+        }
+        let item = forge.return_attempt(&second, &actor()).unwrap();
+        assert_eq!(item.state, WorkState::Ready);
+        assert!(
+            item.attempts
+                .iter()
+                .all(|a| a.state == AttemptState::Completed && a.evidence_id.is_none())
+        );
     }
 
     #[test]

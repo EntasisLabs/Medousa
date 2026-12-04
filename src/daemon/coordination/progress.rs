@@ -115,7 +115,7 @@ impl LocalPeerDispatcher {
     }
 }
 
-fn matches_attempt(attempt: &Attempt, binding: &ExternalPeerAssignmentBinding) -> bool {
+pub(super) fn matches_attempt(attempt: &Attempt, binding: &ExternalPeerAssignmentBinding) -> bool {
     let detail = &attempt.executor.detail;
     if binding.target.runtime == ExternalPeerRuntime::Medousa {
         attempt.executor.kind == "medousa-coder"

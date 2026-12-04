@@ -722,17 +722,38 @@ async fn format_channel_session_history(mapping_key: &str, active_session_id: &s
     )
 }
 
+pub(crate) async fn workshop_runtime_config(
+    execution: &medousa_forge::execution::ForgeExecutionService,
+) -> anyhow::Result<session_mapping::IngestSessionRuntimeConfig> {
+    Ok(execution
+        .run(
+            medousa_forge::execution::ExecutionClass::StoreIo,
+            64 * 1024,
+            || {
+                let saved =
+                    crate::session::read_tui_defaults(&crate::session::tui_defaults_path())?;
+                Ok(session_mapping::IngestSessionRuntimeConfig::from_defaults(
+                    &saved,
+                ))
+            },
+        )
+        .await?)
+}
+
 pub async fn resolve_session_runtime_config(
     state: &AppState,
     session_id: &str,
-) -> session_mapping::IngestSessionRuntimeConfig {
-    state
+) -> anyhow::Result<session_mapping::IngestSessionRuntimeConfig> {
+    if let Some(config) = state
         .session_runtime_configs
         .read()
         .await
         .get(session_id)
         .cloned()
-        .unwrap_or_else(|| state.default_runtime_config.clone())
+    {
+        return Ok(config);
+    }
+    workshop_runtime_config(&state.forge_execution).await
 }
 
 async fn apply_session_model_config(
@@ -740,7 +761,9 @@ async fn apply_session_model_config(
     session_id: &str,
     args: Vec<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let current = resolve_session_runtime_config(state, session_id).await;
+    let current = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
     let request = RuntimeConfigCommandRequest {
         current_provider: current.draft_provider.clone(),
         current_model: current.draft_model.clone(),
@@ -766,7 +789,9 @@ async fn apply_session_depth_config(
     session_id: &str,
     mode: Option<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let current = resolve_session_runtime_config(state, session_id).await;
+    let current = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
     let request = RuntimeConfigCommandRequest {
         current_provider: current.draft_provider.clone(),
         current_model: current.draft_model.clone(),
@@ -2235,7 +2260,9 @@ async fn start_ingest_ask_stream(
     manuscript_id: Option<String>,
     request: &IngestRequest,
 ) -> Result<IngestAskStream, (StatusCode, String)> {
-    let runtime_config = resolve_session_runtime_config(state, session_id).await;
+    let runtime_config = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
 
     let now = Utc::now();
     let job_id_str = format!(

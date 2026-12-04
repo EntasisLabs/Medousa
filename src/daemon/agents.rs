@@ -1220,7 +1220,10 @@ pub(crate) async fn cancel_live_agent_session(
 
     // Interrupt the Forge attempt (if bound) — stash the ACP *wire* session id
     // so a future session/resume can reattach instead of restarting.
-    if let Some(lease) = live.forge_lease.clone() {
+    let returned = terminal.0 == medousa_types::coordination::PeerAssignmentOutcome::Completed
+        && (live.peer_receipt.lock().await.is_some()
+            || live.delegated_work_id.lock().await.is_some());
+    if !returned && let Some(lease) = live.forge_lease.clone() {
         let forge = state.forge.clone();
         let wire = live
             .capabilities
@@ -2059,7 +2062,8 @@ async fn run_prompt_pump(
                 break;
             }
             AcpEvent::Done => {
-                // Done is *not* a seal — lease stays live; heartbeat only.
+                // Verify the workspace before accepting the result. Interactive sessions
+                // keep custody across prompts. Delegated sessions return it after persistence.
                 crate::daemon::acp_turn_persist::persist_assistant_if_needed(
                     &live.session_id,
                     &mut persist,
@@ -2080,6 +2084,24 @@ async fn run_prompt_pump(
                     persist.result_text(),
                 )
                 .await?;
+                if live.delegated_work_id.lock().await.is_some()
+                    && let Some(lease) = live.forge_lease.as_ref()
+                {
+                    if let Err(error) = admit_agent_lease(&state, lease, |forge, lease| {
+                        forge.return_attempt(lease, &medousa_forge::forge::Forge::system_actor())
+                    })
+                    .await
+                    {
+                        tracing::warn!(%error, agent_session_id = %live.agent_session_id, "completed worker lease pending reconciliation");
+                    } else {
+                        update_registry_forge(
+                            &live.agent_session_id,
+                            live.forge_work_id.clone(),
+                            None,
+                        )
+                        .await;
+                    }
+                }
                 publish_agent_event(
                     &entry,
                     &live.agent_session_id,

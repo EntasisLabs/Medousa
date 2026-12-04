@@ -1313,14 +1313,14 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
             .await?;
             continue;
         }
+        let config = crate::daemon::ingest::resolve_session_runtime_config(
+            &host.state,
+            &pending.target_session,
+        )
+        .await?;
         let Some(message) = host.stored(move |store| store.claim(&id)).await? else {
             continue;
         };
-        let config = crate::daemon::ingest::resolve_session_runtime_config(
-            &host.state,
-            &message.target_session,
-        )
-        .await;
         let mut request = crate::session_mapping::build_interactive_turn_request_for_ingest(
             &message.target_session,
             message_prompt(&message),

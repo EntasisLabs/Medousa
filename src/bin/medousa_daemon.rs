@@ -27,7 +27,6 @@ use medousa::daemon::router::{
 use medousa::daemon::state::AppState;
 use medousa::daemon::worker_host::{run_materializer_loop, run_worker_host};
 use medousa::daemon_api::DEFAULT_DAEMON_BIND;
-use medousa::session_mapping;
 use medousa::user_profiles::UserProfileRegistry;
 use medousa::{
     PlatformBuildConfig, apply_daemon_env, build_daemon_platform, channel_delivery,
@@ -496,7 +495,6 @@ async fn start_daemon() -> Result<()> {
         .await
         .map(|tools| tools.len())
         .unwrap_or(0);
-    let default_runtime_config = session_mapping::IngestSessionRuntimeConfig::from_saved_defaults();
     let retention_config = medousa::session_retention::SessionRetentionConfig::from_env();
 
     let (world_authority, recovered_world_actions) =
@@ -578,7 +576,12 @@ async fn start_daemon() -> Result<()> {
             .run(
                 medousa_forge::execution::ExecutionClass::StoreIo,
                 medousa_forge::execution::MAX_STORE_PAYLOAD_BYTES,
-                move || forge_for_reconcile.reconcile_on_boot(&probe),
+                move || {
+                    if let Err(error) = medousa::daemon::coordination::recover_completed_peer_leases(&forge_for_reconcile) {
+                        tracing::warn!(%error, "Forge completed-assignment recovery failed");
+                    }
+                    forge_for_reconcile.reconcile_on_boot(&probe)
+                },
             )
             .await
         {
@@ -675,7 +678,6 @@ async fn start_daemon() -> Result<()> {
         last_agent_turn_latency_ms: Arc::new(RwLock::new(None)),
         agent_tool_registry_count,
         agent_turn_jobs: Arc::new(RwLock::new(HashMap::new())),
-        default_runtime_config,
         cancelled_ingest_streams: Arc::new(RwLock::new(BoundedDedupSet::new(
             CANCELLED_MARKER_CAPACITY,
         ))),
@@ -1079,9 +1081,6 @@ async fn start_daemon() -> Result<()> {
             std::sync::Arc::new(state.composition().clone()),
             state.clone(),
             peer_message_state.local_device_id.clone(),
-            state.default_runtime_config.draft_provider.clone(),
-            state.default_runtime_config.draft_model.clone(),
-            state.default_runtime_config.response_depth_mode.clone(),
             10,
         ));
     medousa::daemon_worker::register_local_delegated_executor(local_delegated_executor.clone());
@@ -1229,7 +1228,7 @@ async fn start_daemon() -> Result<()> {
         last_tick_at: state.last_tick_at.clone(),
         last_heartbeat_report: state.last_heartbeat_report.clone(),
         heartbeat_metrics: state.heartbeat_metrics.clone(),
-        default_runtime_config: state.default_runtime_config.clone(),
+        forge_execution: state.forge_execution.clone(),
         resolve_agent_routing: resolve_api_model_routing,
     };
     let scheduler_side_effects = Arc::new(DaemonSchedulerSideEffects {

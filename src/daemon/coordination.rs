@@ -56,6 +56,104 @@ pub(crate) struct PeerReceiptSink {
     binding: ExternalPeerAssignmentBinding,
 }
 
+/// Apply a durable return to precisely the executor that earned it.
+fn settle_completed_peer(
+    forge: &medousa_forge::forge::Forge,
+    store: &CoordinationStore,
+    receipt: &ExternalPeerAssignmentReceipt,
+) -> Result<()> {
+    let binding = &receipt.binding;
+    if receipt.outcome != PeerAssignmentOutcome::Completed
+        || binding.target.runtime == ExternalPeerRuntime::Medousa
+        || &binding.target.authority_id
+            != crate::workshop_authority::current().map_err(anyhow::Error::msg)?
+    {
+        return Ok(());
+    }
+    let request = store.assignment(&binding.channel, &binding.assignment_id)?;
+    let work = match forge.load(&medousa_forge::model::WorkId::from(request.forge_work_id)) {
+        Ok(work) => work,
+        Err(medousa_forge::ForgeError::WorkNotFound(_)) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if work.owner != binding.owner_principal_id
+        || request.execution_session != binding.execution_session
+        || request.target != binding.target
+    {
+        bail!("returned assignment does not match its Forge owner or execution session");
+    }
+    for lease in work
+        .active_attempt_ids()
+        .into_iter()
+        .filter_map(|id| work.attempt(id))
+        .filter(|a| progress::matches_attempt(a, binding))
+        .filter_map(|a| a.lease.as_ref())
+    {
+        forge.return_attempt(lease, &medousa_forge::forge::Forge::system_actor())?;
+    }
+    Ok(())
+}
+
+/// Run before stale-boot interruption so receipts written by older daemons
+/// also release custody with the correct completed disposition.
+pub fn recover_completed_peer_leases(forge: &medousa_forge::forge::Forge) -> Result<()> {
+    let mut sessions = std::collections::HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = forge.list_page(Some(100), cursor.as_deref())?;
+        for row in page.items.into_iter().filter(|r| r.active_attempts > 0) {
+            let work = forge.load(&row.work_id)?;
+            for a in work
+                .active_attempt_ids()
+                .into_iter()
+                .filter_map(|id| work.attempt(id))
+            {
+                if a.executor.kind.starts_with("acp-")
+                    && let Some(session) = a
+                        .executor
+                        .detail
+                        .get("agent_session_id")
+                        .and_then(|v| v.as_str())
+                {
+                    let chat = a
+                        .executor
+                        .detail
+                        .get("chat_session_id")
+                        .and_then(|value| value.as_str());
+                    if let (Some(chat), Some(lease)) = (chat, a.lease.as_ref())
+                        && crate::agent_runtime::turn_worker::turn_worker_store()
+                            .completed_external_execution(
+                                session,
+                                chat,
+                                work.id.as_str(),
+                                &a.executor.kind,
+                            )
+                    {
+                        forge
+                            .return_attempt(lease, &medousa_forge::forge::Forge::system_actor())?;
+                    } else {
+                        sessions.insert(session.to_string());
+                    }
+                }
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let store = CoordinationStore::open(&crate::paths::medousa_data_dir().join("coordination"))?;
+    for receipt in store.completed_external_receipts(&sessions)? {
+        if let Err(error) = settle_completed_peer(forge, &store, &receipt) {
+            tracing::warn!(%error, assignment = %receipt.binding.assignment_id, "unable to recover returned assignment lease");
+        }
+    }
+    Ok(())
+}
+
 impl PeerReceiptSink {
     pub(crate) async fn terminal(
         &self,
@@ -72,13 +170,23 @@ impl PeerReceiptSink {
             result: crate::text_budget::truncate_text_for_budget(&result, MAX_RECEIPT_BYTES / 4),
         };
         let store = self.host.store.clone();
+        let forge = self.host.state.forge.clone();
         let saved = receipt.clone();
         let created = self
             .host
             .state
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
-                Ok(store.observe_receipt_once(&saved))
+                Ok((|| -> Result<_> {
+                    let created = store.observe_receipt_once(&saved)?;
+                    if saved.binding.target.runtime != ExternalPeerRuntime::Medousa {
+                        let receipt = store.receipt(&saved.binding.channel, &saved.binding.assignment_id)?;
+                        if let Err(error) = settle_completed_peer(&forge, &store, &receipt) {
+                            tracing::warn!(%error, assignment = %receipt.binding.assignment_id, "returned assignment lease pending reconciliation");
+                        }
+                    }
+                    Ok(created)
+                })())
             })
             .await??;
         self.host

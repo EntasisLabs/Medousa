@@ -392,8 +392,10 @@ pub async fn enqueue_ask(
         .map(|(job_id, _)| job_id.clone())
         .unwrap_or_else(|| format!("medousa-daemon-ask-{}", Uuid::new_v4().simple()));
     let session_id = crate::workspace::ask_job_store::ask_job_session_id(&job_id);
-    let (provider, model) =
-        resolve_api_model_routing(request.model_hint.as_deref(), &state.default_runtime_config);
+    let config = super::ingest::workshop_runtime_config(&state.forge_execution)
+        .await
+        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    let (provider, model) = resolve_api_model_routing(request.model_hint.as_deref(), &config);
     let manuscript_id = manuscript_ids.first().cloned();
     let additional_manuscript_ids = if manuscript_ids.len() > 1 {
         Some(manuscript_ids.into_iter().skip(1).collect())
@@ -427,8 +429,8 @@ pub async fn enqueue_ask(
         worker_execution_target: None,
         mode: crate::turn_ticket::TurnTicketMode::Background,
         persist_user_turn: true,
-        response_depth_mode: state.default_runtime_config.response_depth_mode.clone(),
-        reasoning_effort: state.default_runtime_config.reasoning_effort.clone(),
+        response_depth_mode: config.response_depth_mode.clone(),
+        reasoning_effort: config.reasoning_effort.clone(),
         provider: provider.clone(),
         model: model.clone(),
         stage_routing: Some(stage_routing.clone()),
@@ -536,16 +538,18 @@ async fn retry_ask_workspace_card(
             )
         })?;
 
-    let (provider, model) =
-        resolve_api_model_routing(record.model_hint.as_deref(), &state.default_runtime_config);
+    let config = super::ingest::workshop_runtime_config(&state.forge_execution)
+        .await
+        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    let (provider, model) = resolve_api_model_routing(record.model_hint.as_deref(), &config);
 
     spawn_daemon_api_agent_turn(
         state,
         job_id.clone(),
         record.session_id.clone(),
         record.prompt.clone(),
-        state.default_runtime_config.response_depth_mode.clone(),
-        state.default_runtime_config.reasoning_effort.clone(),
+        config.response_depth_mode.clone(),
+        config.reasoning_effort.clone(),
         provider,
         model,
         record.manuscript_id.clone(),
@@ -607,8 +611,10 @@ pub async fn enqueue_report(
     user_hasher.update(identity_context.user_id.as_bytes());
     let user_digest = format!("{:x}", user_hasher.finalize());
     let session_id = format!("daemon-report-{}", &user_digest[..16]);
-    let (provider, model) =
-        resolve_api_model_routing(request.model_hint.as_deref(), &state.default_runtime_config);
+    let config = super::ingest::workshop_runtime_config(&state.forge_execution)
+        .await
+        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    let (provider, model) = resolve_api_model_routing(request.model_hint.as_deref(), &config);
     let prompt = build_report_prompt(&request.query);
 
     spawn_daemon_api_agent_turn(
@@ -616,8 +622,8 @@ pub async fn enqueue_report(
         job_id.clone(),
         session_id,
         prompt,
-        state.default_runtime_config.response_depth_mode.clone(),
-        state.default_runtime_config.reasoning_effort.clone(),
+        config.response_depth_mode.clone(),
+        config.reasoning_effort.clone(),
         provider,
         model,
         None,

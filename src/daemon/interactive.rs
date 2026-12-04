@@ -328,6 +328,10 @@ pub async fn spawn_turn_ticket(
         crate::agent_runtime::execution_context::ProviderRoute::new(
             interactive_request.provider.clone(),
             interactive_request.model.clone(),
+        )
+        .with_settings(
+            interactive_request.stage_routing.clone(),
+            &interactive_request.reasoning_effort,
         ),
         crate::agent_runtime::execution_context::SurfaceCapabilities {
             ui_artifacts: continuation_scope.supports_ui_artifacts,
@@ -585,9 +589,12 @@ pub async fn create_turn_ticket(
     }
     apply_principal_identity(&principal, &mut request.identity_user_id);
 
+    let runtime_config = resolve_session_runtime_config(&state, &session_id)
+        .await
+        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
     let (provider, model) = if request.provider.trim().is_empty() || request.model.trim().is_empty()
     {
-        resolve_api_model_routing(request.model_hint.as_deref(), &state.default_runtime_config)
+        resolve_api_model_routing(request.model_hint.as_deref(), &runtime_config)
     } else {
         (request.provider.clone(), request.model.clone())
     };
@@ -609,7 +616,6 @@ pub async fn create_turn_ticket(
     let mut interactive_request =
         build_interactive_request_from_ticket(&request, provider, model, stage_routing);
 
-    let runtime_config = resolve_session_runtime_config(&state, &session_id).await;
     if interactive_request.reasoning_effort.trim().is_empty() {
         interactive_request.reasoning_effort = runtime_config.reasoning_effort.clone();
     }
