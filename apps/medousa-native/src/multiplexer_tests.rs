@@ -831,27 +831,236 @@ fn empty_pane_launcher_visual_acceptance() {
     )
     .unwrap();
     crate::sidebars::toggle(app.world_mut());
+    let dir = tempfile::tempdir().unwrap();
+    let _channels = crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("fixture-owner", "Synthetic workshop")],
+    );
+    let sessions = (0..40)
+        .map(|n| {
+            (
+                crate::routing::SessionKey::new("fixture-owner", &format!("session-{n}")).handle(),
+                format!("Dispositor P{n:02} — transport recovery and integration checks"),
+            )
+        })
+        .collect();
+    app.world_mut()
+        .resource_mut::<ui::Model>()
+        .unwrap()
+        .set_sessions_for_test(sessions);
     picker::open(app.world_mut(), None);
-    for _ in 0..12 {
-        app.update();
+    for (width, height, name) in [
+        (width, height, "picker"),
+        (460, 420, "picker-narrow"),
+        (460, 420, "picker-chats"),
+    ] {
+        app.world_mut()
+            .insert_resource(Viewport::new(width as f32, height as f32));
+        if name == "picker-chats" {
+            assert!(action(
+                app.world_mut(),
+                &HostIntent::Command(picker::FILTER + 1)
+            ));
+        }
+        // Capture the settled palette after its opening fade.
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            rndr_paint::frame(&mut app);
+        }
+        let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, width, height, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            format!("verification/native-workspace-{name}.png"),
+            &image.rgba,
+            image.width,
+            image.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
     }
-    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
-        exporter
-            .render_frame(Some(world), frame, width, height, 1.)
-            .unwrap()
-    });
-    image::save_buffer(
-        "verification/native-workspace-picker.png",
-        &image.rgba,
-        image.width,
-        image.height,
-        image::ColorType::Rgba8,
-    )
-    .unwrap();
 }
 
 #[test]
-fn picker_opens_a_known_chat_in_the_focused_pane_without_leaving_workspace() {
+fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
+    let mut app = fixture();
+    enter(&mut app);
+    picker::open(app.world_mut(), None);
+    let h = app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .picker
+        .as_ref()
+        .unwrap()
+        .handle;
+    for _ in 0..3 {
+        app.update();
+    }
+    use rndr_ui::palette::PaletteBody;
+    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Custom));
+    assert_eq!(children_of(app.world(), h.body).len(), 2);
+    h.set_query(app.world_mut(), "shell").unwrap();
+    app.world_mut().insert_resource(Viewport::new(420., 360.));
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Results));
+    assert!(action(
+        app.world_mut(),
+        &HostIntent::Command(picker::FILTER)
+    ));
+    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Custom));
+    assert!(action(
+        app.world_mut(),
+        &HostIntent::Command(picker::FILTER + 1)
+    ));
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(h.body_shown(app.world()), Some(PaletteBody::Results));
+    assert_eq!(h.query(app.world()).unwrap().text, "");
+    assert_eq!(
+        app.world().resource::<Focus>().unwrap().entity,
+        Some(h.field)
+    );
+    let world = app.world();
+    let icon = world
+        .query::<Label>()
+        .iter()
+        .find_map(|(e, l)| {
+            (l.text == Icon::MessageCircle.scalar().to_string()
+                && ancestor_with::<rndr_ui::collections::VirtualListPolicy>(world, *e)
+                    == Some(h.list)
+                && world.get::<Rect>(*e).is_some_and(|r| r.w > 0.))
+            .then_some(*e)
+        })
+        .expect("visible chat row icon");
+    let glyph = world.get::<Rect>(icon).unwrap();
+    let well = world
+        .get::<Rect>(world.get::<Parent>(icon).unwrap().entity)
+        .unwrap();
+    assert!(
+        glyph.x >= well.x
+            && glyph.y >= well.y
+            && glyph.x + glyph.w <= well.x + well.w + 0.01
+            && glyph.y + glyph.h <= well.y + well.h + 0.01,
+        "{glyph:?} in {well:?}"
+    );
+    let popup = *app.world().get::<Rect>(h.root).unwrap();
+    assert!(
+        popup.x >= 0. && popup.y >= 0. && popup.x + popup.w <= 420. && popup.y + popup.h <= 360.,
+        "{popup:?}"
+    );
+    let tabs = children_of(app.world(), h.header);
+    assert_eq!(tabs.len(), 2);
+    let list = *app.world().get::<Rect>(h.list).unwrap();
+    for tab in tabs {
+        let rect = app.world().get::<Rect>(tab).unwrap();
+        assert!(
+            rect.x >= popup.x && rect.x + rect.w <= popup.x + popup.w && rect.y + rect.h <= list.y
+        );
+    }
+    assert!(list.y + list.h <= popup.y + popup.h);
+    h.close(app.world_mut());
+    picker::open(app.world_mut(), Some(SurfaceId::Chat));
+    assert!(h.query(app.world()).unwrap().text.is_empty());
+}
+
+#[test]
+fn picker_follows_the_floating_material_while_open() {
+    use crate::shell_appearance::{Effect, Finish, set_look};
+    let mut app = fixture();
+    enter(&mut app);
+    picker::open(app.world_mut(), None);
+    let handle = app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .picker
+        .as_ref()
+        .unwrap()
+        .handle;
+    for finish in [Finish::Glass, Finish::Frosted, Finish::Solid] {
+        set_look(app.world_mut(), Effect::Original, finish, 70, 0);
+        for _ in 0..4 {
+            app.update();
+        }
+        let w = app.world();
+        assert!(handle.is_open(w));
+        let appearance = w.get::<rndr_ui::SurfaceAppearance>(handle.root).unwrap();
+        match finish {
+            Finish::Solid => assert_eq!(
+                *appearance,
+                rndr_ui::SurfaceAppearance::Solid(Token::Overlay.into())
+            ),
+            Finish::Glass | Finish::Frosted => assert!(matches!(
+                appearance,
+                rndr_ui::SurfaceAppearance::Glass { .. }
+            )),
+        }
+        assert_eq!(
+            w.get::<UiStyle>(handle.field).unwrap().background,
+            Some(crate::native_style::raised().into())
+        );
+    }
+}
+
+#[test]
+fn picker_opens_a_known_chat_with_enter() {
+    check_picker_open(|app, _| {
+        app.world_mut().resource_mut::<Input>().unwrap().keys =
+            vec![KeyEvent::named(NamedKey::Enter, Modifiers::default())];
+        app.update();
+        app.world_mut()
+            .resource_mut::<Input>()
+            .unwrap()
+            .keys
+            .clear();
+    });
+}
+
+#[test]
+fn picker_opens_a_known_chat_on_one_completed_click() {
+    check_picker_open(|app, handle| {
+        let list = rndr_ui::collections::VirtualViewHandle { root: handle.list };
+        let row = list
+            .row(app.world(), handle.active(app.world()).unwrap())
+            .unwrap();
+        let rect = app.world().get::<Rect>(row.root).unwrap();
+        let at = [rect.x + rect.w / 2., rect.y + rect.h / 2.];
+        app.world_mut()
+            .resource_mut::<Input>()
+            .unwrap()
+            .pointer
+            .position = at;
+        app.update();
+        assert!(handle.is_open(app.world()));
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.press_at = Some(at);
+        input.pointer.pressed = true;
+        input.pointer.down = true;
+        input.pointer.button = PointerButton::Left;
+        app.update();
+        assert!(handle.is_open(app.world()));
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.pressed = false;
+        input.pointer.press_at = None;
+        input.pointer.down = false;
+        input.pointer.released = true;
+        app.update();
+        app.world_mut()
+            .resource_mut::<Input>()
+            .unwrap()
+            .pointer
+            .released = false;
+    });
+}
+
+fn check_picker_open(activate: impl FnOnce(&mut App, rndr_ui::palette::PaletteHandle)) {
     let mut app = fixture();
     let dir = tempfile::tempdir().unwrap();
     let _channels = crate::workshops::install_fixture(
@@ -877,13 +1086,24 @@ fn picker_opens_a_known_chat_in_the_focused_pane_without_leaving_workspace() {
     assert_eq!(titles.last().map(String::as_str), Some("Browse all chats…"));
     // A kind filter keeps other kinds out.
     assert!(!titles.iter().any(|t| t == "New shell"));
-    let pick = picker::ids(app.world(), Some(SurfaceId::Chat))
-        .into_iter()
-        .find(|(t, _)| t == "Picked conversation")
+    picker::open(app.world_mut(), Some(SurfaceId::Chat));
+    let handle = app
+        .world()
+        .resource::<State>()
         .unwrap()
-        .1;
-    picker::place(app.world_mut(), pick);
+        .picker
+        .as_ref()
+        .unwrap()
+        .handle;
+    handle
+        .set_query(app.world_mut(), "Picked conversation")
+        .unwrap();
     app.update();
+    activate(&mut app, handle);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(!handle.is_open(app.world()));
     assert_eq!(surfaces::active(app.world()), SurfaceId::Workspace);
     let s = app.world().resource::<State>().unwrap();
     let d = s.model.active();
@@ -896,6 +1116,20 @@ fn picker_opens_a_known_chat_in_the_focused_pane_without_leaving_workspace() {
         }
     );
     assert_eq!(tab.title, "Picked conversation");
+    picker::open(app.world_mut(), Some(SurfaceId::Chat));
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(e, l)| l.text == "Recently opened" && interaction_visible(app.world(), *e))
+    );
+    assert_eq!(
+        picker::ids(app.world(), Some(SurfaceId::Chat))[1].0,
+        "Picked conversation"
+    );
 }
 
 #[test]

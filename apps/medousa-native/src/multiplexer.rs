@@ -101,8 +101,7 @@ pub(crate) struct State {
     queued: Option<serde_json::Value>,
     save_failed: bool,
     renaming: bool,
-    picker: Option<rndr_ui::palette::PaletteHandle>,
-    picks: Vec<picker::Pick>,
+    picker: Option<picker::Picker>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -127,7 +126,6 @@ impl Default for State {
             save_failed: false,
             renaming: false,
             picker: None,
-            picks: vec![],
         }
     }
 }
@@ -735,6 +733,9 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     let HostIntent::Command(id) = intent else {
         return false;
     };
+    if picker::select_filter(w, *id) {
+        return true;
+    }
     let Some(a) = w
         .resource::<State>()
         .and_then(|s| s.actions.get(id).or_else(|| s.group_actions.get(id)))

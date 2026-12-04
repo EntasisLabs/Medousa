@@ -165,6 +165,12 @@ conversation, note, file, review, canvas, or shell.
 - Edit the name field, then use **New desktop** or **Rename desktop**. Desktops
   can also be duplicated or deleted; deleting one removes its arrangement, not
   its resources.
+- Choose **Open or create…** or the **+** in a pane to add something there.
+  Choose a category, then click an item once or highlight it and press **Enter**.
+  You can also choose an action such as **New shell**.
+  Items opened through the picker during this window session appear under
+  **Recently opened**. Use the back arrow to switch categories, or type on
+  the category screen to search across all six.
 - Use **Split right** / **Split down** to add groups, or drag a tab to a group's
   edge to split. Drag tabs within or between groups to reorder or move them.
   Groups can mix chat, shell, note, code, review, and Create tabs. Split sashes

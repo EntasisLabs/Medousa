@@ -1002,7 +1002,22 @@ pub fn action_icons(world: &mut World) {
                 }
             }
         }
-        let size = world.get::<IconSize>(entity).map_or(ACTION_ICON, |s| s.0);
+        let mut size = world.get::<IconSize>(entity).map_or(ACTION_ICON, |s| s.0);
+        // Inline rows own their icon well. The standard 18pt action glyph
+        // otherwise overflows the palette's 16pt leading column.
+        if !fixed
+            && let Some(well) = world
+                .get::<Parent>(entity)
+                .and_then(|p| world.get::<Layout>(p.entity))
+        {
+            for extent in [well.width, well.height] {
+                if let Size::Px(points) = extent
+                    && points > 0.
+                {
+                    size = size.min(points);
+                }
+            }
+        }
         // One em square: some glyphs measure wider than they draw, and the
         // sprite is drawn from the label's leading edge. Its face centres it.
         if let Some(layout) = world.get_mut::<Layout>(entity) {

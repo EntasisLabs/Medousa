@@ -1116,15 +1116,10 @@ pub struct WorkspaceItem {
 }
 /// Listed vault notes for the Workspace picker: (path, title).
 pub fn workspace_catalog(world: &World) -> Vec<(String, String)> {
-    world
-        .resource::<Notes>()
-        .map(|n| {
-            n.list
-                .iter()
-                .map(|v| (v.path.clone(), v.title.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    recent_notes(world)
+        .into_iter()
+        .map(|n| (n.path, n.title))
+        .collect()
 }
 /// Known notes, recently opened first, then most recently changed.
 pub(crate) fn recent_notes(world: &World) -> Vec<VaultNoteSummary> {
