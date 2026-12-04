@@ -53,6 +53,6 @@ The app manifest and lockfile pin RNDR to `8ff42932f428ac251104386b79b85d7ad8230
 
 The Rust controller consumes the shared session, history, ticket and v3 event types through a synchronous, stepped fixture port. The phone journal saves the scoped selection, draft, intent ID, receipt and projected segments with their cursor. The synthetic workshop has its own state. Only an explicit submit calls admission. Recovery reads the active tickets and authoritative history. [Client boundary](../../apps/rndr-ios-chat/src/client.rs) · [Chat controller](../../apps/rndr-ios-chat/src/chat.rs)
 
-B's live adapter still needs asynchronous pairing, authenticated health and stream recovery on a worker, credential storage, refresh and Iroh-only transport. Marshal results back to the UI with their pairing, selection and subscription identities. Qualify real recovery, including tickets that take time to become stream-ready and terminal failure outcomes, on an authorized off-LAN phone.
+The separate live build uses the same UI and journal with an Iroh worker and iOS Keychain. [Live chat and cellular qualification](rndr-ios-live-chat.md)
 
 The UIKit composer is a single-line field anchored to the keyboard layout guide. RNDR owns navigation, touch scrolling and the transcript. The simulator checks cover basic text entry and portrait keyboard geometry. Marked-text IME composition, selection, dictation, full Dynamic Type layout and VoiceOver traversal need separate qualification. RNDR transcript rows and controls currently have no iOS accessibility elements.

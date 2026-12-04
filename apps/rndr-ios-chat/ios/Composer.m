@@ -1,4 +1,8 @@
 #import <UIKit/UIKit.h>
+#ifdef MEDOUSA_LIVE
+#import <Network/Network.h>
+extern void chat_path_changed(void);
+#endif
 
 extern void chat_lifecycle(bool active);
 extern void chat_edited(const char *text);
@@ -7,6 +11,9 @@ extern void chat_edited(const char *text);
 @property(nonatomic,strong) UITextField *field;
 @property(nonatomic,strong) UIButton *send;
 @property(nonatomic) BOOL submitted;
+#ifdef MEDOUSA_LIVE
+@property(nonatomic,strong) nw_path_monitor_t monitor;
+#endif
 @end
 
 @implementation ChatBar
@@ -19,7 +26,7 @@ extern void chat_edited(const char *text);
 - (void)changed {
     if (!self.field.markedTextRange) chat_edited(self.field.text.UTF8String);
 }
-- (void)background:(NSNotification *)note { chat_lifecycle(false); }
+- (void)background:(NSNotification *)note { self.submitted = NO; chat_lifecycle(false); }
 - (void)foreground:(NSNotification *)note { chat_lifecycle(true); }
 @end
 
@@ -61,6 +68,17 @@ void *composer_attach(void *raw) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:bar selector:@selector(background:) name:UISceneDidEnterBackgroundNotification object:parent.window.windowScene];
     [nc addObserver:bar selector:@selector(foreground:) name:UISceneWillEnterForegroundNotification object:parent.window.windowScene];
+#ifdef MEDOUSA_LIVE
+    bar.monitor = nw_path_monitor_create();
+    __block nw_path_t previous = nil;
+    nw_path_monitor_set_update_handler(bar.monitor, ^(nw_path_t path) {
+        if (previous && !nw_path_is_equal(previous, path) &&
+            UIApplication.sharedApplication.applicationState == UIApplicationStateActive) chat_path_changed();
+        previous = path;
+    });
+    nw_path_monitor_set_queue(bar.monitor, dispatch_get_main_queue());
+    nw_path_monitor_start(bar.monitor);
+#endif
     bar.hidden = YES;
     return (__bridge_retained void *)bar;
 }
@@ -82,6 +100,31 @@ bool composer_take_submit(void *raw) {
 }
 void composer_detach(void *raw) {
     ChatBar *bar = (__bridge_transfer ChatBar *)raw;
+#ifdef MEDOUSA_LIVE
+    nw_path_monitor_cancel(bar.monitor);
+#endif
     [[NSNotificationCenter defaultCenter] removeObserver:bar];
     [bar removeFromSuperview];
 }
+
+#ifdef MEDOUSA_LIVE
+extern void chat_invite(const char *);
+void composer_invite(void *raw) {
+    ChatBar *bar = (__bridge ChatBar *)raw;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Pair workshop"
+        message:@"Paste the full invite from your workshop." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.secureTextEntry = YES;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.accessibilityLabel = @"Full pairing invite";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Pair" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        UITextField *field = alert.textFields.firstObject;
+        if (field.text.length) chat_invite(field.text.UTF8String);
+        field.text = @"";
+    }]];
+    [bar.window.rootViewController presentViewController:alert animated:YES completion:nil];
+}
+#endif

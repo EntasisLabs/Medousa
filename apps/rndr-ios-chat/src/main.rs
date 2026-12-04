@@ -1,6 +1,8 @@
 #[cfg(target_os = "ios")]
 mod mobile;
 #[cfg(target_os = "ios")]
+mod mobile_worker;
+#[cfg(target_os = "ios")]
 mod screen;
 #[cfg(target_os = "ios")]
 fn main() {

@@ -26,19 +26,21 @@ impl State {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Pending {
     pub intent: Intent,
     pub turn: Option<String>,
     pub seq: u64,
     segments: Vec<(String, String)>,
+    #[serde(default)]
+    terminal: Option<TurnCompletionOutcomeV3>,
 }
 impl Pending {
     pub fn preview(&self) -> String {
         self.segments.iter().map(|(_, v)| v.as_str()).collect()
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Journal {
     pin: Option<Ready>,
     #[serde(default)]
@@ -48,10 +50,35 @@ struct Journal {
     display_name: Option<String>,
     draft: String,
     pending: Option<Pending>,
+    #[serde(default)]
+    outcome: Option<TurnCompletionOutcomeV3>,
+}
+/// Admission is only valid for the durable intent in this pairing's selected chat.
+#[cfg(feature = "live")]
+pub(crate) fn check_dispatch(store: &Store, pin: &Ready, intent: &Intent) -> Result<()> {
+    let journal: Journal = store.load("phone.json")?;
+    if journal.pin.as_ref() != Some(pin) {
+        return Err(ChatError::IdentityChanged);
+    }
+    let pending = journal.pending.ok_or(ChatError::InvalidInput)?;
+    if pending.intent.id != intent.id {
+        return Err(ChatError::Busy);
+    }
+    if journal.selected.as_ref() != Some(&intent.chat)
+        || pending.intent.chat != intent.chat
+        || pending.intent.text != intent.text
+    {
+        return Err(ChatError::InvalidInput);
+    }
+    Ok(())
 }
 pub struct Chat<C> {
     pub client: C,
     store: Store,
+    view: ChatView,
+}
+#[derive(Clone)]
+pub struct ChatView {
     saved: Journal,
     pub state: State,
     pub error: Option<ChatError>,
@@ -60,7 +87,51 @@ pub struct Chat<C> {
     pub history: Vec<TranscriptEntry>,
     history_cursor: Option<String>,
     pub reviewed: bool,
-    pub outcome: Option<TurnCompletionOutcomeV3>,
+}
+impl<C> std::ops::Deref for Chat<C> {
+    type Target = ChatView;
+    fn deref(&self) -> &ChatView {
+        &self.view
+    }
+}
+impl ChatView {
+    pub fn selected(&self) -> Option<&SessionRef> {
+        self.saved.selected.as_ref()
+    }
+    pub fn chat_title(&self) -> Option<&str> {
+        self.selected().map(|chat| {
+            self.saved
+                .display_name
+                .as_deref()
+                .unwrap_or(chat.session_id.as_str())
+        })
+    }
+    pub fn pending(&self) -> Option<&Pending> {
+        self.saved.pending.as_ref()
+    }
+    pub fn outcome_label(&self) -> Option<&'static str> {
+        use TurnCompletionOutcomeV3::*;
+        match self.saved.outcome? {
+            Completed => None,
+            NeedsInput => Some("Reply needs input"),
+            Checkpointed => Some("Reply paused"),
+            Fatal | Failed => Some("Reply failed"),
+            Cancelled => Some("Reply cancelled"),
+            FuseExhausted => Some("Reply reached its limit"),
+        }
+    }
+    pub fn draft(&self) -> &str {
+        &self.saved.draft
+    }
+    pub fn can_send(&self) -> bool {
+        self.state == State::Online && self.selected().is_some() && self.pending().is_none()
+    }
+    pub fn more_chats(&self) -> bool {
+        self.list_cursor.is_some()
+    }
+    pub fn older(&self) -> bool {
+        self.history_cursor.is_some()
+    }
 }
 impl<C: ChatClient> Chat<C> {
     pub fn open(store: Store, client: C) -> Result<Self> {
@@ -76,96 +147,82 @@ impl<C: ChatClient> Chat<C> {
         Ok(Self {
             client,
             store,
-            saved,
-            state,
-            error,
-            sessions: vec![],
-            list_cursor: None,
-            history: vec![],
-            history_cursor: None,
-            reviewed: false,
-            outcome: None,
+            view: ChatView {
+                saved,
+                state,
+                error,
+                sessions: vec![],
+                list_cursor: None,
+                history: vec![],
+                history_cursor: None,
+                reviewed: false,
+            },
         })
     }
     fn save(&self) -> Result<()> {
-        self.store.save("phone.json", &self.saved)
-    }
-    pub fn selected(&self) -> Option<&SessionRef> {
-        self.saved.selected.as_ref()
-    }
-    pub fn chat_title(&self) -> Option<&str> {
-        self.selected().map(|chat| {
-            self.saved
-                .display_name
-                .as_deref()
-                .unwrap_or(chat.session_id.as_str())
-        })
-    }
-    pub fn pending(&self) -> Option<&Pending> {
-        self.saved.pending.as_ref()
-    }
-    pub fn draft(&self) -> &str {
-        &self.saved.draft
+        self.store.save("phone.json", &self.view.saved)
     }
     pub fn set_draft(&mut self, text: String) -> Result<()> {
-        self.saved.draft = text;
+        self.view.saved.draft = text;
         self.save()
     }
-    pub fn can_send(&self) -> bool {
-        self.state == State::Online && self.selected().is_some() && self.pending().is_none()
-    }
-    pub fn more_chats(&self) -> bool {
-        self.list_cursor.is_some()
-    }
-    pub fn older(&self) -> bool {
-        self.history_cursor.is_some()
-    }
     pub fn pair(&mut self) {
-        self.state = State::Pairing;
-        self.error = None;
+        self.view.state = State::Pairing;
+        self.view.error = None;
     }
     pub fn reconnect(&mut self) {
-        if self.saved.pin.is_some() && self.saved.pairing_error.is_none() {
-            self.state = State::Connecting;
-            self.error = None;
+        if self.view.saved.pairing_error.is_none() {
+            self.view.state = if self.view.saved.pin.is_some() {
+                State::Connecting
+            } else {
+                State::Pairing
+            };
+            self.view.error = None;
         }
     }
     pub fn fail(&mut self, e: ChatError) {
-        self.error = Some(e);
+        self.view.error = Some(e);
         match e {
-            ChatError::Offline | ChatError::Storage => self.state = State::Offline,
+            ChatError::Offline | ChatError::Storage => self.view.state = State::Offline,
             ChatError::AuthRequired | ChatError::IdentityChanged => {
-                self.state = State::NeedsPairing;
-                self.saved.pairing_error = Some(e);
+                self.view.state = State::NeedsPairing;
+                self.view.saved.pairing_error = Some(e);
                 if self.save().is_err() {
-                    self.error = Some(ChatError::Storage);
+                    self.view.error = Some(ChatError::Storage);
                 }
             }
-            ChatError::InvalidInvite => self.state = State::Unpaired,
+            ChatError::InvalidInvite => self.view.state = State::Unpaired,
+            _ if self.view.state == State::Pairing => self.view.state = State::Unpaired,
+            _ if self.view.state == State::Connecting => self.view.state = State::Offline,
             _ => {}
         }
     }
     pub fn tick(&mut self) -> Result<()> {
-        match self.state {
+        match self.view.state {
             State::Pairing => {
                 let pin = self.client.pair()?;
-                if self.saved.pin.as_ref().is_some_and(|old| old != &pin) {
-                    self.saved = Journal::default();
-                    self.history.clear();
-                    self.sessions.clear();
+                if self.view.saved.pin.as_ref().is_some_and(|old| old != &pin) {
+                    self.view.saved = Journal::default();
+                    self.view.history.clear();
+                    self.view.sessions.clear();
                 }
-                self.saved.pin = Some(pin);
-                self.saved.pairing_error = None;
+                self.view.saved.pin = Some(pin);
+                self.view.saved.pairing_error = None;
                 self.save()?;
-                self.state = State::Connecting;
+                self.view.state = State::Connecting;
             }
             State::Connecting => {
-                let pin = self.saved.pin.as_ref().ok_or(ChatError::AuthRequired)?;
+                let pin = self
+                    .view
+                    .saved
+                    .pin
+                    .as_ref()
+                    .ok_or(ChatError::AuthRequired)?;
                 if &self.client.connect(pin)? != pin {
                     return Err(ChatError::IdentityChanged);
                 }
-                self.state = State::Online;
-                self.error = None;
+                self.view.state = State::Online;
+                self.view.error = None;
                 if self.selected().is_some() {
                     self.reconcile()?
                 } else {
@@ -173,37 +230,45 @@ impl<C: ChatClient> Chat<C> {
                 }
             }
             State::Online
-                if self.pending().is_some_and(|p| p.turn.is_some()) && self.error.is_none() =>
+                if self.pending().is_some_and(|p| p.turn.is_some())
+                    && self.view.error.is_none() =>
             {
-                let p = self.saved.pending.as_ref().unwrap();
+                let p = self.view.saved.pending.as_ref().unwrap();
                 let event =
                     self.client
                         .follow(&p.intent.chat, p.turn.as_deref().unwrap(), p.seq)?;
-                self.apply(event)?;
+                if let Some(event) = event {
+                    self.apply(event)?;
+                }
             }
             _ => {}
         }
         Ok(())
     }
     pub fn list(&mut self, more: bool) -> Result<()> {
-        if self.state != State::Online {
+        if self.view.state != State::Online {
             return Err(ChatError::Offline);
         }
         let page = self.client.list(if more {
-            self.list_cursor.as_deref()
+            self.view.list_cursor.as_deref()
         } else {
             None
         })?;
         if !more {
-            self.sessions.clear()
+            self.view.sessions.clear()
         }
         for row in page.sessions {
-            if !self.sessions.iter().any(|s| s.session_id == row.session_id) {
-                self.sessions.push(row)
+            if !self
+                .view
+                .sessions
+                .iter()
+                .any(|s| s.session_id == row.session_id)
+            {
+                self.view.sessions.push(row)
             }
         }
-        self.list_cursor = page.next_cursor;
-        self.error = None;
+        self.view.list_cursor = page.next_cursor;
+        self.view.error = None;
         Ok(())
     }
     pub fn select(&mut self, id: &str) -> Result<()> {
@@ -212,6 +277,7 @@ impl<C: ChatClient> Chat<C> {
         }
         let chat = SessionRef {
             authority_id: self
+                .view
                 .saved
                 .pin
                 .as_ref()
@@ -222,16 +288,16 @@ impl<C: ChatClient> Chat<C> {
         };
         let page = self.client.history(&chat, None)?;
         Self::check_page(&chat, &page)?;
-        self.history.clear();
+        self.view.history.clear();
         self.merge(page);
-        self.saved.display_name = self
+        self.view.saved.display_name = self
             .sessions
             .iter()
             .find(|s| s.session_id == id)
             .and_then(|s| s.display_name.clone());
-        self.saved.selected = Some(chat);
-        self.error = None;
-        self.outcome = None;
+        self.view.saved.selected = Some(chat);
+        self.view.error = None;
+        self.view.saved.outcome = None;
         self.save()
     }
     pub fn back(&mut self) -> Result<()> {
@@ -239,9 +305,9 @@ impl<C: ChatClient> Chat<C> {
             return Err(ChatError::Busy);
         }
         self.list(false)?;
-        self.saved.selected = None;
-        self.saved.draft.clear();
-        self.history.clear();
+        self.view.saved.selected = None;
+        self.view.saved.draft.clear();
+        self.view.history.clear();
         self.save()
     }
     fn check_page(chat: &SessionRef, page: &SessionHistoryResponse) -> Result<()> {
@@ -253,20 +319,21 @@ impl<C: ChatClient> Chat<C> {
     fn merge(&mut self, page: SessionHistoryResponse) {
         for entry in page.turns {
             if let Some(old) = self
+                .view
                 .history
                 .iter_mut()
                 .find(|e| e.entry_id == entry.entry_id)
             {
                 *old = entry
             } else {
-                self.history.push(entry)
+                self.view.history.push(entry)
             }
         }
-        self.history.sort_by_key(|e| e.entry_seq);
-        self.history_cursor = page.next_cursor;
+        self.view.history.sort_by_key(|e| e.entry_seq);
+        self.view.history_cursor = page.next_cursor;
     }
     pub fn load_older(&mut self) -> Result<()> {
-        let Some(cursor) = &self.history_cursor else {
+        let Some(cursor) = &self.view.history_cursor else {
             return Ok(());
         };
         let chat = self.selected().ok_or(ChatError::Missing)?.clone();
@@ -287,20 +354,21 @@ impl<C: ChatClient> Chat<C> {
             chat: self.selected().unwrap().clone(),
             text,
         };
-        self.saved.pending = Some(Pending {
+        self.view.saved.pending = Some(Pending {
             intent: intent.clone(),
             turn: None,
             seq: 0,
             segments: vec![],
+            terminal: None,
         });
-        self.saved.draft.clear();
-        self.reviewed = false;
-        self.error = None;
-        self.outcome = None;
+        self.view.saved.draft.clear();
+        self.view.reviewed = false;
+        self.view.error = None;
+        self.view.saved.outcome = None;
         // Only a successful pre-dispatch journal write can create uncertainty.
         if let Err(error) = self.save() {
-            self.saved.pending = None;
-            self.saved.draft = intent.text;
+            self.view.saved.pending = None;
+            self.view.saved.draft = intent.text;
             return Err(error);
         }
         match self.client.send(&intent) {
@@ -309,7 +377,7 @@ impl<C: ChatClient> Chat<C> {
                     && accepted.intent_id == intent.id
                     && !accepted.turn_id.is_empty() =>
             {
-                self.saved.pending.as_mut().unwrap().turn = Some(accepted.turn_id);
+                self.view.saved.pending.as_mut().unwrap().turn = Some(accepted.turn_id);
                 self.save()?;
                 if !accepted.stream_ready {
                     self.reconcile()?;
@@ -317,16 +385,16 @@ impl<C: ChatClient> Chat<C> {
                 Ok(())
             }
             Ok(_) => {
-                self.error = Some(ChatError::DeliveryUnknown);
+                self.view.error = Some(ChatError::DeliveryUnknown);
                 Ok(())
             }
             Err(ChatError::DeliveryUnknown) => {
-                self.error = Some(ChatError::DeliveryUnknown);
+                self.view.error = Some(ChatError::DeliveryUnknown);
                 Ok(())
             }
             Err(e) => {
-                self.saved.pending = None;
-                self.saved.draft = intent.text;
+                self.view.saved.pending = None;
+                self.view.saved.draft = intent.text;
                 self.save()?;
                 Err(e)
             }
@@ -334,7 +402,7 @@ impl<C: ChatClient> Chat<C> {
     }
     fn apply(&mut self, envelope: TurnStreamEnvelopeV3) -> Result<()> {
         envelope.validate().map_err(|_| ChatError::Incompatible)?;
-        let p = self.saved.pending.as_mut().ok_or(ChatError::Missing)?;
+        let p = self.view.saved.pending.as_mut().ok_or(ChatError::Missing)?;
         if p.turn.as_deref() != Some(&envelope.turn_id) {
             return Err(ChatError::Incompatible);
         }
@@ -356,9 +424,7 @@ impl<C: ChatClient> Chat<C> {
                     .ok_or(ChatError::Incompatible)?;
                 part.push_str(&text);
             }
-            Error { .. } => {
-                self.outcome = Some(TurnCompletionOutcomeV3::Failed);
-            }
+
             TurnCompleted {
                 outcome,
                 aggregate_text,
@@ -368,7 +434,8 @@ impl<C: ChatClient> Chat<C> {
                     p.segments.push((String::new(), aggregate_text))
                 }
                 p.seq = envelope.seq;
-                self.outcome = Some(outcome);
+                p.terminal = Some(outcome);
+                self.view.saved.outcome = Some(outcome);
                 self.save()?;
                 return self.reconcile();
             }
@@ -379,15 +446,22 @@ impl<C: ChatClient> Chat<C> {
     }
     pub fn reconcile(&mut self) -> Result<()> {
         let chat = self.selected().ok_or(ChatError::Missing)?.clone();
+        if let Some(p) = &mut self.view.saved.pending
+            && p.turn.is_none()
+            && let Some(receipt) = self.client.receipt(&p.intent)?
+        {
+            p.turn = Some(receipt.turn_id);
+            self.save()?;
+        }
         let recovery = self.client.recover(&chat)?;
         Self::check_page(&chat, &recovery.history)?;
         self.merge(recovery.history);
-        self.error = None;
+        self.view.error = None;
         if let Some(p) = self.pending() {
             match p.turn.as_ref() {
                 None => {
-                    self.reviewed = true;
-                    self.error = Some(ChatError::DeliveryUnknown);
+                    self.view.reviewed = true;
+                    self.view.error = Some(ChatError::DeliveryUnknown);
                 }
                 Some(id)
                     if recovery
@@ -395,7 +469,7 @@ impl<C: ChatClient> Chat<C> {
                         .iter()
                         .any(|t| &t.turn_id == id && t.session_id == chat.session_id.as_str()) => {}
                 Some(id)
-                    if self.history.iter().any(|e| {
+                    if self.view.history.iter().any(|e| {
                         e.turn.role == "assistant"
                             && e.caused_by.as_ref().is_some_and(|r| {
                                 r.authority_id == chat.authority_id
@@ -404,33 +478,49 @@ impl<C: ChatClient> Chat<C> {
                             })
                     }) =>
                 {
-                    self.saved.pending = None;
+                    self.view.saved.pending = None;
                 }
-                Some(_) => self.error = Some(ChatError::Missing),
+                Some(id) => {
+                    let id = id.clone();
+                    let outcome = match p.terminal {
+                        Some(outcome) => Some(outcome),
+                        None => self.client.terminal(&chat, &id)?,
+                    };
+                    if let Some(outcome) = outcome {
+                        // A terminal ticket can outlive the stream or have no assistant row.
+                        let history = self.client.history(&chat, None)?;
+                        Self::check_page(&chat, &history)?;
+                        self.merge(history);
+                        self.view.saved.outcome = Some(outcome);
+                        self.view.saved.pending = None;
+                    } else {
+                        self.view.error = Some(ChatError::Missing);
+                    }
+                }
             }
         }
         self.save()
     }
     pub fn acknowledge_review(&mut self) -> Result<()> {
-        if self.reviewed && self.pending().is_some_and(|p| p.turn.is_none()) {
-            self.saved.pending = None;
-            self.error = None;
-            self.reviewed = false;
+        if self.view.reviewed && self.pending().is_some_and(|p| p.turn.is_none()) {
+            self.view.saved.pending = None;
+            self.view.error = None;
+            self.view.reviewed = false;
             self.save()?;
         }
         Ok(())
     }
     pub fn suspend(&mut self) -> Result<()> {
-        self.state = State::Suspended;
+        self.view.state = State::Suspended;
         self.save()?;
         self.client.suspend()
     }
     pub fn resume(&mut self) {
-        if self.state == State::Suspended {
-            self.state = if let Some(error) = self.saved.pairing_error {
-                self.error = Some(error);
+        if self.view.state == State::Suspended {
+            self.view.state = if let Some(error) = self.view.saved.pairing_error {
+                self.view.error = Some(error);
                 State::NeedsPairing
-            } else if self.saved.pin.is_some() {
+            } else if self.view.saved.pin.is_some() {
                 State::Connecting
             } else {
                 State::Unpaired

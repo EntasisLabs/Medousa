@@ -39,6 +39,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Packages](guides/packages.md) | Optional computer, coding, model, channel, and MCP capabilities |
 | [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedules, specialists, and Activity |
 | [Phone pairing](guides/phone-pairing.md) | Name paired workshops, refresh stale connections, and add optional portals |
+| [RNDR iPhone live chat](guides/rndr-ios-live-chat.md) | Pair a test workshop over Iroh and qualify send and resume on cellular |
 | [RNDR iPhone fixture chat](guides/rndr-ios-fixture-chat.md) | Run the developer simulator demo and exercise chat recovery |
 | [Siri and Shortcuts](guides/siri-and-shortcuts.md) | Continue the selected chat by voice or from an iPhone shortcut |
 | [Medousa Live on iPhone](guides/medousa-live-ios.md) | Continuous in-app voice, controls, requirements, and preview limits |

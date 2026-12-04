@@ -1,10 +1,7 @@
 use crate::screen::{Action, Scene};
-use medousa_fixture_chat::{
-    chat::{Chat, State},
-    client::ChatError,
-    fixture::{Fixture, Scenario},
-    store::Store,
-};
+#[cfg(feature = "live")]
+use medousa_fixture_chat::client::ChatError;
+use medousa_fixture_chat::{chat::State, store::Store};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rndr::*;
 use std::{
@@ -22,18 +19,51 @@ unsafe extern "C" {
     fn composer_take_submit(bar: *mut c_void) -> bool;
     fn composer_detach(bar: *mut c_void);
 }
-type Model = Chat<Fixture>;
+use crate::mobile_worker::Model;
+#[cfg(not(feature = "live"))]
+use medousa_fixture_chat::fixture::Scenario;
+#[cfg(feature = "live")]
+unsafe extern "C" {
+    fn composer_invite(bar: *mut c_void);
+}
+#[cfg(feature = "live")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn chat_invite(raw: *const c_char) {
+    let link = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    MODEL.with(|slot| {
+        if let Some(model) = slot.borrow().upgrade() {
+            model.borrow_mut().queue(move |chat| {
+                chat.client.set_invite(link);
+                chat.pair();
+                Ok(())
+            });
+        }
+    });
+}
 thread_local! { static MODEL:RefCell<Weak<RefCell<Model>>>=RefCell::default(); }
+#[cfg(feature = "live")]
+#[unsafe(no_mangle)]
+extern "C" fn chat_path_changed() {
+    MODEL.with(|slot| {
+        if let Some(model) = slot.borrow().upgrade() {
+            let mut model = model.borrow_mut();
+            if matches!(
+                model.state,
+                State::Online | State::Offline | State::Connecting
+            ) {
+                model.lifecycle(false);
+                model.lifecycle(true);
+            }
+        }
+    });
+}
 #[unsafe(no_mangle)]
 extern "C" fn chat_lifecycle(active: bool) {
     MODEL.with(|slot| {
         if let Some(model) = slot.borrow().upgrade() {
-            let mut m = model.borrow_mut();
-            if active {
-                m.resume()
-            } else if let Err(e) = m.suspend() {
-                m.fail(e)
-            }
+            model.borrow_mut().lifecycle(active);
         }
     })
 }
@@ -44,10 +74,7 @@ unsafe extern "C" fn chat_edited(raw: *const c_char) {
         .into_owned();
     MODEL.with(|slot| {
         if let Some(model) = slot.borrow().upgrade() {
-            let mut m = model.borrow_mut();
-            if let Err(e) = m.set_draft(value) {
-                m.fail(e)
-            }
+            model.borrow_mut().queue(move |chat| chat.set_draft(value));
         }
     })
 }
@@ -78,7 +105,19 @@ struct Host {
 impl Host {
     fn action(&mut self, a: Action) {
         let mut m = self.model.borrow_mut();
-        let result = match a {
+        if m.busy() {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if matches!(a, Action::Pair) {
+            drop(m);
+            unsafe { composer_invite(self.bar) };
+            return;
+        }
+        if matches!(a, Action::Open(_) | Action::Back | Action::Refresh) {
+            self.scene.scroll = 0.;
+        }
+        m.queue(move |m| match a {
             Action::Pair => {
                 m.pair();
                 Ok(())
@@ -89,18 +128,12 @@ impl Host {
             }
             Action::Refresh => m.list(false),
             Action::More => m.list(true),
-            Action::Open(id) => {
-                self.scene.scroll = 0.;
-                m.select(&id)
-            }
+            Action::Open(id) => m.select(&id),
             Action::Back => m.back(),
             Action::Older => m.load_older(),
             Action::Review => m.reconcile(),
             Action::Clear => m.acknowledge_review(),
-        };
-        if let Err(e) = result {
-            m.fail(e)
-        }
+        });
         self.tick = Instant::now() + Duration::from_millis(320);
     }
     fn touch(&mut self, c: Contact) {
@@ -117,7 +150,12 @@ impl Host {
         let [x, y] = c.position;
         *drag |= (y - *start).abs() > 7.;
         if *drag && *start >= self.scene.body.y && *start < self.scene.body.y + self.scene.body.h {
-            self.scene.scroll = (self.scene.scroll + y - *prev).clamp(0., self.scene.max_scroll);
+            let delta = if self.model.borrow().selected().is_some() {
+                y - *prev
+            } else {
+                *prev - y
+            };
+            self.scene.scroll = (self.scene.scroll + delta).clamp(0., self.scene.max_scroll);
         }
         *prev = y;
         if c.released || c.cancelled {
@@ -138,8 +176,9 @@ impl NativeHost for Host {
             };
             self.bar = unsafe { composer_attach(handle.ui_view.as_ptr()) };
         }
+        let updated = self.model.borrow_mut().poll();
         let touches = std::mem::take(&mut w.resource_mut::<Touches>().unwrap().0);
-        let mut dirty = !touches.is_empty();
+        let mut dirty = updated || !touches.is_empty();
         for c in touches {
             self.touch(c)
         }
@@ -147,27 +186,34 @@ impl NativeHost for Host {
         let (visible, enabled, draft, state) = {
             let mut m = self.model.borrow_mut();
             if submitted && m.can_send() {
-                let text = m.draft().to_owned();
-                if let Err(e) = m.send(text) {
-                    m.fail(e)
-                }
+                // Read the draft on the worker after all UIKit editing callbacks.
+                m.queue(|chat| {
+                    chat.send(chat.draft().to_owned())?;
+                    #[cfg(feature = "live")]
+                    if chat.error == Some(ChatError::DeliveryUnknown) {
+                        chat.reconcile()?;
+                    }
+                    Ok(())
+                });
                 self.scene.scroll = 0.;
                 dirty = true;
                 self.tick = Instant::now() + Duration::from_millis(600);
             }
-            if Instant::now() >= self.tick
+            if !m.busy()
+                && Instant::now() >= self.tick
                 && (matches!(m.state, State::Connecting | State::Pairing)
                     || (m.state == State::Online && m.pending().is_some() && m.error.is_none()))
             {
-                if let Err(e) = m.tick() {
-                    m.fail(e)
-                }
+                #[cfg(feature = "live")]
+                m.queue(|chat| chat.live_tick());
+                #[cfg(not(feature = "live"))]
+                m.queue(|chat| chat.tick());
                 dirty = true;
                 self.tick = Instant::now() + self.stream_step;
             }
             (
                 m.selected().is_some(),
-                m.can_send(),
+                m.can_send() && !m.busy(),
                 CString::new(m.draft().replace('\0', "")).unwrap(),
                 m.state,
             )
@@ -209,32 +255,42 @@ impl NativeHost for Host {
     }
 }
 pub fn run() {
+    #[cfg(not(feature = "live"))]
     let scenario = std::env::var("MEDOUSA_FIXTURE").unwrap_or_else(|_| "normal".into());
+    #[cfg(not(feature = "live"))]
     let script = Scenario::parse(&scenario).expect("Unknown fixture scenario");
-    let mut dir = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Application Support/Medousa")
-        .join(scenario);
-    // XCTest gets its own run namespace and can cold-launch it again.
-    if let Ok(run) = std::env::var("MEDOUSA_FIXTURE_RUN")
-        && let Ok(id) = uuid::Uuid::parse_str(&run)
-    {
-        dir = dir.join(id.to_string())
-    }
-    let store = Store(dir);
-    let model = Fixture::open(store.clone(), script).and_then(|client| Chat::open(store, client));
+    let base = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/Medousa");
+    #[cfg(feature = "live")]
+    let model = Model::open(Store(base.join("live")));
+    #[cfg(not(feature = "live"))]
+    let model = {
+        let mut dir = base.join(scenario);
+        // XCTest gets its own run namespace and can cold-launch it again.
+        if let Ok(run) = std::env::var("MEDOUSA_FIXTURE_RUN")
+            && let Ok(id) = uuid::Uuid::parse_str(&run)
+        {
+            dir = dir.join(id.to_string())
+        }
+        let store = Store(dir);
+        Model::open(store, script)
+    };
     let mut app = App::new();
-    let Ok(model) = model else {
-        app.world_mut().spawn((
-            Rect {
-                x: 18.,
-                y: 100.,
-                w: 320.,
-                h: 60.,
-            },
-            Label::new(ChatError::Storage.label()),
-        ));
-        rndr::run(app);
-        return;
+    let model = match model {
+        Ok(model) => model,
+        Err(error) => {
+            app.world_mut().spawn((
+                Rect {
+                    x: 18.,
+                    y: 100.,
+                    w: 320.,
+                    h: 60.,
+                },
+                Label::new(error.label()),
+            ));
+            rndr::run(app);
+            return;
+        }
     };
     let model = Rc::new(RefCell::new(model));
     MODEL.with(|slot| *slot.borrow_mut() = Rc::downgrade(&model));
@@ -249,6 +305,9 @@ pub fn run() {
                 metrics: [0.; 6],
                 gesture: None,
                 tick: Instant::now(),
+                #[cfg(feature = "live")]
+                stream_step: Duration::ZERO,
+                #[cfg(not(feature = "live"))]
                 stream_step: Duration::from_millis(if script == Scenario::Away {
                     1900
                 } else {

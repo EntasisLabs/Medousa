@@ -22,7 +22,7 @@ pub enum ChatError {
 impl ChatError {
     pub fn label(self) -> &'static str {
         match self {
-            Self::InvalidInvite => "Invalid fixture invite",
+            Self::InvalidInvite => "Invalid pairing invite",
             Self::AuthRequired => "Pair again: grant revoked",
             Self::Forbidden => "Permission denied",
             Self::IdentityChanged => "Pair again: identity changed",
@@ -32,7 +32,7 @@ impl ChatError {
             Self::InvalidInput => "Check message or selection",
             Self::Incompatible => "Incompatible stream",
             Self::Server(_) => "Workshop request failed",
-            Self::Storage => "Cannot save fixture state",
+            Self::Storage => "Cannot access saved chat data",
             Self::DeliveryUnknown => "Delivery unknown",
         }
     }
@@ -76,8 +76,22 @@ pub trait ChatClient {
     ) -> Result<SessionHistoryResponse>;
     // Only a deliberate submit calls this port.
     fn send(&mut self, intent: &Intent) -> Result<Accepted>;
-    fn follow(&mut self, chat: &SessionRef, turn: &str, after: u64)
-    -> Result<TurnStreamEnvelopeV3>;
+    fn receipt(&self, _intent: &Intent) -> Result<Option<Accepted>> {
+        Ok(None)
+    }
+    fn follow(
+        &mut self,
+        chat: &SessionRef,
+        turn: &str,
+        after: u64,
+    ) -> Result<Option<TurnStreamEnvelopeV3>>;
+    fn terminal(
+        &mut self,
+        _chat: &SessionRef,
+        _turn: &str,
+    ) -> Result<Option<TurnCompletionOutcomeV3>> {
+        Ok(None)
+    }
     fn suspend(&mut self) -> Result<()>;
     fn recover(&mut self, chat: &SessionRef) -> Result<Recovery>;
 }

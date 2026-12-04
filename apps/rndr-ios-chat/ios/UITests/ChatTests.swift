@@ -1,8 +1,9 @@
 import XCTest
 import Vision
 
-final class ChatTests: XCTestCase {
-    let app = XCUIApplication(bundleIdentifier: "org.medousa.fixture-chat")
+class RNDRChatTestCase: XCTestCase {
+    var bundleID: String { "org.medousa.fixture-chat" }
+    lazy var app = XCUIApplication(bundleIdentifier: bundleID)
 
     override func setUp() {
         continueAfterFailure = false
@@ -50,6 +51,9 @@ final class ChatTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: rect.midX, dy: 1 - rect.midY)).tap()
     }
 
+}
+
+final class ChatTests: RNDRChatTestCase {
     func start(_ scenario: String) throws {
         app.launchEnvironment = ["MEDOUSA_FIXTURE": scenario, "MEDOUSA_FIXTURE_RUN": UUID().uuidString]
         app.launch()
@@ -134,5 +138,22 @@ final class ChatTests: XCTestCase {
         try tap("Reviewed - allow new message")
         try find("Chats")
         XCTAssertTrue(app.buttons["send-message"].isEnabled)
+    }
+}
+
+final class LiveSetupTests: RNDRChatTestCase {
+    override var bundleID: String { "org.medousa.rndr-chat" }
+
+    func testSecureInviteEntryRejectsInvalidLink() throws {
+        app.launch()
+        try tap("Pair workshop")
+        let alert = app.alerts.firstMatch
+        let field = alert.secureTextFields["Full pairing invite"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("invalid")
+        alert.buttons["Pair"].tap()
+        try find("Invalid pairing invite")
+        try find("Pair workshop")
     }
 }

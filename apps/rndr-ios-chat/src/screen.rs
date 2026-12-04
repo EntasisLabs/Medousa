@@ -1,7 +1,7 @@
 //! RNDR scene in logical points. Layout and hits share the same rectangles.
 use medousa_fixture_chat::{
-    chat::{Chat, State},
-    client::{ChatClient, ChatError},
+    chat::{ChatView, State},
+    client::ChatError,
 };
 use rndr::*;
 const PAPER: Color = Color::rgb(0.95, 0.96, 0.94);
@@ -74,10 +74,10 @@ impl Scene {
         );
         self.hits.push((r, action));
     }
-    pub fn draw<C: ChatClient>(
+    pub fn draw(
         &mut self,
         w: &mut World,
-        m: &Chat<C>,
+        m: &ChatView,
         [width, height, left, top, right, bottom]: [f32; 6],
     ) {
         self.clear(w);
@@ -107,7 +107,11 @@ impl Scene {
         let title = m.chat_title().unwrap_or(if m.state == State::Online {
             "Chats"
         } else {
-            "Demo workshop"
+            if cfg!(feature = "live") {
+                "Workshop"
+            } else {
+                "Demo workshop"
+            }
         });
         self.text(
             w,
@@ -137,8 +141,26 @@ impl Scene {
             );
             body_top += 34.;
         }
+        if chat && let Some(outcome) = m.outcome_label() {
+            self.text(
+                w,
+                rect(x, body_top, inner, 34.),
+                outcome,
+                style(17., true),
+                ALERT,
+                4,
+            );
+            body_top += 34.;
+        }
         let action = match m.state {
-            State::Unpaired | State::NeedsPairing => Some(("Connect fixture", Action::Pair)),
+            State::Unpaired | State::NeedsPairing => Some((
+                if cfg!(feature = "live") {
+                    "Pair workshop"
+                } else {
+                    "Connect fixture"
+                },
+                Action::Pair,
+            )),
             State::Offline => Some(("Reconnect", Action::Reconnect)),
             State::Online if m.error == Some(ChatError::DeliveryUnknown) => {
                 if m.reviewed {
@@ -147,7 +169,7 @@ impl Scene {
                     Some(("Review workshop history", Action::Review))
                 }
             }
-            State::Online if chat && m.error == Some(ChatError::Missing) => {
+            State::Online if chat && m.error.is_some() && m.pending().is_some() => {
                 Some(("Check history", Action::Review))
             }
             _ => None,
@@ -158,6 +180,10 @@ impl Scene {
         }
         if !chat {
             if m.state == State::Online {
+                self.body = rect(x, body_top, inner, (bottom - body_top).max(0.));
+                self.max_scroll = (m.sessions.len() as f32 * 72. + 54. - self.body.h).max(0.);
+                self.scroll = self.scroll.clamp(0., self.max_scroll);
+                body_top -= self.scroll;
                 if m.sessions.is_empty() {
                     self.text(
                         w,
@@ -171,35 +197,46 @@ impl Scene {
                 }
                 for row in &m.sessions {
                     let r = rect(x, body_top, inner, 60.);
+                    body_top += 72.;
+                    if r.y < self.body.y || r.y + r.h > bottom {
+                        continue;
+                    }
                     self.panel(w, r, WHITE, 12., 1);
                     self.text(
                         w,
-                        rect(x + 14., body_top + 17., inner - 32., 32.),
+                        rect(x + 14., r.y + 17., inner - 32., 32.),
                         row.display_name.as_deref().unwrap_or(&row.session_id),
                         style(19., true),
                         INK,
                         2,
                     );
                     self.hits.push((r, Action::Open(row.session_id.clone())));
-                    body_top += 72.;
                 }
                 let (label, action) = if m.more_chats() {
                     ("More chats", Action::More)
                 } else {
                     ("Refresh chats", Action::Refresh)
                 };
-                self.button(w, rect(x, body_top, inner, 46.), label, action);
+                if body_top >= self.body.y && body_top + 46. <= bottom {
+                    self.button(w, rect(x, body_top, inner, 46.), label, action);
+                }
             } else if m.state == State::Unpaired {
                 self.text(
                     w,
                     rect(x, body_top, inner, 90.),
-                    "Try chat with a local fixture workshop.",
+                    if cfg!(feature = "live") {
+                        "Use a full pairing invite from your workshop."
+                    } else {
+                        "Try chat with a local fixture workshop."
+                    },
                     style(17., false),
                     MUTED,
                     1,
                 );
             }
-            self.body = Rect::default();
+            if m.state != State::Online {
+                self.body = Rect::default();
+            }
             return;
         }
         // The header and composer masks keep partial bubbles inside the viewport.

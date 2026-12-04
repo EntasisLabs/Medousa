@@ -252,6 +252,7 @@ impl ChatClient for Fixture {
                 catalog: None,
                 origin_surface: None,
                 has_code_work: false,
+                sidebar: Default::default(),
             }],
             next_cursor: next,
         })
@@ -359,7 +360,7 @@ impl ChatClient for Fixture {
         chat: &SessionRef,
         turn: &str,
         after: u64,
-    ) -> Result<TurnStreamEnvelopeV3> {
+    ) -> Result<Option<TurnStreamEnvelopeV3>> {
         self.check(chat)?;
         let index = self
             .db
@@ -405,7 +406,9 @@ impl ChatClient for Fixture {
             }
             _ => return Err(ChatError::Missing),
         };
-        TurnStreamEnvelopeV3::new(turn, seq, Utc::now(), event).map_err(|_| ChatError::Incompatible)
+        TurnStreamEnvelopeV3::new(turn, seq, Utc::now(), event)
+            .map(Some)
+            .map_err(|_| ChatError::Incompatible)
     }
     fn suspend(&mut self) -> Result<()> {
         if self.scenario == Scenario::Away {
