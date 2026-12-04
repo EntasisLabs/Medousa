@@ -170,6 +170,9 @@ conversation, note, file, review, canvas, or shell.
   Groups can mix chat, shell, note, code, review, and Create tabs. Split sashes
   resize nested groups. **Zoom / restore pane** temporarily expands the focused
   group without changing the arrangement.
+- When the tabs extend past the edge of a pane, hover over the tab row and
+  scroll the mouse wheel or swipe sideways on a trackpad to see more tabs.
+  Click a tab to select it.
 - Select **Save arrangement** to save geometry under the name field's value.
   Saved layouts are reusable split/group arrangements, not copies of resources;
   applying one retains the desktop's current tabs.

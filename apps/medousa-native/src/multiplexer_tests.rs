@@ -104,6 +104,62 @@ fn tab(w: &World, resource: &Resource) -> u64 {
 }
 
 #[test]
+fn workspace_tab_wheel_scrolls_only_the_hovered_strip_without_selecting_a_tab() {
+    let mut app = fixture();
+    enter(&mut app);
+    let model = &mut app.world_mut().resource_mut::<State>().unwrap().model;
+    for n in 0..24 {
+        model
+            .open(
+                Resource::Chat {
+                    session_id: format!("session-{n}"),
+                    workshop_id: "workshop".into(),
+                },
+                format!("Workspace session {n}"),
+            )
+            .unwrap();
+    }
+    sync(app.world_mut());
+    for _ in 0..4 {
+        app.update();
+    }
+    let state = app.world().resource::<State>().unwrap();
+    let strip = state.chrome.as_ref().unwrap().groups[0].strip.unwrap();
+    let selected = state.model.active().groups[0].active_tab;
+    let port = strip.scroll;
+    let rect = *app.world().get::<Rect>(port).unwrap();
+    let inside = [rect.x + rect.w * 0.5, rect.y + rect.h * 0.5];
+    let scroll = *app.world().get::<Scroll>(port).unwrap();
+    assert!(scroll.content[0] - rect.w > 64.);
+    assert!(!app.world().has::<ScrollIndicator>(port));
+    let step = if scroll.offset[0] < -64. { 32. } else { -32. };
+    let mut wheel = |position, delta| {
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.position = position;
+        input.scroll = delta;
+        app.update();
+        app.world().get::<Scroll>(port).unwrap().offset[0]
+    };
+    assert_eq!(wheel(inside, [0., step]), scroll.offset[0] + step);
+    assert_eq!(
+        wheel([inside[0], rect.y + rect.h + 30.], [0., step]),
+        scroll.offset[0] + step
+    );
+    assert_eq!(wheel(inside, [-step, 0.]), scroll.offset[0]);
+    assert_eq!(
+        app.world()
+            .resource::<State>()
+            .unwrap()
+            .model
+            .active()
+            .groups[0]
+            .active_tab,
+        selected
+    );
+    assert!(!app.world().has::<ScrollIndicator>(port));
+}
+
+#[test]
 fn arrangement_changes_keep_canonical_chat_roots_and_source_documents() {
     let mut app = fixture();
     let a = chat(&mut app, "chat-a", "draft A: keep undo and ownership");

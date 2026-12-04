@@ -1526,6 +1526,8 @@ fn build(w: &mut World, s: &mut State, parent: Entity, node: &SplitNode, path: V
                     TabId(g.active_tab.unwrap()),
                 )
                 .unwrap();
+                w.insert(h.scroll, HorizontalWheel);
+                w.insert(h.scroll, rndr_ui::collections::NoScrollIndicator);
                 // The strip's bar becomes the pane header, styled like the
                 // titlebar's tabs; its body and drop targets are unchanged.
                 let bar = w.get::<Parent>(h.scroll).unwrap().entity;
