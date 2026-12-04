@@ -232,6 +232,7 @@ fn native_calendar_visual_acceptance() {
         (760, 850, false, Mode::Month, false, "month-narrow"),
         (1200, 900, true, Mode::Month, false, "month-light"),
         (1200, 850, false, Mode::Week, false, "week"),
+        (760, 850, false, Mode::Week, false, "week-narrow"),
         (1200, 900, false, Mode::Day, false, "day-dark"),
         (1200, 900, false, Mode::Month, false, "buttons-hover"),
         (1200, 900, false, Mode::Month, false, "buttons-press"),
@@ -397,6 +398,8 @@ async fn create_reopen_edit_reload_delete_over_typed_http() {
                     Err(e) => panic!("missing {expected}: {e}"),
                 }
             };
+            // macOS hands on the listener's non-blocking mode.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(StdDuration::from_secs(3)))
                 .unwrap();
@@ -755,7 +758,7 @@ fn calendar_chrome_is_collapsed_and_day_selection_drives_the_sidebar() {
 
 #[test]
 fn picking_in_a_month_moves_the_day_and_opens_events_without_rebuilding() {
-    use rndr_ui::{MonthPick, MonthPicked};
+    use rndr_ui::{CalendarPick, CalendarPicked};
     let mut app = seeded();
     for _ in 0..3 {
         app.update();
@@ -767,7 +770,7 @@ fn picking_in_a_month_moves_the_day_and_opens_events_without_rebuilding() {
     let (_, _, months) = state(&app);
     let at = |d: &str| view::date(date(d));
     let pick = |app: &mut App, control, pick| {
-        send(app.world_mut(), MonthPicked { control, pick });
+        send(app.world_mut(), CalendarPicked { control, pick });
         for _ in 0..2 {
             app.update();
         }
@@ -776,7 +779,7 @@ fn picking_in_a_month_moves_the_day_and_opens_events_without_rebuilding() {
     pick(
         &mut app,
         months.picker.root,
-        MonthPick::Day(at("2026-11-20")),
+        CalendarPick::Day(at("2026-11-20")),
     );
     assert_eq!(state(&app).0, date("2026-11-20"));
     // The month is already loaded, and neither calendar was replaced.
@@ -789,28 +792,104 @@ fn picking_in_a_month_moves_the_day_and_opens_events_without_rebuilding() {
     pick(
         &mut app,
         months.picker.root,
-        MonthPick::Day(at("2026-12-24")),
+        CalendarPick::Day(at("2026-12-24")),
     );
     assert!(loading(&app));
 
     pick(
         &mut app,
         months.view.root,
-        MonthPick::More(at("2026-11-18")),
+        CalendarPick::More(at("2026-11-18")),
     );
     assert_eq!(
         (state(&app).0, state(&app).1),
         (date("2026-11-18"), Mode::Day)
     );
-    pick(&mut app, months.view.root, MonthPick::Event(0));
+    pick(&mut app, months.view.root, CalendarPick::Event(0));
     let s = app.world().resource::<State>().unwrap();
     let draft = s.draft.as_ref().unwrap();
     assert_eq!(draft.original.as_ref().unwrap().uid, "fixture");
 }
+#[test]
+fn the_hour_grid_opens_events_and_follows_the_clock() {
+    let at = |h, m| Some(date("2026-11-18").and_hms_opt(h, m, 5).unwrap());
+    CLOCK.set(at(10, 0));
+    let mut app = seeded();
+    let mut night = event();
+    (night.uid, night.summary) = ("night".into(), "Night train".into());
+    night.dtstart = bound("2026-11-18", "22:00", false).unwrap();
+    night.dtend = Some(bound("2026-11-19", "00:00", false).unwrap());
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    s.events = vec![night];
+    act(app.world_mut(), Action::Mode(Mode::Week));
+    let frames = |app: &mut App| {
+        for _ in 0..4 {
+            app.update();
+        }
+    };
+    frames(&mut app);
+    let grid = |app: &App| {
+        app.world()
+            .resource::<State>()
+            .unwrap()
+            .months
+            .unwrap()
+            .hours
+    };
+    let hours = grid(&app);
+    let rect = |app: &App, e| *app.world().get::<Rect>(e).unwrap();
+    let column = |app: &App, d| {
+        let day = hours.day(app.world(), view::date(date(d))).unwrap();
+        rect(app, day.unwrap())
+    };
+    // A midnight end stays on its own day, with the port showing ten o'clock.
+    let wednesday = column(&app, "2026-11-18");
+    let y = wednesday.y + wednesday.h / 24. * 10.;
+    let port = rect(&app, hours.port);
+    assert!(y > port.y && y < port.y + port.h);
+    let block = labelled(app.world(), "Night train");
+    let end = rect(&app, app.world().get::<Parent>(block).unwrap().entity);
+    assert!((end.y + end.h - wednesday.y - wednesday.h).abs() < 2.);
+    assert_eq!(
+        hours.pick_at(app.world(), block),
+        Some(rndr_ui::CalendarPick::Event(0))
+    );
+
+    let minute = |app: &App| app.world().resource::<State>().unwrap().minute;
+    assert_eq!(minute(&app), date("2026-11-18").and_hms_opt(10, 0, 0));
+    CLOCK.set(at(10, 1));
+    frames(&mut app);
+    assert_eq!(minute(&app), date("2026-11-18").and_hms_opt(10, 1, 0));
+    assert!(app.world().is_alive(block));
+
+    send(
+        app.world_mut(),
+        rndr_ui::CalendarPicked {
+            control: hours.root,
+            pick: rndr_ui::CalendarPick::Event(0),
+        },
+    );
+    frames(&mut app);
+    let s = app.world().resource::<State>().unwrap();
+    let draft = s.draft.as_ref().unwrap();
+    assert_eq!(draft.original.as_ref().unwrap().uid, "night");
+    // The editor covers the grid, which stops following the clock.
+    assert_eq!(minute(&app), None);
+    act(app.world_mut(), Action::Cancel);
+    frames(&mut app);
+    assert_eq!(grid(&app), hours);
+}
 fn labelled(w: &World, text: &str) -> Entity {
     let main = w.resource::<State>().unwrap().main;
     let found = |e: &Entity| {
-        w.get::<Label>(*e).unwrap().text.contains(text) && crate::surfaces::descendant(w, *e, main)
+        let mut up = Some(*e);
+        while let Some(at) = up.filter(|at| *at != main) {
+            if w.has::<Hidden>(at) {
+                return false;
+            }
+            up = w.get::<Parent>(at).map(|p| p.entity);
+        }
+        up.is_some() && w.get::<Label>(*e).unwrap().text.contains(text)
     };
     w.entities_with::<Label>().into_iter().find(found).unwrap()
 }
@@ -871,6 +950,7 @@ fn event_menu_visual_acceptance() {
 #[ignore = "GPU capture of the calendar over a wallpaper"]
 fn calendar_over_glass_visual_acceptance() {
     use crate::shell_appearance::{self, Edit, Finish};
+    CLOCK.set(Some(date("2026-11-18").and_hms_opt(11, 20, 0).unwrap()));
     let dir = tempfile::tempdir().unwrap();
     for (mode, name) in [
         (Mode::Month, "month"),
@@ -900,6 +980,26 @@ fn calendar_over_glass_visual_acceptance() {
             e.uid = format!("busy-{hour}");
             e.dtstart = bound("2026-11-26", &format!("{hour:02}:00"), false).unwrap();
             e.dtend = Some(e.dtstart + Duration::hours(1));
+            let s = app.world_mut().resource_mut::<State>().unwrap();
+            s.events.push(e);
+        }
+        for (i, (title, day, from, to)) in [
+            ("Standup", "2026-11-18", "09:30", "09:45"),
+            ("Design review", "2026-11-18", "10:00", "11:30"),
+            ("Call with Sam", "2026-11-18", "10:30", "11:00"),
+            ("Lunch", "2026-11-18", "12:00", "13:00"),
+            ("Writing", "2026-11-16", "09:00", "12:00"),
+            ("Planning", "2026-11-20", "13:00", "14:30"),
+            ("Budget", "2026-11-20", "13:30", "15:00"),
+            ("Interview", "2026-11-20", "14:00", "15:00"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = event();
+            (e.uid, e.summary) = (format!("timed-{i}"), title.into());
+            e.dtstart = bound(day, from, false).unwrap();
+            e.dtend = Some(bound(day, to, false).unwrap());
             let s = app.world_mut().resource_mut::<State>().unwrap();
             s.events.push(e);
         }

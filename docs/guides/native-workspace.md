@@ -661,13 +661,15 @@ actions remain separate follow-up work; this workspace is Forge Reviews.
 
 The native Calendar surface reads and writes `calendar/personal.ics` through the
 connected workshop daemon; it never opens a separate device-local calendar file.
-Month shows six weeks, with longer events running across their days; Day and
-Week list events in order. The arrows and **Today** move through the selected
+Month shows six weeks, with longer events running across their days. Week and
+Day show events at their hours: overlapping ones sit side by side, all-day ones
+sit above the hours, and a line marks the current time. The arrows and **Today** move through the selected
 view. Click a day to select it, or an event to open it. A crowded day ends with
 a count such as **4 more**, which opens that day. Right-click a day or an event
 for more. The sidebar has a small month with a dot on each day that has events,
 and a list of the events in view. In either month, the arrow keys move by day
-and week, and Page Up and Page Down by month.
+and week, and Page Up and Page Down by month. On the day names above the hours,
+the left and right arrows move by day.
 The **Calendar** control reveals the daemon calendar source path.
 
 The first native editor supports title, start/end, all-day, location, and
@@ -692,9 +694,7 @@ six-week Month grid—not a global calendar search. Results retain their origina
 event identity for editing. **Clear search** restores the normal view. The query
 is retained when changing dates or returning from an event editor.
 
-This is not full Tauri parity. Week/Day remain chronological agendas, as in the
-current reference app; the reference Week view additionally uses side-by-side
-day columns. Recurring occurrences are visible but read-only
+This is not full Tauri parity. Recurring occurrences are visible but read-only
 because the current update endpoint addresses the series by UID. Recurrence
 editing, native notification delivery, task-reminder integration, global search,
 drag/resizing, and native `.ics`

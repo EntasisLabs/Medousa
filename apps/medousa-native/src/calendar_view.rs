@@ -1,8 +1,8 @@
 use super::*;
 use crate::native_style as visual;
 use rndr_ui::{
-    CalendarDate, MonthEvent, MonthHandle, MonthPick, MonthPicker, MonthProps, MonthView,
-    Typography, UiId,
+    CalendarDate, CalendarItem, CalendarPick, HourGrid, HourProps, MonthPicker, MonthProps,
+    MonthView, Typography, UiId,
     controls::{self, ButtonProps},
     text,
 };
@@ -26,6 +26,7 @@ pub(super) fn slots(w: &mut World, side: Entity, main: Entity) -> Slots {
         agenda: region(side, Size::Fill, 4.),
         head: region(main, Size::Hug, 8.),
         month: region(main, Size::Fill, 0.),
+        hours: region(main, Size::Fill, 0.),
         body: region(main, Size::Fill, 8.),
     }
 }
@@ -36,29 +37,39 @@ pub(super) fn naive(date: CalendarDate) -> NaiveDate {
     let (year, month, day) = date.ymd();
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
 }
-/// The sidebar's month and the main one, in place.
+fn items(s: &State) -> Vec<CalendarItem> {
+    let item = |(i, e): (usize, &CalendarEvent)| {
+        let (first, last) = span(e);
+        CalendarItem {
+            id: i as u64,
+            title: e.summary.clone(),
+            time: time(e),
+            first: date(first),
+            last: date(last),
+            minutes: (!e.all_day).then(|| {
+                let end = e.dtend.unwrap_or(e.dtstart).with_timezone(&Local);
+                let end = if end.date_naive() > last {
+                    1440
+                } else {
+                    minute(end.naive_local())
+                };
+                [minute(e.dtstart.with_timezone(&Local).naive_local()), end]
+            }),
+        }
+    };
+    s.events.iter().enumerate().map(item).collect()
+}
+fn minute(at: NaiveDateTime) -> u16 {
+    (at.hour() * 60 + at.minute()) as u16
+}
+/// The sidebar's month, the main one and the hour grid, in place.
 fn months(w: &mut World, s: &mut State, slots: Slots) {
     let props = MonthProps {
         selected: Some(date(s.day)),
-        today: Some(date(Local::now().date_naive())),
+        today: Some(date(clock().date())),
         enabled: s.draft.is_none() && s.mutation.is_none(),
         ..MonthProps::new("Choose a day", date(s.day))
     };
-    let events: Vec<_> = s
-        .events
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let (first, last) = span(e);
-            MonthEvent {
-                id: i as u64,
-                title: e.summary.clone(),
-                time: if e.all_day { String::new() } else { time(e) },
-                first: date(first),
-                last: date(last),
-            }
-        })
-        .collect();
     let start = grid(s.day);
     let busy: Vec<_> = (0..42)
         .map(|i| start + Duration::days(i))
@@ -68,32 +79,76 @@ fn months(w: &mut World, s: &mut State, slots: Slots) {
     let picker = MonthPicker::mount(w, slots.picker, UiId(1), props.clone(), &busy).unwrap();
     let label = s.day.format("%B %Y").to_string();
     let props = MonthProps { label, ..props };
-    let view = MonthView::mount(w, slots.month, UiId(1), props, &events).unwrap();
+    let view = MonthView::mount(w, slots.month, UiId(1), props, &items(s)).unwrap();
+    let hours = hours(w, s, slots);
     if s.months.is_none() {
         visual::frosted_sheet(w, view.sheet);
+        visual::frosted_sheet(w, hours.sheet);
         for month in [picker, view] {
-            crate::menus::attach(w, month.root, move |w| month_menu(w, month));
+            attach_menu(w, month.root, move |w, e| month.pick_at(w, e));
         }
+        attach_menu(w, hours.root, move |w, e| hours.pick_at(w, e));
     }
-    s.months = Some(Months { picker, view });
+    s.months = Some(Months {
+        picker,
+        view,
+        hours,
+    });
+}
+fn hours(w: &mut World, s: &State, slots: Slots) -> rndr_ui::HourHandle {
+    let (first, days) = match s.mode {
+        Mode::Day => (s.day, 1),
+        _ => (week(s.day), 7),
+    };
+    let now = clock();
+    let props = HourProps {
+        selected: Some(date(s.day)),
+        now: Some((date(now.date()), minute(now))),
+        enabled: s.draft.is_none() && s.mutation.is_none(),
+        ..HourProps::new("Hours", date(first), days)
+    };
+    HourGrid::mount(w, slots.hours, UiId(1), props, &items(s)).unwrap()
+}
+/// Keep the current time moving while the hour grid shows.
+pub(super) fn tick(w: &mut World, s: &mut State) {
+    let Some(slots) = s.slots.filter(|slots| !w.has::<Hidden>(slots.hours)) else {
+        s.minute = None;
+        return;
+    };
+    let now = clock();
+    let minute = now
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(now);
+    if s.minute == Some(minute) {
+        return;
+    }
+    s.minute = Some(minute);
+    hours(w, s, slots);
+    let left = std::time::Duration::from_secs(u64::from(60 - now.second().min(59)));
+    after(w, left, Minute).detach();
 }
 /// What the day or event under the pointer offers.
-fn month_menu(w: &mut World, month: MonthHandle) -> Menu {
-    let at = w.resource::<Input>().map(|i| i.pointer.position);
-    match at
-        .and_then(|[x, y]| hit_test(w, x, y))
-        .and_then(|e| month.pick_at(w, e))
-    {
-        Some(MonthPick::Day(d) | MonthPick::More(d)) => day_menu(w, naive(d)),
-        Some(MonthPick::Event(i)) => match w.resource::<State>().unwrap().events.get(i as usize) {
-            Some(e) => {
-                let e = e.clone();
-                event_menu(w, &e)
+fn attach_menu(
+    w: &mut World,
+    root: Entity,
+    pick_at: impl Fn(&World, Entity) -> Option<CalendarPick> + Send + Sync + 'static,
+) {
+    crate::menus::attach(w, root, move |w| {
+        let at = w.resource::<Input>().map(|i| i.pointer.position);
+        let under = at.and_then(|[x, y]| hit_test(w, x, y));
+        match under.and_then(|e| pick_at(w, e)) {
+            Some(CalendarPick::Day(d) | CalendarPick::More(d)) => day_menu(w, naive(d)),
+            Some(CalendarPick::Event(i)) => {
+                let events = &w.resource::<State>().unwrap().events;
+                match events.get(i as usize).cloned() {
+                    Some(e) => event_menu(w, &e),
+                    None => Menu::default(),
+                }
             }
             None => Menu::default(),
-        },
-        None => Menu::default(),
-    }
+        }
+    });
 }
 fn panel(w: &mut World, p: Entity, l: Layout) -> Entity {
     let e = w.spawn((l,));
@@ -147,7 +202,7 @@ fn attach_event(w: &mut World, row: Entity, e: &CalendarEvent) {
     let e = e.clone();
     crate::menus::attach(w, row, move |w| event_menu(w, &e));
 }
-/// An event as a row: in the sidebar, a day's agenda or search results.
+/// An event as a row: in the sidebar or search results.
 fn event(w: &mut World, p: Entity, s: &mut State, i: usize) {
     let e = &s.events[i];
     let repeats = if repeats(e) { " · repeats" } else { "" };
@@ -165,30 +220,6 @@ fn event(w: &mut World, p: Entity, s: &mut State, i: usize) {
     w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
     attach_event(w, h.root, &s.events[i]);
     s.actions.insert(id, Action::Open(i));
-}
-fn agenda(w: &mut World, p: Entity, s: &mut State, day: NaiveDate) {
-    label(
-        w,
-        p,
-        &day.format("%A, %B %e").to_string(),
-        Typography::Emphasis,
-    );
-    let indices: Vec<_> = s
-        .events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| on_day(e, day))
-        .map(|(i, _)| i)
-        .collect();
-    if indices.is_empty() {
-        label(w, p, "No events planned", Typography::Secondary);
-    }
-    for i in indices {
-        event(w, p, s, i);
-        if let Some(location) = s.events[i].location.clone().filter(|l| !l.is_empty()) {
-            label(w, p, &location, Typography::Secondary);
-        }
-    }
 }
 fn tool(w: &mut World, p: Entity, s: &mut State, icon: Icon, name: &str, a: Action, enabled: bool) {
     let id = next();
@@ -626,15 +657,19 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     sidebar(w, s, slots);
     header(w, s, slots.head);
     months(w, s, slots);
-    let month = s.mode == Mode::Month && s.draft.is_none() && s.search.is_empty();
-    let (shown, hidden) = if month {
-        (slots.month, slots.body)
-    } else {
-        (slots.body, slots.month)
+    let shown = match s.mode {
+        _ if s.draft.is_some() || !s.search.is_empty() => slots.body,
+        Mode::Month => slots.month,
+        Mode::Week | Mode::Day => slots.hours,
     };
-    w.remove::<Hidden>(shown);
-    w.insert(hidden, Hidden);
-    if !month {
+    for region in [slots.month, slots.hours, slots.body] {
+        if region == shown {
+            w.remove::<Hidden>(region);
+        } else {
+            w.insert(region, Hidden);
+        }
+    }
+    if shown == slots.body {
         let main = col(w, slots.body);
         w.get_mut::<Layout>(main).unwrap().height = Size::Fill;
         w.insert(main, Scroll::default());
@@ -718,59 +753,48 @@ fn header(w: &mut World, s: &mut State, p: Entity) {
         label(w, p, &s.message.clone(), Typography::Secondary);
     }
 }
-/// Everything the month view does not show: the editor, search results and
-/// the day and week agendas.
+/// What takes the calendar's place: the editor and search results.
 fn body(w: &mut World, main: Entity, s: &mut State) {
     if s.draft.is_some() {
         editor(w, main, s);
         return;
     }
-    if !s.search.is_empty() {
+    label(
+        w,
+        main,
+        &format!(
+            "Results for ‘{}’ · current {} view only",
+            s.search,
+            match s.mode {
+                Mode::Month => "Month",
+                Mode::Week => "Week",
+                Mode::Day => "Day",
+            }
+        ),
+        Typography::Emphasis,
+    );
+    let indices: Vec<_> = s
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| search_matches(s, e))
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
         label(
             w,
             main,
-            &format!(
-                "Results for ‘{}’ · current {} view only",
-                s.search,
-                match s.mode {
-                    Mode::Month => "Month",
-                    Mode::Week => "Week",
-                    Mode::Day => "Day",
-                }
-            ),
-            Typography::Emphasis,
+            "No matching events in this view",
+            Typography::Secondary,
         );
-        let indices: Vec<_> = s
-            .events
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| search_matches(s, e))
-            .map(|(i, _)| i)
-            .collect();
-        if indices.is_empty() {
-            label(
-                w,
-                main,
-                "No matching events in this view",
-                Typography::Secondary,
-            );
-        }
-        for i in indices {
-            label(
-                w,
-                main,
-                &event_day(&s.events[i]).format("%a, %b %e, %Y").to_string(),
-                Typography::Secondary,
-            );
-            event(w, main, s, i);
-        }
-        return;
     }
-    let (from, count) = period(s);
-    for i in 0..count {
-        agenda(w, main, s, from + Duration::days(i));
-        if count > 1 {
-            visual::rule(w, main);
-        }
+    for i in indices {
+        label(
+            w,
+            main,
+            &event_day(&s.events[i]).format("%a, %b %e, %Y").to_string(),
+            Typography::Secondary,
+        );
+        event(w, main, s, i);
     }
 }

@@ -1,7 +1,9 @@
 //! Retained personal calendar. Dates are local for timed events and UTC calendar
 //! dates for all-day events. Only the workshop daemon reads/writes calendar files.
 use crate::menus::Menu;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+};
 use medousa_sdk::MedousaClient;
 use medousa_types::{
     CalendarAlarm, CalendarEvent, CalendarListQuery, CalendarListResponse, CalendarWriteRequest,
@@ -15,6 +17,19 @@ use std::{
 #[path = "calendar_view.rs"]
 mod view;
 static NEXT: AtomicU64 = AtomicU64::new(0x4341_0000);
+#[cfg(test)]
+thread_local!(static CLOCK: std::cell::Cell<Option<NaiveDateTime>> = const { std::cell::Cell::new(None) });
+/// The local time, which tests can hold still.
+fn clock() -> NaiveDateTime {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.get() {
+        return now;
+    }
+    Local::now().naive_local()
+}
+/// Woken as a minute passes, to move the current time in the hour grid.
+struct Minute;
+impl Event for Minute {}
 fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -242,7 +257,7 @@ fn shift(day: NaiveDate, mode: Mode, n: i32) -> NaiveDate {
         }
     }
 }
-/// Regions that stay while their contents are redrawn. The two months stay
+/// Regions that stay while their contents are redrawn. The calendars stay
 /// whole, so a pick moves within them instead of rebuilding the view.
 #[derive(Clone, Copy)]
 struct Slots {
@@ -251,17 +266,21 @@ struct Slots {
     agenda: Entity,
     head: Entity,
     month: Entity,
+    hours: Entity,
     body: Entity,
 }
 #[derive(Clone, Copy)]
 struct Months {
     picker: rndr_ui::MonthHandle,
     view: rndr_ui::MonthHandle,
+    hours: rndr_ui::HourHandle,
 }
 struct State {
     root: Entity,
     slots: Option<Slots>,
     months: Option<Months>,
+    /// What the hour grid shows as now, while it shows.
+    minute: Option<NaiveDateTime>,
     main: Entity,
     mode: Mode,
     day: NaiveDate,
@@ -341,6 +360,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         root,
         slots: Some(slots),
         months: None,
+        minute: None,
         main,
         mode: Mode::Month,
         day: Local::now().date_naive(),
@@ -393,23 +413,23 @@ pub fn can_deactivate(w: &World) -> bool {
             .all(|e| !w.has::<ImePreview>(*e))
     })
 }
-/// Days and events picked in either month.
+/// Days and events picked in any of the calendars.
 fn picked(w: &mut World) {
     let Some(months) = w.resource::<State>().and_then(|s| s.months) else {
         return;
     };
-    let picks: Vec<_> = events::<rndr_ui::MonthPicked>(w)
+    let picks: Vec<_> = events::<rndr_ui::CalendarPicked>(w)
         .iter()
-        .filter(|p| [months.picker.root, months.view.root].contains(&p.control))
+        .filter(|p| [months.picker.root, months.view.root, months.hours.root].contains(&p.control))
         .map(|p| p.pick)
         .collect();
     for pick in picks {
         run(
             w,
             match pick {
-                rndr_ui::MonthPick::Day(d) => Action::Day(view::naive(d)),
-                rndr_ui::MonthPick::More(d) => Action::Show(view::naive(d)),
-                rndr_ui::MonthPick::Event(i) => Action::Open(i as usize),
+                rndr_ui::CalendarPick::Day(d) => Action::Day(view::naive(d)),
+                rndr_ui::CalendarPick::More(d) => Action::Show(view::naive(d)),
+                rndr_ui::CalendarPick::Event(i) => Action::Open(i as usize),
             },
         );
     }
@@ -433,6 +453,7 @@ pub fn sync(w: &mut World) {
         view::render(w, &mut s);
         s.redraw = false;
     }
+    view::tick(w, &mut s);
     w.insert_resource(s);
 }
 // Only used while the real state is temporarily borrowed out for UI building.
@@ -441,6 +462,7 @@ fn empty_state(root: Entity) -> State {
         root,
         slots: None,
         months: None,
+        minute: None,
         main: root,
         mode: Mode::Month,
         day: Local::now().date_naive(),
