@@ -286,6 +286,11 @@ fn native_calendar_visual_acceptance() {
         for _ in 0..6 {
             rndr_paint::frame(&mut app);
         }
+        // The month glides in.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for _ in 0..3 {
+            rndr_paint::frame(&mut app);
+        }
         if name.starts_with("buttons-") {
             let root = app
                 .world()
@@ -331,19 +336,16 @@ fn native_calendar_visual_acceptance() {
         let rect = app.world().get::<Rect>(root).unwrap();
         assert!(rect.x >= 0. && rect.x + rect.w <= width as f32 + 1.);
         if name.starts_with("month-") {
-            let cells: Vec<_> = app
+            let month = app
                 .world()
-                .query::<Semantics>()
-                .into_iter()
-                .filter(|(_, sem)| {
-                    sem.name
-                        .as_deref()
-                        .is_some_and(|n| n.starts_with("Select "))
-                })
-                .filter(|(e, _)| crate::surfaces::descendant(app.world(), *e, root))
-                .collect();
-            assert_eq!(cells.len(), 42);
-            for (e, _) in cells {
+                .resource::<State>()
+                .unwrap()
+                .months
+                .unwrap()
+                .view;
+            for day in 0..42 {
+                let day = view::date(date("2026-11-01") + Duration::days(day));
+                let e = month.day(app.world(), day).unwrap().unwrap();
                 let r = app.world().get::<Rect>(e).unwrap();
                 assert!(
                     r.y >= rect.y && r.y + r.h <= rect.y + rect.h + 1.,
@@ -745,87 +747,65 @@ fn calendar_chrome_is_collapsed_and_day_selection_drives_the_sidebar() {
     assert!(
         w.query::<Label>()
             .iter()
-            .any(|(e, l)| l.text == "WED, NOV 18" && crate::surfaces::descendant(w, *e, side))
+            .any(|(e, l)| l.text == "Wed, Nov 18" && crate::surfaces::descendant(w, *e, side))
     );
     act(w, Action::ToggleSource);
     assert!(w.resource::<State>().unwrap().show_source);
 }
 
 #[test]
-fn calendar_buttons_paint_solid_faces_without_overriding_focus_layers() {
-    use rndr_ui::{Token, UiStyle};
+fn picking_in_a_month_moves_the_day_and_opens_events_without_rebuilding() {
+    use rndr_ui::{MonthPick, MonthPicked};
     let mut app = seeded();
-    for dark in [true, false] {
-        publish_system_appearance(
-            app.world_mut(),
-            SystemAppearance {
-                dark: Some(dark),
-                ..Default::default()
-            },
-        );
-        for _ in 0..3 {
-            app.update();
-        }
-        let root = app
-            .world()
-            .query::<Semantics>()
-            .iter()
-            .find(|(_, sem)| sem.name.as_deref() == Some("Month"))
-            .map(|(e, _)| *e)
-            .unwrap();
-        let label = app
-            .world()
-            .query::<Label>()
-            .iter()
-            .find(|(e, label)| {
-                label.text == "Month" && crate::surfaces::descendant(app.world(), *e, root)
-            })
-            .map(|(e, _)| *e)
-            .unwrap();
-        let face = app.world().get::<Parent>(label).unwrap().entity;
-        let border = app.world().get::<Parent>(face).unwrap().entity;
-        let gap = app.world().get::<Parent>(border).unwrap().entity;
-        assert!(
-            app.world().get::<UiStyle>(root).is_none(),
-            "no selected plane behind the control"
-        );
-        for token in [Token::Selected, Token::ControlHover, Token::ControlPressed] {
-            let rect = *app.world().get::<Rect>(root).unwrap();
-            let input = app.world_mut().resource_mut::<Input>().unwrap();
-            input.pointer.position = if token == Token::Selected {
-                [-100., -100.]
-            } else {
-                [rect.x + rect.w / 2., rect.y + rect.h / 2.]
-            };
-            input.pointer.button = PointerButton::Left;
-            input.pointer.pressed = token == Token::ControlPressed;
-            input.pointer.down = token == Token::ControlPressed;
-            input.pointer.press_at =
-                (token == Token::ControlPressed).then_some(input.pointer.position);
-            app.update();
-            for entity in [border, face] {
-                assert_eq!(
-                    app.world().get::<UiStyle>(entity).unwrap().background,
-                    Some(token.into())
-                );
-            }
-        }
-        request_focus(app.world_mut(), root);
-        app.world_mut()
-            .resource_mut::<Input>()
-            .unwrap()
-            .pointer
-            .down = false;
-        app.world_mut()
-            .resource_mut::<Input>()
-            .unwrap()
-            .pointer
-            .pressed = false;
+    for _ in 0..3 {
         app.update();
-        assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(root));
-        assert!(app.world().get::<UiStyle>(root).is_none());
-        assert!(app.world().get::<UiStyle>(gap).is_none());
     }
+    let state = |app: &App| {
+        let s = app.world().resource::<State>().unwrap();
+        (s.day, s.mode, s.months.unwrap())
+    };
+    let (_, _, months) = state(&app);
+    let at = |d: &str| view::date(date(d));
+    let pick = |app: &mut App, control, pick| {
+        send(app.world_mut(), MonthPicked { control, pick });
+        for _ in 0..2 {
+            app.update();
+        }
+    };
+    let cell = months.picker.day(app.world(), at("2026-11-20")).unwrap();
+    pick(
+        &mut app,
+        months.picker.root,
+        MonthPick::Day(at("2026-11-20")),
+    );
+    assert_eq!(state(&app).0, date("2026-11-20"));
+    // The month is already loaded, and neither calendar was replaced.
+    let loading = |app: &App| app.world().resource::<State>().unwrap().read.is_some();
+    assert!(!loading(&app));
+    assert_eq!(
+        months.picker.day(app.world(), at("2026-11-20")).unwrap(),
+        cell
+    );
+    pick(
+        &mut app,
+        months.picker.root,
+        MonthPick::Day(at("2026-12-24")),
+    );
+    assert!(loading(&app));
+
+    pick(
+        &mut app,
+        months.view.root,
+        MonthPick::More(at("2026-11-18")),
+    );
+    assert_eq!(
+        (state(&app).0, state(&app).1),
+        (date("2026-11-18"), Mode::Day)
+    );
+    pick(&mut app, months.view.root, MonthPick::Event(0));
+    let s = app.world().resource::<State>().unwrap();
+    let draft = s.draft.as_ref().unwrap();
+    assert_eq!(draft.original.as_ref().unwrap().uid, "fixture");
 }
 fn labelled(w: &World, text: &str) -> Entity {
     let main = w.resource::<State>().unwrap().main;
@@ -885,4 +865,47 @@ fn events_and_days_have_their_own_menus() {
 fn event_menu_visual_acceptance() {
     let mut app = seeded();
     crate::menus::tests::render(&mut app, "calendar-menu", |w| labelled(w, "Planning"));
+}
+
+#[test]
+#[ignore = "GPU capture of the calendar over a wallpaper"]
+fn calendar_over_glass_visual_acceptance() {
+    use crate::shell_appearance::{self, Edit, Finish};
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, name) in [
+        (Mode::Month, "month"),
+        (Mode::Week, "week"),
+        (Mode::Day, "day"),
+    ] {
+        let mut app = seeded();
+        shell_appearance::tests::load_test_wallpaper(&mut app, dir.path());
+        shell_appearance::edit(app.world_mut(), Edit::Finish(Finish::Glass));
+        for (i, (title, from, to)) in [
+            ("Launch week", "2026-11-09", "2026-11-14"),
+            ("Trip to the coast", "2026-11-12", "2026-11-18"),
+            ("Focus day", "2026-11-24", "2026-11-25"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = event();
+            (e.uid, e.summary, e.all_day) = (format!("long-{i}"), title.into(), true);
+            e.dtstart = bound(from, "", true).unwrap();
+            e.dtend = Some(bound(to, "", true).unwrap());
+            let s = app.world_mut().resource_mut::<State>().unwrap();
+            s.events.push(e);
+        }
+        for hour in 9..15 {
+            let mut e = event();
+            e.uid = format!("busy-{hour}");
+            e.dtstart = bound("2026-11-26", &format!("{hour:02}:00"), false).unwrap();
+            e.dtend = Some(e.dtstart + Duration::hours(1));
+            let s = app.world_mut().resource_mut::<State>().unwrap();
+            s.events.push(e);
+        }
+        act(app.world_mut(), Action::Mode(mode));
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        crate::ui::visual_tests::render_dark(&mut app, &format!("native-calendar-glass-{name}"));
+    }
 }

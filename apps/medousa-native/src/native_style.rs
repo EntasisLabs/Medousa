@@ -819,6 +819,26 @@ pub fn icon_action(
     h
 }
 
+/// One sheet of frosted glass over the window: what is behind it softens, and
+/// a hairline marks its edge. It has no fill, so it stays in every theme.
+pub fn frosted_sheet(world: &mut World, entity: Entity) {
+    let radii = world
+        .resource::<rndr_ui::RadiusScale>()
+        .copied()
+        .unwrap_or_default();
+    world.insert(entity, Radius(radii.of(rndr_ui::RadiusRole::Card)));
+    world.insert(entity, BackdropBlur(18.));
+    let line = color(world, stroke());
+    world.insert(
+        entity,
+        Border {
+            color: line,
+            width: 1.,
+        },
+    );
+    world.insert(entity, SemanticBorder(stroke()));
+}
+
 /// One-point rule between stacked regions; Border is all-sided in RNDR.
 pub fn rule(world: &mut World, parent: Entity) -> Entity {
     let e = world.spawn((Layout {

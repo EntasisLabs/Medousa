@@ -14,9 +14,6 @@ use std::{
 };
 #[path = "calendar_view.rs"]
 mod view;
-pub fn chrome(w: &mut World) {
-    view::chrome(w);
-}
 static NEXT: AtomicU64 = AtomicU64::new(0x4341_0000);
 fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -50,6 +47,8 @@ enum Response {
 #[derive(Clone)]
 enum Action {
     Shift(i32),
+    /// Another month, whatever period shows.
+    ShiftMonth(i32),
     Today,
     Mode(Mode),
     Day(NaiveDate),
@@ -202,23 +201,20 @@ fn event_day(e: &CalendarEvent) -> NaiveDate {
         e.dtstart.with_timezone(&Local).date_naive()
     }
 }
+/// First and last day an event touches. Midnight ends the day before.
+fn span(e: &CalendarEvent) -> (NaiveDate, NaiveDate) {
+    let first = event_day(e);
+    let end = e.dtend.unwrap_or(e.dtstart) - Duration::nanoseconds(1);
+    let last = if e.all_day {
+        end.date_naive()
+    } else {
+        end.with_timezone(&Local).date_naive()
+    };
+    (first, last.max(first))
+}
 fn on_day(e: &CalendarEvent, day: NaiveDate) -> bool {
-    if e.all_day {
-        return day >= e.dtstart.date_naive()
-            && day
-                < e.dtend
-                    .map(|v| v.date_naive())
-                    .unwrap_or_else(|| e.dtstart.date_naive().succ_opt().unwrap());
-    }
-    let start = day.and_hms_opt(0, 0, 0).unwrap();
-    let end = day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
-    let a = e.dtstart.with_timezone(&Local).naive_local();
-    let b = e
-        .dtend
-        .unwrap_or(e.dtstart)
-        .with_timezone(&Local)
-        .naive_local();
-    a < end && (b > start || (a == b && a >= start))
+    let (first, last) = span(e);
+    (first..=last).contains(&day)
 }
 fn week(day: NaiveDate) -> NaiveDate {
     day - Duration::days(day.weekday().num_days_from_sunday() as i64)
@@ -246,8 +242,26 @@ fn shift(day: NaiveDate, mode: Mode, n: i32) -> NaiveDate {
         }
     }
 }
+/// Regions that stay while their contents are redrawn. The two months stay
+/// whole, so a pick moves within them instead of rebuilding the view.
+#[derive(Clone, Copy)]
+struct Slots {
+    tools: Entity,
+    picker: Entity,
+    agenda: Entity,
+    head: Entity,
+    month: Entity,
+    body: Entity,
+}
+#[derive(Clone, Copy)]
+struct Months {
+    picker: rndr_ui::MonthHandle,
+    view: rndr_ui::MonthHandle,
+}
 struct State {
     root: Entity,
+    slots: Option<Slots>,
+    months: Option<Months>,
     main: Entity,
     mode: Mode,
     day: NaiveDate,
@@ -278,22 +292,14 @@ impl State {
         serial
     }
     fn refresh(&mut self) {
-        let start = match self.mode {
-            Mode::Month => grid(self.day),
-            Mode::Week => week(self.day),
-            Mode::Day => self.day,
-        };
-        let count = match self.mode {
-            Mode::Month => 42,
-            Mode::Week => 7,
-            Mode::Day => 1,
-        };
+        // Every period lies in its month's grid, which the sidebar also marks.
+        let start = grid(self.day);
         // Include UTC all-day bounds as well as local timed bounds, including DST.
         let from = (start - Duration::days(1))
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
-        let to = (start + Duration::days(count + 1))
+        let to = (start + Duration::days(43))
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
@@ -330,8 +336,11 @@ pub fn mount(w: &mut World, parent: Entity) {
     },));
     set_parent(w, main, root);
     crate::ui::chrome::frame_body(w, main);
+    let slots = view::slots(w, sidebar, main);
     w.insert_resource(State {
         root,
+        slots: Some(slots),
+        months: None,
         main,
         mode: Mode::Month,
         day: Local::now().date_naive(),
@@ -384,7 +393,29 @@ pub fn can_deactivate(w: &World) -> bool {
             .all(|e| !w.has::<ImePreview>(*e))
     })
 }
+/// Days and events picked in either month.
+fn picked(w: &mut World) {
+    let Some(months) = w.resource::<State>().and_then(|s| s.months) else {
+        return;
+    };
+    let picks: Vec<_> = events::<rndr_ui::MonthPicked>(w)
+        .iter()
+        .filter(|p| [months.picker.root, months.view.root].contains(&p.control))
+        .map(|p| p.pick)
+        .collect();
+    for pick in picks {
+        run(
+            w,
+            match pick {
+                rndr_ui::MonthPick::Day(d) => Action::Day(view::naive(d)),
+                rndr_ui::MonthPick::More(d) => Action::Show(view::naive(d)),
+                rndr_ui::MonthPick::Event(i) => Action::Open(i as usize),
+            },
+        );
+    }
+}
 pub fn sync(w: &mut World) {
+    picked(w);
     let can_render = can_deactivate(w);
     let Some(mut s) = w
         .resource_mut::<State>()
@@ -408,6 +439,8 @@ pub fn sync(w: &mut World) {
 fn empty_state(root: Entity) -> State {
     State {
         root,
+        slots: None,
+        months: None,
         main: root,
         mode: Mode::Month,
         day: Local::now().date_naive(),
@@ -463,9 +496,16 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.mode = m;
                 s.refresh();
             }
-            Action::Day(d) if s.draft.is_none() => {
-                s.day = d;
+            Action::ShiftMonth(n) if s.draft.is_none() => {
+                s.day = shift(s.day, Mode::Month, n);
                 s.refresh();
+            }
+            Action::Day(d) if s.draft.is_none() => {
+                let loaded = grid(s.day) == grid(d);
+                s.day = d;
+                if !loaded {
+                    s.refresh();
+                }
             }
             Action::Show(d) if s.draft.is_none() => {
                 (s.day, s.mode) = (d, Mode::Day);

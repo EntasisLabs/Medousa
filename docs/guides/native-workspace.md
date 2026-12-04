@@ -661,13 +661,13 @@ actions remain separate follow-up work; this workspace is Forge Reviews.
 
 The native Calendar surface reads and writes `calendar/personal.ics` through the
 connected workshop daemon; it never opens a separate device-local calendar file.
-Month provides a continuous, height-filling six-week grid and an optional
-selected-day agenda; Day and Week provide
-chronological agendas. Previous, Today, and Next navigate the selected view.
-Select a date to inspect its events, then use **New event** or open an existing
-event to edit it. Selecting a date or **+N more** opens its agenda; **Agenda** /
-**Hide agenda** also toggles it. On narrow windows the agenda is a bounded panel
-below the grid. Today has a compact date marker, separate from the selected day.
+Month shows six weeks, with longer events running across their days; Day and
+Week list events in order. The arrows and **Today** move through the selected
+view. Click a day to select it, or an event to open it. A crowded day ends with
+a count such as **4 more**, which opens that day. Right-click a day or an event
+for more. The sidebar has a small month with a dot on each day that has events,
+and a list of the events in view. In either month, the arrow keys move by day
+and week, and Page Up and Page Down by month.
 The **Calendar** control reveals the daemon calendar source path.
 
 The first native editor supports title, start/end, all-day, location, and

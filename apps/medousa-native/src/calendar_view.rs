@@ -1,96 +1,98 @@
 use super::*;
 use crate::native_style as visual;
 use rndr_ui::{
-    Token, Typography, UiId,
+    CalendarDate, MonthEvent, MonthHandle, MonthPick, MonthPicker, MonthProps, MonthView,
+    Typography, UiId,
     controls::{self, ButtonProps},
     text,
 };
-/// Paint the actual control face, not a selected plane behind RNDR's inset
-/// quiet button. Like the navigation rail, retain its root/gap focus layers.
-struct SolidButton {
-    label: Entity,
-    selected: bool,
-    /// Fill at rest: the plane the button sits on.
-    rest: Token,
-    /// Selected paints the accent, as the mini month's chosen day does.
-    accent: bool,
-}
-impl Component for SolidButton {}
-/// Days outside the shown month read quieter than the month's own.
-struct Muted;
-impl Component for Muted {}
-fn solid(w: &mut World, h: controls::ControlHandle, selected: bool) {
-    solid_on(w, h, selected, visual::canvas(), false);
-}
-fn solid_on(w: &mut World, h: controls::ControlHandle, selected: bool, rest: Token, accent: bool) {
-    w.insert(
-        h.root,
-        SolidButton {
-            label: h.label,
-            selected,
-            rest,
-            accent,
-        },
-    );
-}
-pub(super) fn chrome(w: &mut World) {
-    let buttons: Vec<_> = w
-        .query::<SolidButton>()
-        .iter()
-        .map(|(root, b)| (*root, b.label, b.selected, b.rest, b.accent))
-        .collect();
-    let hover = w
-        .resource::<Input>()
-        .and_then(|input| hit_test(w, input.pointer.position[0], input.pointer.position[1]));
-    let theme = w
-        .resource::<rndr_ui::UiTheme>()
-        .cloned()
-        .unwrap_or_default();
-    for (root, label, selected, rest, accent) in buttons {
-        let enabled = !w.has::<ControlDisabled>(root);
-        let pressed = enabled && interaction_pressed(w, root);
-        let hovered = enabled && hover.is_some_and(|e| crate::surfaces::descendant(w, e, root));
-        let high_press = pressed && theme.contrast == rndr_ui::Contrast::High;
-        let fill = if high_press {
-            Token::Text
-        } else if pressed {
-            Token::ControlPressed
-        } else if hovered {
-            Token::ControlHover
-        } else if selected && accent {
-            Token::Accent
-        } else if selected {
-            Token::Selected
-        } else {
-            rest
-        };
-        let face = w.get::<Parent>(label).unwrap().entity;
-        let border = w.get::<Parent>(face).unwrap().entity;
-        for entity in [border, face] {
-            visual::plane(w, entity, fill);
-        }
-        let typography = w.get::<rndr_ui::UiStyle>(label).and_then(|s| s.typography);
-        w.insert(
-            label,
-            rndr_ui::UiStyle {
-                typography,
-                foreground: Some(
-                    if !enabled {
-                        Token::Disabled
-                    } else if high_press {
-                        Token::Canvas
-                    } else if selected && accent && !pressed && !hovered {
-                        Token::OnAccent
-                    } else if w.has::<Muted>(root) && !selected {
-                        Token::Secondary
-                    } else {
-                        Token::Text
-                    }
-                    .into(),
-                ),
-                ..Default::default()
+/// Stable regions of the sidebar and main pane, top to bottom.
+pub(super) fn slots(w: &mut World, side: Entity, main: Entity) -> Slots {
+    let mut region = |parent, height, gap| {
+        panel(
+            w,
+            parent,
+            Layout {
+                width: Size::Fill,
+                height,
+                gap,
+                ..Layout::column()
             },
-        );
+        )
+    };
+    Slots {
+        tools: region(side, Size::Hug, 4.),
+        picker: region(side, Size::Hug, 0.),
+        agenda: region(side, Size::Fill, 4.),
+        head: region(main, Size::Hug, 8.),
+        month: region(main, Size::Fill, 0.),
+        body: region(main, Size::Fill, 8.),
+    }
+}
+pub(super) fn date(day: NaiveDate) -> CalendarDate {
+    CalendarDate::new(day.year(), day.month(), day.day()).expect("a year the calendar shows")
+}
+pub(super) fn naive(date: CalendarDate) -> NaiveDate {
+    let (year, month, day) = date.ymd();
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+/// The sidebar's month and the main one, in place.
+fn months(w: &mut World, s: &mut State, slots: Slots) {
+    let props = MonthProps {
+        selected: Some(date(s.day)),
+        today: Some(date(Local::now().date_naive())),
+        enabled: s.draft.is_none() && s.mutation.is_none(),
+        ..MonthProps::new("Choose a day", date(s.day))
+    };
+    let events: Vec<_> = s
+        .events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (first, last) = span(e);
+            MonthEvent {
+                id: i as u64,
+                title: e.summary.clone(),
+                time: if e.all_day { String::new() } else { time(e) },
+                first: date(first),
+                last: date(last),
+            }
+        })
+        .collect();
+    let start = grid(s.day);
+    let busy: Vec<_> = (0..42)
+        .map(|i| start + Duration::days(i))
+        .filter(|day| s.events.iter().any(|e| on_day(e, *day)))
+        .map(date)
+        .collect();
+    let picker = MonthPicker::mount(w, slots.picker, UiId(1), props.clone(), &busy).unwrap();
+    let label = s.day.format("%B %Y").to_string();
+    let props = MonthProps { label, ..props };
+    let view = MonthView::mount(w, slots.month, UiId(1), props, &events).unwrap();
+    if s.months.is_none() {
+        visual::frosted_sheet(w, view.sheet);
+        for month in [picker, view] {
+            crate::menus::attach(w, month.root, move |w| month_menu(w, month));
+        }
+    }
+    s.months = Some(Months { picker, view });
+}
+/// What the day or event under the pointer offers.
+fn month_menu(w: &mut World, month: MonthHandle) -> Menu {
+    let at = w.resource::<Input>().map(|i| i.pointer.position);
+    match at
+        .and_then(|[x, y]| hit_test(w, x, y))
+        .and_then(|e| month.pick_at(w, e))
+    {
+        Some(MonthPick::Day(d) | MonthPick::More(d)) => day_menu(w, naive(d)),
+        Some(MonthPick::Event(i)) => match w.resource::<State>().unwrap().events.get(i as usize) {
+            Some(e) => {
+                let e = e.clone();
+                event_menu(w, &e)
+            }
+            None => Menu::default(),
+        },
+        None => Menu::default(),
     }
 }
 fn panel(w: &mut World, p: Entity, l: Layout) -> Entity {
@@ -131,88 +133,8 @@ fn label(w: &mut World, p: Entity, value: &str, kind: Typography) {
 }
 fn button(w: &mut World, p: Entity, s: &mut State, name: &str, a: Action, enabled: bool) {
     let id = next();
-    let h = visual::document_action(w, p, id, name, enabled);
-    solid(w, h, matches!(&a, Action::Mode(m) if *m == s.mode));
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.name = Some(match &a {
-            Action::Shift(-1) => "Previous period".into(),
-            Action::Shift(1) => "Next period".into(),
-            _ => name.into(),
-        });
-    }
+    visual::document_action(w, p, id, name, enabled);
     s.actions.insert(id, a);
-}
-/// A day number uses its whole round face and is never elided.
-fn numeral(w: &mut World, h: controls::ControlHandle) {
-    let label = h.label;
-    // Every layer between the root and the label spans the whole face, so the
-    // selected and today fills are round, with the number centred inside.
-    let mut node = w.get::<Parent>(label).map(|p| p.entity);
-    while let Some(e) = node.filter(|&e| e != h.root) {
-        if let Some(layout) = w.get_mut::<Layout>(e) {
-            layout.width = Size::Fill;
-            layout.height = Size::Fill;
-        }
-        w.insert(e, Align::center());
-        node = w.get::<Parent>(e).map(|p| p.entity);
-    }
-    w.insert(h.root, Align::center());
-    w.insert(
-        label,
-        LabelBox {
-            inset_x: 0.,
-            inset_y: 0.,
-            min_height: 0.,
-        },
-    );
-    if let Some(l) = w.get_mut::<Label>(label) {
-        l.overflow = TextOverflow::Visible;
-    }
-}
-/// A text action resting on the sidebar's navigation plane.
-fn side_button(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    name: &str,
-    a: Action,
-    on: bool,
-    enabled: bool,
-) {
-    let id = next();
-    let h = visual::document_action(w, p, id, name, enabled);
-    solid_on(w, h, on, visual::navigation(), false);
-    s.actions.insert(id, a);
-}
-fn day_button(w: &mut World, p: Entity, s: &mut State, day: NaiveDate) {
-    let id = next();
-    let mut props = ButtonProps::new(day.day().to_string(), HostIntent::Command(id));
-    props.enabled = s.draft.is_none() && s.mutation.is_none();
-    props.variant = controls::ButtonVariant::Quiet;
-    let h = controls::Button::mount(w, p, UiId(id), props).unwrap();
-    if day == Local::now().date_naive() {
-        solid(w, h, true);
-    }
-    if day.month() != s.day.month() {
-        w.insert(
-            h.label,
-            rndr_ui::UiStyle {
-                foreground: Some(Token::Secondary.into()),
-                ..Default::default()
-            },
-        );
-    }
-    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Px(28.),
-        height: Size::Px(26.),
-        ..Layout::column()
-    };
-    numeral(w, h);
-    w.insert(h.root, Radius(14.));
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.name = Some(format!("Select {}", day.format("%A, %B %e, %Y")));
-    }
-    s.actions.insert(id, Action::Day(day));
 }
 fn time(e: &CalendarEvent) -> String {
     if e.all_day {
@@ -225,18 +147,11 @@ fn attach_event(w: &mut World, row: Entity, e: &CalendarEvent) {
     let e = e.clone();
     crate::menus::attach(w, row, move |w| event_menu(w, &e));
 }
-fn event(w: &mut World, p: Entity, s: &mut State, i: usize, compact: bool) {
+/// An event as a row: in the sidebar, a day's agenda or search results.
+fn event(w: &mut World, p: Entity, s: &mut State, i: usize) {
     let e = &s.events[i];
-    let time = time(e);
-    let name = format!(
-        "{time}  {}{}",
-        e.summary,
-        if e.rrule.is_some() || e.recurrence_id.is_some() {
-            " · repeats"
-        } else {
-            ""
-        }
-    );
+    let repeats = if repeats(e) { " · repeats" } else { "" };
+    let name = format!("{}   {}{repeats}", time(e), e.summary);
     let id = next();
     let mut props = ButtonProps::new(&name, HostIntent::Command(id));
     props.enabled = s.draft.is_none() && s.mutation.is_none();
@@ -244,12 +159,10 @@ fn event(w: &mut World, p: Entity, s: &mut State, i: usize, compact: bool) {
     let h = controls::Button::mount(w, p, UiId(id), props).unwrap();
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
         width: Size::Fill,
-        height: Size::Px(if compact { 20. } else { 38. }),
+        height: Size::Px(30.),
         ..Layout::row()
     };
     w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-    solid(w, h, true);
-    w.insert(h.root, Radius(3.));
     attach_event(w, h.root, &s.events[i]);
     s.actions.insert(id, Action::Open(i));
 }
@@ -271,26 +184,37 @@ fn agenda(w: &mut World, p: Entity, s: &mut State, day: NaiveDate) {
         label(w, p, "No events planned", Typography::Secondary);
     }
     for i in indices {
-        event(w, p, s, i, false);
+        event(w, p, s, i);
         if let Some(location) = s.events[i].location.clone().filter(|l| !l.is_empty()) {
             label(w, p, &location, Typography::Secondary);
         }
     }
 }
-fn tool(
-    w: &mut World,
-    p: Entity,
-    s: &mut State,
-    icon: Icon,
-    name: &str,
-    a: Action,
-    on: bool,
-    enabled: bool,
-) {
+fn tool(w: &mut World, p: Entity, s: &mut State, icon: Icon, name: &str, a: Action, enabled: bool) {
     let id = next();
-    let h = visual::icon_action(w, p, id, icon, name, enabled);
-    solid_on(w, h, on, visual::navigation(), false);
+    visual::icon_action(w, p, id, icon, name, enabled);
     s.actions.insert(id, a);
+}
+/// A row of controls on one line.
+fn bar(w: &mut World, p: Entity) -> Entity {
+    let e = panel(
+        w,
+        p,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(visual::ACTION_SIZE),
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        e,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    e
 }
 fn centered(w: &mut World, p: Entity, height: f32) -> Entity {
     let e = panel(
@@ -311,7 +235,7 @@ fn centered(w: &mut World, p: Entity, height: f32) -> Entity {
     );
     e
 }
-/// The visible period, the same span [`State::refresh`] loads.
+/// The visible period.
 fn period(s: &State) -> (NaiveDate, i64) {
     match s.mode {
         Mode::Month => (grid(s.day), 42),
@@ -319,94 +243,19 @@ fn period(s: &State) -> (NaiveDate, i64) {
         Mode::Day => (s.day, 1),
     }
 }
-fn mini_day(w: &mut World, p: Entity, s: &mut State, day: NaiveDate, busy: bool) {
-    let id = next();
-    let mut props = ButtonProps::new(day.day().to_string(), HostIntent::Command(id));
-    props.enabled = s.draft.is_none() && s.mutation.is_none();
-    props.variant = controls::ButtonVariant::Quiet;
-    let h = controls::Button::mount(w, p, UiId(id), props).unwrap();
-    let today = day == Local::now().date_naive();
-    let selected = day == s.day;
-    solid_on(w, h, selected || today, visual::navigation(), selected);
-    w.insert(
-        h.label,
-        rndr_ui::UiStyle {
-            typography: Some(if busy || today {
-                Typography::Emphasis
-            } else {
-                Typography::Caption
-            }),
-            ..Default::default()
-        },
-    );
-    if day.month() != s.day.month() {
-        w.insert(h.root, Muted);
-    }
-    *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-        width: Size::Px(30.),
-        height: Size::Px(30.),
-        ..Layout::column()
-    };
-    numeral(w, h);
-    w.insert(h.root, Radius(15.));
-    crate::menus::attach(w, h.root, move |w| day_menu(w, day));
-    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
-        sem.name = Some(format!("Select {}", day.format("%A, %B %e, %Y")));
-    }
-    s.actions.insert(id, Action::Day(day));
-}
 /// Medousa-home's calendar rail: tools, a mini month and the agenda for the
 /// visible period. Search narrows the agenda as well as the main view.
-fn sidebar(w: &mut World, p: Entity, s: &mut State) {
+fn sidebar(w: &mut World, s: &mut State, slots: Slots) {
     let enabled = s.draft.is_none() && s.mutation.is_none();
-    let tools = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(visual::ACTION_SIZE),
-            gap: 2.,
-            ..Layout::row()
-        },
-    );
-    w.insert(
-        tools,
-        Align {
-            items: Items::Center,
-            ..Default::default()
-        },
-    );
-    tool(
-        w,
-        tools,
-        s,
-        Icon::Plus,
-        "New event",
-        Action::New,
-        false,
-        enabled,
-    );
-    tool(
-        w,
-        tools,
-        s,
-        Icon::RefreshCw,
-        "Refresh",
-        Action::Refresh,
-        false,
-        true,
-    );
-    let searching = s.show_search;
-    tool(
-        w,
-        tools,
-        s,
-        Icon::Search,
-        "Search",
-        Action::ToggleSearch,
-        searching,
-        enabled,
-    );
+    let p = slots.tools;
+    let tools = bar(w, p);
+    for (icon, name, a, enabled) in [
+        (Icon::Plus, "New event", Action::New, enabled),
+        (Icon::RefreshCw, "Refresh", Action::Refresh, true),
+        (Icon::Search, "Search", Action::ToggleSearch, enabled),
+    ] {
+        tool(w, tools, s, icon, name, a, enabled);
+    }
     if s.draft.is_none() && s.show_search {
         let search_bar = col(w, p);
         s.search_field = Some(field(
@@ -418,94 +267,34 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
             enabled,
         ));
         let search_actions = row(w, search_bar);
-        side_button(
-            w,
-            search_actions,
-            s,
-            "Search",
-            Action::Search,
-            false,
-            enabled,
-        );
-        side_button(
+        button(w, search_actions, s, "Search", Action::Search, enabled);
+        button(
             w,
             search_actions,
             s,
             "Clear search",
             Action::ClearSearch,
-            false,
             enabled,
         );
     }
-    let month = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 2.,
-            ..Layout::column()
-        },
-    );
-    let heading = panel(
-        w,
-        month,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(30.),
-            ..Layout::row()
-        },
-    );
+    let heading = bar(w, p);
     w.insert(
         heading,
-        Align {
-            items: Items::Center,
+        Padding {
+            left: 8.,
             ..Default::default()
         },
     );
-    let name = text(
-        w,
-        heading,
-        &s.day.format("%B %Y").to_string(),
-        Typography::Label,
-    )
-    .unwrap();
+    let month = s.day.format("%B %Y").to_string();
+    let name = text(w, heading, &month, Typography::Emphasis).unwrap();
     w.get_mut::<Layout>(name).unwrap().width = Size::Fill;
-    side_button(w, heading, s, "Today", Action::Today, false, enabled);
-    let weekdays = panel(
-        w,
-        month,
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(22.),
-            ..Layout::row()
-        },
-    );
-    for letter in ["S", "M", "T", "W", "T", "F", "S"] {
-        let cell = centered(w, weekdays, 22.);
-        text(w, cell, letter, Typography::Caption).unwrap();
+    for (icon, name, n) in [
+        (Icon::ChevronLeft, "Previous month", -1),
+        (Icon::ChevronRight, "Next month", 1),
+    ] {
+        tool(w, heading, s, icon, name, Action::ShiftMonth(n), enabled);
     }
-    let start = grid(s.day);
-    let (from, count) = period(s);
-    for r in 0..6 {
-        let line = panel(
-            w,
-            month,
-            Layout {
-                width: Size::Fill,
-                height: Size::Px(32.),
-                ..Layout::row()
-            },
-        );
-        for c in 0..7 {
-            let day = start + Duration::days(r * 7 + c);
-            let cell = centered(w, line, 32.);
-            let loaded = day >= from && day < from + Duration::days(count);
-            let busy = loaded && s.events.iter().any(|e| on_day(e, day));
-            mini_day(w, cell, s, day, busy);
-        }
-    }
-    visual::rule(w, p);
+    let p = slots.agenda;
     let list = panel(
         w,
         p,
@@ -517,6 +306,7 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
         },
     );
     w.insert(list, Scroll::default());
+    let (from, count) = period(s);
     let mut buckets = 0;
     for offset in 0..count {
         let day = from + Duration::days(offset);
@@ -524,7 +314,9 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
             .events
             .iter()
             .enumerate()
-            .filter(|(_, e)| on_day(e, day) && (s.search.is_empty() || search_matches(s, e)))
+            // Once each, on the first day it shows.
+            .filter(|(_, e)| on_day(e, day) && (offset == 0 || span(e).0 == day))
+            .filter(|(_, e)| s.search.is_empty() || search_matches(s, e))
             .map(|(i, _)| i)
             .collect();
         if indices.is_empty() {
@@ -535,9 +327,16 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
             list,
             Layout {
                 width: Size::Fill,
-                height: Size::Px(26.),
-                padding: 4.,
+                height: Size::Px(30.),
                 ..Layout::row()
+            },
+        );
+        w.insert(
+            heading,
+            Padding {
+                left: 8.,
+                bottom: 4.,
+                ..Default::default()
             },
         );
         w.insert(
@@ -550,30 +349,12 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
         text(
             w,
             heading,
-            &day.format("%a, %b %-d").to_string().to_uppercase(),
+            &day.format("%a, %b %-d").to_string(),
             Typography::Caption,
         )
         .unwrap();
         for i in indices {
-            let id = next();
-            let e = &s.events[i];
-            let mut props = ButtonProps::new(
-                format!("{}   {}", time(e), e.summary),
-                HostIntent::Command(id),
-            );
-            props.enabled = enabled;
-            props.variant = controls::ButtonVariant::Quiet;
-            let h = controls::Button::mount(w, list, UiId(id), props).unwrap();
-            *w.get_mut::<Layout>(h.root).unwrap() = Layout {
-                width: Size::Fill,
-                height: Size::Px(30.),
-                ..Layout::row()
-            };
-            w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
-            solid_on(w, h, false, visual::navigation(), false);
-            w.insert(h.root, Radius(6.));
-            attach_event(w, h.root, &s.events[i]);
-            s.actions.insert(id, Action::Open(i));
+            event(w, list, s, i);
         }
         buckets += 1;
         if buckets >= 14 {
@@ -582,7 +363,6 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
     }
     if buckets == 0 {
         let empty = centered(w, list, 120.);
-        w.get_mut::<Layout>(empty).unwrap().gap = 8.;
         text(
             w,
             empty,
@@ -596,16 +376,7 @@ fn sidebar(w: &mut World, p: Entity, s: &mut State) {
         .unwrap();
     }
     let footer = row(w, p);
-    let source = s.show_source;
-    side_button(
-        w,
-        footer,
-        s,
-        "Calendar",
-        Action::ToggleSource,
-        source,
-        enabled,
-    );
+    button(w, footer, s, "Calendar", Action::ToggleSource, enabled);
     if s.show_source {
         label(w, p, &s.path.clone(), Typography::Caption);
     }
@@ -824,89 +595,135 @@ fn editor(w: &mut World, p: Entity, s: &mut State) {
     );
 }
 pub(super) fn render(w: &mut World, s: &mut State) {
+    let slots = s.slots.expect("mounted with its slots");
+    let redrawn = [slots.tools, slots.agenda, slots.head, slots.body];
     if w.resource::<Focus>()
         .and_then(|f| f.entity)
-        .is_some_and(|e| crate::surfaces::descendant(w, e, s.root))
+        .is_some_and(|e| {
+            redrawn
+                .iter()
+                .any(|r| crate::surfaces::descendant(w, e, *r))
+        })
     {
         w.resource_mut::<Focus>().unwrap().entity = None;
     }
-    let side = children_of(w, s.root)[0];
-    let root = s.main;
-    for e in children_of(w, side).into_iter().chain(children_of(w, root)) {
-        despawn(w, e);
+    for region in redrawn {
+        for e in children_of(w, region) {
+            despawn(w, e);
+        }
     }
     s.actions.clear();
     s.fields.clear();
     s.search_field = None;
-    *w.get_mut::<Layout>(root).unwrap() = Layout {
+    *w.get_mut::<Layout>(s.main).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Fill,
         min_width: 0.,
         padding: if s.narrow { 12. } else { 24. },
-        gap: 8.,
+        gap: 12.,
         ..Layout::column()
     };
-    sidebar(w, side, s);
-    let header = panel(
+    sidebar(w, s, slots);
+    header(w, s, slots.head);
+    months(w, s, slots);
+    let month = s.mode == Mode::Month && s.draft.is_none() && s.search.is_empty();
+    let (shown, hidden) = if month {
+        (slots.month, slots.body)
+    } else {
+        (slots.body, slots.month)
+    };
+    w.remove::<Hidden>(shown);
+    w.insert(hidden, Hidden);
+    if !month {
+        let main = col(w, slots.body);
+        w.get_mut::<Layout>(main).unwrap().height = Size::Fill;
+        w.insert(main, Scroll::default());
+        body(w, main, s);
+    }
+}
+/// The period's name and how to move between periods.
+fn header(w: &mut World, s: &mut State, p: Entity) {
+    let enabled = s.draft.is_none() && s.mutation.is_none();
+    let head = bar(w, p);
+    w.get_mut::<Layout>(head).unwrap().height = Size::Px(36.);
+    let name = text(
         w,
-        root,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    label(
-        w,
-        header,
+        head,
         &s.day.format("%B %Y").to_string(),
         Typography::Title,
-    );
-    let enabled = s.draft.is_none() && s.mutation.is_none();
-    let tools = row(w, root);
-    for (name, a) in [
-        ("‹", Action::Shift(-1)),
-        ("Today", Action::Today),
-        ("›", Action::Shift(1)),
-    ] {
-        button(w, tools, s, name, a, enabled);
-    }
-    let modes = if s.narrow { tools } else { header };
-    for (name, mode) in [
+    )
+    .unwrap();
+    w.get_mut::<Layout>(name).unwrap().width = Size::Hug;
+    let gap = |w: &mut World, p| {
+        panel(
+            w,
+            p,
+            Layout {
+                width: Size::Fill,
+                height: Size::Px(1.),
+                ..Layout::row()
+            },
+        )
+    };
+    gap(w, head);
+    let tabs = if s.narrow { bar(w, p) } else { head };
+    let first = NEXT.fetch_add(3, Ordering::Relaxed);
+    let modes = [
         ("Day", Mode::Day),
         ("Week", Mode::Week),
         ("Month", Mode::Month),
-    ] {
-        button(w, modes, s, name, Action::Mode(mode), enabled);
-    }
-    if s.read.is_some() {
-        label(w, root, "Loading…", Typography::Secondary);
-    }
-    if !s.message.is_empty() {
-        label(w, root, &s.message.clone(), Typography::Secondary);
-    }
-    let body = panel(
+    ];
+    let names = modes.map(|(name, mode)| (name, s.mode == mode));
+    let group = panel(
         w,
-        root,
+        tabs,
         Layout {
-            width: Size::Fill,
-            height: Size::Fill,
-            gap: 20.,
+            width: Size::Hug,
+            height: Size::Hug,
+            gap: 2.,
             ..Layout::row()
         },
     );
-    if s.draft.is_some() {
-        let form = col(w, body);
-        w.get_mut::<Layout>(form).unwrap().height = Size::Fill;
-        w.insert(form, Scroll::default());
-        editor(w, form, s);
-        return;
+    visual::palette_tabs(w, group, first, &names, 90.);
+    for (i, (_, mode)) in modes.into_iter().enumerate() {
+        s.actions.insert(first + i as u64, Action::Mode(mode));
     }
-    let main = col(w, body);
-    w.get_mut::<Layout>(main).unwrap().height = Size::Fill;
-    if s.mode != Mode::Month || !s.search.is_empty() {
-        w.insert(main, Scroll::default());
+    if s.narrow {
+        gap(w, tabs);
+    }
+    let (back, on) = (Action::Shift(-1), Action::Shift(1));
+    tool(
+        w,
+        tabs,
+        s,
+        Icon::ChevronLeft,
+        "Previous period",
+        back,
+        enabled,
+    );
+    let today = panel(
+        w,
+        tabs,
+        Layout {
+            width: Size::Hug,
+            height: Size::Hug,
+            ..Layout::row()
+        },
+    );
+    let id = next();
+    visual::palette_tabs(w, today, id, &[("Today", false)], 90.);
+    s.actions.insert(id, Action::Today);
+    tool(w, tabs, s, Icon::ChevronRight, "Next period", on, enabled);
+    if !s.message.is_empty() {
+        label(w, p, &s.message.clone(), Typography::Secondary);
+    }
+}
+/// Everything the month view does not show: the editor, search results and
+/// the day and week agendas.
+fn body(w: &mut World, main: Entity, s: &mut State) {
+    if s.draft.is_some() {
+        editor(w, main, s);
+        return;
     }
     if !s.search.is_empty() {
         label(
@@ -945,91 +762,15 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 &event_day(&s.events[i]).format("%a, %b %e, %Y").to_string(),
                 Typography::Secondary,
             );
-            event(w, main, s, i, false);
+            event(w, main, s, i);
         }
         return;
     }
-    match s.mode {
-        Mode::Month => {
-            let start = grid(s.day);
-            w.get_mut::<Layout>(main).unwrap().gap = 1.;
-            visual::plane(w, main, Token::SubtleStroke);
-            let weekdays = panel(
-                w,
-                main,
-                Layout {
-                    width: Size::Fill,
-                    height: Size::Px(26.),
-                    gap: 1.,
-                    ..Layout::row()
-                },
-            );
-            for name in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] {
-                let c = col(w, weekdays);
-                w.get_mut::<Layout>(c).unwrap().height = Size::Fill;
-                visual::plane(w, c, visual::canvas());
-                label(w, c, name, Typography::Caption);
-            }
-            for r in 0..6 {
-                let line = panel(
-                    w,
-                    main,
-                    Layout {
-                        width: Size::Fill,
-                        height: Size::Fill,
-                        gap: 1.,
-                        ..Layout::row()
-                    },
-                );
-                for c in 0..7 {
-                    let day = start + Duration::days(r * 7 + c);
-                    let cell = col(w, line);
-                    w.get_mut::<Layout>(cell).unwrap().height = Size::Fill;
-                    w.get_mut::<Layout>(cell).unwrap().gap = 2.;
-                    visual::plane(
-                        w,
-                        cell,
-                        if day == s.day {
-                            visual::raised()
-                        } else if day.month() != s.day.month() || c == 0 || c == 6 {
-                            visual::navigation()
-                        } else {
-                            visual::canvas()
-                        },
-                    );
-                    w.insert(cell, Radius(0.));
-                    crate::menus::attach(w, cell, move |w| day_menu(w, day));
-                    day_button(w, cell, s, day);
-                    let indices: Vec<_> = s
-                        .events
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| on_day(e, day))
-                        .map(|(i, _)| i)
-                        .collect();
-                    let limit = if s.narrow { 1 } else { 2 };
-                    for i in indices.iter().take(limit) {
-                        event(w, cell, s, *i, true);
-                    }
-                    if indices.len() > limit {
-                        button(
-                            w,
-                            cell,
-                            s,
-                            &format!("+{} more", indices.len() - limit),
-                            Action::Day(day),
-                            enabled,
-                        );
-                    }
-                }
-            }
+    let (from, count) = period(s);
+    for i in 0..count {
+        agenda(w, main, s, from + Duration::days(i));
+        if count > 1 {
+            visual::rule(w, main);
         }
-        Mode::Week => {
-            for i in 0..7 {
-                agenda(w, main, s, week(s.day) + Duration::days(i));
-                visual::rule(w, main);
-            }
-        }
-        Mode::Day => agenda(w, main, s, s.day),
     }
 }
