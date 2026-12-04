@@ -1,0 +1,138 @@
+import XCTest
+import Vision
+
+final class ChatTests: XCTestCase {
+    let app = XCUIApplication(bundleIdentifier: "org.medousa.fixture-chat")
+
+    override func setUp() {
+        continueAfterFailure = false
+    }
+
+    func shot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    // Hit the actual rendered RNDR label. Only the native composer has UIKit
+    // accessibility elements. Vision's normalized Y axis points upwards.
+    func labels() throws -> [(String, CGRect)] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let screen = app.screenshot().image.cgImage!
+        try VNImageRequestHandler(cgImage: screen).perform([request])
+        return (request.results ?? []).compactMap {
+            guard let text = $0.topCandidates(1).first?.string else { return nil }
+            return (text, $0.boundingBox)
+        }
+    }
+
+    @discardableResult
+    func find(_ label: String, timeout: TimeInterval = 10) throws -> CGRect {
+        let deadline = Date().addingTimeInterval(timeout)
+        var seen: [(String, CGRect)] = []
+        repeat {
+            seen = try labels()
+            if let match = seen.first(where: { $0.0.caseInsensitiveCompare(label) == .orderedSame }) {
+                return match.1
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+        } while Date() < deadline
+        shot("missing-" + label)
+        throw NSError(domain: "Visible text", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Missing '\(label)'. Screen read \(seen.map { $0.0 })"
+        ])
+    }
+
+    func tap(_ label: String) throws {
+        let rect = try find(label)
+        app.coordinate(withNormalizedOffset: CGVector(dx: rect.midX, dy: 1 - rect.midY)).tap()
+    }
+
+    func start(_ scenario: String) throws {
+        app.launchEnvironment = ["MEDOUSA_FIXTURE": scenario, "MEDOUSA_FIXTURE_RUN": UUID().uuidString]
+        app.launch()
+        try tap("Connect fixture")
+        try find("Chats")
+        shot("chat-list")
+        try tap("Workshop chat")
+        try find("Send a message below.")
+    }
+
+    func send(_ text: String) throws {
+        let field = app.textFields["Message"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        field.typeText(text)
+        let sendButton = app.buttons["send-message"]
+        XCTAssertLessThanOrEqual(field.frame.maxY, keyboard.frame.minY)
+        XCTAssertLessThanOrEqual(sendButton.frame.maxY, keyboard.frame.minY)
+        XCTAssertTrue(sendButton.isHittable)
+        shot("keyboard-and-draft")
+        sendButton.tap()
+    }
+
+    func testReplayScrollAndResume() throws {
+        try start("replay")
+        let recent = try labels().map { $0.0 }
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
+        start.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.86)))
+        let older = try labels().map { $0.0 }
+        XCTAssertNotEqual(recent, older)
+        XCTAssertFalse(older.contains("Send a message below."))
+        shot("scrolled-history")
+        try send("Stream check")
+        try find("Offline")
+        try find("hel")
+        shot("partial-hel")
+        try tap("Reconnect")
+        try find("hello")
+        // Wait for the terminal event to replace the preview with history.
+        try find("Chats")
+        shot("settled-hello")
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+        app.activate()
+        try find("Workshop chat")
+        try find("hello")
+        shot("resumed")
+    }
+
+    func testCompleteWhileAwayAndColdResume() throws {
+        try start("away")
+        try send("Finish away")
+        try find("hel")
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+        app.terminate()
+        app.launch()
+        try find("Workshop chat")
+        try find("Chats")
+        let visible = try labels().map { $0.0 }
+        XCTAssertEqual(visible.filter { $0 == "Finish away" }.count, 1)
+        XCTAssertEqual(visible.filter { $0 == "hello" }.count, 1)
+        shot("finished-away")
+    }
+
+    func testUnknownSurvivesRelaunch() throws {
+        try start("lost-ack")
+        try send("Same words")
+        try find("Delivery unknown")
+        XCTAssertFalse(app.buttons["send-message"].isEnabled)
+        shot("lost-ack")
+        app.terminate()
+        app.launch()
+        try find("Delivery unknown")
+        try find("Reviewed - allow new message")
+        let visible = try labels().map { $0.0.lowercased() }
+        XCTAssertEqual(visible.filter { $0 == "same words" }.count, 2)
+        XCTAssertFalse(app.buttons["send-message"].isEnabled)
+        shot("uncertain-after-relaunch")
+        try tap("Reviewed - allow new message")
+        try find("Chats")
+        XCTAssertTrue(app.buttons["send-message"].isEnabled)
+    }
+}

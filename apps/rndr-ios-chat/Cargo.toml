@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "medousa-fixture-chat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+medousa-types = { path = "../../crates/medousa-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = "0.4"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+rndr = { git = "https://github.com/EntasisLabs/rndr.git", rev = "8ff42932f428ac251104386b79b85d7ad823049a", default-features = false, features = ["parley"] }
+raw-window-handle = "0.6"
+
+[build-dependencies]
+cc = "1"
+
+[profile.dev]
+debug = 0
+incremental = false

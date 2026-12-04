@@ -1,0 +1,20 @@
+name: FixtureUI
+options:
+  deploymentTarget:
+    iOS: '16.1'
+targets:
+  FixtureUI:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [ios/UITests]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.medousa.fixture-chat.tests
+      GENERATE_INFOPLIST_FILE: YES
+      TEST_TARGET_NAME: ""
+schemes:
+  FixtureUI:
+    build:
+      targets:
+        FixtureUI: test
+    test:
+      targets: [FixtureUI]
