@@ -70,10 +70,16 @@ enum Action {
     Show(NaiveDate),
     New,
     NewOn(NaiveDate),
+    /// A range dragged out in the hour grid: a new event, or an event's new
+    /// time, by index.
+    Dragged(Option<usize>, [(NaiveDate, u16); 2]),
+    Reminders,
     Open(usize),
     AllDay,
     Save,
     Cancel,
+    /// Cancel, unless something was typed.
+    Close,
     Delete,
     ConfirmDelete,
     Remove(usize),
@@ -91,25 +97,44 @@ struct Draft {
     values: [String; 7],
     all_day: bool,
     alarms: Vec<CalendarAlarm>,
+    /// Where it was when the editor opened, which the editor sits beside.
+    at: (NaiveDate, u16),
+    /// The fields as they were then.
+    opened: [String; 7],
 }
-// title, start date, start time, end date (exclusive for all-day), end time,
-// location, description. Advanced metadata is preserved, not silently cleared.
+// title, start date, start time, last date, end time, location, description.
+// Advanced metadata is preserved, not silently cleared.
 impl Draft {
     fn new(day: NaiveDate) -> Self {
-        Self {
+        Self::over([(day, 9 * 60), (day, 10 * 60)])
+    }
+    fn over(range: [(NaiveDate, u16); 2]) -> Self {
+        let mut d = Self {
             original: None,
-            values: [
-                String::new(),
-                day.to_string(),
-                "09:00".into(),
-                day.to_string(),
-                "10:00".into(),
-                String::new(),
-                String::new(),
-            ],
+            values: Default::default(),
             all_day: false,
             alarms: vec![],
+            at: range[0],
+            opened: Default::default(),
+        };
+        d.move_to(range);
+        d.opened = d.values.clone();
+        d
+    }
+    /// Midnight at the end of a day is the next day's 00:00.
+    fn move_to(&mut self, range: [(NaiveDate, u16); 2]) {
+        for (i, (day, minute)) in range.into_iter().enumerate() {
+            let day = day + Duration::days(i64::from(minute / 1440));
+            self.values[1 + i * 2] = day.to_string();
+            self.values[2 + i * 2] = format!("{:02}:{:02}", minute / 60 % 24, minute % 60);
         }
+    }
+    /// Nothing would be lost by closing it.
+    fn untouched(&self) -> bool {
+        let old = self.original.as_ref();
+        self.values == self.opened
+            && self.all_day == old.is_some_and(|e| e.all_day)
+            && self.alarms == old.map_or(vec![], |e| e.alarms.clone())
     }
     fn event(e: CalendarEvent) -> Self {
         let mut d = Self::new(event_day(&e));
@@ -121,19 +146,23 @@ impl Draft {
                     Duration::hours(1)
                 },
         );
-        d.values = [
-            e.summary.clone(),
-            event_day(&e).to_string(),
-            e.dtstart.with_timezone(&Local).format("%H:%M").to_string(),
-            if e.all_day {
-                end.date_naive().to_string()
-            } else {
-                end.with_timezone(&Local).date_naive().to_string()
-            },
-            end.with_timezone(&Local).format("%H:%M").to_string(),
-            e.location.clone().unwrap_or_default(),
-            e.description.clone().unwrap_or_default(),
-        ];
+        d.values[0] = e.summary.clone();
+        if e.all_day {
+            // Times wait, in case it becomes a timed event.
+            d.values[3] = (end.date_naive() - Duration::days(1))
+                .max(event_day(&e))
+                .to_string();
+        } else {
+            let local = |t: DateTime<Utc>| {
+                let t = t.with_timezone(&Local);
+                (t.date_naive(), (t.hour() * 60 + t.minute()) as u16)
+            };
+            d.at = local(e.dtstart);
+            d.move_to([d.at, local(end)]);
+        }
+        d.values[5] = e.location.clone().unwrap_or_default();
+        d.values[6] = e.description.clone().unwrap_or_default();
+        d.opened = d.values.clone();
         d.all_day = e.all_day;
         d.alarms = e.alarms.clone();
         d.original = Some(e);
@@ -151,9 +180,13 @@ impl Draft {
             return Err("Recurring events are read-only in this first native slice. Edit the series in the reference app.".into());
         }
         let start = bound(&self.values[1], &self.values[2], self.all_day)?;
-        let end = bound(&self.values[3], &self.values[4], self.all_day)?;
+        let mut end = bound(&self.values[3], &self.values[4], self.all_day)?;
+        if self.all_day {
+            // Stored as the day after the last.
+            end += Duration::days(1);
+        }
         if end <= start {
-            return Err("End must be after start. All-day end dates are exclusive.".into());
+            return Err("The event must end after it starts.".into());
         }
         let old = self.original.as_ref();
         Ok(CalendarWriteRequest {
@@ -218,14 +251,21 @@ fn event_day(e: &CalendarEvent) -> NaiveDate {
 }
 /// First and last day an event touches. Midnight ends the day before.
 fn span(e: &CalendarEvent) -> (NaiveDate, NaiveDate) {
-    let first = event_day(e);
-    let end = e.dtend.unwrap_or(e.dtstart) - Duration::nanoseconds(1);
-    let last = if e.all_day {
-        end.date_naive()
-    } else {
-        end.with_timezone(&Local).date_naive()
+    days(e.dtstart, e.dtend, e.all_day)
+}
+fn days(start: DateTime<Utc>, end: Option<DateTime<Utc>>, all_day: bool) -> (NaiveDate, NaiveDate) {
+    let day = |t: DateTime<Utc>| {
+        if all_day {
+            t.date_naive()
+        } else {
+            t.with_timezone(&Local).date_naive()
+        }
     };
-    (first, last.max(first))
+    let first = day(start);
+    (
+        first,
+        day(end.unwrap_or(start) - Duration::nanoseconds(1)).max(first),
+    )
 }
 fn on_day(e: &CalendarEvent, day: NaiveDate) -> bool {
     let (first, last) = span(e);
@@ -268,6 +308,8 @@ struct Slots {
     month: Entity,
     hours: Entity,
     body: Entity,
+    /// The event editor, floating over the calendar.
+    card: Entity,
 }
 #[derive(Clone, Copy)]
 struct Months {
@@ -281,6 +323,9 @@ struct State {
     months: Option<Months>,
     /// What the hour grid shows as now, while it shows.
     minute: Option<NaiveDateTime>,
+    /// How the calendars show the event being edited.
+    preview: Option<rndr_ui::CalendarItem>,
+    all_day: Option<Entity>,
     main: Entity,
     mode: Mode,
     day: NaiveDate,
@@ -361,6 +406,8 @@ pub fn mount(w: &mut World, parent: Entity) {
         slots: Some(slots),
         months: None,
         minute: None,
+        preview: None,
+        all_day: None,
         main,
         mode: Mode::Month,
         day: Local::now().date_naive(),
@@ -433,9 +480,56 @@ fn picked(w: &mut World) {
             },
         );
     }
+    let drags: Vec<_> = events::<rndr_ui::CalendarDragged>(w)
+        .iter()
+        .filter(|d| d.control == months.hours.root)
+        .copied()
+        .collect();
+    for d in drags {
+        let range = [
+            (view::naive(d.first), d.minutes[0]),
+            (view::naive(d.last), d.minutes[1]),
+        ];
+        run(w, Action::Dragged(d.event.map(|i| i as usize), range));
+    }
+    let toggle = w.resource::<State>().and_then(|s| s.all_day);
+    let toggled = |e: &rndr_ui::SwitchChanged| Some(e.entity) == toggle;
+    if events::<rndr_ui::SwitchChanged>(w).iter().any(toggled) {
+        run(w, Action::AllDay);
+    }
+    let fields = w.resource::<State>().map(|s| s.fields.clone());
+    let entered = |e: &Submitted| fields.as_ref().is_some_and(|f| f.contains(&e.entity));
+    if events::<Submitted>(w).iter().any(entered) {
+        run(w, Action::Save);
+    }
+}
+/// Escape in one of the editor's fields, which would keep the key.
+fn field_key(w: &mut World, _: Entity, key: &KeyEvent) -> bool {
+    let escape = key.logical == LogicalKey::Named(NamedKey::Escape);
+    if escape && !key.released && can_deactivate(w) {
+        run(w, Action::Close);
+    }
+    escape
+}
+/// Escape anywhere else closes the editor too.
+fn dismiss(w: &mut World) {
+    let open = w
+        .resource::<State>()
+        .is_some_and(|s| s.draft.is_some() && s.mutation.is_none());
+    let escape = |k: &KeyEvent| !k.released && k.logical == LogicalKey::Named(NamedKey::Escape);
+    if open
+        && crate::surfaces::active(w) == crate::surfaces::SurfaceId::Calendar
+        && can_deactivate(w)
+        && !crate::menus::is_open(w)
+        && w.resource::<Input>()
+            .is_some_and(|i| i.keys.iter().any(escape))
+    {
+        run(w, Action::Close);
+    }
 }
 pub fn sync(w: &mut World) {
     picked(w);
+    dismiss(w);
     let can_render = can_deactivate(w);
     let Some(mut s) = w
         .resource_mut::<State>()
@@ -454,6 +548,7 @@ pub fn sync(w: &mut World) {
         s.redraw = false;
     }
     view::tick(w, &mut s);
+    view::follow(w, &mut s);
     w.insert_resource(s);
 }
 // Only used while the real state is temporarily borrowed out for UI building.
@@ -463,6 +558,8 @@ fn empty_state(root: Entity) -> State {
         slots: None,
         months: None,
         minute: None,
+        preview: None,
+        all_day: None,
         main: root,
         mode: Mode::Month,
         day: Local::now().date_naive(),
@@ -504,7 +601,46 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     let root = w.resource::<State>().unwrap().root;
     let mut s = std::mem::replace(w.resource_mut::<State>().unwrap(), empty_state(root));
     capture(w, &mut s);
-    if s.mutation.is_none() {
+    if matches!(a, Action::Reminders) {
+        let menu = reminder_menu(&s);
+        let anchor = s.slots.map_or(s.main, |slots| slots.card);
+        let at = w
+            .resource::<Input>()
+            .map_or([0.; 2], |i| i.pointer.position);
+        w.insert_resource(s);
+        crate::menus::open_at(w, anchor, at, menu);
+        return true;
+    }
+    // Anything but the editor's own controls closes it first.
+    let editing = matches!(
+        a,
+        Action::AllDay
+            | Action::Save
+            | Action::Cancel
+            | Action::Delete
+            | Action::ConfirmDelete
+            | Action::AddAlarm(_)
+            | Action::RemoveAlarm(_)
+            | Action::Refresh
+    );
+    if s.mutation.is_some() {
+        if matches!(a, Action::Dragged(..)) {
+            s.message = "Still saving the last change. Try again in a moment.".into();
+        }
+        s.redraw = true;
+    } else if !editing
+        && s.draft.is_some()
+        && (s.uncertain || !s.draft.as_ref().unwrap().untouched())
+    {
+        if !s.uncertain {
+            s.message = "Save or cancel this event first.".into();
+        }
+        s.redraw = true;
+    } else {
+        if !editing && s.draft.take().is_some() {
+            s.confirm = false;
+            s.message.clear();
+        }
         match a {
             Action::Shift(n) if s.draft.is_none() => {
                 s.day = shift(s.day, s.mode, n);
@@ -571,6 +707,26 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     }
                 }
             }
+            Action::Dragged(None, range) => {
+                s.draft = Some(Draft::over(range));
+                s.message.clear();
+            }
+            Action::Dragged(Some(i), range) => {
+                if let Some(e) = s.events.get(i).filter(|e| !repeats(e)) {
+                    let mut d = Draft::event(e.clone());
+                    d.move_to(range);
+                    match d.request(&s.path) {
+                        Ok(r) => {
+                            // Shown at once; a failure loads what was kept.
+                            (s.events[i].dtstart, s.events[i].dtend) = (r.dtstart, r.dtend);
+                            s.read = None;
+                            s.mutation = Some(s.enqueue(Kind::Save(Box::new(r))));
+                            s.message.clear();
+                        }
+                        Err(e) => s.message = e,
+                    }
+                }
+            }
             Action::New | Action::NewOn(_) if s.draft.is_none() => {
                 let day = match a {
                     Action::NewOn(day) => day,
@@ -591,16 +747,12 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 s.draft = None;
                 s.confirm = false;
                 s.uncertain = false;
+                s.message.clear();
             }
             Action::AllDay => {
                 s.fields.clear();
                 if let Some(d) = &mut s.draft {
                     d.all_day = !d.all_day;
-                    if d.all_day && d.values[1] == d.values[3] {
-                        if let Ok(day) = NaiveDate::parse_from_str(&d.values[1], "%Y-%m-%d") {
-                            d.values[3] = day.succ_opt().unwrap().to_string();
-                        }
-                    }
                 }
             }
             Action::Save if !s.uncertain => {
@@ -668,7 +820,7 @@ fn event_menu(w: &mut World, e: &CalendarEvent) -> Menu {
         }
     };
     let s = w.resource::<State>().unwrap();
-    let free = s.draft.is_none() && s.mutation.is_none();
+    let free = s.mutation.is_none();
     let (remove, question) = (on(Action::Remove), format!("Delete “{}”?", e.summary));
     Menu::default()
         .item("Open", on(Action::Open))
@@ -680,11 +832,36 @@ fn event_menu(w: &mut World, e: &CalendarEvent) -> Menu {
         .enabled(free && !repeats(e))
         .danger()
 }
-fn day_menu(w: &mut World, day: NaiveDate) -> Menu {
+fn reminder_menu(s: &State) -> Menu {
+    let mut menu = Menu::default();
+    let Some(d) = &s.draft else {
+        return menu;
+    };
+    for (name, minutes) in [
+        ("5 minutes before", 5),
+        ("15 minutes before", 15),
+        ("30 minutes before", 30),
+        ("1 hour before", 60),
+        ("1 day before", 1440),
+        ("2 days before", 2880),
+        ("1 week before", 10080),
+    ] {
+        if !d.alarms.iter().any(|a| a.trigger_minutes_before == minutes) {
+            menu = menu.item(name, move |w| run(w, Action::AddAlarm(minutes)));
+        }
+    }
+    menu
+}
+/// `minute` is the time under the pointer, in the hour grid.
+fn day_menu(w: &mut World, day: NaiveDate, minute: Option<u16>) -> Menu {
     let s = w.resource::<State>().unwrap();
-    let free = s.draft.is_none() && s.mutation.is_none();
+    let free = s.mutation.is_none();
+    let new = match minute {
+        Some(m) => Action::Dragged(None, [(day, m), (day, (m + 60).min(1440))]),
+        None => Action::NewOn(day),
+    };
     Menu::default()
-        .item("New event", move |w| run(w, Action::NewOn(day)))
+        .item("New event", move |w| run(w, new))
         .enabled(free)
         .item("Show day", move |w| run(w, Action::Show(day)))
         .enabled(free)
@@ -744,15 +921,11 @@ pub fn apply(w: &mut World, u: Update) {
             s.path = r.calendar_path;
         }
         Ok(Response::Saved) | Ok(Response::Deleted(true)) => {
+            // The calendar shows the result.
             s.draft = None;
             s.confirm = false;
             s.uncertain = false;
-            s.message = if matches!(u.command.kind, Kind::Save(_)) {
-                "Event saved."
-            } else {
-                "Event deleted."
-            }
-            .into();
+            s.message.clear();
             s.refresh();
         }
         Ok(Response::Deleted(false)) => {
@@ -772,6 +945,9 @@ pub fn apply(w: &mut World, u: Update) {
                     "Could not confirm the change: {e}. It may have reached the daemon. {next} to inspect before trying again."
                 )
             };
+            if !reading && s.draft.is_none() {
+                s.refresh();
+            }
         }
     }
     s.redraw = true;

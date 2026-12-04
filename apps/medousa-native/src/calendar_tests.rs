@@ -61,6 +61,8 @@ fn all_day_uses_utc_dates_and_exclusive_end() {
     assert!(on_day(&e, date("2026-11-19")));
     assert!(!on_day(&e, date("2026-11-20")));
     let d = Draft::event(e);
+    // The form shows the last day itself.
+    assert_eq!(d.values[3], "2026-11-19");
     let r = d.request("unused").unwrap();
     assert_eq!(r.dtstart.to_rfc3339(), "2026-11-18T00:00:00+00:00");
     assert_eq!(r.dtend.unwrap().date_naive(), date("2026-11-20"));
@@ -873,11 +875,133 @@ fn the_hour_grid_opens_events_and_follows_the_clock() {
     let s = app.world().resource::<State>().unwrap();
     let draft = s.draft.as_ref().unwrap();
     assert_eq!(draft.original.as_ref().unwrap().uid, "night");
-    // The editor covers the grid, which stops following the clock.
-    assert_eq!(minute(&app), None);
     act(app.world_mut(), Action::Cancel);
     frames(&mut app);
     assert_eq!(grid(&app), hours);
+}
+#[test]
+fn dragged_hours_open_the_editor_and_dragged_events_save_at_once() {
+    let mut app = seeded();
+    act(app.world_mut(), Action::Mode(Mode::Week));
+    take_commands(app.world_mut());
+    let control = app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .months
+        .unwrap()
+        .hours
+        .root;
+    let drag = |app: &mut App, event, minutes| {
+        let day = view::date(date("2026-11-19"));
+        send(
+            app.world_mut(),
+            rndr_ui::CalendarDragged {
+                control,
+                event,
+                first: day,
+                last: day,
+                minutes,
+            },
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+    };
+    let draft = |app: &App| app.world().resource::<State>().unwrap().draft.clone();
+    drag(&mut app, None, [22 * 60, 1440]);
+    let d = draft(&app).unwrap();
+    assert_eq!(
+        d.values[1..5],
+        ["2026-11-19", "22:00", "2026-11-20", "00:00"]
+    );
+    let focus = app.world().resource::<Focus>().unwrap().entity;
+    let title = app.world().resource::<State>().unwrap().fields[0];
+    assert_eq!(focus, Some(title));
+
+    // Untouched, it gives way. The event moves now and saves what it had.
+    let day = date("2026-11-19");
+    act(
+        app.world_mut(),
+        Action::Dragged(Some(0), [(day, 600), (day, 690)]),
+    );
+    assert!(draft(&app).is_none());
+    let moved = app.world().resource::<State>().unwrap().events[0].clone();
+    assert_eq!(
+        Some(moved.dtstart),
+        bound("2026-11-19", "10:00", false).ok()
+    );
+    let saved = take_commands(app.world_mut())
+        .into_iter()
+        .find_map(|c| match &c.kind {
+            Kind::Save(r) => Some((c.clone(), r.clone())),
+            _ => None,
+        });
+    let (command, r) = saved.unwrap();
+    assert_eq!(r.uid.as_deref(), Some("fixture"));
+    assert_eq!(r.dtend, bound("2026-11-19", "11:30", false).ok());
+    assert_eq!(r.note_path.as_deref(), Some("meetings/plan.md"));
+    // A failure says so and loads what the workshop kept.
+    let result = Err("offline".into());
+    apply(app.world_mut(), Update { command, result });
+    let s = app.world().resource::<State>().unwrap();
+    assert!(s.message.contains("offline") && s.read.is_some());
+
+    // Repeating events stay put.
+    let s = app.world_mut().resource_mut::<State>().unwrap();
+    s.events[0].rrule = Some("FREQ=DAILY".into());
+    take_commands(app.world_mut());
+    act(
+        app.world_mut(),
+        Action::Dragged(Some(0), [(day, 60), (day, 120)]),
+    );
+    assert!(take_commands(app.world_mut()).is_empty());
+}
+#[test]
+fn the_editor_closes_unless_something_was_typed() {
+    let mut app = seeded();
+    let escape = |app: &mut App| {
+        app.world_mut().resource_mut::<Input>().unwrap().keys =
+            vec![KeyEvent::named(NamedKey::Escape, Modifiers::default())];
+        app.update();
+        app.world_mut()
+            .resource_mut::<Input>()
+            .unwrap()
+            .keys
+            .clear();
+        app.update();
+    };
+    let title = |app: &App| {
+        let s = app.world().resource::<State>().unwrap();
+        s.draft.as_ref().map(|d| d.values[0].clone())
+    };
+    act(app.world_mut(), Action::Open(0));
+    escape(&mut app);
+    assert_eq!(title(&app), None);
+
+    act(app.world_mut(), Action::Open(0));
+    input(app.world_mut(), 0, "Changed");
+    escape(&mut app);
+    act(app.world_mut(), Action::Day(date("2026-11-20")));
+    assert_eq!(title(&app).as_deref(), Some("Changed"));
+    let s = app.world().resource::<State>().unwrap();
+    assert_eq!(s.day, date("2026-11-18"));
+    assert!(s.message.contains("Save or cancel"));
+    // The calendar shows the new title as it is typed.
+    for _ in 0..3 {
+        app.update();
+    }
+    let month = app
+        .world()
+        .resource::<State>()
+        .unwrap()
+        .months
+        .unwrap()
+        .view;
+    let bar = labelled(app.world(), "Changed");
+    assert!(crate::surfaces::descendant(app.world(), bar, month.root));
+    act(app.world_mut(), Action::Cancel);
+    assert_eq!(title(&app), None);
 }
 fn labelled(w: &World, text: &str) -> Entity {
     let main = w.resource::<State>().unwrap().main;
@@ -1005,6 +1129,41 @@ fn calendar_over_glass_visual_acceptance() {
         }
         act(app.world_mut(), Action::Mode(mode));
         app.update();
+        if mode == Mode::Week {
+            let day = date("2026-11-17");
+            act(
+                app.world_mut(),
+                Action::Dragged(None, [(day, 600), (day, 690)]),
+            );
+            for _ in 0..4 {
+                app.update();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            crate::ui::visual_tests::render_dark(&mut app, "native-calendar-glass-editor");
+            act(app.world_mut(), Action::Cancel);
+            let hours = app
+                .world()
+                .resource::<State>()
+                .unwrap()
+                .months
+                .unwrap()
+                .hours;
+            app.update();
+            let day = hours.day(app.world(), view::date(date("2026-11-16")));
+            let r = *app.world().get::<Rect>(day.unwrap().unwrap()).unwrap();
+            let y = r.y + r.h * 10. / 24.;
+            for (pressed, at) in [(true, [r.x + 30., y]), (false, [r.x + 30. + r.w, y + 80.])] {
+                let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+                (p.position, p.pressed, p.down) = (at, pressed, true);
+                p.button = PointerButton::Left;
+                p.press_at = pressed.then_some(at);
+                app.update();
+            }
+            crate::ui::visual_tests::render_dark(&mut app, "native-calendar-glass-drag");
+            let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+            p.down = false;
+            app.update();
+        }
         std::thread::sleep(std::time::Duration::from_millis(600));
         crate::ui::visual_tests::render_dark(&mut app, &format!("native-calendar-glass-{name}"));
     }

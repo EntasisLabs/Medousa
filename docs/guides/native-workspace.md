@@ -672,20 +672,25 @@ and week, and Page Up and Page Down by month. On the day names above the hours,
 the left and right arrows move by day.
 The **Calendar** control reveals the daemon calendar source path.
 
-The first native editor supports title, start/end, all-day, location, and
-description. Enter dates as `YYYY-MM-DD` and timed-event times as 24-hour `HH:MM`.
-Timed events use the device's local time zone; nonexistent or ambiguous daylight
-saving times are rejected. All-day events use calendar dates without zone shifts;
-the end date is exclusive (the day after the last included day).
-Existing linked-note metadata and custom alarms are preserved on save. Under
-**Event reminders**, add display alarms using the 5/15/30-minute, hour, day,
-two-day, and week presets, or remove individual alarms. Duplicate presets are
-not added. These alarms are persisted through the daemon; this does not enable
-native notification delivery or create task reminders. **Delete event**
-requires a separate confirmation. A failed/uncertain mutation retains the draft
-and disables resubmission: close the editor, refresh, and inspect the daemon's
-current calendar before retrying. Navigating to another surface retains an open
-draft; navigation within Calendar is disabled while the editor is open.
+In Week and Day, drag over empty hours to make an event. Drag an event to move it,
+or drag its top or bottom edge to change how long it lasts; it snaps to quarter
+hours and saves when you let go. Press Escape while dragging to leave it as it was.
+
+A new or opened event is edited in a small window beside it, with its title,
+start and end, all-day switch, location, notes and reminders. The calendar shows
+the changes as you type. Enter or **Save** keeps them. Escape, or a click elsewhere
+in the calendar, closes the window if nothing was changed; otherwise choose
+**Save** or **Cancel**. Moving to another surface keeps it open.
+
+Enter dates as `YYYY-MM-DD` and times as 24-hour `HH:MM`. Timed events use the
+device's local time zone; nonexistent or ambiguous daylight saving times are
+rejected. All-day events use calendar dates without zone shifts, and end on the
+last day entered. Linked-note metadata and custom reminders are kept on save.
+Reminders are saved with the event as calendar alarms; this does not turn on
+native notifications or create task reminders. **Delete** asks for confirmation.
+If a save cannot be confirmed, the window keeps your changes but will not send
+them again: close it, refresh, and check the calendar before retrying. A drag that
+cannot be confirmed reloads the calendar.
 
 Use the toolbar **Search** control to expand or collapse the search form; hiding
 it retains the query and results. Submit **Search** in the form to filter the current view's loaded events by title, location,
@@ -697,8 +702,7 @@ is retained when changing dates or returning from an event editor.
 This is not full Tauri parity. Recurring occurrences are visible but read-only
 because the current update endpoint addresses the series by UID. Recurrence
 editing, native notification delivery, task-reminder integration, global search,
-drag/resizing, and native `.ics`
-import/export controls remain outstanding. Opening an event does not enable a
+and native `.ics` import/export controls remain outstanding. Opening an event does not enable a
 native notification service.
 
 ## Peers: trusted workshop conversations

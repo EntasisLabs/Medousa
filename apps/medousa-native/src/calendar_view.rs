@@ -2,7 +2,7 @@ use super::*;
 use crate::native_style as visual;
 use rndr_ui::{
     CalendarDate, CalendarItem, CalendarPick, HourGrid, HourProps, MonthPicker, MonthProps,
-    MonthView, Typography, UiId,
+    MonthView, Switch, Typography, UiId,
     controls::{self, ButtonProps},
     text,
 };
@@ -20,7 +20,7 @@ pub(super) fn slots(w: &mut World, side: Entity, main: Entity) -> Slots {
             },
         )
     };
-    Slots {
+    let mut slots = Slots {
         tools: region(side, Size::Hug, 4.),
         picker: region(side, Size::Hug, 0.),
         agenda: region(side, Size::Fill, 4.),
@@ -28,7 +28,56 @@ pub(super) fn slots(w: &mut World, side: Entity, main: Entity) -> Slots {
         month: region(main, Size::Fill, 0.),
         hours: region(main, Size::Fill, 0.),
         body: region(main, Size::Fill, 8.),
+        card: main,
+    };
+    slots.card = panel(
+        w,
+        main,
+        Layout {
+            width: Size::Px(CARD),
+            height: Size::Hug,
+            padding: 14.,
+            gap: 8.,
+            ..Layout::column()
+        },
+    );
+    w.insert(slots.card, Absolute::default());
+    w.insert(slots.card, Scroll::default());
+    w.insert(slots.card, Hidden);
+    visual::surface(w, slots.card, visual::Surface::Floating);
+    // Glass would let the events under a form show through its text.
+    w.remove::<crate::shell_appearance::FloatingSurface>(slots.card);
+    w.insert(
+        slots.card,
+        rndr_ui::SurfaceAppearance::Solid(rndr_ui::Token::Overlay.into()),
+    );
+    slots
+}
+/// Width of the event editor, and its distance from what it sits beside.
+const CARD: f32 = 340.;
+const BESIDE: f32 = 8.;
+/// The event being edited, when its dates make sense.
+const NEW: u64 = u64::MAX;
+fn preview(s: &State) -> Option<CalendarItem> {
+    let d = s.draft.as_ref()?;
+    let id = match &d.original {
+        Some(old) => {
+            s.events
+                .iter()
+                .position(|e| e.uid == old.uid && e.dtstart == old.dtstart)? as u64
+        }
+        None => NEW,
+    };
+    let mut named = d.clone();
+    if named.values[0].trim().is_empty() {
+        named.values[0] = "New event".into();
     }
+    // The times alone decide what shows, not whether it may be saved.
+    named.original = None;
+    let r = named.request("").ok()?;
+    let mut e = item(id, &r.summary, r.dtstart, r.dtend, r.all_day);
+    e.fixed = true;
+    Some(e)
 }
 pub(super) fn date(day: NaiveDate) -> CalendarDate {
     CalendarDate::new(day.year(), day.month(), day.day()).expect("a year the calendar shows")
@@ -37,37 +86,57 @@ pub(super) fn naive(date: CalendarDate) -> NaiveDate {
     let (year, month, day) = date.ymd();
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
 }
+fn item(
+    id: u64,
+    title: &str,
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+    all_day: bool,
+) -> CalendarItem {
+    let (first, last) = days(start, end, all_day);
+    let (from, end) = (
+        start.with_timezone(&Local).naive_local(),
+        end.unwrap_or(start).with_timezone(&Local).naive_local(),
+    );
+    CalendarItem {
+        id,
+        title: title.into(),
+        time: from.format("%H:%M").to_string(),
+        first: date(first),
+        last: date(last),
+        minutes: (!all_day).then(|| {
+            let end = if end.date() > last { 1440 } else { minute(end) };
+            [minute(from), end]
+        }),
+        fixed: false,
+    }
+}
 fn items(s: &State) -> Vec<CalendarItem> {
-    let item = |(i, e): (usize, &CalendarEvent)| {
-        let (first, last) = span(e);
-        CalendarItem {
-            id: i as u64,
-            title: e.summary.clone(),
-            time: time(e),
-            first: date(first),
-            last: date(last),
-            minutes: (!e.all_day).then(|| {
-                let end = e.dtend.unwrap_or(e.dtstart).with_timezone(&Local);
-                let end = if end.date_naive() > last {
-                    1440
-                } else {
-                    minute(end.naive_local())
-                };
-                [minute(e.dtstart.with_timezone(&Local).naive_local()), end]
-            }),
+    let mut items: Vec<_> = s
+        .events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| CalendarItem {
+            fixed: repeats(e),
+            ..item(i as u64, &e.summary, e.dtstart, e.dtend, e.all_day)
+        })
+        .collect();
+    if let Some(edited) = preview(s) {
+        match items.iter_mut().find(|e| e.id == edited.id) {
+            Some(e) => *e = edited,
+            None => items.push(edited),
         }
-    };
-    s.events.iter().enumerate().map(item).collect()
+    }
+    items
 }
 fn minute(at: NaiveDateTime) -> u16 {
     (at.hour() * 60 + at.minute()) as u16
 }
 /// The sidebar's month, the main one and the hour grid, in place.
-fn months(w: &mut World, s: &mut State, slots: Slots) {
+fn calendars(w: &mut World, s: &mut State, slots: Slots) {
     let props = MonthProps {
         selected: Some(date(s.day)),
         today: Some(date(clock().date())),
-        enabled: s.draft.is_none() && s.mutation.is_none(),
         ..MonthProps::new("Choose a day", date(s.day))
     };
     let start = grid(s.day);
@@ -85,10 +154,16 @@ fn months(w: &mut World, s: &mut State, slots: Slots) {
         visual::frosted_sheet(w, view.sheet);
         visual::frosted_sheet(w, hours.sheet);
         for month in [picker, view] {
-            attach_menu(w, month.root, move |w, e| month.pick_at(w, e));
+            attach_menu(w, month.root, move |w, e| month.pick_at(w, e), |_, _| None);
         }
-        attach_menu(w, hours.root, move |w, e| hours.pick_at(w, e));
+        attach_menu(
+            w,
+            hours.root,
+            move |w, e| hours.pick_at(w, e),
+            move |w, at| Some(hours.time_at(w, at)?.1),
+        );
     }
+    s.preview = preview(s);
     s.months = Some(Months {
         picker,
         view,
@@ -104,7 +179,7 @@ fn hours(w: &mut World, s: &State, slots: Slots) -> rndr_ui::HourHandle {
     let props = HourProps {
         selected: Some(date(s.day)),
         now: Some((date(now.date()), minute(now))),
-        enabled: s.draft.is_none() && s.mutation.is_none(),
+        editable: true,
         ..HourProps::new("Hours", date(first), days)
     };
     HourGrid::mount(w, slots.hours, UiId(1), props, &items(s)).unwrap()
@@ -128,17 +203,78 @@ pub(super) fn tick(w: &mut World, s: &mut State) {
     let left = std::time::Duration::from_secs(u64::from(60 - now.second().min(59)));
     after(w, left, Minute).detach();
 }
+/// Keep the editor beside its event, and the calendars showing what it says.
+pub(super) fn follow(w: &mut World, s: &mut State) {
+    let (Some(slots), Some(months), Some(d)) = (s.slots, s.months, &s.draft) else {
+        return;
+    };
+    let (day, minute) = d.at;
+    let shown = [
+        (slots.month, months.view.day(w, date(day))),
+        (slots.hours, months.hours.day(w, date(day))),
+    ];
+    let cell = shown
+        .into_iter()
+        .find(|(region, _)| !w.has::<Hidden>(*region))
+        .and_then(|(region, cell)| {
+            let r = *w.get::<Rect>(cell.ok()??)?;
+            let timed = region == slots.hours && !d.all_day;
+            let down = if timed {
+                r.h * f32::from(minute) / 1440.
+            } else {
+                0.
+            };
+            Some((
+                r,
+                if timed || region == slots.month {
+                    r.y + down
+                } else {
+                    f32::MIN
+                },
+            ))
+        });
+    if let (Some(main), Some(card)) = (
+        w.get::<Rect>(s.main).copied(),
+        w.get::<Rect>(slots.card).copied(),
+    ) {
+        let end = main.x + main.w - CARD - BESIDE;
+        let (x, y) = match cell {
+            Some((r, y)) if r.x + r.w + BESIDE <= end => (r.x + r.w + BESIDE, y),
+            Some((r, y)) if r.x - CARD - BESIDE >= main.x => (r.x - CARD - BESIDE, y),
+            Some((_, y)) => (end, y),
+            None => (main.x + (main.w - CARD) / 2., main.y + 120.),
+        };
+        let lowest = (main.h - card.h - BESIDE).max(BESIDE);
+        let at = Absolute {
+            left: Some((x - main.x).max(BESIDE).round()),
+            top: Some((y - main.y).clamp(BESIDE, lowest).round()),
+            ..Default::default()
+        };
+        if w.get::<Absolute>(slots.card) != Some(&at) {
+            w.insert(slots.card, at);
+            frame_wake(w).wake();
+        }
+        w.insert(slots.card, MaxSize::height(main.h - 2. * BESIDE));
+    }
+    if preview(s) != s.preview {
+        calendars(w, s, slots);
+    }
+}
 /// What the day or event under the pointer offers.
 fn attach_menu(
     w: &mut World,
     root: Entity,
     pick_at: impl Fn(&World, Entity) -> Option<CalendarPick> + Send + Sync + 'static,
+    time_at: impl Fn(&World, [f32; 2]) -> Option<u16> + Send + Sync + 'static,
 ) {
     crate::menus::attach(w, root, move |w| {
         let at = w.resource::<Input>().map(|i| i.pointer.position);
         let under = at.and_then(|[x, y]| hit_test(w, x, y));
         match under.and_then(|e| pick_at(w, e)) {
-            Some(CalendarPick::Day(d) | CalendarPick::More(d)) => day_menu(w, naive(d)),
+            Some(CalendarPick::Day(d) | CalendarPick::More(d)) => {
+                let minute = at.and_then(|at| time_at(w, at));
+                day_menu(w, naive(d), minute)
+            }
             Some(CalendarPick::Event(i)) => {
                 let events = &w.resource::<State>().unwrap().events;
                 match events.get(i as usize).cloned() {
@@ -209,7 +345,7 @@ fn event(w: &mut World, p: Entity, s: &mut State, i: usize) {
     let name = format!("{}   {}{repeats}", time(e), e.summary);
     let id = next();
     let mut props = ButtonProps::new(&name, HostIntent::Command(id));
-    props.enabled = s.draft.is_none() && s.mutation.is_none();
+    props.enabled = s.mutation.is_none();
     props.variant = controls::ButtonVariant::Quiet;
     let h = controls::Button::mount(w, p, UiId(id), props).unwrap();
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
@@ -277,7 +413,7 @@ fn period(s: &State) -> (NaiveDate, i64) {
 /// Medousa-home's calendar rail: tools, a mini month and the agenda for the
 /// visible period. Search narrows the agenda as well as the main view.
 fn sidebar(w: &mut World, s: &mut State, slots: Slots) {
-    let enabled = s.draft.is_none() && s.mutation.is_none();
+    let enabled = s.mutation.is_none();
     let p = slots.tools;
     let tools = bar(w, p);
     for (icon, name, a, enabled) in [
@@ -287,7 +423,7 @@ fn sidebar(w: &mut World, s: &mut State, slots: Slots) {
     ] {
         tool(w, tools, s, icon, name, a, enabled);
     }
-    if s.draft.is_none() && s.show_search {
+    if s.show_search {
         let search_bar = col(w, p);
         s.search_field = Some(field(
             w,
@@ -444,190 +580,152 @@ fn field(w: &mut World, p: Entity, name: &str, value: &str, multi: bool, enabled
     w.insert(e, Radius(5.));
     e
 }
+fn entry(w: &mut World, p: Entity, s: &mut State, i: usize, name: &str, width: Size, on: bool) {
+    let value = s.draft.as_ref().unwrap().values[i].clone();
+    let e = crate::settings::kit::input(w, p, name, &value, name, false);
+    let layout = w.get_mut::<Layout>(e).unwrap();
+    layout.width = width;
+    layout.height = Size::Px(if i == 6 { 72. } else { 34. });
+    // The same place for the text with and without the caret.
+    w.remove::<LabelBox>(e);
+    if i == 6 {
+        w.remove::<TextField>(e);
+        w.insert(
+            e,
+            Prompt {
+                submit_on_enter: false,
+                max_lines: 3,
+                ..Default::default()
+            },
+        );
+    }
+    w.insert(e, visual::SemanticBorder(visual::stroke()));
+    w.insert(e, KeyNavigation(field_key));
+    if !on {
+        w.remove::<TextField>(e);
+        w.remove::<Prompt>(e);
+        w.remove::<Focusable>(e);
+        w.remove::<Placeholder>(e);
+    }
+    s.fields.push(e);
+}
+/// The small editor that floats beside an event.
 fn editor(w: &mut World, p: Entity, s: &mut State) {
     let d = s.draft.as_ref().unwrap().clone();
     let busy = s.mutation.is_some();
-    let recurring = d
-        .original
-        .as_ref()
-        .is_some_and(|e| e.rrule.is_some() || e.recurrence_id.is_some());
-    label(
-        w,
-        p,
-        if d.original.is_some() {
-            "Event details"
-        } else {
-            "New event"
-        },
-        Typography::Emphasis,
-    );
-    label(
-        w,
-        p,
-        &format!(
-            "Times use this device’s local zone ({})",
-            Local::now().format("%Z %:z")
-        ),
-        Typography::Secondary,
-    );
-    let names = [
-        "Title",
-        "Start date · YYYY-MM-DD",
-        "Start time · HH:MM",
-        "End date · YYYY-MM-DD",
-        "End time · HH:MM",
-        "Location",
-        "Description",
-    ];
-    for (i, name) in names.iter().enumerate() {
-        let holder = col(w, p);
-        let e = field(w, holder, name, &d.values[i], i == 6, !busy && !recurring);
-        s.fields.push(e);
-        if i == 0 {
-            let bar = row(w, p);
-            button(
-                w,
-                bar,
-                s,
-                if d.all_day {
-                    "All day · on"
-                } else {
-                    "All day · off"
-                },
-                Action::AllDay,
-                !busy && !recurring,
-            );
-        }
-        if d.all_day && (i == 2 || i == 4) {
-            w.insert(holder, Hidden);
+    let on = !busy && !recurring(&d);
+    let can = on && !s.uncertain;
+    entry(w, p, s, 0, "Event title", Size::Fill, on);
+    let line = |w: &mut World, name: &str| {
+        let line = bar(w, p);
+        w.get_mut::<Layout>(line).unwrap().height = Size::Px(34.);
+        w.get_mut::<Layout>(line).unwrap().gap = 6.;
+        let name = text(w, line, name, Typography::Secondary).unwrap();
+        w.get_mut::<Layout>(name).unwrap().width = Size::Px(58.);
+        w.insert(name, LabelBox::CONTENT);
+        line
+    };
+    let all_day = line(w, "All day");
+    let h = Switch::mount(w, all_day, UiId(next()), "All day", d.all_day, on).unwrap();
+    s.all_day = Some(h.root);
+    for (i, name) in [(1, "Starts"), (3, "Ends")] {
+        let line = line(w, name);
+        entry(w, line, s, i, &format!("{name} on"), Size::Fill, on);
+        entry(w, line, s, i + 1, &format!("{name} at"), Size::Px(72.), on);
+        if d.all_day {
+            w.insert(*s.fields.last().unwrap(), Hidden);
         }
     }
-    if d.all_day {
-        label(
-            w,
-            p,
-            "All-day dates do not shift with time zones. End date is exclusive (the day after the last event day).",
-            Typography::Secondary,
-        );
-    }
-    label(w, p, "Event reminders", Typography::Emphasis);
-    label(
-        w,
-        p,
-        "Saved as calendar display alarms. Native notification delivery is not enabled.",
-        Typography::Secondary,
-    );
-    if d.alarms.is_empty() {
-        label(w, p, "No reminders", Typography::Secondary);
-    }
+    entry(w, p, s, 5, "Location", Size::Fill, on);
+    entry(w, p, s, 6, "Notes", Size::Fill, on);
+    let reminders = row(w, p);
     for (i, alarm) in d.alarms.iter().enumerate() {
-        let bar = row(w, p);
-        label(
-            w,
-            bar,
-            &format!(
-                "{} minutes before · {}",
-                alarm.trigger_minutes_before, alarm.action
-            ),
-            Typography::Secondary,
-        );
-        button(
-            w,
-            bar,
-            s,
-            "Remove reminder",
-            Action::RemoveAlarm(i),
-            !busy && !recurring && !s.uncertain,
-        );
+        let name = format!("{} before ×", ahead(alarm.trigger_minutes_before));
+        button(w, reminders, s, &name, Action::RemoveAlarm(i), can);
     }
-    label(w, p, "Add reminder before event", Typography::Secondary);
-    let presets = row(w, p);
-    for (name, minutes) in [
-        ("+5 min", 5),
-        ("+15 min", 15),
-        ("+30 min", 30),
-        ("+1 hour", 60),
-        ("+1 day", 1440),
-        ("+2 days", 2880),
-        ("+1 week", 10080),
-    ] {
-        button(
-            w,
-            presets,
-            s,
-            name,
-            Action::AddAlarm(minutes),
-            !busy
-                && !recurring
-                && !s.uncertain
-                && !d.alarms.iter().any(|a| a.trigger_minutes_before == minutes),
-        );
+    if can {
+        button(w, reminders, s, "Add reminder", Action::Reminders, can);
     }
-    if recurring {
+    if recurring(&d) {
         label(
             w,
             p,
-            "Recurring occurrence · read-only. Series editing will follow in a later parity pass.",
+            "Repeating events are view only here.",
             Typography::Secondary,
         );
     }
-    if let Some(e) = &d.original {
-        if let Some(path) = &e.note_path {
-            label(w, p, &format!("Linked note: {path}"), Typography::Secondary);
-        }
+    if let Some(path) = d.original.as_ref().and_then(|e| e.note_path.as_ref()) {
+        label(w, p, &format!("Linked note: {path}"), Typography::Caption);
     }
-    let bar = row(w, p);
+    if !s.message.is_empty() {
+        label(w, p, &s.message.clone(), Typography::Secondary);
+    }
+    let foot = bar(w, p);
     if s.confirm {
-        button(
-            w,
-            bar,
-            s,
-            "Confirm delete",
-            Action::ConfirmDelete,
-            !busy && !recurring && !s.uncertain,
-        );
-        label(
-            w,
-            p,
-            "Delete this event from the workshop calendar?",
-            Typography::Secondary,
-        );
-    } else {
-        button(
-            w,
-            bar,
-            s,
-            "Save event",
-            Action::Save,
-            !busy && !recurring && !s.uncertain,
-        );
-        if d.original.is_some() {
-            button(
-                w,
-                bar,
-                s,
-                "Delete event",
-                Action::Delete,
-                !busy && !recurring && !s.uncertain,
-            );
-        }
+        button(w, foot, s, "Confirm delete", Action::ConfirmDelete, can);
+    } else if d.original.is_some() && !recurring(&d) {
+        button(w, foot, s, "Delete", Action::Delete, can);
     }
-    button(
+    panel(
         w,
-        bar,
-        s,
-        if s.uncertain {
-            "Close and inspect calendar"
-        } else {
-            "Cancel"
+        foot,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(1.),
+            ..Layout::row()
         },
-        Action::Cancel,
-        !busy,
     );
+    let close = if s.uncertain || recurring(&d) {
+        "Close"
+    } else {
+        "Cancel"
+    };
+    button(w, foot, s, close, Action::Cancel, !busy);
+    if !recurring(&d) {
+        let id = next();
+        let mut props = ButtonProps::new("Save", HostIntent::Command(id));
+        props.enabled = can;
+        props.variant = controls::ButtonVariant::Primary;
+        let h = controls::Button::mount(w, foot, UiId(id), props).unwrap();
+        w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(visual::ACTION_SIZE);
+        w.insert(
+            h.root,
+            visual::FitLabel {
+                label: h.label,
+                extra: 0.,
+                min: 40.,
+                max: 120.,
+            },
+        );
+        s.actions.insert(id, Action::Save);
+    }
+}
+/// A reminder's lead time, in its largest whole unit.
+fn ahead(minutes: i32) -> String {
+    let (count, unit) = match minutes {
+        m if m > 0 && m % 10080 == 0 => (m / 10080, "week"),
+        m if m > 0 && m % 1440 == 0 => (m / 1440, "day"),
+        m if m > 0 && m % 60 == 0 => (m / 60, "hour"),
+        m => (m, "min"),
+    };
+    let plural = if count == 1 || unit == "min" { "" } else { "s" };
+    format!("{count} {unit}{plural}")
 }
 pub(super) fn render(w: &mut World, s: &mut State) {
     let slots = s.slots.expect("mounted with its slots");
-    let redrawn = [slots.tools, slots.agenda, slots.head, slots.body];
+    let redrawn = [
+        slots.tools,
+        slots.agenda,
+        slots.head,
+        slots.body,
+        slots.card,
+    ];
+    // Typing carries on in the same field.
+    let focus = w.resource::<Focus>().and_then(|f| f.entity);
+    let typing = match s.fields.iter().position(|e| focus == Some(*e)) {
+        None if s.fields.is_empty() => Some(0),
+        field => field,
+    };
     if w.resource::<Focus>()
         .and_then(|f| f.entity)
         .is_some_and(|e| {
@@ -646,6 +744,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     s.actions.clear();
     s.fields.clear();
     s.search_field = None;
+    s.all_day = None;
     *w.get_mut::<Layout>(s.main).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Fill,
@@ -656,9 +755,9 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     };
     sidebar(w, s, slots);
     header(w, s, slots.head);
-    months(w, s, slots);
+    calendars(w, s, slots);
     let shown = match s.mode {
-        _ if s.draft.is_some() || !s.search.is_empty() => slots.body,
+        _ if !s.search.is_empty() => slots.body,
         Mode::Month => slots.month,
         Mode::Week | Mode::Day => slots.hours,
     };
@@ -673,12 +772,21 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         let main = col(w, slots.body);
         w.get_mut::<Layout>(main).unwrap().height = Size::Fill;
         w.insert(main, Scroll::default());
-        body(w, main, s);
+        results(w, main, s);
+    }
+    if s.draft.is_some() {
+        w.remove::<Hidden>(slots.card);
+        editor(w, slots.card, s);
+        if let Some(e) = typing.and_then(|i| s.fields.get(i)) {
+            request_focus(w, *e);
+        }
+    } else {
+        w.insert(slots.card, Hidden);
     }
 }
 /// The period's name and how to move between periods.
 fn header(w: &mut World, s: &mut State, p: Entity) {
-    let enabled = s.draft.is_none() && s.mutation.is_none();
+    let enabled = s.mutation.is_none();
     let head = bar(w, p);
     w.get_mut::<Layout>(head).unwrap().height = Size::Px(36.);
     let name = text(
@@ -749,16 +857,12 @@ fn header(w: &mut World, s: &mut State, p: Entity) {
     visual::palette_tabs(w, today, id, &[("Today", false)], 90.);
     s.actions.insert(id, Action::Today);
     tool(w, tabs, s, Icon::ChevronRight, "Next period", on, enabled);
-    if !s.message.is_empty() {
+    if !s.message.is_empty() && s.draft.is_none() {
         label(w, p, &s.message.clone(), Typography::Secondary);
     }
 }
-/// What takes the calendar's place: the editor and search results.
-fn body(w: &mut World, main: Entity, s: &mut State) {
-    if s.draft.is_some() {
-        editor(w, main, s);
-        return;
-    }
+/// Search results, in the calendar's place.
+fn results(w: &mut World, main: Entity, s: &mut State) {
     label(
         w,
         main,
