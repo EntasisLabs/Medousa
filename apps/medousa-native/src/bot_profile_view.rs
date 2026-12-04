@@ -4,7 +4,7 @@ use crate::native_style as visual;
 use rndr_ui::{Token, controls::ButtonVariant};
 
 /// Keep native button activation, focus and accessibility around a custom face.
-fn face(
+pub(crate) fn face(
     w: &mut World,
     parent: Entity,
     id: u64,

@@ -15,7 +15,7 @@ use rndr_ui::{
 };
 use std::collections::HashMap;
 #[path = "bot_profile_view.rs"]
-mod profile_view;
+pub(crate) mod profile_view;
 const RAIL_AVATAR: f32 = 28.;
 const PLUS: u64 = 0x424f_0001;
 const CLOSE: u64 = 0x424f_0002;

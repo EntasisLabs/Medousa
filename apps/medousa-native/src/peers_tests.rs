@@ -196,20 +196,80 @@ fn refresh_keeps_editor_focus_scroll_and_ignores_stale_reply() {
     );
     assert_eq!(w.resource::<State>().unwrap().peers.len(), 2);
 }
+fn marked(commands: Vec<Command>) -> Vec<String> {
+    let read = |c: Command| match c.kind {
+        Kind::Read { messages } => messages.iter().map(|m| text(m, "workshopId")).collect(),
+        _ => vec![],
+    };
+    commands.into_iter().flat_map(read).collect()
+}
 #[test]
-fn read_is_explicit_and_scoped_to_thread() {
+fn opening_a_conversation_marks_only_it_read_and_asks_once() {
+    let mut a = app();
+    let w = a.world_mut();
+    assert!(take_commands(w).is_empty());
+    act(w, Action::Select("one".into()));
+    assert_eq!(marked(take_commands(w)), ["one"]);
+    // The daemon may keep saying it is unread.
+    act(w, Action::Refresh);
+    let command = take_commands(w).pop().unwrap();
+    let result = Ok(Response::Snapshot {
+        peers: vec![peer("one"), peer("two")],
+        messages: vec![message("one"), message("two")],
+        warnings: vec![],
+    });
+    apply(w, Update { command, result });
+    sync(w);
+    assert!(take_commands(w).is_empty());
+}
+#[test]
+fn enter_sends_the_draft() {
     let mut a = app();
     let w = a.world_mut();
     act(w, Action::Select("one".into()));
+    input(w, "hello");
+    take_commands(w);
+    let entity = w.resource::<State>().unwrap().editor.unwrap();
+    w.resource_mut::<Focus>().unwrap().entity = Some(entity);
+    let text = "hello".into();
+    send(w, Submitted { entity, text });
+    for _ in 0..2 {
+        a.update();
+    }
+    let s = a.world().resource::<State>().unwrap();
+    assert!(s.mutation.is_some());
+}
+#[test]
+fn it_looks_for_new_messages_only_while_open() {
+    let mut a = app();
+    let w = a.world_mut();
+    assert!(w.resource::<State>().unwrap().poll.is_some());
+    assert!(w.resource::<State>().unwrap().read.is_none());
+    send(w, Poll);
+    for _ in 0..2 {
+        a.update();
+    }
+    let w = a.world_mut();
+    assert!(w.resource::<State>().unwrap().read.is_some());
+    take_commands(w);
+    w.resource_mut::<State>().unwrap().read = None;
+    crate::surfaces::select(w, crate::surfaces::SurfaceId::Calendar);
+    sync(w);
+    assert!(w.resource::<State>().unwrap().poll.is_none());
     assert!(take_commands(w).is_empty());
-    act(w, Action::MarkRead("one".into()));
-    let c = take_commands(w).pop().unwrap();
-    let Kind::Read { peer, messages } = c.kind else {
-        panic!()
+}
+#[test]
+fn searching_filters_as_it_is_typed() {
+    let mut a = app();
+    let w = a.world_mut();
+    let (search, list) = {
+        let s = w.resource::<State>().unwrap();
+        (s.search, s.list)
     };
-    assert_eq!(peer, "one");
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["workshopId"], "one");
+    assert_eq!(children_of(w, list).len(), 2);
+    w.get_mut::<Label>(search).unwrap().text = "TWO".into();
+    sync(w);
+    assert_eq!(children_of(w, list).len(), 1);
 }
 #[test]
 fn narrow_back_preserves_draft() {
@@ -225,6 +285,40 @@ fn narrow_back_preserves_draft() {
     assert!(!w.has::<Hidden>(w.resource::<State>().unwrap().sidebar));
     act(w, Action::Select("one".into()));
     assert_eq!(w.resource::<State>().unwrap().draft(), "narrow draft");
+}
+fn chat() -> Vec<Value> {
+    let now = chrono::Utc::now();
+    let mut said = vec![];
+    for (i, (minutes, own, body)) in [
+        (9000, false, "Hey! Shall we look at the native workspace together?"),
+        (8995, true, "Yes please"),
+        (1600, true, "I left the notes from this morning in the shared folder. Have a read when you get a minute, there are a couple of open questions at the end."),
+        (1599, true, "No rush!"),
+        (1590, false, "Reading now"),
+        (40, false, "ok these are great"),
+        (39, false, "The second question is the big one. I think we should try it both ways and see which one people reach for."),
+        (5, true, "Agreed 🙌"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = message("one");
+        m["id"] = json!(format!("chat-{i}"));
+        m["direction"] = json!(if own { "out" } else { "in" });
+        m["body"] = json!(body);
+        m["sentAt"] = json!((now - chrono::Duration::minutes(minutes)).to_rfc3339());
+        said.push(m);
+    }
+    let mut file = message("one");
+    file["id"] = json!("file");
+    file["body"] = json!("Here's the plan");
+    file["attachment"] = json!({});
+    file["attachmentResult"] =
+        json!({"summary": "1 note imported", "imported": true, "vaultPaths": ["plan.md"]});
+    file["sentAt"] = json!(now.to_rfc3339());
+    said.push(file);
+    said.push(message("two"));
+    said
 }
 #[test]
 #[ignore = "writes deterministic native peer visual fixtures"]
@@ -251,6 +345,7 @@ fn export_peers_visuals() {
                 ..Default::default()
             },
         );
+        a.world_mut().resource_mut::<State>().unwrap().messages = chat();
         if name == "empty" {
             let s = a.world_mut().resource_mut::<State>().unwrap();
             s.peers.clear();
@@ -264,6 +359,8 @@ fn export_peers_visuals() {
         for _ in 0..6 {
             rndr_paint::frame(&mut a);
         }
+        std::thread::sleep(Duration::from_millis(400));
+        rndr_paint::frame(&mut a);
         let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut a, |w, f| {
             exporter
                 .render_frame(Some(w), f, width, height, 1.)
@@ -288,18 +385,25 @@ fn export_peers_visuals() {
 }
 
 #[test]
-fn refresh_cannot_race_a_send() {
+fn a_send_outruns_a_refresh_whose_reply_is_then_ignored() {
     let mut a = app();
     let w = a.world_mut();
     act(w, Action::Select("one".into()));
     input(w, "hello");
+    take_commands(w);
     act(w, Action::Refresh);
-    let reads = take_commands(w);
-    assert_eq!(reads.len(), 1);
+    let command = take_commands(w).pop().unwrap();
     act(w, Action::Send);
-    act(w, Action::MarkRead("one".into()));
+    assert_eq!(take_commands(w).len(), 1);
+    let result = Ok(Response::Snapshot {
+        peers: vec![],
+        messages: vec![],
+        warnings: vec![],
+    });
+    apply(w, Update { command, result });
+    assert_eq!(w.resource::<State>().unwrap().peers.len(), 2);
+    act(w, Action::Refresh);
     assert!(take_commands(w).is_empty());
-    assert!(w.resource::<State>().unwrap().mutation.is_none());
 }
 #[test]
 fn edited_then_restored_draft_is_not_cleared_by_old_send() {
@@ -368,6 +472,7 @@ fn redraw_does_not_accumulate_dead_controls() {
 fn labelled(w: &World, parent: Entity, text: &str) -> Entity {
     let found = |e: &Entity| {
         w.get::<Label>(*e).unwrap().text.contains(text)
+            && w.has::<Rect>(*e)
             && crate::surfaces::descendant(w, *e, parent)
     };
     w.entities_with::<Label>().into_iter().find(found).unwrap()
@@ -390,14 +495,12 @@ fn peers_and_messages_have_their_own_menus() {
     assert_eq!(copied, message("one")["body"].as_str().unwrap());
 
     // Marking another peer's messages read leaves this conversation open.
-    let s = a.world_mut().resource_mut::<State>().unwrap();
-    (s.read, s.mutation) = (None, None);
+    take_commands(a.world_mut());
     let at = middle(a.world(), labelled(a.world(), list, "Workshop two"));
     right_click(&mut a, at);
-    assert_eq!(labels(a.world()), ["Open", "Mark read"]);
+    assert_eq!(labels(a.world()), ["Open", "Mark read", "Copy device ID"]);
     run(a.world_mut(), Action::MarkRead("two".into()));
-    let sent = take_commands(a.world_mut()).pop().unwrap();
-    assert!(matches!(sent.kind, Kind::Read { peer, .. } if peer == "two"));
+    assert_eq!(marked(take_commands(a.world_mut())), ["two"]);
     pick(&mut a, "Open");
     let s = a.world().resource::<State>().unwrap();
     assert_eq!(s.selected.as_deref(), Some("two"));
@@ -409,4 +512,25 @@ fn peer_menu_visual_acceptance() {
     crate::menus::tests::render(&mut a, "peer-menu", |w| {
         labelled(w, w.resource::<State>().unwrap().list, "Workshop one")
     });
+}
+
+#[test]
+#[ignore = "GPU capture of peers over a wallpaper"]
+fn peers_glass_visual_acceptance() {
+    use crate::shell_appearance::{self, Edit, Finish};
+    let mut a = app();
+    let dir = tempfile::tempdir().unwrap();
+    shell_appearance::tests::load_test_wallpaper(&mut a, dir.path());
+    shell_appearance::edit(a.world_mut(), Edit::Finish(Finish::Glass));
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.messages = chat();
+    let mut twin = peer("three");
+    twin["label"] = json!("Workshop two");
+    s.peers.push(Peer::parse(&twin).unwrap());
+    act(a.world_mut(), Action::Select("one".into()));
+    for _ in 0..4 {
+        a.update();
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    crate::ui::visual_tests::render_dark(&mut a, "native-peers-glass");
 }

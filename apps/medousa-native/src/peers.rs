@@ -1,14 +1,20 @@
 //! Retained human/workshop conversations, separate from agent assignments.
 use crate::menus::{self, Menu};
 use rndr_core::*;
-use rndr_ui::controls::HostIntent;
+use rndr_ui::{ConversationHandle, controls::HostIntent};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 #[path = "peers_view.rs"]
 mod view;
+/// How often an open Peers looks for new messages.
+const POLL: Duration = Duration::from_secs(10);
+/// Wakes a parked window to look.
+struct Poll;
+impl Event for Poll {}
 static NEXT: AtomicU64 = AtomicU64::new(0x5045_0000);
 fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -16,7 +22,7 @@ fn next() -> u64 {
 fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().into()
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Peer {
     id: String,
     device: String,
@@ -70,7 +76,6 @@ enum Kind {
         revision: u64,
     },
     Read {
-        peer: String,
         messages: Vec<Value>,
     },
 }
@@ -93,8 +98,6 @@ enum Action {
     Refresh,
     Select(String),
     Back,
-    Search,
-    Clear,
     Send,
     MarkRead(String),
     AllowResend,
@@ -112,6 +115,10 @@ struct State {
     sidebar: Entity,
     detail: Entity,
     page: Entity,
+    preview: Entity,
+    landing: Entity,
+    notice: Entity,
+    talk: Option<ConversationHandle>,
     search: Entity,
     editor: Option<Entity>,
     send: Option<Entity>,
@@ -130,11 +137,14 @@ struct State {
     query: String,
     revisions: HashMap<String, u64>,
     persistent: Vec<u64>,
-    started: bool,
+    /// Messages already marked read here, whatever the daemon still says.
+    seen: HashSet<String>,
+    poll: Option<TimerHandle>,
+    /// The day "Today" was drawn for.
+    today: chrono::NaiveDate,
     redraw: bool,
     narrow: bool,
     composer_peer: Option<String>,
-    scroll_peer: Option<String>,
 }
 fn empty(root: Entity) -> State {
     State {
@@ -147,6 +157,10 @@ fn empty(root: Entity) -> State {
         sidebar: root,
         detail: root,
         page: root,
+        preview: root,
+        landing: root,
+        notice: root,
+        talk: None,
         search: root,
         editor: None,
         send: None,
@@ -165,11 +179,12 @@ fn empty(root: Entity) -> State {
         query: String::new(),
         revisions: HashMap::new(),
         persistent: vec![],
-        started: false,
+        seen: HashSet::new(),
+        poll: None,
+        today: chrono::NaiveDate::MIN,
         redraw: true,
         narrow: false,
         composer_peer: None,
-        scroll_peer: None,
     }
 }
 impl State {
@@ -181,6 +196,23 @@ impl State {
     fn refresh(&mut self) {
         if self.read.is_none() && self.mutation.is_none() {
             self.read = Some(self.enqueue(Kind::Refresh));
+        }
+    }
+    fn unread<'a>(&'a self, p: &'a Peer) -> impl Iterator<Item = &'a Value> {
+        self.messages
+            .iter()
+            .filter(move |m| involves(m, p) && unread(m) && !self.seen.contains(&text(m, "id")))
+    }
+    /// Only this workshop's own record changes, so nobody is told. Each
+    /// message is asked for once, whatever comes of it.
+    fn mark_read(&mut self, peer: &str) {
+        let Some(p) = self.peers.iter().find(|p| p.id == peer).cloned() else {
+            return;
+        };
+        let messages: Vec<_> = self.unread(&p).cloned().collect();
+        if !messages.is_empty() {
+            self.seen.extend(messages.iter().map(|m| text(m, "id")));
+            self.enqueue(Kind::Read { messages });
             self.redraw = true;
         }
     }
@@ -209,9 +241,6 @@ pub(crate) fn redraw_fixture(w: &mut World) {
 }
 pub fn activate(w: &mut World) {
     if let Some(s) = w.resource_mut::<State>() {
-        if !s.started {
-            s.started = true;
-        }
         s.refresh();
     }
 }
@@ -244,7 +273,8 @@ fn with_state(w: &mut World, f: impl FnOnce(&mut World, &mut State)) {
 }
 /// Compact navigation and connection management own the full page.
 pub(crate) fn full_page(w: &World) -> bool {
-    w.resource::<State>().is_some_and(|s| s.narrow || s.managing)
+    w.resource::<State>()
+        .is_some_and(|s| s.narrow || s.managing)
 }
 
 pub fn sync(w: &mut World) {
@@ -265,6 +295,32 @@ pub fn sync(w: &mut World) {
             s.narrow = narrow;
             s.redraw = true;
         }
+        // Filter as it is typed.
+        let query = w
+            .get::<Label>(s.search)
+            .map(|l| l.text.trim().to_lowercase())
+            .unwrap_or_default();
+        if query != s.query {
+            s.query = query;
+            s.redraw = true;
+        }
+        let open = crate::surfaces::effective(w) == crate::surfaces::SurfaceId::Peers && !managing;
+        if !events::<Poll>(w).is_empty() {
+            s.poll = None;
+            s.redraw |= s.today != chrono::Local::now().date_naive();
+            if open {
+                s.refresh();
+            }
+        }
+        if !open {
+            s.poll = None;
+        } else if s.poll.is_none() {
+            s.poll = Some(after(w, POLL, Poll));
+        }
+        // An open conversation is being read.
+        if let Some(id) = s.selected.clone().filter(|_| open) {
+            s.mark_read(&id);
+        }
         if s.redraw && can && !crate::menus::is_open(w) {
             view::render(w, s);
             s.redraw = false;
@@ -273,7 +329,6 @@ pub fn sync(w: &mut World) {
             let enabled = s.peer().is_some_and(|p| p.ready || p.inbound)
                 && !s.draft().trim().is_empty()
                 && s.mutation.is_none()
-                && s.read.is_none()
                 && can
                 && !s
                     .selected
@@ -286,6 +341,13 @@ pub fn sync(w: &mut World) {
             }
         }
     });
+    let entered = w
+        .resource::<State>()
+        .and_then(|s| s.editor)
+        .is_some_and(|e| events::<Submitted>(w).iter().any(|s| s.entity == e));
+    if entered {
+        run(w, Action::Send);
+    }
 }
 pub fn action(w: &mut World, intent: &HostIntent) -> bool {
     if crate::peer_management::active(w) {
@@ -345,17 +407,7 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                 }));
                 s.status = "Loading imported attachment from its source workshop…".into();
             }
-            Action::Search => {
-                s.query = w
-                    .get::<Label>(s.search)
-                    .map(|l| l.text.trim().to_lowercase())
-                    .unwrap_or_default()
-            }
-            Action::Clear => {
-                s.query.clear();
-                w.get_mut::<Label>(s.search).unwrap().text.clear();
-            }
-            Action::Send if s.mutation.is_none() && s.read.is_none() => {
+            Action::Send if s.mutation.is_none() => {
                 if let Some(p) = s
                     .peer()
                     .cloned()
@@ -363,6 +415,8 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                 {
                     let body = s.draft().trim().to_string();
                     if !body.is_empty() {
+                        // It outruns a refresh, whose reply predates it.
+                        s.read = None;
                         s.mutation = Some(s.enqueue(Kind::Send {
                             revision: *s.revisions.get(&p.id).unwrap_or(&0),
                             peer: p.id,
@@ -372,28 +426,11 @@ pub fn action(w: &mut World, intent: &HostIntent) -> bool {
                     }
                 }
             }
-            Action::MarkRead(id) if s.mutation.is_none() && s.read.is_none() => {
-                if let Some(p) = s.peers.iter().find(|p| p.id == id).cloned() {
-                    let messages = s
-                        .messages
-                        .iter()
-                        .filter(|m| involves(m, &p) && unread(m))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if !messages.is_empty() {
-                        s.mutation = Some(s.enqueue(Kind::Read {
-                            peer: p.id,
-                            messages,
-                        }));
-                        s.status = "Marking read…".into();
-                    }
-                }
-            }
+            Action::MarkRead(id) => s.mark_read(&id),
             Action::AllowResend => {
                 if let Some(id) = &s.selected {
                     s.uncertain.remove(id);
                 }
-                s.status = "Send unlocked. Check the refreshed thread before sending again.".into();
             }
             _ => {}
         }
@@ -408,12 +445,14 @@ fn run(w: &mut World, a: Action) {
 }
 fn peer_menu(w: &mut World, p: &Peer) -> Menu {
     let s = w.resource::<State>().unwrap();
-    let unread = s.messages.iter().any(|m| involves(m, p) && unread(m));
-    let (open, read) = (p.id.clone(), p.id.clone());
+    let unread = s.unread(p).next().is_some();
+    let (open, read, device) = (p.id.clone(), p.id.clone(), p.device.clone());
     Menu::default()
         .item("Open", move |w| run(w, Action::Select(open)))
         .item("Mark read", move |w| run(w, Action::MarkRead(read)))
-        .enabled(unread && s.mutation.is_none() && s.read.is_none())
+        .enabled(unread)
+        .separator()
+        .item("Copy device ID", move |w| menus::copy(w, device))
 }
 pub fn take_commands(w: &mut World) -> Vec<Command> {
     w.resource_mut::<State>()
@@ -433,8 +472,7 @@ pub fn apply(w: &mut World, u: Update) {
                 match u.result {
                     Ok(Response::Attachment(bundle)) => {
                         s.attachment = Some(bundle);
-                        s.status =
-                            "Read-only attachment preview · HTML/scripts are not executed".into();
+                        s.status.clear();
                     }
                     Err(e) => s.status = format!("Could not open attachment: {e}"),
                     _ => {}
@@ -448,14 +486,22 @@ pub fn apply(w: &mut World, u: Update) {
                         messages,
                         warnings,
                     }) => {
-                        s.peers = peers.iter().filter_map(Peer::parse).collect();
-                        s.messages = messages;
-                        s.warnings = warnings;
-                        s.messages.sort_by(|a, b| {
+                        let peers: Vec<_> = peers.iter().filter_map(Peer::parse).collect();
+                        let mut messages = messages;
+                        messages.sort_by(|a, b| {
                             text(a, "sentAt")
                                 .cmp(&text(b, "sentAt"))
                                 .then_with(|| text(a, "id").cmp(&text(b, "id")))
                         });
+                        // Nothing new leaves what is under the pointer alone.
+                        if s.peers == peers
+                            && s.messages == messages
+                            && s.warnings == warnings
+                            && s.status.is_empty()
+                        {
+                            return;
+                        }
+                        (s.peers, s.messages, s.warnings) = (peers, messages, warnings);
                         if s.selected
                             .as_ref()
                             .is_some_and(|id| !s.peers.iter().any(|p| &p.id == id))
@@ -463,9 +509,9 @@ pub fn apply(w: &mut World, u: Update) {
                             s.selected = None;
                             s.attachment = None;
                         }
-                        s.status = "Updated · use Refresh for new messages".into();
+                        s.status.clear();
                     }
-                    Err(e) => s.status = format!("Refresh failed; keeping the previous view. {e}"),
+                    Err(e) => s.status = format!("Couldn't check for new messages. {e}"),
                     _ => {}
                 }
             }
@@ -484,36 +530,25 @@ pub fn apply(w: &mut World, u: Update) {
                             s.drafts.insert(peer.clone(), String::new());
                             if s.composer_peer.as_ref() == Some(&peer) {
                                 if let Some(e) = s.editor {
-                                    w.get_mut::<Label>(e).unwrap().text.clear();
+                                    replace_field_text(w, e, "");
                                 }
                             }
                         }
                         s.messages.push(m);
-                        s.status = "Sent".into();
+                        s.status.clear();
                         s.refresh();
                     }
                     Err(e) => {
-                        s.uncertain.insert(peer, e.clone());
-                        s.status =
-                            format!("Send not confirmed. Draft kept; no automatic retry. {e}");
+                        s.uncertain.insert(peer, e);
+                        s.status.clear();
                     }
                     _ => {}
                 }
             }
-            Kind::Read { .. } if s.mutation == Some(c.serial) => {
-                s.mutation = None;
-                match u.result {
-                    Ok(Response::Read) => {
-                        s.status = "Marked read".into();
-                        s.refresh();
-                    }
-                    Err(e) => {
-                        s.status =
-                            format!("Read status not confirmed. Refresh before retrying. {e}")
-                    }
-                    _ => {}
-                }
-            }
+            Kind::Read { .. } => match u.result {
+                Err(e) => s.status = format!("Couldn't mark messages read. {e}"),
+                _ => return,
+            },
             _ => return,
         }
         s.redraw = true;
@@ -547,7 +582,7 @@ pub async fn execute(
             .open_attachment(message, item, *artifact)
             .await
             .map(Response::Attachment),
-        Kind::Read { messages, .. } => {
+        Kind::Read { messages } => {
             let mut failure = None;
             for message in messages {
                 if let Err(e) = service.mark_read(message).await {

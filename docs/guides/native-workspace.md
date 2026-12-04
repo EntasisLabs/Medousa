@@ -708,20 +708,22 @@ native notification service.
 
 ## Peers: trusted workshop conversations
 
-Choose **Peers** in the native navigation rail to see already-trusted workshops.
-Search by name or full device identity, select a peer, and use **Refresh** to
-fetch messages. On narrow windows, **All peers** returns to the list. Unread
-counts reflect loaded messages; **Mark read** explicitly marks the selected
-thread's unread incoming messages, not other conversations.
+Choose **Peers** in the native navigation rail to see already-trusted workshops,
+most recent conversation first. Search filters by name or device ID as you type.
+Two peers with the same name also show the end of their device ID; right-click
+one to copy all of it. On narrow windows, the back arrow returns to the list.
 
-The first native slice supports text messaging, not agent assignments. Type a
-message and press **Send** explicitly; Enter does not send. Each peer has its
-own window-lifetime draft, retained when switching peers or surfaces, but not
-recovered after quitting. A delayed completion cannot clear a newer draft.
-Failed or uncertain sends retain the draft and block another send for that
-peer. Refresh and inspect the thread before explicitly unlocking another send;
-messages are never replayed automatically. A read failure may have marked some
-messages; refresh before deciding again.
+While Peers is open it checks for new messages every few seconds; the refresh
+icon checks at once. Opening a conversation marks its messages read in your own
+workshop. The other person is not told. Right-click a peer and choose **Mark
+read** to do the same without opening it.
+
+Peers is for text messaging, not agent assignments. Press **Enter** to send and
+**Shift+Enter** for a new line. Each peer has its own draft, kept when switching
+peers or surfaces but not after quitting. A delayed completion cannot clear a
+newer draft. If a send cannot be confirmed, the draft stays and that peer is
+locked: check the conversation, then choose **I checked, let me send**. Messages
+are never sent again automatically.
 
 This surface talks only to its selected daemon. That daemon owns peer identity,
 pairing, credentials, pinned identities, and signed LAN/Iroh connections; native
@@ -733,11 +735,11 @@ Tauri client retains its legacy portal behavior during migration.
 Opening a thread does not pair a device, change trust, start an agent, or grant
 workspace access. Partial source failures are shown, not represented as a
 successful empty inbox. Availability is checked on request; a paired workshop
-is not necessarily online. Use Refresh for incoming updates in this slice.
+is not necessarily online.
 
 ### Connect and manage trust
 
-Open **Connections…** in Peers. Opening it reads trust status only; it does not
+Choose the link icon (**Connections…**) beside the search field in Peers. Opening it reads trust status only; it does not
 create an invite, scan the LAN or pair a device. **Find nearby workshops** lists
 untrusted addresses. Choose **Use this address**, then paste the invite URL from
 that workshop. Alternatively enter its reachable workshop URL manually. Select
