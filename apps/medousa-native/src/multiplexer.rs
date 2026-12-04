@@ -19,6 +19,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 mod context;
 #[path = "multiplexer_picker.rs"]
 mod picker;
+#[path = "multiplexer_zoom.rs"]
+mod zoom;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Local {
@@ -102,6 +104,9 @@ pub(crate) struct State {
     save_failed: bool,
     renaming: bool,
     picker: Option<picker::Picker>,
+    /// Desktop and zoomed pane as last drawn.
+    drawn: Option<(u64, Option<u64>)>,
+    glide: Option<zoom::Glide>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -126,6 +131,8 @@ impl Default for State {
             save_failed: false,
             renaming: false,
             picker: None,
+            drawn: None,
+            glide: None,
         }
     }
 }
@@ -1910,7 +1917,16 @@ pub fn sync(w: &mut World) {
     if s.catalog_key != key && !menu_open {
         render_catalog(w, &mut s);
     }
-    if s.rendered != render_key && !menu_open {
+    zoom::advance(w, &mut s);
+    // A gliding pane waits for its title or content to change; your own edits,
+    // which clear `rendered`, don't.
+    let gliding = s.glide.is_some() && !s.rendered.is_empty();
+    if s.rendered != render_key && !menu_open && !gliding {
+        let d = s.model.active();
+        let drawn = (d.id, d.zoomed_group);
+        let was = s.drawn.replace(drawn);
+        let start = zoom::start(w, &s, was);
+        zoom::stop(w, &mut s);
         park(w, &mut s);
         let c = s.chrome.as_mut().unwrap();
         let body = c.body;
@@ -1924,7 +1940,10 @@ pub fn sync(w: &mut World) {
         } else {
             d.root.clone()
         };
-        build(w, &mut s, body, &tree, vec![]);
+        match start {
+            Some(start) => zoom::launch(w, &mut s, body, start),
+            None => build(w, &mut s, body, &tree, vec![]),
+        }
         s.rendered = render_key;
     }
     let overlay = crate::ui::chrome::titlebar_overlay(w);

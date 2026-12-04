@@ -202,6 +202,11 @@ fn arrangement_changes_keep_canonical_chat_roots_and_source_documents() {
         app.world().get::<Parent>(a.root).unwrap().entity,
         app.world().get::<Parent>(b.root).unwrap().entity
     );
+    // Arrangement only; how a zoom moves has its own test.
+    app.world_mut().insert_resource(motion::MotionSettings {
+        reduced_motion: true,
+        ..Default::default()
+    });
     command(&mut app, Action::Zoom);
     assert_retained(&app, &[&a, &b]);
     assert!(app.world().has::<Hidden>(a.root));
@@ -1636,4 +1641,169 @@ fn themed_terminal_over_wallpaper_visual_acceptance() {
         app.world().get::<Color>(terminal),
         Some(&Color::TRANSPARENT)
     );
+}
+
+/// Where a pane is drawn, sampled once per 16 ms frame.
+fn pane_frames(app: &mut App, clock: &ManualClock, group: u64, n: usize) -> Vec<Rect> {
+    let mut frames = vec![];
+    for _ in 0..n {
+        clock.advance(std::time::Duration::from_millis(16));
+        app.update();
+        let pane = pane(app, group);
+        let w = app.world();
+        let rect = *w.get::<Rect>(pane).unwrap();
+        let clip = *w.get::<Clip>(pane).unwrap();
+        frames.push(Rect {
+            w: rect.w.min(clip.w),
+            h: rect.h.min(clip.h),
+            ..rect
+        });
+    }
+    frames
+}
+fn pane(app: &App, group: u64) -> Entity {
+    let chrome = app.world().resource::<State>().unwrap().chrome.as_ref();
+    let groups = &chrome.unwrap().groups;
+    groups.iter().find(|g| g.id == group).unwrap().root
+}
+
+#[test]
+fn zooming_a_pane_glides_it_and_keeps_neighbours_until_they_are_gone() {
+    let mut app = fixture();
+    let a = chat(&mut app, "chat-a", "left");
+    let b = chat(&mut app, "chat-b", "right");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(b.resource.clone()));
+    let group = model(&app).active().focused_group;
+    let clock = ManualClock::handle();
+    app.set_clock(clock.clone());
+    let slot = *pane_frames(&mut app, &clock, group, 40).last().unwrap();
+
+    command(&mut app, Action::Zoom);
+    let frames = pane_frames(&mut app, &clock, group, 4);
+    assert!(
+        frames[0].x < slot.x + 0.1 && frames[0].x > slot.x * 0.6,
+        "starts near its slot: {frames:?}"
+    );
+    assert!(
+        frames
+            .windows(2)
+            .all(|f| f[1].x < f[0].x && f[1].w > f[0].w)
+    );
+    assert!(
+        !app.world().has::<Hidden>(a.root),
+        "the neighbour is still there"
+    );
+
+    // Changing your mind turns it round from where it is.
+    command(&mut app, Action::Zoom);
+    let back = pane_frames(&mut app, &clock, group, 60);
+    assert!((back[0].x - frames[3].x).abs() < slot.w * 0.15, "{back:?}");
+    assert!((back[59].x - slot.x).abs() < 0.1 && (back[59].w - slot.w).abs() < 0.1);
+
+    command(&mut app, Action::Zoom);
+    let full = pane_frames(&mut app, &clock, group, 60)[59];
+    assert!(full.x < slot.x && full.w > slot.w * 1.8);
+    assert!(
+        app.world().has::<Hidden>(a.root),
+        "out of sight, it is parked"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<State>()
+            .unwrap()
+            .chrome
+            .as_ref()
+            .unwrap()
+            .groups
+            .len(),
+        1
+    );
+    assert_retained(&app, &[&a, &b]);
+
+    command(&mut app, Action::Zoom);
+    pane_frames(&mut app, &clock, group, 60);
+    assert!(!app.world().has::<Hidden>(a.root));
+    let state = app.world().resource::<State>().unwrap();
+    assert!(state.glide.is_none());
+
+    // With motion reduced it jumps, as it always did.
+    app.world_mut().insert_resource(motion::MotionSettings {
+        reduced_motion: true,
+        ..Default::default()
+    });
+    command(&mut app, Action::Zoom);
+    assert!(app.world().has::<Hidden>(a.root));
+    let frame = pane_frames(&mut app, &clock, group, 1)[0];
+    assert!((frame.w - full.w).abs() < 0.1);
+}
+
+#[test]
+#[ignore = "Pane zoom filmstrip GPU offscreen acceptance"]
+fn zoom_glide_visual_acceptance() {
+    use std::sync::Arc;
+    let mut app = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let _channels = crate::workshops::install_fixture(
+        app.world_mut(),
+        dir.path().join("sources.json"),
+        &[("fixture-owner", "Synthetic workshop")],
+    );
+    let a = chat(&mut app, "zoom-chat", "Keep this draft while zooming.");
+    let b = chat(&mut app, "zoom-second", "A third pane.");
+    assert!(crate::workshops::navigate_binding(
+        app.world_mut(),
+        SurfaceId::Terminal,
+        "fixture-owner"
+    ));
+    let terminal = crate::terminal::tests::preview(app.world_mut(), "workspace-zoom");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(b.resource.clone()));
+    command(&mut app, Action::Split(Edge::Bottom));
+    let shell = items(app.world())
+        .into_iter()
+        .find(|i| i.entity == terminal)
+        .unwrap();
+    command(&mut app, Action::Open(shell.resource));
+    app.world_mut()
+        .insert_resource(Arc::new(rndr_render::ParleyText::new()) as Arc<dyn TextEngine>);
+    let clock = ManualClock::handle();
+    app.set_clock(clock.clone());
+    let (width, height) = (1200u32, 800u32);
+    app.world_mut()
+        .insert_resource(Viewport::new(width as f32, height as f32));
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    let shell = model(&app).active().focused_group;
+    let chat = tab(app.world(), &b.resource);
+    for name in ["zoom", "restore", "chat-zoom", "chat-restore"] {
+        if name == "chat-zoom" {
+            command(&mut app, Action::Tab(chat));
+        }
+        let group = model(&app).active().focused_group;
+        assert_eq!(group == shell, !name.starts_with("chat"));
+        pane_frames(&mut app, &clock, group, 60);
+        command(&mut app, Action::Zoom);
+        let mut strip = image::RgbaImage::new(width * 2, height * 3);
+        for (i, n) in [1, 3, 3, 4, 6, 60].into_iter().enumerate() {
+            pane_frames(&mut app, &clock, group, n - 1);
+            clock.advance(std::time::Duration::from_millis(16));
+            let (_, frame) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+                exporter
+                    .render_frame(Some(world), frame, width, height, 1.)
+                    .unwrap()
+            });
+            let frame =
+                image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.to_vec()).unwrap();
+            let (x, y) = (i as u32 % 2 * width, i as u32 / 2 * height);
+            image::imageops::replace(&mut strip, &frame, x.into(), y.into());
+        }
+        strip
+            .save(format!("verification/native-workspace-{name}-glide.png"))
+            .unwrap();
+    }
 }

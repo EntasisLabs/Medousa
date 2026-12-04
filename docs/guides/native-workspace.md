@@ -175,7 +175,8 @@ conversation, note, file, review, canvas, or shell.
   edge to split. Drag tabs within or between groups to reorder or move them.
   Groups can mix chat, shell, note, code, review, and Create tabs. Split sashes
   resize nested groups. **Zoom / restore pane** temporarily expands the focused
-  group without changing the arrangement.
+  group without changing the arrangement. The pane glides between its place and
+  the whole desktop, unless the system's reduced-motion setting is on.
 - When the tabs extend past the edge of a pane, hover over the tab row and
   scroll the mouse wheel or swipe sideways on a trackpad to see more tabs.
   Click a tab to select it.
