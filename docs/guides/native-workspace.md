@@ -660,6 +660,7 @@ through a review:
 | **v** | Mark that file viewed (or not) and move to the next you haven't viewed |
 | **]** / **[** | Next or previous review in **Up next** |
 | **1** – **4** | **Summary**, **Changes**, then **Discussion** and **Checks** for a pull request |
+| **a** | Ask Medousa about that file, or the review |
 | **c** | Go to the reply box |
 
 To keep several reviews open, right-click one in the queue and choose **Open in
@@ -677,7 +678,15 @@ stay in the order of their tabs. Anything you click in a pane applies to that
 review and brings it to the front, where keys act. Words typed in either pane stay
 with its review. Right-click either tab and choose **Show alone** to go back to
 one pane; both tabs stay open. On a narrow window only the review in front is
-shown. The filter button beside the search shows **All reviews**,
+shown.
+
+To ask Medousa about a review, click the sparkles beside its tabs, press
+**a**, or right-click a file and choose **Ask Medousa about this file**. A new
+chat opens on the same workshop with the start of a question written, naming
+the review (and the file), for you to finish and send; nothing is sent until
+you do. A Forge review is attached by its work ID, so Medousa knows exactly
+which work you mean; a pull request is named by its link. The chat's footer shows what is attached,
+and **Remove attachments** takes it off. The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an

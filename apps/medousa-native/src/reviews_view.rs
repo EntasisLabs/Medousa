@@ -715,6 +715,12 @@ pub(super) fn decorate(s: &State, key: &str, revision: &str, file: &mut Value, s
     file["viewed"] = json!(s.seen.is_viewed(key, &path, shape));
     file["cursor"] = json!(s.cursor.as_deref() == Some(path.as_str()));
 }
+/// Sparkles beside a review's tabs: start a chat about it.
+pub(super) fn ask_button(w: &mut World, p: Entity, s: &mut State, label: &str) {
+    let id = next();
+    visual::icon_action(w, p, id, Icon::Sparkles, label, true);
+    s.actions.insert(id, Action::Ask(None));
+}
 /// The check at a file header's end: viewed, or not yet.
 pub(super) fn viewed_toggle(w: &mut World, p: Entity, s: &mut State, path: &str, viewed: bool) {
     let id = next();
@@ -1299,6 +1305,7 @@ fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[V
         );
         fitted(w, e, 320.);
     }
+    ask_button(w, tabs, s, "Ask Medousa about this review · A");
     gutter(w, tabs);
     visual::rule(w, p);
     if s.changes {

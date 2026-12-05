@@ -1211,6 +1211,7 @@ fn reviews_and_files_have_their_own_menus() {
     let items = [
         "Collapse",
         "Open in Code",
+        "Ask Medousa about this file",
         "Copy path",
         "Restore before this change…",
     ];
@@ -2048,4 +2049,29 @@ fn a_review_opens_beside_another_and_each_pane_acts_for_its_own() {
     let s = w.resource::<State>().unwrap();
     assert!(!s.split && s.tabs.len() == 2);
     assert!(w.has::<Hidden>(s.right.unwrap()));
+}
+#[test]
+fn asking_medousa_starts_a_chat_about_the_file_with_the_review_attached() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let mut a = menu_app();
+    let at = middle(a.world(), labelled(a.world(), "main.rs"));
+    right_click(&mut a, at);
+    pick(&mut a, "Ask Medousa about this file");
+    for _ in 0..2 {
+        a.update();
+    }
+    assert_eq!(
+        crate::surfaces::active(a.world()),
+        crate::surfaces::SurfaceId::Chat
+    );
+    // Written, not sent: the question is the person's to finish.
+    let (text, refs) = crate::ui::composer_draft(a.world());
+    assert!(
+        text.starts_with("About `src/main.rs` in the Forge review “"),
+        "{text:?}"
+    );
+    assert!(matches!(
+        refs.as_slice(),
+        [medousa_types::TurnResourceReference::CodeProject { work_id, .. }] if work_id == "work"
+    ));
 }

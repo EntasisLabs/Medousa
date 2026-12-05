@@ -1898,6 +1898,84 @@ pub(crate) fn append_folder_reference(world: &mut World, folder_id: &str, path: 
     true
 }
 
+/// Starts a new chat on `surface`'s workshop with `text` written and
+/// `reference` attached, for the person to finish and send. Nothing is sent.
+pub(crate) fn ask_about(
+    world: &mut World,
+    surface: crate::surfaces::SurfaceId,
+    text: &str,
+    reference: Option<medousa_types::TurnResourceReference>,
+) -> bool {
+    use crate::surfaces::SurfaceId;
+    if let Some(owner) = crate::workshops::binding(world, surface)
+        && !crate::workshops::navigate_binding(world, SurfaceId::Chat, &owner.authority)
+    {
+        return false;
+    }
+    crate::surfaces::select(world, SurfaceId::Chat);
+    if crate::surfaces::active(world) != SurfaceId::Chat {
+        return false;
+    }
+    let fresh = |world: &World| {
+        let m = world.resource::<Model>().unwrap();
+        m.chat.session().is_none()
+            && world
+                .resource::<SourceDocuments>()
+                .and_then(|d| d.get(m.document))
+                .is_some_and(|d| d.text().trim().is_empty())
+    };
+    if !fresh(world) {
+        conversations::workspace_new(world);
+        if !fresh(world) {
+            return false;
+        }
+    }
+    let m = world.resource::<Model>().unwrap();
+    if m.loading || m.chat.busy() {
+        return false;
+    }
+    let document = m.document;
+    let Some(d) = world
+        .resource_mut::<SourceDocuments>()
+        .unwrap()
+        .get_mut(document)
+    else {
+        return false;
+    };
+    let end = d.text().len();
+    let written = d
+        .commit(rndr_core::editing::SourceBatch {
+            document,
+            base: d.revision(),
+            origin: rndr_core::editing::EditOrigin::Host(0x5256),
+            changes: vec![rndr_core::editing::SourceChange {
+                range: 0..end,
+                replacement: text.into(),
+            }],
+        })
+        .is_ok();
+    if let Some(reference) = reference {
+        let m = world.resource_mut::<Model>().unwrap();
+        let refs = m.folder_refs.entry(document).or_default();
+        if !refs.contains(&reference) && refs.len() < 4 {
+            refs.push(reference);
+        }
+    }
+    written
+}
+
+/// The chat composer's text and what is attached to it.
+#[cfg(test)]
+pub(crate) fn composer_draft(world: &World) -> (String, Vec<medousa_types::TurnResourceReference>) {
+    let m = world.resource::<Model>().unwrap();
+    let text = world
+        .resource::<SourceDocuments>()
+        .and_then(|d| d.get(m.document))
+        .map(|d| d.text().to_owned())
+        .unwrap_or_default();
+    (text, m.folder_refs.get(&m.document).cloned().unwrap_or_default())
+}
+
 fn send_native(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
     if m.defaults_pending {
@@ -2496,6 +2574,9 @@ fn sync(world: &mut World) {
                     medousa_types::TurnResourceReference::FolderFile { path, .. } => {
                         Some(path.as_str())
                     }
+                    medousa_types::TurnResourceReference::CodeProject { title, .. } => {
+                        Some(title.as_str())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -2503,7 +2584,7 @@ fn sync(world: &mut World) {
         });
     world.get_mut::<Label>(ui.status).unwrap().text =
         if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
-            format!("{} · Saved file references: {refs}", m.chat.status)
+            format!("{} · Attached: {refs}", m.chat.status)
         } else {
             m.chat.status.clone()
         };
@@ -2520,7 +2601,7 @@ fn sync(world: &mut World) {
             world,
             ui.controls,
             CLEAR_FOLDER_REFS,
-            "Remove file references",
+            "Remove attachments",
             !m.loading && !m.chat.busy(),
         );
     }

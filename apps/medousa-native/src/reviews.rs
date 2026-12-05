@@ -182,6 +182,10 @@ enum Action {
     OpenBeside(Next),
     ShowBeside(usize),
     Alone,
+    /// Start a chat about the review in front, or one of its files.
+    Ask(Option<String>),
+    /// a: ask about the file under the cursor in Changes, or the review.
+    AskHere,
     /// Something in the pane beside: it comes to the front, then acts.
     Beside(Box<Action>),
     Approve,
@@ -536,6 +540,41 @@ fn step_review(s: &mut State, delta: i32) {
     go(s, list[i].0.clone());
     s.advanced = false;
 }
+/// The start of a question about the review in front, or one of its files,
+/// and what to attach so Medousa can look for itself. Only names and links:
+/// nothing is read for it.
+fn question(
+    s: &State,
+    path: Option<&str>,
+) -> Option<(String, Option<medousa_types::TurnResourceReference>)> {
+    let about = |what: String| match path {
+        Some(p) => format!("About `{p}` in {what}:\n\n"),
+        None => format!("About {what}:\n\n"),
+    };
+    if let Some(r) = &s.hosted.open {
+        let what = format!(
+            "pull request {}#{}, “{}” ({})",
+            r.reference.repository, r.reference.native_id, r.title, r.url
+        );
+        return Some((about(what), None));
+    }
+    let work = s.work.clone()?;
+    if s.review.is_null() {
+        return None;
+    }
+    let title = string(&s.review, "title");
+    let what = format!(
+        "the Forge review “{title}” (revision {})",
+        s.review["attempt_seq"]
+    );
+    Some((
+        about(what),
+        Some(medousa_types::TurnResourceReference::CodeProject {
+            work_id: work,
+            title,
+        }),
+    ))
+}
 /// Opens a review: in the tab already showing it, or in the one in front.
 fn go(s: &mut State, next: Next) {
     tabs::settle(s);
@@ -776,6 +815,7 @@ pub fn keyboard(w: &mut World) {
             ('2', Some(Action::Tab(2))),
             ('3', Some(Action::Tab(3))),
             ('4', Some(Action::Tab(4))),
+            ('a', Some(Action::AskHere)),
             ('c', None),
         ]
         .into_iter()
@@ -896,6 +936,23 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         return true;
     }
     match &a {
+        Action::Ask(_) | Action::AskHere => {
+            let s = w.resource::<State>().unwrap();
+            let path = match &a {
+                Action::Ask(path) => path.clone(),
+                _ => s.cursor.clone().filter(|_| {
+                    if s.hosted.open.is_some() {
+                        s.hosted.lens == hosted::Lens::Changes
+                    } else {
+                        s.changes
+                    }
+                }),
+            };
+            if let Some((text, reference)) = question(s, path.as_deref()) {
+                crate::ui::ask_about(w, crate::surfaces::SurfaceId::Reviews, &text, reference);
+            }
+            return true;
+        }
         Action::HostedLink(url) => {
             let _ = request_open_url(w, url);
             return true;
@@ -1168,6 +1225,10 @@ fn file_menu(w: &mut World, path: &str) -> Menu {
         .enabled(!busy && s.read_pending.is_none())
         .item("Open in Code", on(Action::OpenInCode))
         .enabled(!busy)
+        .item("Ask Medousa about this file", {
+            let path = path.to_owned();
+            move |w| run(w, Action::Ask(Some(path)))
+        })
         .item("Copy path", move |w| menus::copy(w, copied))
         .separator()
         .item("Restore before this change…", on(Action::Restore))

@@ -231,6 +231,7 @@ pub(super) fn detail(w: &mut World, p: Entity, form: Entity, s: &mut State) {
         tab(w, tabs, s, &label, Action::HostedLens(value), lens == value);
     }
     spacer(w, tabs);
+    ask_button(w, tabs, s, "Ask Medousa about this pull request · A");
     let id = next();
     let h = visual::icon_action(
         w,
@@ -566,6 +567,15 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
             Action::HostedFile(file.path.clone()),
         );
         viewed_toggle(w, header, s, &file.path, viewed);
+        let path = file.path.clone();
+        menus::attach(w, header, move |_| {
+            let (ask, copy) = (path.clone(), path.clone());
+            Menu::default()
+                .item("Ask Medousa about this file", move |w| {
+                    run(w, Action::Ask(Some(ask)))
+                })
+                .item("Copy path", move |w| menus::copy(w, copy))
+        });
         gutter(w, header);
         if !open {
             continue;
