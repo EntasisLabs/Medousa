@@ -2084,7 +2084,13 @@ fn message_menu_visual_acceptance() {
     }
     assert_eq!(
         labels(app.world()),
-        ["Open link", "Copy link", "Copy message", "Fork from here"]
+        [
+            "Open link",
+            "Open in default browser",
+            "Copy link",
+            "Copy message",
+            "Fork from here"
+        ]
     );
     let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
         exporter

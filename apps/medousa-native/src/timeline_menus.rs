@@ -84,11 +84,17 @@ fn menu(w: &mut World, root: Entity, row: Entity) -> Menu {
         if let Some((view, index, byte)) = block_at(w, at) {
             if let Some(href) = link(w, view, index, byte) {
                 let open = href.clone();
-                menu = menu
-                    .item("Open link", move |w| {
-                        crate::navigation::follow(w, root, &open)
-                    })
-                    .item("Copy link", move |w| menus::copy(w, href));
+                let web = href.starts_with("https://") || href.starts_with("http://");
+                let outside = href.clone();
+                menu = menu.item("Open link", move |w| {
+                    crate::navigation::follow(w, root, &open)
+                });
+                if web {
+                    menu = menu.item("Open in default browser", move |w| {
+                        let _ = request_open_url(w, &outside);
+                    });
+                }
+                menu = menu.item("Copy link", move |w| menus::copy(w, href));
             }
             if let Some(table) = table_copy::around(w, view, index) {
                 menu = menu.item("Copy table", move |w| table_copy::put(w, table));
@@ -192,7 +198,13 @@ mod tests {
         pick(&mut app, "Copy message");
         assert_eq!(copied(&app), REPLY);
 
-        let link = ["Open link", "Copy link", "Copy message", "Fork from here"];
+        let link = [
+            "Open link",
+            "Open in default browser",
+            "Copy link",
+            "Copy message",
+            "Fork from here",
+        ];
         assert_eq!(click(&mut app, root, "See the", 0, 60.), link);
         pick(&mut app, "Copy link");
         assert_eq!(copied(&app), "https://example.org/guide");

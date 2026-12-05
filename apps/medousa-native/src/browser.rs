@@ -323,6 +323,33 @@ fn site_name(url: &str) -> String {
         None => host.to_owned(),
     }
 }
+/// A page asked for a new window: open `raw` in a tab right after `from`,
+/// in front. Only web addresses open; with no room for a tab, it opens where
+/// it was asked. Returns the tab it loads in, if any.
+fn open_beside(s: &mut State, from: u64, raw: &str) -> Option<u64> {
+    let url = match reqwest::Url::parse(raw) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => destination(raw).ok()?,
+        _ => return None,
+    };
+    let at = s.tabs.iter().position(|t| t.id == from)?;
+    let id = if s.tabs.len() < MAX_TABS {
+        let id = s.next;
+        s.next += 1;
+        s.tabs.insert(at + 1, Tab::new(id));
+        id
+    } else {
+        from
+    };
+    let t = s.tabs.iter_mut().find(|t| t.id == id).unwrap();
+    t.url = url.clone();
+    t.title = site_name(&url);
+    t.loading = true;
+    t.status = "Loading…".into();
+    s.commands.push((id, Command::Navigate(url)));
+    s.active = id;
+    s.dirty = true;
+    Some(id)
+}
 /// Writes the address for the tab in front: the whole of it while you edit,
 /// the site's name otherwise.
 fn show_address(w: &mut World, address: Entity, url: &str) {
@@ -379,10 +406,21 @@ fn destination(raw: &str) -> Result<String, &'static str> {
     Ok(url.into())
 }
 /// Show the browser and open an address, or search for anything else.
-pub(crate) fn open(w: &mut World, raw: &str) {
+/// Returns false when the browser couldn't come forward, such as while a
+/// note has unsaved changes.
+pub(crate) fn open(w: &mut World, raw: &str) -> bool {
     crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
     if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
-        return;
+        return false;
+    }
+    // A page already open comes forward instead of opening twice.
+    let open = destination(raw).ok().and_then(|url| {
+        let s = w.resource::<State>()?;
+        s.tabs.iter().find(|t| t.url == url).map(|t| t.id)
+    });
+    if let Some(id) = open {
+        perform(w, Action::Select(id));
+        return true;
     }
     let used = |s: &State| s.tabs.iter().any(|t| t.id == s.active && !t.url.is_empty());
     if w.resource::<State>().is_some_and(used) {
@@ -391,6 +429,15 @@ pub(crate) fn open(w: &mut World, raw: &str) {
     if let Some(address) = w.resource::<State>().map(|s| s.address) {
         replace_field_text(w, address, raw);
         perform(w, Action::Go);
+    }
+    true
+}
+/// Web links from Chat and Notes open in the browser here when this build
+/// has one; anything else goes to the system.
+pub(crate) fn follow(w: &mut World, url: &str) {
+    let web = reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if !(web && cfg!(all(target_os = "macos", feature = "native-browser")) && open(w, url)) {
+        let _ = request_open_url(w, url);
     }
 }
 fn activate(w: &mut World, e: Entity) {
@@ -914,6 +961,7 @@ impl Host {
         }
         let rect = w.get::<Rect>(s.viewport).copied().unwrap_or_default();
         let mut prompted = false;
+        let mut opened = Vec::new();
         for (id, b) in &mut self.browsers {
             if visible && *id == s.active && rect.w > 0. && rect.h > 0. {
                 if let Ok(bounds) = ClientRect::try_new(rect.x, rect.y, rect.w, rect.h) {
@@ -956,6 +1004,12 @@ impl Host {
                                 replace_field_text(w, s.address, &site_name(&t.url));
                             }
                             s.dirty = true;
+                        }
+                    }
+                    BrowserEvent::NewWindow { url } => {
+                        // Only the page you're looking at opens tabs.
+                        if visible && *id == s.active {
+                            opened.push((*id, url));
                         }
                     }
                     BrowserEvent::Download(intent) => {
@@ -1012,6 +1066,12 @@ impl Host {
                     }
                     _ => {}
                 }
+            }
+        }
+        for (from, url) in opened {
+            if open_beside(&mut s, from, &url).is_some() {
+                let address = s.address;
+                replace_field_text(w, address, &site_name(&url));
             }
         }
         let changed = s.dirty;
@@ -1215,6 +1275,59 @@ mod tests {
         assert!(w.has::<Hidden>(s.progress));
         perform(w, Action::Close(1));
         assert!(w.has::<Hidden>(s.tabs_bar));
+    }
+    #[test]
+    fn a_page_asking_for_a_new_window_opens_a_tab_beside_it() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let mut s = w.resource::<State>().unwrap().clone();
+        s.tabs.push(Tab::new(s.next));
+        s.next += 1;
+        assert_eq!(open_beside(&mut s, 1, "https://docs.rs/serde"), Some(3));
+        let ids: Vec<_> = s.tabs.iter().map(|t| t.id).collect();
+        assert_eq!((ids, s.active), (vec![1, 3, 2], 3));
+        assert_eq!(s.tabs[1].title, "docs.rs");
+        assert!(
+            matches!(&s.commands[..], [(3, Command::Navigate(u))] if u == "https://docs.rs/serde")
+        );
+        // Only web addresses; a script's blank window opens nothing.
+        for raw in [
+            "",
+            "about:blank",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+        ] {
+            assert_eq!(open_beside(&mut s, 1, raw), None, "{raw}");
+        }
+        // With no room for a tab, it opens where it was asked.
+        while s.tabs.len() < MAX_TABS {
+            s.tabs.push(Tab::new(s.next));
+            s.next += 1;
+        }
+        assert_eq!(open_beside(&mut s, 1, "https://example.org/"), Some(1));
+        assert_eq!(s.tabs.len(), MAX_TABS);
+    }
+    #[test]
+    fn web_links_open_here_and_come_back_to_their_tab() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        follow(w, "https://example.org/guide");
+        assert_eq!(crate::surfaces::active(w), crate::surfaces::SurfaceId::Web);
+        let s = w.resource::<State>().unwrap();
+        let first = s.active;
+        assert_eq!(s.tabs[0].url, "https://example.org/guide");
+        follow(w, "https://example.org/other");
+        assert_eq!(w.resource::<State>().unwrap().tabs.len(), 2);
+        follow(w, "https://example.org/guide");
+        let s = w.resource::<State>().unwrap();
+        assert_eq!((s.tabs.len(), s.active), (2, first));
+        // Mail is the system's.
+        follow(w, "mailto:someone@example.org");
+        assert_eq!(take_url_requests(w), ["mailto:someone@example.org"]);
+        assert_eq!(w.resource::<State>().unwrap().tabs.len(), 2);
     }
     #[test]
     fn modals_and_popups_suspend_guest() {

@@ -26,6 +26,14 @@ existing navigation editor.
   padlock for HTTPS or a warning mark for plain HTTP. Click it to see the whole
   address, already selected so typing replaces it. Pressing **Enter** sends it
   and the address returns to the site's name.
+- A link that opens a new window, such as one marked to open in a new tab,
+  opens in a new tab right after the page, in front. Only web addresses open
+  this way. With 16 tabs already open, it opens in the same tab.
+- Web links in Chat and Notes open here. A link already open in a tab brings
+  that tab forward instead of opening it twice. If the browser can't come
+  forward, for example while a note has unsaved changes, the link opens in
+  your default browser instead. Right-click a link in Chat and choose **Open in
+  default browser** to use it anyway. Mail links always go to the system.
 - Tabs keep their page state when switching destinations. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
   or intercept those controls. Tabs are not restored after quitting the app.
@@ -42,8 +50,8 @@ WebKit artifact feature. Unsupported builds show an explicit unavailable state.
 
 This initial native view does not implement workshop-world selection,
 find-in-page, host JavaScript evaluation, or cross-restart tab restoration.
-Popup/new-window behavior and login persistence follow the RNDR backend and
-need native interactive validation; this is not full Tauri-browser parity.
+Login persistence follows the RNDR backend and needs native interactive
+validation; this is not full Tauri-browser parity.
 
 
 ## Choose where a governed browser runs
