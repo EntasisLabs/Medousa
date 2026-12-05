@@ -1880,6 +1880,224 @@ impl Forge {
         Ok(())
     }
 
+    /// Stage "Why this change?" provenance for one governed edit. Forge
+    /// hashes the bytes, computes the changed line ranges of the resulting
+    /// file, retains bounded content-addressed snapshots, and appends one
+    /// lease-fenced record to the attempt's `edits.jsonl`. Blocking: callers
+    /// in async code admit this through `ForgeExecutionService`.
+    pub fn record_edit_provenance(
+        &self,
+        lease: &ExecutionLease,
+        author: &crate::provenance::EditAuthor,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()> {
+        use crate::provenance as prov;
+        let path = crate::policy::normalize_git_path(path);
+        if path.is_empty() || path.starts_with("../") || crate::policy::is_git_internal(&path) {
+            return Err(ForgeError::PolicyViolation(format!(
+                "edit provenance path is outside the workspace: {path}"
+            )));
+        }
+        let author = prov::EditAuthor {
+            session_id: prov::bounded_id(&author.session_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a session id".into()))?,
+            turn_id: prov::bounded_id(&author.turn_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a turn id".into()))?,
+            tool_call_id: prov::bounded_id(&author.tool_call_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a tool call id".into()))?,
+            tool: prov::bounded_id(&author.tool)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a tool".into()))?,
+        };
+        let _item_lock = self.store.lock_item(&lease.work_id)?;
+        let item = self.load(&lease.work_id)?;
+        self.fence(&item, lease)?;
+        let attempt = item
+            .attempt(&lease.attempt_id)
+            .ok_or_else(|| ForgeError::AttemptNotFound(lease.attempt_id.clone()))?;
+        let evidence_dir = self
+            .store
+            .item_dir(&lease.work_id)
+            .join("attempts")
+            .join(attempt.seq.to_string())
+            .join("evidence");
+        std::fs::create_dir_all(&evidence_dir)?;
+        let log_path = evidence_dir.join(prov::EDIT_PROVENANCE_LOG);
+        if std::fs::metadata(&log_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            >= prov::MAX_EDIT_LOG_BYTES
+        {
+            return Err(ForgeError::Overloaded(
+                "edit provenance log is full for this attempt".into(),
+            ));
+        }
+        let before_sha256 = before.map(prov::sha256_label);
+        let after_sha256 = after.map(prov::sha256_label);
+        let text = |bytes: Option<&[u8]>| -> Option<Option<String>> {
+            match bytes {
+                None => Some(None),
+                Some(bytes) if bytes.len() <= prov::MAX_SNAPSHOT_BYTES => {
+                    std::str::from_utf8(bytes)
+                        .ok()
+                        .map(|text| Some(text.to_owned()))
+                }
+                Some(_) => None,
+            }
+        };
+        let (changed_ranges, mut snapshots) = match (text(before), text(after)) {
+            (Some(before_text), Some(after_text)) => (
+                prov::changed_ranges(before_text.as_deref(), after_text.as_deref()),
+                true,
+            ),
+            _ => (Vec::new(), false),
+        };
+        if snapshots {
+            let objects = prov::SnapshotStore::new(&self.store.item_dir(&lease.work_id));
+            for (label, bytes) in [(&before_sha256, before), (&after_sha256, after)] {
+                if let (Some(label), Some(bytes)) = (label, bytes) {
+                    snapshots &= objects.put(label, bytes)?;
+                }
+            }
+        }
+        let record = prov::EditProvenanceRecord {
+            kind: prov::EDIT_PROVENANCE_RECORD_KIND.into(),
+            schema_version: prov::EDIT_PROVENANCE_SCHEMA_VERSION,
+            work_id: lease.work_id.as_str().to_owned(),
+            attempt_id: lease.attempt_id.as_str().to_owned(),
+            author,
+            path,
+            before_sha256,
+            after_sha256,
+            changed_ranges,
+            snapshots,
+            recorded_at: Utc::now(),
+        };
+        let mut bytes = serde_json::to_vec(&record)?;
+        bytes.push(b'\n');
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Sealed per-line provenance for an attempt's evidence, verified against
+    /// the manifest digest. `Ok(None)` when the evidence predates capture.
+    pub fn read_sealed_provenance(
+        &self,
+        item: &WorkItem,
+        attempt_id: &AttemptId,
+    ) -> Result<Option<crate::provenance::SealedProvenance>> {
+        let manifest = self.read_attempt_evidence_manifest(item, attempt_id)?;
+        let Some(expected) = manifest.edit_provenance_digest else {
+            return Ok(None);
+        };
+        let attempt = item
+            .attempt(attempt_id)
+            .ok_or_else(|| ForgeError::AttemptNotFound(attempt_id.clone()))?;
+        let raw = std::fs::read(
+            self.store
+                .item_dir(&item.id)
+                .join("attempts")
+                .join(attempt.seq.to_string())
+                .join("evidence")
+                .join(crate::provenance::SEALED_PROVENANCE_FILE),
+        )?;
+        let found = Digest::sha256_hex(&raw);
+        if found != expected {
+            return Err(ForgeError::EvidenceMismatch { expected, found });
+        }
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    /// Replay staged edit records from every attempt that wrote into `env`
+    /// and attribute each changed line of the sealed diff.
+    fn seal_edit_provenance(
+        &self,
+        item: &WorkItem,
+        env: &GovernedEnv,
+        sealed_head: &GitOid,
+        changed_files: &[ChangedFile],
+    ) -> crate::provenance::SealedProvenance {
+        use crate::provenance as prov;
+        const MAX_TEXT_BYTES: u64 = prov::MAX_SNAPSHOT_BYTES as u64;
+        let item_dir = self.store.item_dir(&item.id);
+        let mut rejected_records = 0u64;
+        let per_attempt: Vec<(u32, Vec<prov::EditProvenanceRecord>)> = item
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                item.environment_for_attempt(&attempt.id)
+                    .is_some_and(|candidate| candidate.worktree == env.worktree)
+            })
+            .filter_map(|attempt| {
+                let raw = std::fs::read(
+                    item_dir
+                        .join("attempts")
+                        .join(attempt.seq.to_string())
+                        .join("evidence")
+                        .join(prov::EDIT_PROVENANCE_LOG),
+                )
+                .ok()?;
+                let (records, rejected) =
+                    prov::parse_records(&raw, item.id.as_str(), attempt.id.as_str());
+                rejected_records = rejected_records.saturating_add(rejected);
+                Some((attempt.seq, records))
+            })
+            .collect();
+        let (sources, ordered, truncated) = prov::order_records(per_attempt);
+        let snapshots = prov::SnapshotStore::new(&item_dir);
+        let read_text = |oid: &GitOid, path: &str| -> (Option<String>, bool) {
+            match self.git.show_size(&env.worktree, oid, path) {
+                Ok(None) => (None, false),
+                Ok(Some(size)) if size <= MAX_TEXT_BYTES => {
+                    match self.git.show_bytes(&env.worktree, oid, path) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(text) => (Some(text), false),
+                            Err(_) => (None, true),
+                        },
+                        Err(_) => (None, true),
+                    }
+                }
+                _ => (None, true),
+            }
+        };
+        let files = changed_files
+            .iter()
+            .map(|changed| {
+                let old_path = changed.old_path.as_deref();
+                let (baseline, baseline_opaque) =
+                    read_text(&env.baseline_oid, old_path.unwrap_or(&changed.path));
+                let (sealed, sealed_opaque) = read_text(sealed_head, &changed.path);
+                let records = prov::records_for(&ordered, &changed.path, old_path);
+                prov::attribute_file(
+                    prov::SealFile {
+                        path: &changed.path,
+                        baseline,
+                        sealed,
+                        opaque: changed.is_binary || baseline_opaque || sealed_opaque,
+                    },
+                    &records,
+                    &snapshots,
+                )
+            })
+            .collect();
+        let mut provenance = prov::SealedProvenance {
+            schema_version: prov::EDIT_PROVENANCE_SCHEMA_VERSION,
+            sources,
+            files,
+            rejected_records,
+            truncated,
+        };
+        prov::prune_sources(&mut provenance);
+        provenance
+    }
+
     /// Latest `ResumeSupported` provider token on this work item (most recent
     /// interrupted attempt wins). Adapters use this to reattach; Forge never
     /// resumes providers itself.
@@ -2325,6 +2543,13 @@ impl Forge {
             })
             .collect();
 
+        let provenance = self.seal_edit_provenance(item, env, sealed_head, &changed_files);
+        let provenance_json = serde_json::to_vec_pretty(&provenance)?;
+        std::fs::write(
+            evidence_dir.join(crate::provenance::SEALED_PROVENANCE_FILE),
+            &provenance_json,
+        )?;
+
         let current_base_oid = match &item.target {
             WorkTarget::Git(t) => self.git.resolve_base_oid(&t.repo_path, &t.base_ref)?,
         };
@@ -2350,6 +2575,7 @@ impl Forge {
             compact_receipt_count: u64::try_from(compact_receipts.len()).unwrap_or(u64::MAX),
             compact_receipt_rejections,
             changed_files,
+            edit_provenance_digest: Some(Digest::sha256_hex(&provenance_json)),
             submodule_state,
             truncated: receipts_truncated,
             sealed_at: Utc::now(),
@@ -4652,6 +4878,156 @@ mod tests {
             forge.begin_workspace_attempt(&first.id, script_executor(), None, &actor()),
             Err(ForgeError::EnvironmentDrift(message)) if message.contains("switched branches")
         ));
+    }
+
+    /// "Why this change?" across history rewrites. Sealed provenance lives
+    /// with the evidence and is keyed by sealed *content*, not by commit, so
+    /// this records what still lines up after squashing or rebasing the
+    /// sealed branch. Findings are asserted as observed, not as desired.
+    #[test]
+    fn sealed_provenance_after_squash_and_rebase_of_the_sealed_branch() {
+        use crate::provenance::{EditAuthor, HunkAttributionStatus};
+        let fx = fixture();
+        let baseline_text: String = (1..=20).map(|n| format!("l{n:02}\n")).collect();
+        fs::write(fx.repo.join("app.txt"), &baseline_text).unwrap();
+        fx.git.run(&fx.repo, &["add", "-A"]).unwrap();
+        fx.git
+            .commit_checkpoint(&fx.repo, "longer baseline", &CheckpointAuthor::default())
+            .unwrap();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("t", "b", &fx.repo, "main", "user-1", &actor())
+            .unwrap();
+        forge.provision(&item.id, &actor()).unwrap();
+        let (item, lease) = forge
+            .begin_attempt(&item.id, medousa_coder_executor("s", "1"), None, &actor())
+            .unwrap();
+        let env = item.environment.clone().unwrap();
+        let file = env.worktree.join("app.txt");
+        let author = |turn: &str, call: &str| EditAuthor {
+            session_id: "s".into(),
+            turn_id: turn.into(),
+            tool_call_id: call.into(),
+            tool: "cognition_store_write".into(),
+        };
+        let edit = |from: &str, to: &str, who: Option<EditAuthor>| {
+            let before = fs::read(&file).unwrap();
+            let after = String::from_utf8(before.clone()).unwrap().replace(from, to);
+            fs::write(&file, &after).unwrap();
+            if let Some(who) = who {
+                forge
+                    .record_edit_provenance(
+                        &lease,
+                        &who,
+                        "app.txt",
+                        Some(&before),
+                        Some(after.as_bytes()),
+                    )
+                    .unwrap();
+            }
+        };
+        edit("l05\n", "l05 turn one\n", Some(author("1", "call-1")));
+        edit("l10\n", "l10 human\n", None);
+        edit("l15\n", "l15 turn two\n", Some(author("2", "call-2")));
+        let item = forge
+            .complete_attempt(&lease, &SealOptions::default(), &actor())
+            .unwrap();
+        let provenance = forge
+            .read_sealed_provenance(&item, &lease.attempt_id)
+            .unwrap()
+            .unwrap();
+        let turn_at = |line: u32| {
+            let attribution = provenance.attribute_lines("app.txt", &[line], &[]);
+            (
+                attribution.status,
+                attribution
+                    .source
+                    .and_then(|index| provenance.source(index))
+                    .map(|source| source.author.turn_id.clone()),
+            )
+        };
+        assert_eq!(
+            turn_at(5),
+            (HunkAttributionStatus::Attributed, Some("1".into()))
+        );
+        assert_eq!(turn_at(10), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(
+            turn_at(15),
+            (HunkAttributionStatus::Attributed, Some("2".into()))
+        );
+        let manifest = forge
+            .read_attempt_evidence_manifest(&item, &lease.attempt_id)
+            .unwrap();
+        let sealed = manifest.sealed_head_oid.as_str().to_owned();
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let git = |args: &[&str]| {
+            let full: Vec<&str> = identity.iter().chain(args).copied().collect();
+            fx.git.run(&env.worktree, &full).unwrap().trim().to_owned()
+        };
+
+        // Squash: new commit id, identical tree. The line map still applies
+        // verbatim because it is keyed by sealed content; only commit-keyed
+        // lookups (blame, "which commit") lose the link.
+        git(&["reset", "--soft", env.baseline_oid.as_str()]);
+        git(&["commit", "-q", "-m", "squashed"]);
+        let squashed = git(&["rev-parse", "HEAD"]);
+        assert_ne!(squashed, sealed);
+        assert_eq!(
+            git(&["rev-parse", "HEAD:app.txt"]),
+            git(&["rev-parse", &format!("{sealed}:app.txt")])
+        );
+        assert!(
+            forge
+                .read_sealed_provenance(&item, &lease.attempt_id)
+                .is_ok()
+        );
+        assert_eq!(turn_at(5).1.as_deref(), Some("1"));
+
+        // Rebase onto a base that inserted a line above the edits: content
+        // shifts, so sealed line numbers no longer address the rebased file.
+        fs::write(fx.repo.join("app.txt"), format!("header\n{baseline_text}")).unwrap();
+        fx.git.run(&fx.repo, &["add", "-A"]).unwrap();
+        fx.git
+            .commit_checkpoint(&fx.repo, "base moves", &CheckpointAuthor::default())
+            .unwrap();
+        git(&["rebase", "-q", "main"]);
+        let rebased = fs::read_to_string(&file).unwrap();
+        let sealed_text = git(&["show", &format!("{sealed}:app.txt")]) + "\n";
+        assert_eq!(rebased.lines().nth(5), Some("l05 turn one"));
+        // Naive lookup by the rebased line number is now wrong: rebased line
+        // 6 is turn one's line, but the sealed map says line 6 is untouched,
+        // while rebased line 5 ("l04") is reported as turn one's.
+        assert_eq!(turn_at(6), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(turn_at(5).1.as_deref(), Some("1"));
+        // Re-anchoring by diffing sealed content against the rebased content
+        // recovers every attribution, including the unknown human line.
+        let old: Vec<&str> = sealed_text.split_inclusive('\n').collect();
+        let new: Vec<&str> = rebased.split_inclusive('\n').collect();
+        let mut to_sealed = std::collections::HashMap::new();
+        for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+            if let similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } = op
+            {
+                for offset in 0..len {
+                    to_sealed.insert(new_index + offset + 1, (old_index + offset + 1) as u32);
+                }
+            }
+        }
+        // Lines that did not exist at seal (the new header) have no sealed
+        // counterpart and stay unknown.
+        let reanchored = |line: usize| {
+            to_sealed
+                .get(&line)
+                .map(|sealed_line| turn_at(*sealed_line))
+                .unwrap_or((HunkAttributionStatus::Unknown, None))
+        };
+        assert_eq!(reanchored(6).1.as_deref(), Some("1"));
+        assert_eq!(reanchored(11), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(reanchored(16).1.as_deref(), Some("2"));
+        assert_eq!(reanchored(1), (HunkAttributionStatus::Unknown, None));
     }
 
     #[test]

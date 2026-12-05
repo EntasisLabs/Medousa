@@ -535,6 +535,10 @@ pub struct EvidenceManifest {
     #[serde(default)]
     pub compact_receipt_rejections: u64,
     pub changed_files: Vec<ChangedFile>,
+    /// Digest of `provenance.json` (per-line edit attribution). Absent on
+    /// evidence sealed before provenance capture existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_provenance_digest: Option<Digest>,
     #[serde(default)]
     pub submodule_state: Vec<SubmodulePin>,
     /// Patch/command capture was truncated at policy limits.

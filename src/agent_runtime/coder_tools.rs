@@ -989,7 +989,122 @@ impl ToolRegistry for PortableCoderToolRegistry {
     }
 }
 
+/// File state captured just before a governed edit, for "Why this change?".
+struct PendingEditProvenance {
+    path: String,
+    absolute: std::path::PathBuf,
+    before: Option<Vec<u8>>,
+}
+
+/// Bounded read for provenance: `Ok(None)` when absent, `Err` when the file is
+/// not a regular file or too large to snapshot (capture is then skipped).
+fn read_for_provenance(path: &std::path::Path) -> std::result::Result<Option<Vec<u8>>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+        Ok(meta)
+            if !meta.is_file()
+                || meta.len() > medousa_forge::provenance::MAX_SNAPSHOT_BYTES as u64 =>
+        {
+            Err(())
+        }
+        Ok(_) => std::fs::read(path).map(Some).map_err(|_| ()),
+    }
+}
+
 impl CoderTurnLease {
+    /// Run blocking provenance I/O off the async worker, admitted through the
+    /// Forge execution service when this turn has one.
+    async fn run_provenance_io<T, F>(self: &Arc<Self>, work: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let service = self
+            .execution_guard
+            .as_ref()
+            .and_then(|guard| guard.admission_service());
+        match service {
+            Some(service) => service
+                .run(
+                    medousa_forge::execution::ExecutionClass::StoreIo,
+                    2 * medousa_forge::provenance::MAX_SNAPSHOT_BYTES,
+                    move || Ok(work()),
+                )
+                .await
+                .ok(),
+            None => tokio::task::spawn_blocking(work).await.ok(),
+        }
+    }
+
+    async fn begin_edit_provenance(
+        self: &Arc<Self>,
+        worktree: &std::path::Path,
+        tool_name: &str,
+        input: &Value,
+    ) -> Option<PendingEditProvenance> {
+        if tool_name != crate::public_api::COGNITION_STORE_WRITE
+            || input.get("action").and_then(Value::as_str) != Some("code.write")
+        {
+            return None;
+        }
+        let path = source_mutation_path(input.get("path")?.as_str()?).ok()?;
+        let absolute = worktree.join(&path);
+        let read_path = absolute.clone();
+        let before = self
+            .run_provenance_io(move || read_for_provenance(&read_path))
+            .await?
+            .ok()?;
+        Some(PendingEditProvenance {
+            path,
+            absolute,
+            before,
+        })
+    }
+
+    /// Stage the provenance record after a successful edit. Never fails the
+    /// tool call: capture is evidence, not authority.
+    async fn finish_edit_provenance(
+        self: &Arc<Self>,
+        pending: PendingEditProvenance,
+        tool_name: &str,
+        call_id: &str,
+    ) {
+        let authority = self.clone();
+        let author = medousa_forge::provenance::EditAuthor {
+            session_id: self.identity.session_id.clone(),
+            turn_id: self.identity.turn_id.clone(),
+            tool_call_id: call_id.to_owned(),
+            tool: tool_name.to_owned(),
+        };
+        let outcome = self
+            .run_provenance_io(move || {
+                let after = read_for_provenance(&pending.absolute)
+                    .map_err(|()| "edited file is not snapshot-able".to_string())?;
+                if after == pending.before {
+                    return Ok(());
+                }
+                authority
+                    .forge
+                    .record_edit_provenance(
+                        &authority.lease,
+                        &author,
+                        &pending.path,
+                        pending.before.as_deref(),
+                        after.as_deref(),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::debug!(error = %error, tool = tool_name, "edit provenance not recorded")
+            }
+            None => tracing::debug!(tool = tool_name, "edit provenance admission refused"),
+        }
+    }
+
     async fn heartbeat_admitted(
         self: &Arc<Self>,
         tool: &str,
@@ -3052,6 +3167,9 @@ impl ToolRegistry for CoderBoundToolRegistry {
             ));
             return Err(err);
         }
+        let edit_provenance = authority
+            .begin_edit_provenance(&self.entry.worktree, tool_name, &input)
+            .await;
         let result = crate::coding_tools::with_coder_shell_state(
             self.shell_state.clone(),
             crate::coding_tools::with_coder_tool_root(self.entry.worktree.clone(), async {
@@ -3149,6 +3267,11 @@ impl ToolRegistry for CoderBoundToolRegistry {
         .await;
         if let Ok(output) = &result {
             self.record_shell_session(tool_name, output).await;
+        }
+        if let (Some(pending), Ok(_)) = (edit_provenance, &result) {
+            authority
+                .finish_edit_provenance(pending, tool_name, &call_id)
+                .await;
         }
         authority.finish_tool_activity(
             &call_id,
@@ -3960,6 +4083,13 @@ mod tests {
     }
 
     fn fixture_with_workspace_mode(workspace_mode: medousa_forge::model::WorkspaceMode) -> Fixture {
+        fixture_with_source(workspace_mode, "pub fn demo() {}\n")
+    }
+
+    fn fixture_with_source(
+        workspace_mode: medousa_forge::model::WorkspaceMode,
+        source: &str,
+    ) -> Fixture {
         let repo = TempDir::new().expect("repo");
         let forge_root = TempDir::new().expect("forge root");
         let git = GitEngine::detect().expect("git");
@@ -3970,7 +4100,7 @@ mod tests {
             .expect("git init");
         assert!(status.success());
         std::fs::create_dir_all(repo.path().join("src")).expect("src");
-        std::fs::write(repo.path().join("src/lib.rs"), "pub fn demo() {}\n").expect("source");
+        std::fs::write(repo.path().join("src/lib.rs"), source).expect("source");
         let status = std::process::Command::new("git")
             .args(["add", "-A"])
             .current_dir(repo.path())
@@ -4987,6 +5117,145 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// "Why this change?" proof: two Coder turns and one plain write (standing
+    /// in for a human) edit the same file; after sealing, each hunk names the
+    /// turn and tool call that produced it, or says unknown.
+    #[tokio::test]
+    async fn sealed_hunks_point_to_the_turn_and_tool_call_that_made_them() {
+        use medousa_forge::provenance::HunkAttributionStatus;
+        let baseline: String = (1..=30).map(|n| format!("line {n:02}\n")).collect();
+        let fixture = fixture_with_source(Default::default(), &baseline);
+        let mut tools =
+            stasis::application::orchestration::tool_registry::InMemoryToolRegistry::default();
+        let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+        crate::store_tools::register_store_tools(
+            &mut tools,
+            event_tx,
+            Default::default(),
+            "provenance-test".into(),
+        )
+        .unwrap();
+        let tools: Arc<dyn ToolRegistry> = Arc::new(tools);
+        let edit = |find: &'static str, replace: &'static str| {
+            let tools = tools.clone();
+            let fixture_entry = fixture.entry.clone();
+            move |authority: Arc<CoderTurnLease>| async move {
+                let registry = CoderBoundToolRegistry::new(
+                    Arc::new(RecordingRegistry {
+                        read_registry: Some(tools),
+                        ..Default::default()
+                    }),
+                    &authority,
+                    fixture_entry,
+                );
+                let read = registry
+                    .invoke_tool(
+                        crate::public_api::COGNITION_STORE_READ,
+                        json!({"action":"code.read", "path":"src/lib.rs", "intent":"Read before editing"}),
+                    )
+                    .await
+                    .unwrap();
+                registry
+                    .invoke_tool(
+                        crate::public_api::COGNITION_STORE_WRITE,
+                        json!({
+                            "action":"code.write", "path":"src/lib.rs", "intent":"Edit one line",
+                            "expected_sha256": read["digest"], "find": find, "replace": replace
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let turn_one = authority_named(&fixture, "session-a", 1);
+        edit("line 03\n", "line 03 by turn one\n")(turn_one.clone()).await;
+        let turn_one_attempt = turn_one.lease().attempt_id.clone();
+        drop(turn_one);
+
+        let file = fixture.entry.worktree.join("src/lib.rs");
+        let human = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("line 15\n", "line 15 by a human\n");
+        std::fs::write(&file, human).unwrap();
+
+        let turn_two = authority_named(&fixture, "session-b", 2);
+        edit("line 27\n", "line 27 by turn two\n")(turn_two.clone()).await;
+        let lease = turn_two.lease().clone();
+        let item = fixture
+            .forge
+            .complete_attempt(
+                &lease,
+                &medousa_forge::forge::SealOptions::default(),
+                &Forge::system_actor(),
+            )
+            .expect("seal");
+        drop(turn_two);
+
+        let provenance = fixture
+            .forge
+            .read_sealed_provenance(&item, &lease.attempt_id)
+            .expect("verified provenance")
+            .expect("provenance sealed");
+        let sealed = provenance.file("src/lib.rs").expect("file provenance");
+        let described: Vec<_> = sealed
+            .hunks
+            .iter()
+            .map(|hunk| {
+                let source = hunk
+                    .attribution
+                    .source
+                    .and_then(|index| provenance.source(index));
+                (
+                    hunk.new_start,
+                    hunk.attribution.status.clone(),
+                    source.map(|source| {
+                        (
+                            source.author.session_id.clone(),
+                            source.author.turn_id.clone(),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            vec![
+                (
+                    3,
+                    HunkAttributionStatus::Attributed,
+                    Some(("session-a".into(), "1".into()))
+                ),
+                (15, HunkAttributionStatus::Unknown, None),
+                (
+                    27,
+                    HunkAttributionStatus::Attributed,
+                    Some(("session-b".into(), "2".into()))
+                ),
+            ]
+        );
+        let first = provenance.source(sealed.hunks[0].attribution.source.unwrap()).unwrap();
+        assert_eq!(first.attempt_id, turn_one_attempt.to_string());
+        assert_eq!(first.author.tool, crate::public_api::COGNITION_STORE_WRITE);
+        // The tool call id joins the Coder tool receipt in the attempt's log.
+        let seq = item.attempt(&turn_one_attempt).unwrap().seq;
+        let commands = std::fs::read_to_string(
+            fixture
+                .forge
+                .store()
+                .item_dir(&item.id)
+                .join("attempts")
+                .join(seq.to_string())
+                .join("evidence/commands.jsonl"),
+        )
+        .unwrap();
+        assert!(commands.contains(&format!("\"call_id\":\"{}\"", first.author.tool_call_id)));
+        // A context-bearing review hunk spanning lines 1-6 is still turn one.
+        let review = provenance.attribute_lines("src/lib.rs", &[3], &[3]);
+        assert_eq!(review.status, HunkAttributionStatus::Attributed);
+        assert_eq!(review.source, sealed.hunks[0].attribution.source);
     }
 
     #[tokio::test]
