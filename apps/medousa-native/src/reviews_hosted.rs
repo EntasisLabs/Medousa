@@ -299,6 +299,19 @@ pub(super) fn open(s: &mut State, review: HostedReview) {
     };
     read_open(s);
 }
+/// A tab comes back to the front: read the pull request again, keeping what
+/// it shows until a newer head replaces it.
+pub(super) fn resume(s: &mut State) {
+    if let Some(review) = s.hosted.open.clone() {
+        query(
+            s,
+            Read::Get,
+            ReviewProviderOperation::Get {
+                review: review.reference,
+            },
+        );
+    }
+}
 /// The pull request itself, then what Summary shows from its changes and checks.
 fn read_open(s: &mut State) {
     let Some(review) = s.hosted.open.clone() else {

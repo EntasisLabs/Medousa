@@ -1233,7 +1233,7 @@ fn reviews_and_files_have_their_own_menus() {
         labelled(a.world(), "Composer attachment handling"),
     );
     right_click(&mut a, at);
-    assert_eq!(labels(a.world()), ["Open", "Copy title"]);
+    assert_eq!(labels(a.world()), ["Open", "Open in new tab", "Copy title"]);
     pick(&mut a, "Open");
     let s = a.world().resource::<State>().unwrap();
     assert_eq!(s.work.as_deref(), Some("next"));
@@ -1896,4 +1896,85 @@ fn review_keys_wait_while_a_text_field_has_focus() {
 pub(crate) fn view_first_file(w: &mut World) {
     act(w, Action::Step(1));
     act(w, Action::ViewedCursor);
+}
+#[test]
+fn reviews_open_in_tabs_that_keep_their_reading_and_words() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    // Only one review: no row of tabs.
+    let strip = w.resource::<State>().unwrap().strip.unwrap();
+    assert!(w.has::<Hidden>(strip));
+    body(&mut w, "Check the reconnect path.");
+    sync(&mut w);
+    let pr = "github|github.com|entasis/medousa|41".to_owned();
+    act(&mut w, Action::OpenNew(Next::Hosted(pr.clone())));
+    for c in take_commands(&mut w) {
+        if read_op(&c) == "get" {
+            answer(
+                &mut w,
+                c,
+                json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
+            );
+        }
+    }
+    take_commands(&mut w);
+    sync(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.tabs.len(), s.active), (2, 1));
+    assert!(s.work.is_none() && s.hosted.open.is_some());
+    assert!(!w.has::<Hidden>(strip));
+    let shown = texts(&w);
+    assert!(
+        shown.contains(&"Review terminal lifecycle".to_owned()),
+        "{shown:?}"
+    );
+    assert!(shown.contains(&"Native reviews polish".to_owned()));
+    // Back to the first: what it showed and the words written come back,
+    // and it is read again at the revision it was showing.
+    act(&mut w, Action::ShowTab(0));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert_eq!(s.review["title"], "Review terminal lifecycle");
+    assert_eq!(s.draft.body, "Check the reconnect path.");
+    assert!(s.hosted.open.is_none());
+    let reread = take_commands(&mut w);
+    assert!(reread.iter().any(|c| matches!(
+        &c.kind,
+        Kind::Review { work, attempt: Some(a) } if work == "work" && a == "attempt"
+    )));
+    // Opening the pull request from the queue goes to its tab, not over this one.
+    act(&mut w, Action::HostedOpen(pr));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.active, 1);
+    assert_eq!(s.tabs[0].id, Some(Next::Forge("work".into())));
+    // Nothing moves while an answer is out.
+    w.resource_mut::<State>().unwrap().hosted.writing = Some(5);
+    act(&mut w, Action::ShowTab(0));
+    assert_eq!(w.resource::<State>().unwrap().active, 1);
+    w.resource_mut::<State>().unwrap().hosted.writing = None;
+    // Closing the front tab shows the other; one left hides the row.
+    act(&mut w, Action::CloseTab(1));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.tabs.len(), s.active), (1, 0));
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert!(w.has::<Hidden>(strip));
+}
+/// A second pull request open in its own tab, in front.
+pub(crate) fn open_second_tab(w: &mut World) {
+    act(
+        w,
+        Action::OpenNew(Next::Hosted("github|github.com|entasis/medousa|42".into())),
+    );
+    for _ in 0..2 {
+        for c in take_commands(w) {
+            let result = match read_op(&c) {
+                "get" => json!({"kind":"review","review":pull_request(42, "GitHub in Accounts")}),
+                "files" => json!({"kind":"files","files":[
+                    {"path":"apps/medousa-native/src/settings.rs","previous_path":null,"status":"modified","additions":40,"deletions":3}
+                ],"next_cursor":null}),
+                _ => json!({"kind":"checks","checks":[],"next_cursor":null}),
+            };
+            answer(w, c, result);
+        }
+    }
 }

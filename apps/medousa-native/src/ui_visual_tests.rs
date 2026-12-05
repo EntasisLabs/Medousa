@@ -2119,6 +2119,8 @@ fn native_pull_request_visual_acceptance() {
         (760, None, "summary-narrow", false),
         (1200, Some("changes"), "since-changes-wide", true),
         (1200, Some("viewed"), "viewed-changes-wide", false),
+        (1200, Some("tabs"), "tabs-wide", false),
+        (760, Some("tabs"), "tabs-narrow", false),
     ] {
         let (mut app, _rx) = fixture();
         let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
@@ -2142,6 +2144,8 @@ fn native_pull_request_visual_acceptance() {
         }
         if lens == Some("viewed") {
             reviews::view_first_file(app.world_mut());
+        } else if lens == Some("tabs") {
+            reviews::open_second_tab(app.world_mut());
         } else if let Some(lens) = lens {
             reviews::show_lens(app.world_mut(), lens);
         }

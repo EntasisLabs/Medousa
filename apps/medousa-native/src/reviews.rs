@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 mod hosted;
 #[path = "reviews_seen.rs"]
 mod seen;
+#[path = "reviews_tabs.rs"]
+mod tabs;
 #[cfg(test)]
 #[path = "reviews_tests.rs"]
 pub(crate) mod tests;
@@ -172,6 +174,10 @@ enum Action {
     ViewedCursor,
     NextReview(i32),
     Tab(u8),
+    /// Review tabs: show one, close one, or open a review in a new one.
+    ShowTab(usize),
+    CloseTab(usize),
+    OpenNew(Next),
     Approve,
     Request,
     Apply,
@@ -192,6 +198,8 @@ struct Draft {
 struct State {
     queue_panel: Option<Entity>,
     queue_tools: Option<Entity>,
+    /// The row of open reviews, above the one on screen.
+    strip: Option<Entity>,
     detail: Option<Entity>,
     form: Option<Entity>,
     search: Option<Entity>,
@@ -248,6 +256,9 @@ struct State {
     reveal: Option<Entity>,
     /// The cursor moved by key: show its header when next drawn.
     follow: bool,
+    /// Reviews held open; the one at `active` is on screen.
+    tabs: Vec<tabs::Tab>,
+    active: usize,
 }
 /// One review in the queue, from either source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,7 +517,17 @@ fn step_review(s: &mut State, delta: i32) {
         None => 0,
         Some(i) => (i as i64 + delta as i64).rem_euclid(n),
     } as usize;
-    match list[i].0.clone() {
+    go(s, list[i].0.clone());
+    s.advanced = false;
+}
+/// Opens a review: in the tab already showing it, or in the one in front.
+fn go(s: &mut State, next: Next) {
+    tabs::settle(s);
+    if let Some(i) = tabs::find(s, &next).filter(|i| *i != s.active) {
+        tabs::switch(s, i);
+        return;
+    }
+    match next {
         Next::Forge(work) => open_review(s, work),
         Next::Hosted(key) => {
             if let Some(review) = s
@@ -520,7 +541,6 @@ fn step_review(s: &mut State, delta: i32) {
             }
         }
     }
-    s.advanced = false;
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -849,10 +869,8 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 hosted::refresh(&mut s);
             }
             Action::HostedOpen(key) => {
-                if let Some(review) = s.hosted.rows.iter().find(|r| hosted::key(&r.reference) == key).cloned() {
-                    hosted::open(&mut s, review);
-                    s.advanced = false;
-                }
+                go(&mut s, Next::Hosted(key));
+                s.advanced = false;
             }
             Action::HostedMore => hosted::list(&mut s, true),
             Action::HostedLookup(value) => hosted::lookup(&mut s, &value),
@@ -868,8 +886,15 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 }
             }
             Action::Open(work) => {
-                open_review(&mut s, work);
+                go(&mut s, Next::Forge(work));
                 s.advanced = false;
+            }
+            Action::ShowTab(i) => tabs::switch(&mut s, i),
+            Action::CloseTab(i) => tabs::close(&mut s, i),
+            Action::OpenNew(next) => {
+                if tabs::find(&s, &next).is_some() || tabs::add(&mut s) {
+                    go(&mut s, next);
+                }
             }
             Action::Viewed(path) => {
                 mark_viewed(&mut s, &path);
@@ -1063,7 +1088,13 @@ fn pull_request_menu(s: &State) -> Menu {
 }
 fn review_menu(work: String, title: String) -> Menu {
     Menu::default()
-        .item("Open", move |w| run(w, Action::Open(work)))
+        .item("Open", {
+            let work = work.clone();
+            move |w| run(w, Action::Open(work))
+        })
+        .item("Open in new tab", move |w| {
+            run(w, Action::OpenNew(Next::Forge(work)))
+        })
         .item("Copy title", move |w| menus::copy(w, title))
 }
 fn file_menu(w: &mut World, path: &str) -> Menu {

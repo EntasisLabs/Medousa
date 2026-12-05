@@ -190,6 +190,84 @@ fn attach_review(w: &mut World, row: Entity, item: &Value) {
     let (id, title) = (string(item, "id"), string(item, "title"));
     menus::attach(w, row, move |_| review_menu(id.clone(), title.clone()));
 }
+/// The open reviews, once there is more than one: each a name to bring it to
+/// the front and a cross to close it.
+fn strip(w: &mut World, s: &mut State) {
+    let Some(row) = s.strip else {
+        return;
+    };
+    clear(w, row);
+    if s.tabs.len() < 2 {
+        w.insert(row, Hidden);
+        return;
+    }
+    w.remove::<Hidden>(row);
+    let movable = super::tabs::can_switch(s);
+    let names: Vec<_> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            if t.title.is_empty() {
+                "New tab".to_owned()
+            } else {
+                t.title.clone()
+            }
+        })
+        .collect();
+    for (i, name) in names.into_iter().enumerate() {
+        let front = i == s.active;
+        let chip = panel(
+            w,
+            row,
+            Layout {
+                width: Size::Hug,
+                height: Size::Hug,
+                gap: 0.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            chip,
+            Align {
+                justify: Justify::Start,
+                items: Items::Center,
+            },
+        );
+        w.insert(chip, Radius(visual::CONTROL_RADIUS));
+        if front {
+            visual::plane(w, chip, visual::raised());
+        }
+        let id = next();
+        let mut props = ButtonProps::new(&name, HostIntent::Command(id));
+        props.variant = controls::ButtonVariant::Quiet;
+        props.enabled = movable || front;
+        props.name = Some(format!("{name}, review tab {} of {}", i + 1, s.tabs.len()));
+        let h = controls::Button::mount(w, chip, UiId(id), props).unwrap();
+        w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(28.);
+        w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        w.insert(
+            h.root,
+            visual::FitLabel {
+                label: h.label,
+                extra: 0.,
+                min: 40.,
+                max: 220.,
+            },
+        );
+        w.insert(
+            h.label,
+            rndr_ui::UiStyle {
+                typography: Some(Typography::Secondary),
+                foreground: Some(if front { Token::Text } else { Token::Secondary }.into()),
+                ..Default::default()
+            },
+        );
+        s.actions.insert(id, Action::ShowTab(i));
+        let id = next();
+        visual::icon_action(w, chip, id, Icon::X, &format!("Close {name}"), movable);
+        s.actions.insert(id, Action::CloseTab(i));
+    }
+}
 /// The queue: what waits on you first, everything else folded beneath it.
 fn queue(w: &mut World, q: Entity, s: &mut State, items: &[Value]) {
     let query = s.query.to_lowercase();
@@ -927,6 +1005,19 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
         },
     );
     crate::ui::chrome::frame_body(w, main);
+    let strip = panel(
+        w,
+        main,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 4.,
+            ..Layout::row()
+        },
+    );
+    // Many tabs wrap onto another line rather than run off the edge.
+    w.insert(strip, Wrap { line_gap: 4. });
+    w.insert(strip, Hidden);
     let detail = panel(
         w,
         main,
@@ -942,6 +1033,7 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
     w.insert_resource(State {
         queue_panel: Some(queue_panel),
         queue_tools: Some(queue_tools),
+        strip: Some(strip),
         detail: Some(detail),
         form: Some(form),
         search: Some(search),
@@ -974,6 +1066,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     clear(w, p);
     clear(w, form);
     s.actions.clear();
+    super::tabs::settle(s);
+    strip(w, s);
     s.body = None;
     s.line = None;
     let busy = s.mutation_pending.is_some();

@@ -660,7 +660,15 @@ through a review:
 | **v** | Mark that file viewed (or not) and move to the next you haven't viewed |
 | **]** / **[** | Next or previous review in **Up next** |
 | **1** – **4** | **Summary**, **Changes**, then **Discussion** and **Checks** for a pull request |
-| **c** | Go to the reply box | The filter button beside the search shows **All reviews**,
+| **c** | Go to the reply box |
+
+To keep several reviews open, right-click one in the queue and choose **Open in
+new tab**. Once two are open, a row of tabs sits above the review: click a name
+to bring it to the front, or its **×** to close it. A tab in the back keeps what
+you were reading, the files you had open and your unsent words, and is read
+again when it returns to the front. Opening a review that already has a tab
+goes to that tab. Tabs do not move while an answer or decision is being sent.
+Tabs last until you quit; they are not restored after a restart. The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an
