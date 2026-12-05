@@ -47,11 +47,16 @@ existing navigation editor.
   | **⌘1**–**⌘8**, **⌘9** | That tab; **⌘9** is always the last |
   | **⌃Tab** / **⌃⇧Tab** | Next / previous tab, wrapping around |
   | **Esc** | Stop editing the address and put the site back, or stop loading |
+  | **⇧⌘A** | Ask Medousa about the page in front |
 
   Closing the tab in front brings forward the one that took its place.
 - Tabs keep their page state when switching destinations. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
   or intercept those controls.
+- **Ask Medousa about this page** (the sparkles button beside **+**, a tab's
+  menu, or **⇧⌘A**) opens a new chat that starts with the page's title and
+  address, ready for your question. Only the title and address go into the
+  chat; the browser does not read the page for Medousa.
 - Your tabs come back after quitting. Each one loads when you first show it,
   so reopening Medousa doesn't load them all at once.
 - As you type in the address, suggestions appear in place of the page: going

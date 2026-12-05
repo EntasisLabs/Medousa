@@ -74,6 +74,8 @@ enum Action {
     Visit(String),
     /// Forget history and closed tabs.
     Forget,
+    /// Start a chat about the page in front.
+    Ask,
     /// The tab `n` places along, wrapping.
     Step(i32),
     /// The tab at this place; past the end, the last.
@@ -135,6 +137,7 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
     props.variant = ButtonVariant::Quiet;
     props.name = Some(match &action {
         Action::New => "New browser tab".into(),
+        Action::Ask => "Ask Medousa about this page".into(),
         Action::Close(_) => "Close browser tab".into(),
         Action::Go => "Navigate to address or search".into(),
         Action::Command(Command::Back) => "Back".into(),
@@ -145,6 +148,7 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
     });
     let icon = match &action {
         Action::New => Some(Icon::Plus),
+        Action::Ask => Some(Icon::Sparkles),
         Action::Close(_) => Some(Icon::X),
         Action::Command(Command::Back) => Some(Icon::ChevronLeft),
         Action::Command(Command::Forward) => Some(Icon::ChevronRight),
@@ -158,6 +162,7 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
         // The hint names the key that does the same.
         let stroke = match &action {
             Action::New => Some(Keystroke::character('t')),
+            Action::Ask => Some(Keystroke::character('a').shift()),
             Action::Command(Command::Back) => Some(Keystroke::character('[')),
             Action::Command(Command::Forward) => Some(Keystroke::character(']')),
             Action::Command(Command::Reload) => Some(Keystroke::character('r')),
@@ -314,6 +319,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::row()
     },));
     set_parent(w, spacer, bar);
+    button(w, bar, "", Action::Ask, 0x42520005, 32.);
     button(w, bar, "", Action::New, 0x4252ffff, 32.);
     // Loading: a short bar sweeps along a hairline track.
     let progress = w.spawn((Layout {
@@ -641,6 +647,23 @@ fn perform(w: &mut World, action: Action) {
             }
             s.start_key.clear();
         }
+        Action::Ask => {
+            let Some(text) = question(&s) else {
+                return;
+            };
+            w.insert_resource(s);
+            if !crate::ui::ask_about(w, crate::surfaces::SurfaceId::Web, &text, None) {
+                // Chat couldn't take it now; say so where you asked.
+                let s = w.resource_mut::<State>().unwrap();
+                let active = s.active;
+                if let Some(t) = s.tabs.iter_mut().find(|t| t.id == active) {
+                    t.status = "Chat is busy · ask again when its reply finishes".into();
+                }
+                s.dirty = true;
+                sync(w);
+            }
+            return;
+        }
         Action::Step(n) => {
             let len = s.tabs.len() as i32;
             let at = s.tabs.iter().position(|t| t.id == s.active).unwrap() as i32;
@@ -726,6 +749,21 @@ fn perform(w: &mut World, action: Action) {
     w.insert_resource(s);
     sync(w);
     frame_wake(w).wake();
+}
+/// The start of a chat about the page in front: its title and address. The
+/// page itself isn't read here; Medousa gets only what you see in the bar.
+fn question(s: &State) -> Option<String> {
+    let t = s.tabs.iter().find(|t| t.id == s.active)?;
+    let url = reqwest::Url::parse(&t.url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let title = t.title.trim();
+    Some(if title.is_empty() || title == "Browser" {
+        format!("About this page ({}):\n\n", t.url)
+    } else {
+        format!("About the page “{title}” ({}):\n\n", t.url)
+    })
 }
 /// Lets go of the address, if it has the keys.
 fn rest(w: &mut World, address: Entity) {
@@ -1146,6 +1184,13 @@ fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
     {
         return Some(Key::Plain(|| Action::Reopen));
     }
+    if Keystroke::character('a')
+        .primary()
+        .shift()
+        .matches(event, platform)
+    {
+        return Some(Key::Plain(|| Action::Ask));
+    }
     if Keystroke::named(NamedKey::Tab)
         .ctrl()
         .shift()
@@ -1240,6 +1285,12 @@ fn tab_menu(w: &mut World, id: u64) -> Menu {
         .enabled(page)
         .item("Open in default browser", move |w| {
             let _ = request_open_url(w, &opened);
+        })
+        .enabled(page)
+        .separator()
+        .item("Ask Medousa about this page", move |w| {
+            perform(w, Action::Select(id));
+            perform(w, Action::Ask);
         })
         .enabled(page)
         .separator()
@@ -1496,6 +1547,7 @@ fn sync(w: &mut World) {
             Action::Command(Command::Reload) => (!t.url.is_empty(), t.loading),
             Action::Command(Command::Stop) => (t.loading, !t.loading),
             Action::New => (s.tabs.len() < MAX_TABS, false),
+            Action::Ask => (question(&s).is_some(), false),
             _ => continue,
         };
         let (key, icon, name) = match a {
@@ -1504,6 +1556,7 @@ fn sync(w: &mut World) {
             Action::Command(Command::Reload) => (0x42520003, Icon::RefreshCw, "Reload page"),
             Action::Command(Command::Stop) => (0x42520004, Icon::X, "Stop loading"),
             Action::New => (0x4252ffff, Icon::Plus, "New browser tab"),
+            Action::Ask => (0x42520005, Icon::Sparkles, "Ask Medousa about this page"),
             _ => continue,
         };
         let parent = w.get::<Parent>(e).unwrap().entity;
@@ -2309,6 +2362,26 @@ mod tests {
         );
     }
     #[test]
+    fn asking_medousa_starts_a_chat_about_the_page_in_front() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        // Nothing to ask about on an empty tab.
+        assert!(question(w.resource::<State>().unwrap()).is_none());
+        let address = w.resource::<State>().unwrap().address;
+        replace_field_text(w, address, "www.rust-lang.org/learn");
+        perform(w, Action::Go);
+        w.resource_mut::<State>().unwrap().tabs[0].title = "Learn Rust".into();
+        assert_eq!(key(w, KeyEvent::character('a', cmd(true))), 0);
+        assert_eq!(crate::surfaces::active(w), crate::surfaces::SurfaceId::Chat);
+        assert_eq!(
+            crate::ui::composer_draft(w).0,
+            "About the page “Learn Rust” (https://www.rust-lang.org/learn):\n\n"
+        );
+    }
+    #[test]
     fn modals_and_popups_suspend_guest() {
         let mut w = World::new();
         assert!(!occluded(&w));
@@ -2498,6 +2571,7 @@ mod tests {
             "Duplicate tab",
             "Copy address",
             "Open in default browser",
+            "Ask Medousa about this page",
             "Close tab",
             "Close other tabs",
         ];
