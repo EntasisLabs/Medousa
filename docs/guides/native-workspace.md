@@ -635,6 +635,13 @@ on, merge or close a pull request, the next review in **Up next** opens on its
 own. A comment, or a Forge approval that still awaits **Apply**, leaves you
 where you are.
 
+When the queue changes, rows slide to their new place, and the underline under
+**Summary**, **Changes** and the other tabs glides to the one you choose.
+Asking you to confirm a decision fades its card in. While a review, a file or a
+list is on its way, quiet placeholder bars stand where it will appear. With the
+system's reduced-motion setting on, nothing slides and the placeholders stay
+still.
+
 Reviews remembers, on this device only, which revision of each review you last
 read. A review that has moved since shows **Updated** in the queue. When you
 open a newer revision, a line such as "Updated since you looked today: 1 file

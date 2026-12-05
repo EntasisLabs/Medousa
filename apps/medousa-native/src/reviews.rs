@@ -6,6 +6,8 @@ use rndr_core::*;
 use rndr_ui::controls::HostIntent;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+#[path = "reviews_motion.rs"]
+mod flip;
 #[path = "reviews_hosted.rs"]
 mod hosted;
 #[path = "reviews_seen.rs"]
@@ -273,6 +275,8 @@ struct State {
     beside: Option<usize>,
     /// Two reviews are drawn side by side right now.
     split: bool,
+    /// Queue rows drawn under Up next, which also appear in their group.
+    shelf: &'static str,
     /// The second pane: its column, review and answer card, and its fields.
     right: Option<Entity>,
     beside_detail: Option<Entity>,

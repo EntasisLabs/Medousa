@@ -214,6 +214,16 @@ fn strip(w: &mut World, s: &mut State) {
             }
         })
         .collect();
+    // Tabs keep their names across redraws, so closing one slides the rest.
+    let keys: Vec<_> = s
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match &t.id {
+            Some(id) => format!("chip:{id:?}"),
+            None => format!("chip:new:{i}"),
+        })
+        .collect();
     let beside = s.beside.filter(|_| s.split);
     for (i, name) in names.into_iter().enumerate() {
         let front = i == s.active;
@@ -240,6 +250,7 @@ fn strip(w: &mut World, s: &mut State) {
         if shown {
             visual::plane(w, chip, visual::raised());
         }
+        super::flip::key(w, chip, keys[i].clone());
         let alone = beside.is_none();
         let split = s.tabs.len() > 1 && !front;
         menus::attach(w, chip, move |_| {
@@ -318,6 +329,7 @@ fn queue(w: &mut World, q: Entity, s: &mut State, items: &[Value]) {
                 min_height: visual::SECTION_HEIGHT,
             },
         );
+        s.shelf = "next:";
         for (entry, ..) in &next {
             match entry {
                 Next::Forge(id) => {
@@ -338,6 +350,7 @@ fn queue(w: &mut World, q: Entity, s: &mut State, items: &[Value]) {
                 }
             }
         }
+        s.shelf = "";
         if next.is_empty() {
             let e = styled(
                 w,
@@ -472,6 +485,7 @@ fn forge_row(w: &mut World, q: Entity, s: &mut State, item: &Value) {
         Some(meta).filter(|m| !m.is_empty()),
     );
     attach_review(w, row, item);
+    super::flip::key(w, row, format!("row:{}forge:{id}", s.shelf));
 }
 /// Nothing open: what's waiting for you, one click from reading it.
 fn landing(w: &mut World, p: Entity, s: &mut State, items: &[Value], busy: bool) {
@@ -906,10 +920,63 @@ fn tab(w: &mut World, p: Entity, s: &mut State, label: &str, action: Action, sel
         );
         let rule = visual::rule(w, holder);
         visual::plane(w, rule, visual::text());
+        // One underline per review, so it glides to the tab chosen.
+        super::flip::key(w, rule, format!("underline:{}", here(s)));
     }
     s.actions.insert(id, action);
 }
-fn decision_card(w: &mut World, p: Entity) -> Entity {
+/// Where something is still on its way: quiet bars the shape of text,
+/// breathing slowly, named for screen readers by what is coming.
+pub(super) fn placeholder(w: &mut World, p: Entity, name: &str, lines: usize) {
+    let col = panel(
+        w,
+        p,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            padding: 4.,
+            ..Layout::column()
+        },
+    );
+    w.insert(
+        col,
+        Semantics {
+            name: Some(name.to_owned()),
+            ..Default::default()
+        },
+    );
+    for i in 0..lines.max(1) {
+        // Ragged widths read as words; the last line is shortest.
+        let width = match (i + 1 == lines.max(1), i % 3) {
+            (true, _) => Size::Px(140.),
+            (_, 0) => Size::Fill,
+            (_, 1) => Size::Px(320.),
+            _ => Size::Px(240.),
+        };
+        let bar = panel(
+            w,
+            col,
+            Layout {
+                width,
+                height: Size::Px(10.),
+                ..Layout::row()
+            },
+        );
+        visual::plane(w, bar, visual::stroke());
+        w.insert(bar, Radius(5.));
+    }
+    if !rndr_core::motion::reduced_motion(w) {
+        use rndr_core::motion::{Easing, Keyframes, Prop};
+        let breathe = Keyframes::new()
+            .eased(0.45, 0.9, Easing::EaseInOut)
+            .eased(1., 0.9, Easing::EaseInOut)
+            .forever();
+        rndr_core::motion::play(w, col, Prop::Opacity, &breathe);
+    }
+}
+/// The answer card. Asking to confirm is a new card, so it fades in.
+fn decision_card(w: &mut World, p: Entity, s: &State, confirming: bool) -> Entity {
     let card = panel(
         w,
         p,
@@ -926,6 +993,7 @@ fn decision_card(w: &mut World, p: Entity) -> Entity {
     w.insert(card, visual::SemanticBorder(visual::stroke()));
     let color = visual::color(w, visual::stroke());
     w.insert(card, Border { color, width: 1. });
+    super::flip::key(w, card, format!("card:{}:{confirming}", here(s)));
     card
 }
 fn controls_line(w: &mut World, p: Entity) -> Entity {
@@ -1096,6 +1164,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     let (Some(q), Some(p), Some(form)) = (s.queue_panel, s.detail, s.form) else {
         return;
     };
+    // Where things were, so what moves can glide there from it.
+    let before = super::flip::places(w);
     for (root, file) in w.query::<FileDiff>() {
         if revision(&s.review).as_ref() != Some(&file.1) || s.context.contains(&file.0) != file.2 {
             continue;
@@ -1145,6 +1215,15 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     panes(w, s, p, form, &items, busy);
     // After the panes: the row marks both reviews on screen.
     strip(w, s);
+    super::flip::settle(w, &before);
+}
+/// The review a pane is drawing, as a name that holds across redraws.
+pub(super) fn here(s: &State) -> String {
+    match super::tabs::current(s) {
+        Some(Next::Forge(work)) => format!("forge:{work}"),
+        Some(Next::Hosted(key)) => format!("hosted:{key}"),
+        None => String::new(),
+    }
 }
 /// The review in front, and on a wide window the one beside it, each in
 /// the pane that matches its tab's place.
@@ -1247,7 +1326,7 @@ fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[V
         caption(w, p, &s.message);
     }
     if s.read_pending.is_some() {
-        caption(w, p, "Loading sealed review…");
+        placeholder(w, p, "Loading sealed review…", 4);
     }
     if s.review.is_null() {
         landing(w, p, s, items, busy);
@@ -1505,7 +1584,7 @@ fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[V
                     !busy && !selected,
                 );
             } else {
-                caption(
+                placeholder(
                     w,
                     section,
                     if s.loading_path.as_deref() == Some(&path) {
@@ -1513,6 +1592,7 @@ fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[V
                     } else {
                         "Waiting to load exact sealed diff…"
                     },
+                    3,
                 );
             }
         }
@@ -1985,7 +2065,7 @@ fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[V
     }
     // The decision is written in a card shaped like the chat composer: the
     // words on top, then one line of controls with the answer at its edge.
-    let card = decision_card(w, form);
+    let card = decision_card(w, form, s, s.confirmation.is_some());
     if let Some(m) = s.confirmation.clone() {
         heading(
             w,

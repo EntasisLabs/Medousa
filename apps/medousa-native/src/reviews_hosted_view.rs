@@ -102,13 +102,13 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
     }
     if !s.hosted.error.is_empty() {
         caption(w, q, &s.hosted.error);
+    } else if shown.is_empty() && s.hosted.listing() {
+        placeholder(w, q, "Loading pull requests…", 3);
     } else if shown.is_empty() {
         caption(
             w,
             q,
-            if s.hosted.listing() {
-                "Loading pull requests…"
-            } else if searching {
+            if searching {
                 "No matching pull requests."
             } else {
                 "Nothing else here."
@@ -153,6 +153,7 @@ pub(super) fn row(w: &mut World, q: Entity, s: &mut State, review: &HostedReview
         selected,
         Some(meta),
     );
+    super::super::flip::key(w, row, format!("row:{}hosted:{key}", s.shelf));
     let url = review.url.clone();
     menus::attach(w, row, move |_| {
         let (open, new, beside) = (key.clone(), key.clone(), key.clone());
@@ -517,7 +518,7 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
     let Some(files) = s.hosted.files.clone() else {
         match s.hosted.failed.get("files") {
             Some(e) => caption(w, p, &format!("Couldn't read the changed files. {e}")),
-            None => caption(w, p, "Loading changed files…"),
+            None => placeholder(w, p, "Loading changed files…", 4),
         }
         return;
     };
@@ -581,7 +582,7 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
             continue;
         }
         match s.hosted.diffs.get(&file.path).cloned() {
-            None => caption(w, section, "Loading diff…"),
+            None => placeholder(w, section, "Loading diff…", 3),
             Some(Err(e)) => caption(w, section, &e),
             Some(Ok(value)) => {
                 if value["hunks"].as_array().is_none_or(|h| h.is_empty()) {
@@ -624,7 +625,7 @@ fn discussion(w: &mut World, p: Entity, s: &mut State) {
     let Some(entries) = s.hosted.discussion.clone() else {
         match s.hosted.failed.get("discussion") {
             Some(e) => caption(w, p, &format!("Couldn't read the discussion. {e}")),
-            None => caption(w, p, "Loading discussion…"),
+            None => placeholder(w, p, "Loading discussion…", 4),
         }
         return;
     };
@@ -657,7 +658,7 @@ fn checks(w: &mut World, p: Entity, s: &mut State) {
     let Some(checks) = s.hosted.checks.clone() else {
         match s.hosted.failed.get("checks") {
             Some(e) => caption(w, p, &format!("Couldn't read the checks. {e}")),
-            None => caption(w, p, "Loading checks…"),
+            None => placeholder(w, p, "Loading checks…", 3),
         }
         return;
     };
@@ -705,7 +706,7 @@ fn answer(w: &mut World, form: Entity, s: &mut State, review: &HostedReview) {
         return;
     }
     let writing = s.hosted.writing.is_some();
-    let card = decision_card(w, form);
+    let card = decision_card(w, form, s, s.hosted.confirm.is_some());
     if let Some(write) = s.hosted.confirm.clone() {
         heading(w, card, &write.question());
         let words = s.draft.body.trim().to_owned();

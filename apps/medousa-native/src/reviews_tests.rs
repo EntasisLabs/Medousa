@@ -1,5 +1,6 @@
 use super::*;
 use medousa_sdk::HttpTransport;
+use rndr_core::motion::Prop;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -2074,4 +2075,66 @@ fn asking_medousa_starts_a_chat_about_the_file_with_the_review_attached() {
         refs.as_slice(),
         [medousa_types::TurnResourceReference::CodeProject { work_id, .. }] if work_id == "work"
     ));
+}
+#[test]
+fn the_underline_glides_and_a_confirmation_fades_in() {
+    let mut w = seeded();
+    let keyed = |w: &World, prefix: &str| {
+        w.query::<super::flip::Keyed>()
+            .into_iter()
+            .find(|(_, k)| k.0.starts_with(prefix))
+            .map(|(e, _)| e)
+    };
+    // As if laid out: things are somewhere before the next redraw.
+    let all: Vec<_> = w
+        .query::<super::flip::Keyed>()
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    for e in all {
+        w.insert(
+            e,
+            Rect {
+                x: 10.,
+                y: 10.,
+                w: 60.,
+                h: 20.,
+            },
+        );
+    }
+    act(&mut w, Action::Changes);
+    let underline = keyed(&w, "underline:forge:").unwrap();
+    assert!(rndr_core::motion::is_animating(&w, underline));
+    let card = keyed(&w, "card:forge:").unwrap();
+    assert_ne!(rndr_core::motion::value(&w, card, Prop::Opacity), Some(0.));
+    w.insert(
+        card,
+        Rect {
+            x: 10.,
+            y: 400.,
+            w: 600.,
+            h: 120.,
+        },
+    );
+    body(&mut w, "Looks good");
+    act(&mut w, Action::Approve);
+    let card = keyed(&w, "card:forge:work:true").unwrap();
+    assert_eq!(rndr_core::motion::value(&w, card, Prop::Opacity), Some(0.));
+    assert_eq!(rndr_core::motion::target(&w, card, Prop::Opacity), Some(1.));
+}
+#[test]
+fn a_review_still_loading_shows_a_named_placeholder() {
+    let mut w = world();
+    let s = w.resource_mut::<State>().unwrap();
+    s.work = Some("work".into());
+    s.read_pending = Some(1);
+    s.redraw = true;
+    sync(&mut w);
+    assert!(!texts(&w).iter().any(|t| t == "Loading sealed review…"));
+    let (bars, _) = w
+        .query::<Semantics>()
+        .into_iter()
+        .find(|(_, m)| m.name.as_deref() == Some("Loading sealed review…"))
+        .unwrap();
+    assert!(rndr_core::motion::is_playing(&w, bars, Prop::Opacity));
 }
