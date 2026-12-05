@@ -155,12 +155,15 @@ pub(super) fn row(w: &mut World, q: Entity, s: &mut State, review: &HostedReview
     );
     let url = review.url.clone();
     menus::attach(w, row, move |_| {
-        let (open, new) = (key.clone(), key.clone());
+        let (open, new, beside) = (key.clone(), key.clone(), key.clone());
         let url = url.clone();
         Menu::default()
             .item("Open", move |w| run(w, Action::HostedOpen(open)))
             .item("Open in new tab", move |w| {
                 run(w, Action::OpenNew(Next::Hosted(new)))
+            })
+            .item("Open beside", move |w| {
+                run(w, Action::OpenBeside(Next::Hosted(beside)))
             })
             .item("Copy link", move |w| menus::copy(w, url))
     });
@@ -254,7 +257,7 @@ pub(super) fn detail(w: &mut World, p: Entity, form: Entity, s: &mut State) {
 }
 
 fn summary(w: &mut World, p: Entity, s: &mut State, review: &HostedReview) {
-    let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100.;
+    let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100. && !s.split;
     let content = panel(
         w,
         p,

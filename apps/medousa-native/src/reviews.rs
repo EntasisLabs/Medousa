@@ -178,6 +178,12 @@ enum Action {
     ShowTab(usize),
     CloseTab(usize),
     OpenNew(Next),
+    /// Show a review next to the one in front, or stop.
+    OpenBeside(Next),
+    ShowBeside(usize),
+    Alone,
+    /// Something in the pane beside: it comes to the front, then acts.
+    Beside(Box<Action>),
     Approve,
     Request,
     Apply,
@@ -259,6 +265,16 @@ struct State {
     /// Reviews held open; the one at `active` is on screen.
     tabs: Vec<tabs::Tab>,
     active: usize,
+    /// The tab shown beside the one in front, on a wide window.
+    beside: Option<usize>,
+    /// Two reviews are drawn side by side right now.
+    split: bool,
+    /// The second pane: its column, review and answer card, and its fields.
+    right: Option<Entity>,
+    beside_detail: Option<Entity>,
+    beside_form: Option<Entity>,
+    beside_body: Option<Entity>,
+    beside_line: Option<Entity>,
 }
 /// One review in the queue, from either source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -567,6 +583,17 @@ fn capture(w: &World, s: &mut State) {
     }
     if let Some(v) = s.line.and_then(|e| w.get::<Label>(e)) {
         s.draft.line = v.text.clone();
+    } // Words typed beside belong to the review drawn there.
+    if s.split {
+        let body = s
+            .beside_body
+            .and_then(|e| w.get::<Label>(e))
+            .map(|l| l.text.clone());
+        let line = s
+            .beside_line
+            .and_then(|e| w.get::<Label>(e))
+            .map(|l| l.text.clone());
+        tabs::beside_draft(s, body, line);
     }
 }
 fn draft_key(s: &State) -> (String, String) {
@@ -832,6 +859,25 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     else {
         return false;
     };
+    // A click in the pane beside brings that review to the front first, so
+    // what it does applies to the review it was drawn for.
+    let a = match a {
+        Action::Beside(inner) => {
+            let mut s = std::mem::take(w.resource_mut::<State>().unwrap());
+            capture(w, &mut s);
+            let moved = tabs::focus_beside(&mut s);
+            if moved {
+                view::render(w, &mut s);
+                s.redraw = false;
+            }
+            w.insert_resource(s);
+            if !moved {
+                return true;
+            }
+            *inner
+        }
+        a => a,
+    };
     // Menus only choose; picking an entry runs its action as a click would.
     if matches!(
         a,
@@ -896,6 +942,9 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                     go(&mut s, next);
                 }
             }
+            Action::OpenBeside(next) => tabs::open_beside(&mut s, next),
+            Action::ShowBeside(i) => tabs::show_beside(&mut s, i),
+            Action::Alone => s.beside = None,
             Action::Viewed(path) => {
                 mark_viewed(&mut s, &path);
             }
@@ -1092,8 +1141,12 @@ fn review_menu(work: String, title: String) -> Menu {
             let work = work.clone();
             move |w| run(w, Action::Open(work))
         })
-        .item("Open in new tab", move |w| {
-            run(w, Action::OpenNew(Next::Forge(work)))
+        .item("Open in new tab", {
+            let work = work.clone();
+            move |w| run(w, Action::OpenNew(Next::Forge(work)))
+        })
+        .item("Open beside", move |w| {
+            run(w, Action::OpenBeside(Next::Forge(work)))
         })
         .item("Copy title", move |w| menus::copy(w, title))
 }

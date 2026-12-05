@@ -1233,7 +1233,10 @@ fn reviews_and_files_have_their_own_menus() {
         labelled(a.world(), "Composer attachment handling"),
     );
     right_click(&mut a, at);
-    assert_eq!(labels(a.world()), ["Open", "Open in new tab", "Copy title"]);
+    assert_eq!(
+        labels(a.world()),
+        ["Open", "Open in new tab", "Open beside", "Copy title"]
+    );
     pick(&mut a, "Open");
     let s = a.world().resource::<State>().unwrap();
     assert_eq!(s.work.as_deref(), Some("next"));
@@ -1959,11 +1962,17 @@ fn reviews_open_in_tabs_that_keep_their_reading_and_words() {
     assert_eq!(s.work.as_deref(), Some("work"));
     assert!(w.has::<Hidden>(strip));
 }
-/// A second pull request open in its own tab, in front.
-pub(crate) fn open_second_tab(w: &mut World) {
+/// A second pull request open in its own tab, in front; `beside` keeps
+/// the first in view next to it.
+pub(crate) fn open_second_tab(w: &mut World, beside: bool) {
+    let second = Next::Hosted("github|github.com|entasis/medousa|42".into());
     act(
         w,
-        Action::OpenNew(Next::Hosted("github|github.com|entasis/medousa|42".into())),
+        if beside {
+            Action::OpenBeside(second)
+        } else {
+            Action::OpenNew(second)
+        },
     );
     for _ in 0..2 {
         for c in take_commands(w) {
@@ -1977,4 +1986,66 @@ pub(crate) fn open_second_tab(w: &mut World) {
             answer(w, c, result);
         }
     }
+}
+/// Runs the first action drawn for the pane beside whose inner action matches.
+fn act_beside(w: &mut World, pick: fn(&Action) -> bool) {
+    let id = w
+        .resource::<State>()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Beside(inner) if pick(inner)))
+        .map(|(id, _)| *id)
+        .expect("an action beside");
+    assert!(action(w, &HostIntent::Command(id)));
+    sync(w);
+}
+#[test]
+fn a_review_opens_beside_another_and_each_pane_acts_for_its_own() {
+    let mut w = seeded();
+    // Two panes need a wide window.
+    w.insert_resource(Viewport::new(1300., 850.));
+    hosted_world(&mut w);
+    let pr = "github|github.com|entasis/medousa|41".to_owned();
+    act(&mut w, Action::OpenBeside(Next::Hosted(pr.clone())));
+    for c in take_commands(&mut w) {
+        if read_op(&c) == "get" {
+            answer(
+                &mut w,
+                c,
+                json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
+            );
+        }
+    }
+    take_commands(&mut w);
+    sync(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert!(s.split, "both reviews are on screen");
+    assert_eq!((s.active, s.beside), (1, Some(0)));
+    assert!(!w.has::<Hidden>(s.right.unwrap()));
+    let shown = texts(&w);
+    assert!(
+        shown.contains(&"Review terminal lifecycle".to_owned()),
+        "{shown:?}"
+    );
+    assert!(shown.contains(&"Native reviews polish".to_owned()));
+    // The Forge review sits beside; its Changes tab brings it forward first.
+    act_beside(&mut w, |a| matches!(a, Action::Changes));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.active, s.beside), (0, Some(1)));
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert!(s.changes && s.split);
+    // Words typed in the pull request's pane, now beside, stay with it.
+    let field = w.resource::<State>().unwrap().beside_body.unwrap();
+    w.get_mut::<Label>(field).unwrap().text = "Looks right to me.".into();
+    sync(&mut w);
+    act_beside(&mut w, |a| matches!(a, Action::HostedLens(_)));
+    let s = w.resource::<State>().unwrap();
+    assert!(s.hosted.open.is_some());
+    assert_eq!(s.draft.body, "Looks right to me.");
+    // Show alone: one pane again, both tabs kept.
+    act(&mut w, Action::Alone);
+    let s = w.resource::<State>().unwrap();
+    assert!(!s.split && s.tabs.len() == 2);
+    assert!(w.has::<Hidden>(s.right.unwrap()));
 }

@@ -668,7 +668,16 @@ to bring it to the front, or its **×** to close it. A tab in the back keeps wha
 you were reading, the files you had open and your unsent words, and is read
 again when it returns to the front. Opening a review that already has a tab
 goes to that tab. Tabs do not move while an answer or decision is being sent.
-Tabs last until you quit; they are not restored after a restart. The filter button beside the search shows **All reviews**,
+Tabs last until you quit; they are not restored after a restart.
+
+To read two reviews side by side, choose **Open beside** from a review's menu
+in the queue, or right-click a tab and choose **Show beside**. On a wide window
+the two share the space, each with its own tabs and answer card, and both
+stay in the order of their tabs. Anything you click in a pane applies to that
+review and brings it to the front, where keys act. Words typed in either pane stay
+with its review. Right-click either tab and choose **Show alone** to go back to
+one pane; both tabs stay open. On a narrow window only the review in front is
+shown. The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an

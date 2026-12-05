@@ -214,8 +214,10 @@ fn strip(w: &mut World, s: &mut State) {
             }
         })
         .collect();
+    let beside = s.beside.filter(|_| s.split);
     for (i, name) in names.into_iter().enumerate() {
         let front = i == s.active;
+        let shown = front || beside == Some(i);
         let chip = panel(
             w,
             row,
@@ -234,9 +236,22 @@ fn strip(w: &mut World, s: &mut State) {
             },
         );
         w.insert(chip, Radius(visual::CONTROL_RADIUS));
-        if front {
+        // Both reviews on screen stand out; the one keys act on is brighter.
+        if shown {
             visual::plane(w, chip, visual::raised());
         }
+        let alone = beside.is_none();
+        let split = s.tabs.len() > 1 && !front;
+        menus::attach(w, chip, move |_| {
+            let mut m = Menu::default();
+            if split && beside != Some(i) {
+                m = m.item("Show beside", move |w| run(w, Action::ShowBeside(i)));
+            }
+            if !alone && (front || beside == Some(i)) {
+                m = m.item("Show alone", |w| run(w, Action::Alone));
+            }
+            m.item("Close", move |w| run(w, Action::CloseTab(i)))
+        });
         let id = next();
         let mut props = ButtonProps::new(&name, HostIntent::Command(id));
         props.variant = controls::ButtonVariant::Quiet;
@@ -1018,24 +1033,54 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
     // Many tabs wrap onto another line rather than run off the edge.
     w.insert(strip, Wrap { line_gap: 4. });
     w.insert(strip, Hidden);
-    let detail = panel(
+    // One pane, or two side by side; each a review above its answer card.
+    let panes = panel(
         w,
         main,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
-            gap: 18.,
-            ..Layout::column()
+            gap: 24.,
+            ..Layout::row()
         },
     );
-    w.insert(detail, Scroll::default());
-    let form = column(w, main);
+    let pane = |w: &mut World| {
+        let col = panel(
+            w,
+            panes,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                gap: 16.,
+                ..Layout::column()
+            },
+        );
+        let detail = panel(
+            w,
+            col,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                gap: 18.,
+                ..Layout::column()
+            },
+        );
+        w.insert(detail, Scroll::default());
+        let form = column(w, col);
+        (col, detail, form)
+    };
+    let (_, detail, form) = pane(w);
+    let (right, beside_detail, beside_form) = pane(w);
+    w.insert(right, Hidden);
     w.insert_resource(State {
         queue_panel: Some(queue_panel),
         queue_tools: Some(queue_tools),
         strip: Some(strip),
         detail: Some(detail),
         form: Some(form),
+        right: Some(right),
+        beside_detail: Some(beside_detail),
+        beside_form: Some(beside_form),
         search: Some(search),
         redraw: true,
         ..Default::default()
@@ -1067,7 +1112,6 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     clear(w, form);
     s.actions.clear();
     super::tabs::settle(s);
-    strip(w, s);
     s.body = None;
     s.line = None;
     let busy = s.mutation_pending.is_some();
@@ -1092,6 +1136,93 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     s.actions.insert(id, Action::Refresh);
     let items = s.items.clone();
     queue(w, q, s, &items);
+    panes(w, s, p, form, &items, busy);
+    // After the panes: the row marks both reviews on screen.
+    strip(w, s);
+}
+/// The review in front, and on a wide window the one beside it, each in
+/// the pane that matches its tab's place.
+fn panes(
+    w: &mut World,
+    s: &mut State,
+    left: Entity,
+    left_form: Entity,
+    items: &[Value],
+    busy: bool,
+) {
+    let (Some(right), Some(right_detail), Some(right_form)) =
+        (s.right, s.beside_detail, s.beside_form)
+    else {
+        pane_review(w, left, left_form, s, items, busy);
+        return;
+    };
+    clear(w, right_detail);
+    clear(w, right_form);
+    s.beside_body = None;
+    s.beside_line = None;
+    let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100.;
+    let beside = s
+        .beside
+        .filter(|b| wide && *b < s.tabs.len() && *b != s.active);
+    s.split = beside.is_some();
+    let Some(b) = beside else {
+        w.insert(right, Hidden);
+        pane_review(w, left, left_form, s, items, busy);
+        return;
+    };
+    w.remove::<Hidden>(right);
+    let ((front, front_form), (side, side_form)) = if s.active < b {
+        ((left, left_form), (right_detail, right_form))
+    } else {
+        ((right_detail, right_form), (left, left_form))
+    };
+    pane_review(w, front, front_form, s, items, busy);
+    // The review beside is drawn from its tab, as if it were in front, with
+    // nothing of the front's in flight. Its controls bring it forward first.
+    let held = (
+        s.read_pending.take(),
+        s.file_pending.take(),
+        s.loading_path.take(),
+        s.confirmation.take(),
+        s.hosted.confirm.take(),
+        std::mem::take(&mut s.advanced),
+        std::mem::take(&mut s.follow),
+        s.reveal.take(),
+        s.body.take(),
+        s.line.take(),
+    );
+    let actions = std::mem::take(&mut s.actions);
+    let mut t = std::mem::take(&mut s.tabs[b]);
+    super::tabs::exchange(s, &mut t);
+    if s.work.is_some() && s.review.is_null() {
+        caption(w, side, "This review comes back when you click here.");
+        button(w, side, s, "Show it", Action::Summary, true);
+    } else {
+        pane_review(w, side, side_form, s, items, busy);
+    }
+    super::tabs::exchange(s, &mut t);
+    s.tabs[b] = t;
+    let drawn = std::mem::replace(&mut s.actions, actions);
+    for (id, a) in drawn {
+        s.actions.insert(id, Action::Beside(Box::new(a)));
+    }
+    s.beside_body = s.body.take();
+    s.beside_line = s.line.take();
+    (
+        s.read_pending,
+        s.file_pending,
+        s.loading_path,
+        s.confirmation,
+        s.hosted.confirm,
+        s.advanced,
+        s.follow,
+        s.reveal,
+        s.body,
+        s.line,
+    ) = held;
+}
+/// One review and its answer card, drawn into `p` and `form`.
+fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[Value], busy: bool) {
     if s.advanced && (s.work.is_some() || s.hosted.open.is_some()) {
         let e = styled(
             w,
@@ -1113,7 +1244,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         caption(w, p, "Loading sealed review…");
     }
     if s.review.is_null() {
-        landing(w, p, s, &items, busy);
+        landing(w, p, s, items, busy);
         return;
     }
     let review = s.review.clone();
@@ -1380,7 +1511,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         }
     } else {
         let synthesis = &review["synthesis"];
-        let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100.;
+        let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100. && !s.split;
         let content = panel(
             w,
             p,

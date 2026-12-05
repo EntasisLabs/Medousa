@@ -52,7 +52,7 @@ macro_rules! swap {
     };
 }
 /// Moves the reading on screen into `t`, and `t`'s onto the screen.
-fn exchange(s: &mut State, t: &mut Tab) {
+pub(super) fn exchange(s: &mut State, t: &mut Tab) {
     swap!(s, t.forge;
         work, review, file, expanded, symbols, context, context_cache, file_cache,
         file_errors, diff_positions, draft, changes, about, cursor, message, uncertain);
@@ -136,14 +136,73 @@ fn bring(s: &mut State, i: usize) {
     s.advanced = false;
     s.redraw = true;
 }
-/// Shows tab `i`.
+/// Shows tab `i`. The tab beside, brought to the front, trades places
+/// with the one that was.
 pub(super) fn switch(s: &mut State, i: usize) {
     settle(s);
     if i == s.active || i >= s.tabs.len() || !can_switch(s) {
         return;
     }
+    let was = s.active;
     put_away(s);
     bring(s, i);
+    if s.beside == Some(i) {
+        s.beside = Some(was);
+    }
+}
+/// The pane beside comes to the front. Returns whether it did.
+pub(super) fn focus_beside(s: &mut State) -> bool {
+    match s.beside {
+        Some(b) if s.split => {
+            switch(s, b);
+            s.active == b
+        }
+        _ => false,
+    }
+}
+/// `next` beside what is in front: in its own tab, which comes to the front
+/// while the other stays in view.
+pub(super) fn open_beside(s: &mut State, next: Next) {
+    settle(s);
+    if current(s).is_none() {
+        go(s, next);
+        return;
+    }
+    if current(s).as_ref() == Some(&next) || !can_switch(s) {
+        return;
+    }
+    let was = s.active;
+    match find(s, &next) {
+        Some(i) => switch(s, i),
+        None => {
+            if add(s) {
+                go(s, next);
+            }
+        }
+    }
+    if s.active != was {
+        s.beside = Some(was);
+    }
+    s.redraw = true;
+}
+/// Tab `i` beside the one in front.
+pub(super) fn show_beside(s: &mut State, i: usize) {
+    if i < s.tabs.len() && i != s.active {
+        s.beside = Some(i);
+        s.redraw = true;
+    }
+}
+/// Words typed in the pane beside, kept with its tab.
+pub(super) fn beside_draft(s: &mut State, body: Option<String>, line: Option<String>) {
+    let Some(t) = s.beside.and_then(|b| s.tabs.get_mut(b)) else {
+        return;
+    };
+    if let Some(body) = body {
+        t.forge.draft.body = body;
+    }
+    if let Some(line) = line {
+        t.forge.draft.line = line;
+    }
 }
 /// The tab already showing `id`, if any.
 pub(super) fn find(s: &State, id: &Next) -> Option<usize> {
@@ -167,11 +226,18 @@ pub(super) fn close(s: &mut State, i: usize) {
     if i >= s.tabs.len() || !can_switch(s) {
         return;
     }
+    // The tab beside keeps pointing at the same review, or at none.
+    let beside = s
+        .beside
+        .filter(|b| *b != i)
+        .map(|b| if b > i { b - 1 } else { b });
+    s.beside = None;
     if i != s.active {
         s.tabs.remove(i);
         if i < s.active {
             s.active -= 1;
         }
+        s.beside = beside;
         s.redraw = true;
         return;
     }
@@ -185,6 +251,7 @@ pub(super) fn close(s: &mut State, i: usize) {
         s.redraw = true;
         return;
     }
-    let next = i.min(s.tabs.len() - 1);
+    // What was beside takes the front; otherwise the neighbour does.
+    let next = beside.unwrap_or(i.min(s.tabs.len() - 1));
     bring(s, next);
 }
