@@ -8,8 +8,10 @@ world. If hidden by your saved navigation layout, enable **Browser** in the
 existing navigation editor.
 
 - Use **+** for a new tab, select a tab to return to it, or **×** to close it.
-  Closing the last tab leaves a fresh blank tab. Up to 16 tabs can stay open;
-  tabs can be dragged to reorder; overflow controls appear when they no longer fit.
+  The tab row sits above the toolbar and appears once a second tab is open.
+  Closing the last tab leaves a fresh blank tab, which shows **Where to?**
+  instead of an empty page. Up to 16 tabs can stay open; tabs can be dragged to
+  reorder; overflow controls appear when they no longer fit.
 - Enter an HTTP(S) address or a search and press **Enter**. Bare domain
   names use HTTPS; `localhost:port` and `127.0.0.1:port` use HTTP. Searches use
   Google. Custom schemes, local-file addresses, and embedded URL credentials
@@ -17,7 +19,13 @@ existing navigation editor.
 - **Back**, **Forward**, **Reload**, and **Stop** operate on the selected tab.
   Reload switches to Stop while loading, and unavailable history controls are
   disabled. Routine status text stays out of the toolbar; errors remain visible.
-  Navigation updates the address when you are not editing it.
+  Navigation updates the address when you are not editing it. A thin bar sweeps
+  under the toolbar while a page loads; with the system's reduced-motion setting
+  on, it stays still.
+- At rest the address shows just the site, such as `rust-lang.org`, after a
+  padlock for HTTPS or a warning mark for plain HTTP. Click it to see the whole
+  address, already selected so typing replaces it. Pressing **Enter** sends it
+  and the address returns to the site's name.
 - Tabs keep their page state when switching destinations. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
   or intercept those controls. Tabs are not restored after quitting the app.

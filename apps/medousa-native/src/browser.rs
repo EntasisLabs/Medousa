@@ -60,8 +60,21 @@ struct State {
     address: Entity,
     viewport: Entity,
     status: Entity,
+    /// The tab row, shown once there is more than one tab.
+    tabs_bar: Entity,
+    /// Padlock, warning or search mark at the start of the address.
+    site: Entity,
+    /// A thin track under the toolbar while the page loads, and its sweep.
+    progress: Entity,
+    sweep: Entity,
+    /// What an empty tab shows instead of a blank page.
+    blank: Entity,
     commands: Vec<(u64, Command)>,
     dirty: bool,
+    /// The address field had the keys last frame.
+    editing: bool,
+    /// The sweep is running.
+    sweeping: bool,
 }
 fn row(w: &mut World, p: Entity, height: f32) -> Entity {
     let e = w.spawn((Layout {
@@ -125,8 +138,17 @@ pub fn mount(w: &mut World, parent: Entity) {
     },));
     set_parent(w, root, parent);
     crate::ui::chrome::frame_body(w, root);
-    let bar = row(w, root, 48.);
-    w.get_mut::<Layout>(bar).unwrap().padding = 8.;
+    // Tabs first, as in every browser; with one tab the row steps away.
+    let tabs_bar = row(w, root, 44.);
+    w.get_mut::<Layout>(tabs_bar).unwrap().padding = 4.;
+    crate::native_style::plane(w, tabs_bar, crate::native_style::navigation());
+    let tabs_root = row(w, tabs_bar, 36.);
+    w.get_mut::<Layout>(tabs_root).unwrap().padding = 0.;
+    w.get_mut::<Layout>(tabs_root).unwrap().gap = 4.;
+    w.insert(tabs_root, Scroll::default());
+    w.insert(tabs_root, Clip::default());
+    let bar = row(w, root, 44.);
+    w.get_mut::<Layout>(bar).unwrap().gap = 2.;
     w.insert(
         bar,
         Align {
@@ -135,25 +157,75 @@ pub fn mount(w: &mut World, parent: Entity) {
         },
     );
     crate::native_style::plane(w, bar, crate::native_style::navigation());
-    button(w, bar, "←", Action::Command(Command::Back), 0x42520001, 36.);
+    button(w, bar, "←", Action::Command(Command::Back), 0x42520001, 32.);
     button(
         w,
         bar,
         "→",
         Action::Command(Command::Forward),
         0x42520002,
-        36.,
+        32.,
     );
+    // Reload and stop share one place: only one shows at a time.
+    button(
+        w,
+        bar,
+        "",
+        Action::Command(Command::Reload),
+        0x42520003,
+        32.,
+    );
+    button(w, bar, "", Action::Command(Command::Stop), 0x42520004, 32.);
     let spacer = w.spawn((Layout {
         width: Size::Fill,
         height: Size::Px(1.),
         ..Layout::row()
     },));
     set_parent(w, spacer, bar);
-    let address_frame = row(w, bar, 32.);
-    w.get_mut::<Layout>(address_frame).unwrap().padding = 2.;
+    let address_frame = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Px(32.),
+        gap: 2.,
+        ..Layout::row()
+    },));
+    set_parent(w, address_frame, bar);
+    w.insert(
+        address_frame,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
     crate::native_style::plane(w, address_frame, crate::native_style::raised());
     w.insert(address_frame, Radius(10.));
+    w.insert(
+        address_frame,
+        crate::native_style::SemanticBorder(crate::native_style::stroke()),
+    );
+    let color = crate::native_style::color(w, crate::native_style::stroke());
+    w.insert(address_frame, Border { color, width: 1. });
+    let site = w.spawn((
+        Layout {
+            width: Size::Px(28.),
+            height: Size::Fill,
+            ..Layout::column()
+        },
+        Label::new(Icon::Search.scalar().to_string()),
+        LabelBox::CONTENT,
+        rndr_ui::UiStyle {
+            foreground: Some(crate::native_style::secondary().into()),
+            typography: Some(Typography::Caption),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, site, address_frame);
+    w.insert(
+        site,
+        Align {
+            items: Items::Center,
+            justify: Justify::Center,
+        },
+    );
     let address = w.spawn((
         Layout {
             width: Size::Fill,
@@ -176,22 +248,6 @@ pub fn mount(w: &mut World, parent: Entity) {
         .cloned()
         .unwrap_or_default();
     w.insert(address, theme.typography(Typography::Label));
-    button(
-        w,
-        address_frame,
-        "",
-        Action::Command(Command::Reload),
-        0x42520003,
-        28.,
-    );
-    button(
-        w,
-        address_frame,
-        "",
-        Action::Command(Command::Stop),
-        0x42520004,
-        28.,
-    );
     let spacer = w.spawn((Layout {
         width: Size::Fill,
         height: Size::Px(1.),
@@ -199,13 +255,23 @@ pub fn mount(w: &mut World, parent: Entity) {
     },));
     set_parent(w, spacer, bar);
     button(w, bar, "", Action::New, 0x4252ffff, 32.);
-    let tabs_bar = row(w, root, 48.);
-    crate::native_style::plane(w, tabs_bar, crate::native_style::navigation());
-    let tabs_root = row(w, tabs_bar, 36.);
-    w.get_mut::<Layout>(tabs_root).unwrap().padding = 0.;
-    w.get_mut::<Layout>(tabs_root).unwrap().gap = 4.;
-    w.insert(tabs_root, Scroll::default());
-    w.insert(tabs_root, Clip::default());
+    // Loading: a short bar sweeps along a hairline track.
+    let progress = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Px(2.),
+        ..Layout::row()
+    },));
+    set_parent(w, progress, root);
+    w.insert(progress, Clip::default());
+    w.insert(progress, Hidden);
+    let sweep = w.spawn((Layout {
+        width: Size::Px(SWEEP),
+        height: Size::Fill,
+        ..Layout::row()
+    },));
+    set_parent(w, sweep, progress);
+    crate::native_style::plane(w, sweep, rndr_ui::Token::Accent);
+    w.insert(sweep, Radius(1.));
     crate::native_style::rule(w, root);
     let status = rndr_ui::text(w, root, "", Typography::Secondary).unwrap();
     w.insert(status, Hidden);
@@ -215,6 +281,14 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::column()
     },));
     set_parent(w, viewport, root);
+    let blank = crate::native_style::landing(
+        w,
+        viewport,
+        Icon::Globe,
+        "Where to?",
+        "Type an address, or anything to search the web.",
+    )
+    .root;
     w.insert_resource(State {
         tabs: vec![Tab::new(1)],
         active: 1,
@@ -223,10 +297,45 @@ pub fn mount(w: &mut World, parent: Entity) {
         address,
         viewport,
         status,
+        tabs_bar,
+        site,
+        progress,
+        sweep,
+        blank,
         commands: Vec::new(),
         dirty: true,
+        editing: false,
+        sweeping: false,
     });
     sync(w);
+}
+/// Width of the loading sweep, in points.
+const SWEEP: f32 = 120.;
+/// The address as it reads at rest: the site, without its scheme or `www.`.
+fn site_name(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+/// Writes the address for the tab in front: the whole of it while you edit,
+/// the site's name otherwise.
+fn show_address(w: &mut World, address: Entity, url: &str) {
+    let editing = w.resource::<Focus>().and_then(|f| f.entity) == Some(address);
+    replace_field_text(
+        w,
+        address,
+        &if editing {
+            url.to_owned()
+        } else {
+            site_name(url)
+        },
+    );
 }
 /// Only HTTP(S) is admitted from chrome; never dispatch custom schemes locally.
 fn destination(raw: &str) -> Result<String, &'static str> {
@@ -310,7 +419,7 @@ fn perform(w: &mut World, action: Action) {
         Action::Select(id) => {
             if let Some(t) = s.tabs.iter().find(|t| t.id == id) {
                 s.active = id;
-                replace_field_text(w, s.address, &t.url);
+                show_address(w, s.address, &t.url);
                 s.dirty = true;
             }
         }
@@ -326,7 +435,7 @@ fn perform(w: &mut World, action: Action) {
                 s.active = s.tabs.last().unwrap().id;
             }
             let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
-            replace_field_text(w, s.address, &t.url);
+            show_address(w, s.address, &t.url);
             s.dirty = true;
         }
         Action::Reload(id) => s.commands.push((id, Command::Reload)),
@@ -344,7 +453,7 @@ fn perform(w: &mut World, action: Action) {
             tab.loading = true;
             tab.status = "Loading…".into();
             s.active = tab.id;
-            replace_field_text(w, s.address, &url);
+            show_address(w, s.address, &url);
             s.commands.push((tab.id, Command::Navigate(url)));
             s.tabs.insert(i + 1, tab);
             s.dirty = true;
@@ -358,9 +467,17 @@ fn perform(w: &mut World, action: Action) {
                 Ok(url) => {
                     s.commands.push((s.active, Command::Navigate(url.clone())));
                     let t = s.tabs.iter_mut().find(|t| t.id == s.active).unwrap();
-                    t.url = url;
+                    t.url = url.clone();
                     t.loading = true;
                     t.status = "Loading…".into();
+                    // Sent: the address steps back to the site's name.
+                    if let Some(focus) = w.resource_mut::<Focus>()
+                        && focus.entity == Some(s.address)
+                    {
+                        focus.entity = None;
+                    }
+                    s.editing = false;
+                    replace_field_text(w, s.address, &site_name(&url));
                 }
                 Err(error) => {
                     s.tabs.iter_mut().find(|t| t.id == s.active).unwrap().status = error.into();
@@ -469,15 +586,20 @@ pub fn layout(w: &mut World) {
     let Some(s) = w.resource::<State>().cloned() else {
         return;
     };
+    let frame = w.get::<Parent>(s.address).unwrap().entity;
+    let toolbar = w.get::<Parent>(frame).unwrap().entity;
+    // The address is centred, at most 680 wide, leaving room for the
+    // buttons either side.
+    if let Some(available) = w.get::<Rect>(toolbar).map(|r| r.w) {
+        w.get_mut::<Layout>(frame).unwrap().width = Size::Px((available - 200.).clamp(120., 680.));
+    }
     let Some(width) = w.get::<Rect>(s.tabs_root).map(|r| r.w) else {
         return;
     };
-    let tab_width = (width / s.tabs.len() as f32).max(150.);
-    let frame = w.get::<Parent>(s.address).unwrap().entity;
-    let toolbar = w.get::<Parent>(frame).unwrap().entity;
-    if let Some(available) = w.get::<Rect>(toolbar).map(|r| r.w) {
-        w.get_mut::<Layout>(frame).unwrap().width = Size::Px((available - 160.).clamp(120., 680.));
-    }
+    // Tabs share the row, gaps included, so it only scrolls when they
+    // can't fit at their narrowest; none grows past a readable title.
+    let n = s.tabs.len() as f32;
+    let tab_width = ((width - 4. * (n - 1.)) / n).clamp(120., 240.);
     let theme = w
         .resource::<rndr_ui::UiTheme>()
         .cloned()
@@ -513,6 +635,14 @@ pub fn layout(w: &mut World) {
                 .is_some_and(rndr_core::is_icon_scalar);
             let mut style = theme.typography(Typography::Label);
             style.align = TextAlign::Center;
+            if !icon {
+                // Titles sit on the tab's centre line, as its icons do,
+                // however the tab was first measured.
+                w.insert(child, LabelBox::CONTENT);
+                if let Some(l) = w.get_mut::<Layout>(child) {
+                    l.height = Size::Hug;
+                }
+            }
             if icon {
                 style.size = 16.;
                 style.line_height = Some(1.);
@@ -565,7 +695,42 @@ fn sync(w: &mut World) {
                 crate::menus::attach(w, e, move |w| tab_menu(w, id));
             }
         }
+        if s.tabs.len() > 1 {
+            w.remove::<Hidden>(s.tabs_bar);
+        } else {
+            w.insert(s.tabs_bar, Hidden);
+        }
         let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+        if t.url.is_empty() {
+            w.remove::<Hidden>(s.blank);
+        } else {
+            w.insert(s.blank, Hidden);
+        }
+        let (icon, tone, name) = match reqwest::Url::parse(&t.url).ok() {
+            None => (Icon::Search, crate::native_style::secondary(), "Search"),
+            Some(u) if u.scheme() == "https" => (
+                Icon::Lock,
+                crate::native_style::secondary(),
+                "Secure connection",
+            ),
+            Some(_) => (Icon::CircleAlert, rndr_ui::Token::WarningText, "Not secure"),
+        };
+        w.get_mut::<Label>(s.site).unwrap().text = icon.scalar().to_string();
+        w.insert(
+            s.site,
+            rndr_ui::UiStyle {
+                foreground: Some(tone.into()),
+                typography: Some(Typography::Caption),
+                ..Default::default()
+            },
+        );
+        w.insert(
+            s.site,
+            Semantics {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+        );
         w.get_mut::<Label>(s.status).unwrap().text = t.status.clone();
         // Routine loading/ready text is not an extra toolbar row.
         if t.status.starts_with("Enter ") || t.status == "Loading…" || t.status == "Ready" {
@@ -575,8 +740,33 @@ fn sync(w: &mut World) {
         }
         s.dirty = false;
     }
-    // One trailing reload/stop slot; unavailable navigation is visibly disabled.
     let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+    // Taking the keys shows the whole address, chosen, ready to replace;
+    // letting go shows the site's name again.
+    let editing = w.resource::<Focus>().and_then(|f| f.entity) == Some(s.address);
+    if editing != s.editing {
+        s.editing = editing;
+        let text = if editing {
+            t.url.clone()
+        } else {
+            site_name(&t.url)
+        };
+        replace_field_text(w, s.address, &text);
+        if editing {
+            w.insert(
+                s.address,
+                Caret {
+                    index: text.len(),
+                    anchor: 0,
+                },
+            );
+        }
+    }
+    if t.loading != s.sweeping {
+        s.sweeping = t.loading;
+        sweep(w, &s);
+    }
+    // One reload/stop slot; unavailable navigation is visibly disabled.
     for e in w.entities_with::<Action>() {
         let Some(a) = w.get::<Action>(e) else {
             continue;
@@ -609,6 +799,27 @@ fn sync(w: &mut World) {
         }
     }
     w.insert_resource(s);
+}
+/// Starts or stops the loading sweep. Without motion the track glows still.
+fn sweep(w: &mut World, s: &State) {
+    use rndr_core::motion::{self, Keyframes, Prop};
+    if !s.sweeping {
+        w.insert(s.progress, Hidden);
+        motion::set(w, s.sweep, Prop::X, 0.);
+        return;
+    }
+    w.remove::<Hidden>(s.progress);
+    if motion::reduced_motion(w) {
+        w.get_mut::<Layout>(s.sweep).unwrap().width = Size::Fill;
+        motion::set(w, s.sweep, Prop::Opacity, 0.5);
+        return;
+    }
+    let width = w.get::<Rect>(s.progress).map_or(1200., |r| r.w).max(SWEEP);
+    let pass = Keyframes::new()
+        .jump(-SWEEP)
+        .eased(width, 1.1, motion::Easing::EaseInOut)
+        .forever();
+    motion::play(w, s.sweep, Prop::X, &pass);
 }
 #[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
 fn occluded(w: &World) -> bool {
@@ -742,7 +953,7 @@ impl Host {
                             if *id == s.active
                                 && w.resource::<Focus>().and_then(|f| f.entity) != Some(s.address)
                             {
-                                replace_field_text(w, s.address, &t.url);
+                                replace_field_text(w, s.address, &site_name(&t.url));
                             }
                             s.dirty = true;
                         }
@@ -948,6 +1159,64 @@ mod tests {
         assert!(!w.has::<Hidden>(stop));
     }
     #[test]
+    fn the_address_rests_as_the_site_and_opens_whole_to_edit() {
+        assert_eq!(
+            site_name("https://www.rust-lang.org/learn?x=1"),
+            "rust-lang.org"
+        );
+        assert_eq!(site_name("http://localhost:3000/"), "localhost:3000");
+        assert_eq!(site_name(""), "");
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let address = w.resource::<State>().unwrap().address;
+        assert!(request_focus(w, address));
+        sync(w);
+        replace_field_text(w, address, "www.rust-lang.org/learn");
+        perform(w, Action::Go);
+        // Sent: the keys are let go and the site's name shows.
+        assert_ne!(w.resource::<Focus>().unwrap().entity, Some(address));
+        assert_eq!(w.get::<Label>(address).unwrap().text, "rust-lang.org");
+        // Back to edit: the whole address, chosen, ready to replace.
+        assert!(request_focus(w, address));
+        sync(w);
+        let url = "https://www.rust-lang.org/learn";
+        assert_eq!(w.get::<Label>(address).unwrap().text, url);
+        let caret = w.get::<Caret>(address).copied().unwrap_or_default();
+        assert_eq!((caret.anchor, caret.index), (0, url.len()));
+        w.resource_mut::<Focus>().unwrap().entity = None;
+        sync(w);
+        assert_eq!(w.get::<Label>(address).unwrap().text, "rust-lang.org");
+    }
+    #[test]
+    fn one_tab_needs_no_tab_row_and_an_empty_tab_says_where_to() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let s = w.resource::<State>().unwrap().clone();
+        assert!(w.has::<Hidden>(s.tabs_bar));
+        assert!(!w.has::<Hidden>(s.blank));
+        assert!(w.has::<Hidden>(s.progress));
+        replace_field_text(w, s.address, "example.org");
+        perform(w, Action::Go);
+        assert!(w.has::<Hidden>(s.blank));
+        // Loading: the sweep runs until the page answers.
+        assert!(!w.has::<Hidden>(s.progress));
+        assert!(rndr_core::motion::is_playing(
+            w,
+            s.sweep,
+            rndr_core::motion::Prop::X
+        ));
+        perform(w, Action::New);
+        assert!(!w.has::<Hidden>(s.tabs_bar));
+        assert!(!w.has::<Hidden>(s.blank));
+        assert!(w.has::<Hidden>(s.progress));
+        perform(w, Action::Close(1));
+        assert!(w.has::<Hidden>(s.tabs_bar));
+    }
+    #[test]
     fn modals_and_popups_suspend_guest() {
         let mut w = World::new();
         assert!(!occluded(&w));
@@ -988,14 +1257,45 @@ mod tests {
             .insert_resource(Arc::new(rndr_render::ParleyText::new()) as Arc<dyn TextEngine>);
         let mut exporter = rndr_render::Exporter::new().unwrap();
         std::fs::create_dir_all("verification").unwrap();
+        // Time moves, so fades and slides finish before each picture.
+        let clock = ManualClock::handle();
+        app.set_clock(clock.clone());
         app.update();
         crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Web);
-        perform(app.world_mut(), Action::New);
         for (width, height, dark, name) in [
             (1200, 850, true, "wide"),
             (760, 540, true, "narrow"),
             (1200, 850, false, "light"),
+            (1200, 850, true, "page"),
+            (1200, 850, true, "tabs"),
+            (760, 540, false, "tabs-narrow"),
         ] {
+            if name == "page" || name == "tabs" {
+                // A page loading, read at rest: its site's name and padlock.
+                let w = app.world_mut();
+                let s = w.resource_mut::<State>().unwrap();
+                let t = s.tabs.iter_mut().find(|t| t.id == s.active).unwrap();
+                t.url = "https://www.rust-lang.org/learn".into();
+                t.title = "Learn Rust".into();
+                t.loading = true;
+                s.dirty = true;
+                let address = s.address;
+                replace_field_text(w, address, &site_name("https://www.rust-lang.org/learn"));
+                sync(w);
+            }
+            if name == "tabs" {
+                perform(app.world_mut(), Action::New);
+                let w = app.world_mut();
+                let s = w.resource_mut::<State>().unwrap();
+                let t = s.tabs.last_mut().unwrap();
+                t.url = "http://localhost:3000/".into();
+                t.title = "Dev server".into();
+                s.dirty = true;
+                let address = s.address;
+                w.resource_mut::<Focus>().unwrap().entity = None;
+                replace_field_text(w, address, &site_name("http://localhost:3000/"));
+                sync(w);
+            }
             publish_system_appearance(
                 app.world_mut(),
                 SystemAppearance {
@@ -1005,7 +1305,8 @@ mod tests {
             );
             app.world_mut()
                 .insert_resource(Viewport::new(width as f32, height as f32));
-            for _ in 0..8 {
+            for _ in 0..60 {
+                clock.advance(Duration::from_millis(16));
                 app.update();
             }
             let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
@@ -1080,7 +1381,9 @@ mod tests {
         pick(&mut app, "Reload");
         open(&mut app, 0);
         pick(&mut app, "Duplicate tab");
-        for _ in 0..4 {
+        // The copy slides in beside its tab, moving the one after it along.
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(50));
             app.update();
         }
         let s = app.world().resource::<State>().unwrap();
