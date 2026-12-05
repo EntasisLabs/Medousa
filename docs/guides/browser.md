@@ -34,6 +34,21 @@ existing navigation editor.
   forward, for example while a note has unsaved changes, the link opens in
   your default browser instead. Right-click a link in Chat and choose **Open in
   default browser** to use it anyway. Mail links always go to the system.
+- Keys, while the browser is in front (⌘ on macOS, Ctrl elsewhere). The
+  ⌘ keys work while you type in the address:
+
+  | Key | Does |
+  |-----|------|
+  | **⌘L** | Edit the address |
+  | **⌘T** / **⌘W** | New tab / close the tab in front |
+  | **⇧⌘T** | Reopen the last closed tab where it was (up to 20 are kept) |
+  | **⌘R** / **⌘.** | Reload / stop loading |
+  | **⌘[** / **⌘]** | Back / forward |
+  | **⌘1**–**⌘8**, **⌘9** | That tab; **⌘9** is always the last |
+  | **⌃Tab** / **⌃⇧Tab** | Next / previous tab, wrapping around |
+  | **Esc** | Stop editing the address and put the site back, or stop loading |
+
+  Closing the tab in front brings forward the one that took its place.
 - Tabs keep their page state when switching destinations. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
   or intercept those controls. Tabs are not restored after quitting the app.

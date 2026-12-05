@@ -9,6 +9,8 @@ use rndr_ui::{
 use std::time::Duration;
 
 const MAX_TABS: usize = 16;
+/// Closed pages ⇧⌘T can bring back.
+const CLOSED: usize = 20;
 #[derive(Clone)]
 struct Tab {
     id: u64,
@@ -47,6 +49,12 @@ enum Action {
     Close(u64),
     Reload(u64),
     Duplicate(u64),
+    /// The last closed tab, back where it was.
+    Reopen,
+    /// The tab `n` places along, wrapping.
+    Step(i32),
+    /// The tab at this place; past the end, the last.
+    Nth(usize),
     Go,
     Command(Command),
 }
@@ -70,6 +78,8 @@ struct State {
     /// What an empty tab shows instead of a blank page.
     blank: Entity,
     commands: Vec<(u64, Command)>,
+    /// Pages closed, newest last, with the place each tab had.
+    closed: Vec<(String, usize)>,
     dirty: bool,
     /// The address field had the keys last frame.
     editing: bool,
@@ -112,7 +122,24 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
     let handle = if let Some(icon) = icon {
         let name = props.name.clone().unwrap();
         let h = IconButton::icon(w, p, UiId(key), icon, &name, props).unwrap();
-        crate::native_style::action_hint(w, h.root, &name);
+        // The hint names the key that does the same.
+        let stroke = match &action {
+            Action::New => Some(Keystroke::character('t')),
+            Action::Command(Command::Back) => Some(Keystroke::character('[')),
+            Action::Command(Command::Forward) => Some(Keystroke::character(']')),
+            Action::Command(Command::Reload) => Some(Keystroke::character('r')),
+            Action::Command(Command::Stop) => Some(Keystroke::character('.')),
+            _ => None,
+        };
+        let platform = w
+            .resource::<Platform>()
+            .copied()
+            .unwrap_or_else(Platform::host);
+        let hint = match stroke {
+            Some(s) => format!("{name}  {}", s.primary().display(platform)),
+            None => name,
+        };
+        crate::native_style::action_hint(w, h.root, &hint);
         h
     } else {
         Button::mount(w, p, UiId(key), props).unwrap()
@@ -303,6 +330,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         sweep,
         blank,
         commands: Vec::new(),
+        closed: Vec::new(),
         dirty: true,
         editing: false,
         sweeping: false,
@@ -471,21 +499,77 @@ fn perform(w: &mut World, action: Action) {
             }
         }
         Action::Close(id) => {
-            s.tabs.retain(|t| t.id != id);
+            let Some(at) = s.tabs.iter().position(|t| t.id == id) else {
+                return;
+            };
+            let gone = s.tabs.remove(at);
+            if !gone.url.is_empty() {
+                s.closed.push((gone.url, at));
+                if s.closed.len() > CLOSED {
+                    s.closed.remove(0);
+                }
+            }
             s.commands.retain(|(tab, _)| *tab != id);
             if s.tabs.is_empty() {
                 let id = s.next;
                 s.next += 1;
                 s.tabs.push(Tab::new(id));
             }
+            // The tab that took its place comes forward, else the one before.
             if !s.tabs.iter().any(|t| t.id == s.active) {
-                s.active = s.tabs.last().unwrap().id;
+                s.active = s.tabs[at.min(s.tabs.len() - 1)].id;
             }
             let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
             show_address(w, s.address, &t.url);
             s.dirty = true;
         }
         Action::Reload(id) => s.commands.push((id, Command::Reload)),
+        Action::Reopen => {
+            let Some((url, at)) = s.closed.pop() else {
+                return;
+            };
+            // An empty tab in front is used rather than kept.
+            let blank = s
+                .tabs
+                .iter()
+                .position(|t| t.id == s.active && t.url.is_empty());
+            let id = match blank {
+                Some(_) => s.active,
+                None if s.tabs.len() < MAX_TABS => {
+                    let id = s.next;
+                    s.next += 1;
+                    s.tabs.insert(at.min(s.tabs.len()), Tab::new(id));
+                    id
+                }
+                None => {
+                    s.closed.push((url, at));
+                    return;
+                }
+            };
+            let t = s.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            t.url = url.clone();
+            t.title = site_name(&url);
+            t.loading = true;
+            t.status = "Loading…".into();
+            s.commands.push((id, Command::Navigate(url.clone())));
+            s.active = id;
+            show_address(w, s.address, &url);
+            s.dirty = true;
+        }
+        Action::Step(n) => {
+            let len = s.tabs.len() as i32;
+            let at = s.tabs.iter().position(|t| t.id == s.active).unwrap() as i32;
+            let id = s.tabs[(at + n).rem_euclid(len) as usize].id;
+            w.insert_resource(s);
+            perform(w, Action::Select(id));
+            return;
+        }
+        Action::Nth(n) => {
+            let id = s.tabs[n.min(s.tabs.len() - 1)].id;
+            w.insert_resource(s);
+            perform(w, Action::Select(id));
+            return;
+        }
         Action::Duplicate(id) if s.tabs.len() < MAX_TABS => {
             let Some(i) = s.tabs.iter().position(|t| t.id == id) else {
                 return;
@@ -550,6 +634,130 @@ fn perform(w: &mut World, action: Action) {
     w.insert_resource(s);
     sync(w);
     frame_wake(w).wake();
+}
+/// The browser's chords, and Escape. Read while the browser is in front,
+/// before anything else takes the keys; ⌘ chords work while you type in
+/// the address.
+pub fn keyboard(w: &mut World) {
+    if crate::menus::is_open(w)
+        || w.resource::<State>().is_none()
+        || w.resource::<Input>()
+            .is_some_and(|i| !i.ime_preedit.is_empty() || !i.ime_commit.is_empty())
+    {
+        return;
+    }
+    let platform = w
+        .resource::<Platform>()
+        .copied()
+        .unwrap_or_else(Platform::host);
+    let keys = w
+        .resource_mut::<Input>()
+        .map(|i| std::mem::take(&mut i.keys))
+        .unwrap_or_default();
+    let mut kept = Vec::with_capacity(keys.len());
+    let mut consumed = false;
+    for event in keys {
+        let found = (!event.released && !event.synthetic)
+            .then(|| chord(&event, platform))
+            .flatten();
+        match found {
+            // Holding a key steps once; only tab-to-tab keeps going.
+            Some(key) if !event.repeat || matches!(key, Key::Step(_)) => {
+                press(w, key);
+                consumed = true;
+            }
+            Some(_) => consumed = true,
+            None => kept.push(event),
+        }
+    }
+    if let Some(input) = w.resource_mut::<Input>() {
+        if consumed {
+            input.key = kept
+                .iter()
+                .find(|e| !e.released)
+                .and_then(|e| rndr_core::legacy_key(e, platform));
+        }
+        input.keys = kept;
+    }
+}
+#[derive(Clone, Copy)]
+enum Key {
+    Address,
+    Escape,
+    Act(fn(u64) -> Action),
+    Plain(fn() -> Action),
+    Step(i32),
+    Nth(usize),
+}
+fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
+    let primary = |ch| Keystroke::character(ch).primary().matches(event, platform);
+    if Keystroke::character('t')
+        .primary()
+        .shift()
+        .matches(event, platform)
+    {
+        return Some(Key::Plain(|| Action::Reopen));
+    }
+    if Keystroke::named(NamedKey::Tab)
+        .ctrl()
+        .shift()
+        .matches(event, platform)
+    {
+        return Some(Key::Step(-1));
+    }
+    if Keystroke::named(NamedKey::Tab)
+        .ctrl()
+        .matches(event, platform)
+    {
+        return Some(Key::Step(1));
+    }
+    if Keystroke::named(NamedKey::Escape).matches(event, platform) {
+        return Some(Key::Escape);
+    }
+    if primary('l') {
+        return Some(Key::Address);
+    }
+    if let Some(n) = ('1'..='9').position(primary) {
+        // ⌘9 is the last tab, however many there are.
+        return Some(Key::Nth(if n == 8 { usize::MAX } else { n }));
+    }
+    [
+        ('t', Key::Plain(|| Action::New)),
+        ('w', Key::Act(Action::Close)),
+        ('r', Key::Act(|_| Action::Command(Command::Reload))),
+        ('[', Key::Act(|_| Action::Command(Command::Back))),
+        (']', Key::Act(|_| Action::Command(Command::Forward))),
+        ('.', Key::Act(|_| Action::Command(Command::Stop))),
+    ]
+    .into_iter()
+    .find(|(ch, _)| primary(*ch))
+    .map(|(_, key)| key)
+}
+fn press(w: &mut World, key: Key) {
+    let Some(s) = w.resource::<State>() else {
+        return;
+    };
+    let (active, address) = (s.active, s.address);
+    let editing = w.resource::<Focus>().and_then(|f| f.entity) == Some(address);
+    match key {
+        Key::Address => {
+            request_focus(w, address);
+            sync(w);
+        }
+        // Escape lets go of an edit, putting the site back; otherwise it
+        // stops a page loading.
+        Key::Escape if editing => {
+            if let Some(f) = w.resource_mut::<Focus>() {
+                f.entity = None;
+            }
+            sync(w);
+        }
+        Key::Escape => perform(w, Action::Command(Command::Stop)),
+        Key::Act(make) => perform(w, make(active)),
+        Key::Plain(make) => perform(w, make()),
+        Key::Step(n) => perform(w, Action::Step(n)),
+        Key::Nth(n) => perform(w, Action::Nth(n)),
+    }
 }
 fn tab_menu(w: &mut World, id: u64) -> Menu {
     let menu = Menu::default();
@@ -1328,6 +1536,102 @@ mod tests {
         follow(w, "mailto:someone@example.org");
         assert_eq!(take_url_requests(w), ["mailto:someone@example.org"]);
         assert_eq!(w.resource::<State>().unwrap().tabs.len(), 2);
+    }
+    fn key(w: &mut World, event: KeyEvent) -> usize {
+        w.resource_mut::<Input>().unwrap().keys = vec![event];
+        keyboard(w);
+        w.resource::<Input>().unwrap().keys.len()
+    }
+    fn cmd(shift: bool) -> Modifiers {
+        Modifiers {
+            super_key: true,
+            shift,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn browser_keys_open_close_reopen_and_move_between_tabs() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let s = w.resource::<State>().unwrap().clone();
+        // ⌘L takes the address, ⌘ chords still work while it has the keys.
+        assert_eq!(key(w, KeyEvent::character('l', cmd(false))), 0);
+        assert_eq!(w.resource::<Focus>().unwrap().entity, Some(s.address));
+        replace_field_text(w, s.address, "one.test");
+        perform(w, Action::Go);
+        assert_eq!(key(w, KeyEvent::character('t', cmd(false))), 0);
+        replace_field_text(w, s.address, "two.test");
+        perform(w, Action::Go);
+        assert_eq!(key(w, KeyEvent::character('t', cmd(false))), 0);
+        replace_field_text(w, s.address, "three.test");
+        perform(w, Action::Go);
+        let urls = |w: &World| -> Vec<String> {
+            let s = w.resource::<State>().unwrap();
+            s.tabs.iter().map(|t| site_name(&t.url)).collect()
+        };
+        assert_eq!(urls(w), ["one.test", "two.test", "three.test"]);
+        let front = |w: &World| {
+            let s = w.resource::<State>().unwrap();
+            site_name(&s.tabs.iter().find(|t| t.id == s.active).unwrap().url)
+        };
+        // ⌘1 and ⌘9: first and last. ⌃Tab and ⌃⇧Tab wrap around.
+        key(w, KeyEvent::character('1', cmd(false)));
+        assert_eq!(front(w), "one.test");
+        let ctrl = |shift| Modifiers {
+            ctrl: true,
+            shift,
+            ..Default::default()
+        };
+        key(w, KeyEvent::named(NamedKey::Tab, ctrl(true)));
+        assert_eq!(front(w), "three.test");
+        key(w, KeyEvent::named(NamedKey::Tab, ctrl(false)));
+        assert_eq!(front(w), "one.test");
+        key(w, KeyEvent::character('9', cmd(false)));
+        assert_eq!(front(w), "three.test");
+        // ⌘W on the middle tab brings its neighbour forward; ⇧⌘T puts it back.
+        key(w, KeyEvent::character('2', cmd(false)));
+        key(w, KeyEvent::character('w', cmd(false)));
+        assert_eq!(urls(w), ["one.test", "three.test"]);
+        assert_eq!(front(w), "three.test");
+        key(w, KeyEvent::character('t', cmd(true)));
+        assert_eq!(urls(w), ["one.test", "two.test", "three.test"]);
+        assert_eq!(front(w), "two.test");
+        // Nothing left to reopen: nothing happens.
+        key(w, KeyEvent::character('t', cmd(true)));
+        assert_eq!(urls(w).len(), 3);
+        // ⌘R reloads the tab in front; a plain letter is left for the page.
+        w.resource_mut::<State>().unwrap().commands.clear();
+        assert_eq!(key(w, KeyEvent::character('r', cmd(false))), 0);
+        let s = w.resource::<State>().unwrap();
+        assert!(matches!(&s.commands[..], [(id, Command::Reload)] if *id == s.active));
+        assert_eq!(key(w, KeyEvent::character('r', Modifiers::default())), 1);
+    }
+    #[test]
+    fn escape_lets_go_of_an_edit_or_stops_a_load() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let address = w.resource::<State>().unwrap().address;
+        replace_field_text(w, address, "www.rust-lang.org");
+        perform(w, Action::Go);
+        w.resource_mut::<State>().unwrap().commands.clear();
+        key(w, KeyEvent::character('l', cmd(false)));
+        replace_field_text(w, address, "half typ");
+        key(w, KeyEvent::named(NamedKey::Escape, Modifiers::default()));
+        assert_ne!(w.resource::<Focus>().unwrap().entity, Some(address));
+        assert_eq!(w.get::<Label>(address).unwrap().text, "rust-lang.org");
+        assert!(w.resource::<State>().unwrap().commands.is_empty());
+        // Not editing, and the page is still loading: Escape stops it.
+        key(w, KeyEvent::named(NamedKey::Escape, Modifiers::default()));
+        assert!(matches!(
+            w.resource::<State>().unwrap().commands[..],
+            [(_, Command::Stop)]
+        ));
     }
     #[test]
     fn modals_and_popups_suspend_guest() {

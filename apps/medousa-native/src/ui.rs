@@ -1467,6 +1467,7 @@ fn update(world: &mut World) {
             crate::surfaces::SurfaceId::Code => crate::code::keyboard(world),
             crate::surfaces::SurfaceId::Notes => crate::notes::keyboard(world),
             crate::surfaces::SurfaceId::Reviews => crate::reviews::keyboard(world),
+            crate::surfaces::SurfaceId::Web => crate::browser::keyboard(world),
             _ => {}
         }
     }
