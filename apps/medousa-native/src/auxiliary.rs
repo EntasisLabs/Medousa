@@ -25,6 +25,7 @@ pub enum Command {
     Peers(crate::peers::Command),
     PeerManagement(crate::peer_management::Command),
     Workshop(crate::ui::workshop_status::Command),
+    ChatContext(crate::ui::chat_context::Command),
 }
 #[derive(Clone)]
 struct Stamp {
@@ -43,6 +44,7 @@ enum Update {
     Peers(crate::peers::Update),
     PeerManagement(crate::peer_management::Update),
     Workshop(crate::ui::workshop_status::Update),
+    ChatContext(crate::ui::chat_context::Update),
     Preview(media_preview::PreviewUpdate),
     Artifact(crate::artifact_preview::Update),
     Library(crate::artifacts::Update),
@@ -120,6 +122,7 @@ impl Auxiliary {
                     Command::PeerManagement(c)=>Ok(Update::PeerManagement(crate::peer_management::execute(&client,c).await)),
                     Command::Peers(c)=>Ok(Update::Peers(crate::peers::execute(&client,c).await)),
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
+                    Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
                     Command::Calendar(c)=>Ok(Update::Calendar(crate::calendar::execute(&client,c).await)),
                     Command::Create(c)=>Ok(Update::Create(crate::create::execute(&client,c).await)),
                     Command::Settings(c)=>Ok(Update::Settings(crate::settings::execute(&client,c).await)),
@@ -170,6 +173,7 @@ pub fn tick(world: &mut World) {
             Update::PeerManagement(u) => crate::peer_management::apply(world, u),
             Update::Peers(u) => crate::peers::apply(world, u),
             Update::Workshop(u) => crate::ui::workshop_status::apply(world, u),
+            Update::ChatContext(u) => crate::ui::chat_context::apply(world, u),
             Update::Calendar(u) => crate::calendar::apply(world, u),
             Update::Create(u) => crate::create::apply(world, u),
             Update::Settings(u) => crate::settings::apply(world, u),
@@ -376,6 +380,11 @@ pub fn dispatch(world: &mut World) {
             .map(Command::Approval),
     )
     .chain(
+        crate::ui::chat_context::drain_commands(world)
+            .into_iter()
+            .map(Command::ChatContext),
+    )
+    .chain(
         attachments::drain_commands(world)
             .into_iter()
             .map(Command::Attachment),
@@ -433,6 +442,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
                 Command::Attachment(c) => &c.session,
                 Command::Context(c) => &c.session,
                 Command::Approval(c) => &c.session,
+                Command::ChatContext(c) => &c.session,
                 Command::Runtime(c) => &c.session,
                 Command::Stream(c) => &c.session,
                 _ => unreachable!(),

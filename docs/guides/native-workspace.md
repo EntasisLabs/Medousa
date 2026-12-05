@@ -257,6 +257,25 @@ press Enter (or **Choose provider…**) to browse matching providers and models.
 Clear the filter to see the full catalog again. Escape or clicking outside
 closes the menu without changing the model or draft.
 
+### Choose the project and workshop
+
+The line under the composer shows where this chat's tools work. Its first picker
+is the chat's **project**: choose one of your projects (most recent first, the
+rest under **All projects**) or **No project**. The choice is saved with the
+conversation on the workshop, so it follows the chat to Tauri and other devices.
+Choosing a project also runs the chat's tools on the workshop that holds it.
+
+The second picker, shown only when there's more than one place to run, is the
+**workshop**: **Auto**, **This workshop**, or a specific connected workshop. It's
+remembered on this device for this chat and sent with each message; it decides
+where workers created during the turn run. A choice the workshop can no longer
+honour is shown in the warning colour.
+
+In **Coder** mode a chat needs a project. Without one the picker reads **Choose
+project**, and sending opens it instead of sending. Pick a project, or **Let
+Medousa set one up** to send your message with permission for Medousa to choose
+or create the project for that one turn.
+
 ## Open note and code references
 
 Select a link in a chat message or a note's Read view to follow it. In the rich
@@ -392,13 +411,17 @@ work IDs and parent-turn bindings after reloading history or relaunching, subjec
 to daemon retention. Parent drafts and the currently open reading view remain
 window-lifetime state.
 
-Pending decisions are compact **work-item announcements** beside the conversation.
-Select one to open its thread; purpose, permissions and approval controls live there,
-not in a wall of instructions over the chat. Request details are collapsed by default.
-**Approve** and **Start** remain separate explicit actions. Opening, closing or replying
-to a thread never starts work. Historical pending requests remain reviewable and do
-not automatically open the side panel. Completed requests retain their collaboration
-history rather than showing obsolete action controls.
+Pending decisions are slim cards just above the composer, at most two in view
+with the rest scrolling. Each shows what the request asks, a badge for its kind
+(work request, permission, more tool rounds) and its answers: **Deny** and
+**Approve**, the permission's own choices, or **Start**. Select the request's text
+to open its thread with the whole request. Answering sends the card away; if the
+answer can't be delivered, the card returns with the reason. **Approve** and
+**Start** remain separate explicit actions: an approved request keeps its card,
+marked approved, until you start it or deny it. Opening, closing or replying to a
+thread never starts work. Historical pending requests remain reviewable and do
+not automatically open the side panel. Completed requests retain their
+collaboration history rather than showing obsolete action controls.
 
 ### Linked execution chats
 

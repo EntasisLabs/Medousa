@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 #[path = "activity_tree.rs"]
 mod activity_tree;
+#[path = "chat_context.rs"]
+pub(crate) mod chat_context;
 #[path = "chat_sidebar.rs"]
 mod chat_sidebar;
 pub(crate) use chat_sidebar::receive_family as receive_session_family;
@@ -644,8 +646,10 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     let compose = Surface::Raised
         .mount(world, composer_shell, UiId(3))
         .unwrap();
-    // Earlier collaborations: a right-aligned chip under the card.
-    collaboration::place_chip(world, &exchange, composer_shell);
+    // Under the card: where this chat's tools work, and its collaborations
+    // at the trailing end.
+    let context_line = chat_context::mount(world, composer_shell);
+    collaboration::place_chip(world, &exchange, context_line);
     *world.get_mut::<Layout>(compose.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Hug,
@@ -1474,6 +1478,7 @@ fn update(world: &mut World) {
                 || crate::workshops::action(world, h)
                 || crate::surfaces::action(world, h)
                 || workshop_status::action(world, h)
+                || chat_context::action(world, h)
                 || command_palette::action(world, h)
                 || crate::multiplexer::action(world, h)
         }) {
@@ -1963,6 +1968,12 @@ fn send_native(world: &mut World) {
     }
     request.media_refs = refs.clone();
     request.response_depth_mode = ["concise", "standard", "deep"][m.depth].into();
+    let session = session.to_owned();
+    let Some((target, setup)) = chat_context::before_send(world, &session) else {
+        return;
+    };
+    request.worker_execution_target = target;
+    request.code_project_setup_authorized = setup;
     let m = world.resource_mut::<Model>().unwrap();
     m.loading = true;
     m.pending_draft = Some(pending);
@@ -2793,6 +2804,7 @@ fn sync(world: &mut World) {
         world.resource::<Model>().unwrap().document,
     );
     world.resource_mut::<Model>().unwrap().chat = m.chat;
+    chat_context::sync(world);
     model_picker::sync(world, available);
     if let Some(error) = workspace::error(world) {
         world.resource_mut::<Model>().unwrap().chat.status = error;

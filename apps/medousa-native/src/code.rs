@@ -2580,7 +2580,7 @@ async fn execute(client: &MedousaClient, command: CodeCommand) -> CodeUpdate {
         result: result.map_err(|e| e.to_string()),
     }
 }
-async fn list_projects(client: &MedousaClient) -> Result<Value, medousa_sdk::SdkError> {
+pub(crate) async fn list_projects(client: &MedousaClient) -> Result<Value, medousa_sdk::SdkError> {
     let mut items = Vec::new();
     let mut cursor = None;
     let mut seen = HashSet::new();

@@ -44,6 +44,15 @@ impl Menu {
     pub fn danger(self) -> Self {
         self.last(|item| item.danger = true)
     }
+    /// Reserve a check mark beside the last item, drawn when `checked`.
+    pub fn checked(self, checked: bool) -> Self {
+        self.last(|item| item.checked = Some(checked))
+    }
+    /// A quiet heading over the items that follow.
+    pub fn heading(mut self, label: impl Into<String>) -> Self {
+        self.entries.push(MenuEntry::Group(label.into()));
+        self
+    }
     /// A row that opens `menu` beside itself. An empty one adds nothing.
     pub fn submenu(mut self, label: impl Into<String>, menu: Menu) -> Self {
         let first = self.runs.len() as u64;
@@ -94,7 +103,10 @@ pub fn is_open(w: &World) -> bool {
         .and_then(|s| s.0.as_ref())
         .is_some_and(|open| open.handle.is_open(w))
 }
-fn open(w: &mut World, anchors: Vec<Entity>, at: [f32; 2], mut menu: Menu) {
+fn open(w: &mut World, anchors: Vec<Entity>, at: [f32; 2], menu: Menu) {
+    open_placed(w, anchors, MenuAt::Point(at), at, menu);
+}
+fn open_placed(w: &mut World, anchors: Vec<Entity>, place: MenuAt, at: [f32; 2], mut menu: Menu) {
     if matches!(menu.entries.last(), Some(MenuEntry::Separator)) {
         menu.entries.pop();
     }
@@ -104,7 +116,7 @@ fn open(w: &mut World, anchors: Vec<Entity>, at: [f32; 2], mut menu: Menu) {
     let Some(anchor) = anchors.iter().copied().find(holds) else {
         return;
     };
-    if let Ok(handle) = open_menu(w, anchor, MenuAt::Point(at), &menu.entries) {
+    if let Ok(handle) = open_menu(w, anchor, place, &menu.entries) {
         w.insert_resource(State(Some(Open {
             handle,
             runs: menu.runs,
@@ -123,6 +135,14 @@ pub fn open_at(w: &mut World, anchor: Entity, at: [f32; 2], menu: Menu) {
         anchors.push(parent.entity);
     }
     open(w, anchors, at, menu);
+}
+/// From a menu button: open under `anchor`, at least as wide as it.
+pub fn open_below(w: &mut World, anchor: Entity, menu: Menu) {
+    if menu.runs.is_empty() {
+        return;
+    }
+    let at = w.get::<Rect>(anchor).map_or([0.; 2], |r| [r.x, r.y + r.h]);
+    open_placed(w, vec![anchor], MenuAt::Below, at, menu);
 }
 /// From a picked item: ask once more, where the menu was.
 pub fn confirm(
