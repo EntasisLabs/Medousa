@@ -625,9 +625,15 @@ CPU fixture timings are not a guarantee of GPU/display or end-to-end input laten
 ## Review sealed Forge work
 
 Choose **Reviews** in the left rail for the connected workshop's Forge queue.
-Search the queue by title or work ID. It is grouped into **Ready for review**,
-**In progress**, and **Reviewed**; each row shows when the work last moved, or
-**Needs attention**. The filter button beside the search shows **All reviews**,
+Search the queue by title or work ID. **Up next** comes first: Forge work ready
+for your review and GitHub pull requests waiting on you, those needing attention
+first, then the most recently moved. **In progress**, **Reviewed** and the GitHub
+section are folded below it; click a heading to open or close it, and searching
+opens them all. Each row shows when the work last moved, or **Needs attention**.
+After you request changes on or apply Forge work, or approve, request changes
+on, merge or close a pull request, the next review in **Up next** opens on its
+own. A comment, or a Forge approval that still awaits **Apply**, leaves you
+where you are. The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an
@@ -689,14 +695,15 @@ the daemon.
 
 ### Review GitHub pull requests
 
-With GitHub connected in **Settings → Accounts**, its pull requests are listed
-under the Forge sections. The menu beside **GitHub** switches between **Needs
+With GitHub connected in **Settings → Accounts**, pull requests waiting on your
+review join **Up next**, and the folded **GitHub** section lists the rest. The menu beside **GitHub** switches between **Needs
 your review**, **Your pull requests** and **Participating**; **Load more**
 reads the next page. Paste a pull-request link or `owner/name` into the search
 to open it or list that repository. Without GitHub, the section offers **Set up
 in Accounts**. Requests use the newest connected account for that host.
 
-An open pull request has **Summary** (description, branches, change totals,
+An open pull request has **Summary** (the description, shown as formatted
+Markdown with no images or links fetched, branches, change totals,
 checks and requested reviewers), **Changes** (file diffs load as each opens),
 **Discussion** and **Checks**. The same composer-shaped card offers
 **Comment**, **Request changes** and **Approve**, as the account allows. The

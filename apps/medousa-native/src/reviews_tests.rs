@@ -1221,6 +1221,13 @@ fn reviews_and_files_have_their_own_menus() {
     for _ in 0..4 {
         a.update();
     }
+    // In progress is folded until opened.
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.toggled.insert("In progress".into());
+    s.redraw = true;
+    for _ in 0..4 {
+        a.update();
+    }
     let at = middle(
         a.world(),
         labelled(a.world(), "Composer attachment handling"),
@@ -1309,7 +1316,7 @@ pub(crate) fn pull_request(id: u64, title: &str) -> Value {
     json!({
         "reference": {"provider_id":"github","host":"github.com","repository":"entasis/medousa","native_id": id.to_string()},
         "url": format!("https://github.com/entasis/medousa/pull/{id}"),
-        "title": title, "body": "Moves the review queue onto RNDR rows.\n\nAdds a composer-shaped decision card.",
+        "title": title, "body": "Moves the review queue onto RNDR rows.\n\n## What changed\n\n- **Queue:** one line per review, with what's waiting on you first.\n- **Decisions:** a composer-shaped card with `Approve` at its edge.\n\nSee #40 for the earlier pass.",
         "author": "octocat", "state": "open", "native_state": "OPEN",
         "base_branch": "main", "head_branch": "native-reviews",
         "base_revision": "base", "head_revision": format!("head{id}"),
@@ -1433,7 +1440,9 @@ fn pull_requests_list_under_forge_and_links_open_them() {
         .iter()
         .map(|(_, l)| l.text.clone())
         .collect();
-    assert!(labels.iter().any(|l| l == "GitHub  2"));
+    // Both ask for your review, so they lead the queue rather than its GitHub group.
+    assert!(labels.iter().any(|l| l == "Up next  2"), "{labels:?}");
+    assert!(labels.iter().any(|l| l.ends_with("GitHub  0")));
     assert!(labels.iter().any(|l| l == "Native reviews polish"));
     act(&mut w, Action::HostedMore);
     let more = hosted_command(&mut w, |k| matches!(k, Kind::HostedRead { .. }));
@@ -1629,4 +1638,47 @@ fn a_list_that_fails_says_so_instead_of_loading() {
             .iter()
             .any(|(_, l)| l.text.starts_with("Couldn't read the changed files."))
     );
+}
+
+#[test]
+fn a_decision_opens_the_next_review_but_a_comment_stays() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let open = |w: &World| w.resource::<State>().unwrap().hosted.open_key();
+    body(&mut w, "Looks right.");
+    act(&mut w, Action::HostedAsk(hosted::Write::Comment));
+    act(&mut w, Action::HostedSend);
+    let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    answer(
+        &mut w,
+        sent,
+        json!({"kind":"updated","message":"Commented."}),
+    );
+    take_commands(&mut w);
+    assert!(
+        open(&w).unwrap().ends_with("|41"),
+        "a comment keeps you here"
+    );
+    act(&mut w, Action::HostedAsk(hosted::Write::Approve));
+    act(&mut w, Action::HostedSend);
+    let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    answer(
+        &mut w,
+        sent,
+        json!({"kind":"updated","message":"Approved."}),
+    );
+    assert!(open(&w).unwrap().ends_with("|42"), "approving moves on");
+    assert!(w.resource::<State>().unwrap().advanced);
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "Sent. This is the next review waiting on you.")
+    );
+    // Choosing a review yourself clears the note.
+    act(
+        &mut w,
+        Action::HostedOpen("github|github.com|entasis/medousa|41".into()),
+    );
+    assert!(!w.resource::<State>().unwrap().advanced);
 }

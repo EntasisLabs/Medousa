@@ -161,6 +161,7 @@ enum Action {
     HostedMenu,
     HostedLink(String),
     HostedAccounts,
+    Fold(String),
     Approve,
     Request,
     Apply,
@@ -224,7 +225,87 @@ struct State {
     /// Menu buttons as last drawn, for their menus to open under.
     filter_button: Option<Entity>,
     strategy_button: Option<Entity>,
+    /// The review on screen was opened by finishing the one before it.
+    advanced: bool,
     hosted: hosted::Hosted,
+    /// Queue groups whose folded state differs from their default.
+    toggled: HashSet<String>,
+}
+/// One review in the queue, from either source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Next {
+    Forge(String),
+    Hosted(String),
+}
+/// What is waiting on you, in the order Up next shows it: anything that
+/// needs attention first, then the most recently moved.
+fn up_next(s: &State) -> Vec<(Next, String, bool)> {
+    let query = s.query.to_lowercase();
+    let mut out: Vec<(Next, String, bool)> = s
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i["human_phase"].as_str(),
+                Some("review" | "needs_attention")
+            ) && format!("{} {}", string(i, "title"), string(i, "id"))
+                .to_lowercase()
+                .contains(&query)
+        })
+        .map(|i| {
+            (
+                Next::Forge(string(i, "id")),
+                string(i, "updated_at"),
+                i["human_phase"] == "needs_attention",
+            )
+        })
+        .collect();
+    if s.hosted.repository.is_none() && s.hosted.folder == hosted::Folder::ReviewRequested {
+        out.extend(
+            s.hosted
+                .rows
+                .iter()
+                .filter(|r| r.state == "open" && hosted::matches(r, &query))
+                .map(|r| {
+                    (
+                        Next::Hosted(hosted::key(&r.reference)),
+                        r.updated_at.clone(),
+                        false,
+                    )
+                }),
+        );
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    out
+}
+/// After an answer that settles a review, the next one waiting opens.
+fn advance(s: &mut State, from: Next) {
+    let list = up_next(s);
+    let at = list.iter().position(|(n, ..)| *n == from);
+    let next = list
+        .iter()
+        .skip(at.map_or(0, |i| i + 1))
+        .chain(list.iter())
+        .map(|(n, ..)| n.clone())
+        .find(|n| *n != from);
+    let Some(next) = next else {
+        return;
+    };
+    match next {
+        Next::Forge(work) => open_review(s, work),
+        Next::Hosted(key) => {
+            if let Some(review) = s
+                .hosted
+                .rows
+                .iter()
+                .find(|r| hosted::key(&r.reference) == key)
+                .cloned()
+            {
+                hosted::open(s, review);
+            }
+        }
+    }
+    s.advanced = true;
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -468,6 +549,7 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             Action::HostedOpen(key) => {
                 if let Some(review) = s.hosted.rows.iter().find(|r| hosted::key(&r.reference) == key).cloned() {
                     hosted::open(&mut s, review);
+                    s.advanced = false;
                 }
             }
             Action::HostedMore => hosted::list(&mut s, true),
@@ -478,8 +560,14 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
             Action::HostedAsk(write) => hosted::ask(&mut s, write),
             Action::HostedSend => hosted::send(&mut s),
             Action::HostedCancel => s.hosted.confirm = None,
+            Action::Fold(group) => {
+                if !s.toggled.remove(&group) {
+                    s.toggled.insert(group);
+                }
+            }
             Action::Open(work) => {
                 open_review(&mut s, work);
+                s.advanced = false;
             }
             Action::Candidate(attempt) => {
                 if let Some(work) = s.work.clone() {
@@ -982,6 +1070,12 @@ pub fn apply(w: &mut World, u: Update) {
             }
             s.uncertain = true;
             refresh(&mut s);
+            // Requesting changes or applying settles this review for now.
+            if let (Mutation::Request(_) | Mutation::Apply(_), Some(work)) =
+                (&mutation, s.work.clone())
+            {
+                advance(&mut s, Next::Forge(work));
+            }
         }
         (kind, Err(error)) => {
             if let Kind::File { path, .. } = &kind {

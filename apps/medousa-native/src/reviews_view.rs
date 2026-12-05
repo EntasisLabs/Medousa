@@ -8,6 +8,7 @@ use rndr_ui::{
 use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "reviews_hosted_view.rs"]
 mod hosted;
+use super::hosted as data;
 #[derive(Clone)]
 struct FileDiff(String, Revision, bool);
 impl Component for FileDiff {}
@@ -188,6 +189,189 @@ fn clear(w: &mut World, p: Entity) {
 fn attach_review(w: &mut World, row: Entity, item: &Value) {
     let (id, title) = (string(item, "id"), string(item, "title"));
     menus::attach(w, row, move |_| review_menu(id.clone(), title.clone()));
+}
+/// The queue: what waits on you first, everything else folded beneath it.
+fn queue(w: &mut World, q: Entity, s: &mut State, items: &[Value]) {
+    let query = s.query.to_lowercase();
+    let searching = !query.is_empty();
+    let matching = |phases: &[&str]| -> Vec<Value> {
+        items
+            .iter()
+            .filter(|i| {
+                phases.contains(&i["human_phase"].as_str().unwrap_or("prepare"))
+                    && format!("{} {}", string(i, "title"), string(i, "id"))
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect()
+    };
+    if s.filter != 2 {
+        let next = up_next(s);
+        let e = styled(
+            w,
+            q,
+            &format!("Up next  {}", next.len()),
+            Typography::Caption,
+            Token::Tertiary,
+        );
+        visual::section_heading(w, e);
+        // The heading's text starts where the rows' titles do.
+        w.insert(
+            e,
+            LabelBox {
+                inset_x: 8.,
+                inset_y: 6.,
+                min_height: visual::SECTION_HEIGHT,
+            },
+        );
+        for (entry, ..) in &next {
+            match entry {
+                Next::Forge(id) => {
+                    if let Some(item) = items.iter().find(|i| string(i, "id") == *id) {
+                        forge_row(w, q, s, item);
+                    }
+                }
+                Next::Hosted(key) => {
+                    if let Some(review) = s
+                        .hosted
+                        .rows
+                        .iter()
+                        .find(|r| data::key(&r.reference) == *key)
+                        .cloned()
+                    {
+                        hosted::row(w, q, s, &review);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            let e = styled(
+                w,
+                q,
+                if searching {
+                    "Nothing waiting matches."
+                } else {
+                    "Nothing is waiting on you."
+                },
+                Typography::Secondary,
+                Token::Secondary,
+            );
+            w.insert(
+                e,
+                LabelBox {
+                    inset_x: 8.,
+                    inset_y: 6.,
+                    min_height: 0.,
+                },
+            );
+        }
+        let working = matching(&["prepare", "work"]);
+        if !working.is_empty() {
+            let (open, _) = group(w, q, s, "In progress", working.len(), false);
+            if open || searching {
+                for item in &working {
+                    forge_row(w, q, s, item);
+                }
+            }
+        }
+    }
+    hosted::queue(w, q, s);
+    if s.filter != 1 {
+        let done = matching(&["complete"]);
+        if !done.is_empty() {
+            let (open, _) = group(w, q, s, "Reviewed", done.len(), s.filter == 2);
+            if open || searching {
+                for item in &done {
+                    forge_row(w, q, s, item);
+                }
+            }
+        }
+    }
+    if items.is_empty() && s.hosted.provider.is_none() && s.hosted.checked {
+        caption(w, q, "No Forge undertakings yet.");
+    }
+}
+/// A foldable group heading: chevron, name and count. `open_by_default`
+/// is flipped by the reader's own toggle. Returns whether it is open.
+pub(super) fn group(
+    w: &mut World,
+    q: Entity,
+    s: &mut State,
+    name: &str,
+    count: usize,
+    open_by_default: bool,
+) -> (bool, Entity) {
+    let open = open_by_default ^ s.toggled.contains(name);
+    let head = line(w, q, 4.);
+    w.get_mut::<Layout>(head).unwrap().min_height = visual::SECTION_HEIGHT;
+    // The button's own chrome indents its text; pull it back so the
+    // chevron sits where the rows' titles start.
+    w.insert(
+        head,
+        Padding {
+            top: 0.,
+            right: 0.,
+            bottom: 0.,
+            left: -5.,
+        },
+    );
+    let id = next();
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let mut props = ButtonProps::new(
+        format!("{}  {name}  {count}", chevron.scalar()),
+        HostIntent::Command(id),
+    );
+    props.variant = controls::ButtonVariant::Quiet;
+    props.name = Some(format!("{name}, {count}"));
+    let h = controls::Button::mount(w, head, UiId(id), props).unwrap();
+    w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(24.);
+
+    w.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 0.,
+            min: 24.,
+            max: 200.,
+        },
+    );
+    w.insert(
+        h.label,
+        rndr_ui::UiStyle {
+            typography: Some(Typography::Caption),
+            foreground: Some(Token::Tertiary.into()),
+            ..Default::default()
+        },
+    );
+    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+        sem.description = if open { "Expanded" } else { "Collapsed" }.into();
+    }
+    s.actions.insert(id, Action::Fold(name.to_owned()));
+    (open, head)
+}
+fn forge_row(w: &mut World, q: Entity, s: &mut State, item: &Value) {
+    let id = string(item, "id");
+    // The group already says where it stands; a row adds what differs:
+    // something to look at, or when it last moved.
+    let meta = match string(item, "human_phase").as_str() {
+        "needs_attention" => "Needs attention".to_owned(),
+        _ => visual::relative_day_str(&string(item, "updated_at")),
+    };
+    let row = nav(
+        w,
+        q,
+        s,
+        &string(item, "title"),
+        Action::Open(id.clone()),
+        s.work.as_ref() == Some(&id),
+        Some(meta).filter(|m| !m.is_empty()),
+    );
+    attach_review(w, row, item);
 }
 /// Nothing open: what's waiting for you, one click from reading it.
 fn landing(w: &mut World, p: Entity, s: &mut State, items: &[Value], busy: bool) {
@@ -722,59 +906,17 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     visual::icon_action(w, tools, id, Icon::RefreshCw, label, !busy && !refreshing);
     s.actions.insert(id, Action::Refresh);
     let items = s.items.clone();
-    let query = s.query.to_lowercase();
-    for (name, phases) in [
-        ("Ready for review", vec!["review", "needs_attention"]),
-        ("In progress", vec!["prepare", "work"]),
-        ("Reviewed", vec!["complete"]),
-    ] {
-        if (s.filter == 1 && name == "Reviewed") || (s.filter == 2 && name != "Reviewed") {
-            continue;
-        }
-        let rows: Vec<_> = items
-            .iter()
-            .filter(|i| {
-                phases.contains(&i["human_phase"].as_str().unwrap_or("prepare"))
-                    && format!("{} {}", string(i, "title"), string(i, "id"))
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
+    queue(w, q, s, &items);
+    if s.advanced && (s.work.is_some() || s.hosted.open.is_some()) {
         let e = styled(
             w,
-            q,
-            &format!("{name}  {}", rows.len()),
+            p,
+            "Sent. This is the next review waiting on you.",
             Typography::Caption,
-            Token::Tertiary,
+            Token::SuccessText,
         );
-        visual::section_heading(w, e);
-        for item in rows {
-            let id = string(item, "id");
-            // The section already names the phase; a row adds only what
-            // differs: something to look at, or when it last moved.
-            let meta = match string(item, "human_phase").as_str() {
-                "needs_attention" => "Needs attention".to_owned(),
-                _ => visual::relative_day_str(&string(item, "updated_at")),
-            };
-            let row = nav(
-                w,
-                q,
-                s,
-                &string(item, "title"),
-                Action::Open(id.clone()),
-                s.work.as_ref() == Some(&id),
-                Some(meta).filter(|m| !m.is_empty()),
-            );
-            attach_review(w, row, item);
-        }
+        w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
     }
-    if items.is_empty() {
-        caption(w, q, "No Forge undertakings yet.");
-    }
-    hosted::queue(w, q, s);
     if s.hosted.open.is_some() {
         hosted::detail(w, p, form, s);
         return;

@@ -1,6 +1,6 @@
 //! Pull requests in Reviews: their section of the queue, and the open one in
 //! the same shapes Forge reviews use.
-use super::super::hosted::{self as data, Lens, Lookup, Write};
+use super::super::hosted::{Lens, Lookup, Write};
 use super::*;
 use medousa_types::HostedReview;
 
@@ -22,17 +22,27 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
         button(w, q, s, "Set up in Accounts", Action::HostedAccounts, true);
         return;
     };
-    let head = line(w, q, 4.);
-    let shown = filtered(s);
-    let e = styled(
-        w,
-        head,
-        &format!("{}  {}", provider.label, shown.len()),
-        Typography::Caption,
-        Token::Tertiary,
-    );
-    visual::section_heading(w, e);
-    w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    let searching = !s.query.trim().is_empty();
+    // What Up next already shows isn't listed twice.
+    let waiting: HashSet<String> = if s.filter == 2 {
+        HashSet::new()
+    } else {
+        up_next(s)
+            .into_iter()
+            .filter_map(|(n, ..)| match n {
+                Next::Hosted(key) => Some(key),
+                Next::Forge(_) => None,
+            })
+            .collect()
+    };
+    let shown: Vec<_> = filtered(s)
+        .into_iter()
+        .filter(|r| !waiting.contains(&data::key(&r.reference)))
+        .collect();
+    // Another inbox or a repository was chosen to be looked at.
+    let chosen = s.hosted.repository.is_some() || s.hosted.folder != data::Folder::ReviewRequested;
+    let (open, head) = group(w, q, s, &provider.label, shown.len(), chosen);
+    spacer(w, head);
     let inbox = match &s.hosted.repository {
         Some(repository) => repository.clone(),
         None => s.hosted.folder.label().to_owned(),
@@ -49,7 +59,7 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
             label: h.label,
             extra: 2.,
             min: 24.,
-            max: 170.,
+            max: 150.,
         },
     );
     w.insert(
@@ -81,23 +91,14 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
             Some("Open".into()),
         );
     }
-    let open = s.hosted.open_key();
+    if !open && !searching {
+        if !s.hosted.error.is_empty() {
+            caption(w, q, &s.hosted.error);
+        }
+        return;
+    }
     for review in &shown {
-        let key = data::key(&review.reference);
-        let meta = format!(
-            "{} #{}",
-            data::short_repository(&review.reference),
-            review.reference.native_id
-        );
-        nav(
-            w,
-            q,
-            s,
-            &review.title,
-            Action::HostedOpen(key.clone()),
-            open.as_deref() == Some(key.as_str()),
-            Some(meta),
-        );
+        row(w, q, s, review);
     }
     if !s.hosted.error.is_empty() {
         caption(w, q, &s.hosted.error);
@@ -107,14 +108,14 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
             q,
             if s.hosted.listing() {
                 "Loading pull requests…"
-            } else if s.query.is_empty() {
-                "Nothing waiting here."
-            } else {
+            } else if searching {
                 "No matching pull requests."
+            } else {
+                "Nothing else here."
             },
         );
     }
-    if s.hosted.next.is_some() && s.query.is_empty() {
+    if s.hosted.next.is_some() && !searching {
         button(
             w,
             q,
@@ -129,23 +130,37 @@ pub(super) fn queue(w: &mut World, q: Entity, s: &mut State) {
         );
     }
 }
+/// One pull request in the queue: its title, and where it lives.
+pub(super) fn row(w: &mut World, q: Entity, s: &mut State, review: &HostedReview) {
+    let key = data::key(&review.reference);
+    let meta = format!(
+        "{} #{}",
+        data::short_repository(&review.reference),
+        review.reference.native_id
+    );
+    let selected = s.hosted.open_key().as_deref() == Some(key.as_str());
+    nav(
+        w,
+        q,
+        s,
+        &review.title,
+        Action::HostedOpen(key),
+        selected,
+        Some(meta),
+    );
+}
 fn filtered(s: &State) -> Vec<HostedReview> {
     let query = s.query.to_lowercase();
     // A link or owner/name is a lookup, not a filter.
-    let lookup = data::lookup_kind(s, &s.query).is_some();
+    let query = if data::lookup_kind(s, &s.query).is_some() {
+        String::new()
+    } else {
+        query.trim().to_owned()
+    };
     s.hosted
         .rows
         .iter()
-        .filter(|r| {
-            lookup
-                || query.is_empty()
-                || format!(
-                    "{} {} #{}",
-                    r.title, r.reference.repository, r.reference.native_id
-                )
-                .to_lowercase()
-                .contains(&query)
-        })
+        .filter(|r| data::matches(r, &query))
         .filter(|r| match s.filter {
             1 => matches!(r.state.as_str(), "open" | "draft"),
             2 => !matches!(r.state.as_str(), "open" | "draft"),
@@ -299,7 +314,7 @@ fn summary(w: &mut World, p: Entity, s: &mut State, review: &HostedReview) {
     if body.is_empty() {
         caption(w, section, "No description.");
     } else {
-        reading(w, section, body);
+        description(w, section, body);
     }
     let meta = column(w, content);
     w.get_mut::<Layout>(meta).unwrap().gap = 14.;
@@ -415,6 +430,41 @@ fn summary(w: &mut World, p: Entity, s: &mut State, review: &HostedReview) {
         reading(w, section, &names.join(", "));
     }
     gutter(w, content);
+}
+
+/// The author's markdown as formatted text. Nothing in it is fetched.
+fn description(w: &mut World, p: Entity, body: &str) {
+    let view = markdown_view(w, body);
+    set_parent(w, view, p);
+    w.remove::<Scroll>(view);
+    *w.get_mut::<Layout>(view).unwrap() = Layout {
+        width: Size::Fill,
+        height: Size::Hug,
+        padding: 0.,
+        ..Layout::column()
+    };
+    w.insert(
+        view,
+        rndr_ui::UiStyle {
+            typography: Some(Typography::Secondary),
+            ..Default::default()
+        },
+    );
+    // Labels inset their text; pull the blocks back so the words start
+    // under the heading, as the Forge summary's do.
+    w.insert(
+        view,
+        rndr_core::Padding {
+            top: 0.,
+            right: 0.,
+            bottom: 0.,
+            left: -rndr_core::TEXT_ORIGIN_X,
+        },
+    );
+    visual::transparent_plane(w, view);
+    if let Some(m) = w.get_mut::<MarkdownView>(view) {
+        m.set_follow(false);
+    }
 }
 
 fn check_tone(c: &medousa_types::HostedReviewCheck) -> Token {

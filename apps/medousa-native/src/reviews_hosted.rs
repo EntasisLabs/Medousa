@@ -150,6 +150,16 @@ impl Hosted {
     }
 }
 
+/// Whether a pull request matches what's typed in the search.
+pub(super) fn matches(r: &HostedReview, query: &str) -> bool {
+    query.is_empty()
+        || format!(
+            "{} {} #{}",
+            r.title, r.reference.repository, r.reference.native_id
+        )
+        .to_lowercase()
+        .contains(query)
+}
 pub(super) fn key(r: &HostedReviewRef) -> String {
     format!(
         "{}|{}|{}|{}",
@@ -200,6 +210,7 @@ pub(super) fn list(s: &mut State, more: bool) {
 }
 pub(super) fn choose_folder(s: &mut State, folder: Folder) {
     s.hosted.folder = folder;
+    s.toggled.remove("GitHub");
     s.hosted.repository = None;
     s.hosted.rows.clear();
     s.hosted.next = None;
@@ -758,6 +769,17 @@ pub(super) fn apply(s: &mut State, serial: u64, kind: Kind, result: Result<Value
                         stash(s);
                     }
                     refresh(s);
+                    // A decision settles this pull request; a comment doesn't.
+                    let settles = matches!(
+                        write,
+                        Write::Approve
+                            | Write::RequestChanges
+                            | Write::Merge(_)
+                            | Write::State("close")
+                    );
+                    if let (true, Some(key)) = (settles, s.hosted.open_key()) {
+                        advance(s, Next::Hosted(key));
+                    }
                 }
                 Err(e) => s.hosted.message = e,
             }
