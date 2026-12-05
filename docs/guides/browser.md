@@ -102,6 +102,9 @@ WebKit artifact feature. Unsupported builds show an explicit unavailable state.
 
 This initial native view does not implement workshop-world selection or host
 JavaScript evaluation. Find and page zoom are macOS only.
+Sites see the browser as the Safari installed on this Mac, so they serve their
+full pages. It shares nothing else with Safari: you sign in to sites here
+separately, and Safari's cookies and history are not read.
 Login persistence follows the RNDR backend and needs native interactive
 validation; this is not full Tauri-browser parity.
 
