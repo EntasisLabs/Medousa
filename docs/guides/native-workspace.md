@@ -642,7 +642,25 @@ changed, 1 new file" appears on **Summary** and **Changes**, and in **Changes** 
 from your last read is marked **New** or **Changed**. A file counts as
 changed when its status or line counts differ, so an edit that keeps both the
 same is not marked. Opening an older Forge candidate on purpose does not
-count as reading the review. The filter button beside the search shows **All reviews**,
+count as reading the review.
+
+Each file in **Changes** ends with a circle: click it to mark the file
+**Viewed**. A viewed file folds away and steps back, and the count above the
+files says how many you have viewed. Like what you last read, viewed marks are
+kept on this device, and a file edited again in a later revision is no longer
+viewed. Click the check to unmark it.
+
+While Reviews is in front and you are not typing in a field, keys move you
+through a review:
+
+| Key | Does |
+|-----|------|
+| **j** / **k** | Next or previous file, in **Changes** |
+| **o** | Open or close that file's diff |
+| **v** | Mark that file viewed (or not) and move to the next you haven't viewed |
+| **]** / **[** | Next or previous review in **Up next** |
+| **1** – **4** | **Summary**, **Changes**, then **Discussion** and **Checks** for a pull request |
+| **c** | Go to the reply box | The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an

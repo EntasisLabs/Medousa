@@ -1819,3 +1819,81 @@ fn a_pull_request_pushed_to_again_shows_what_changed_since_you_looked() {
         "head41b"
     );
 }
+fn press(w: &mut World, ch: char) {
+    w.resource_mut::<Input>().unwrap().keys = vec![KeyEvent::character(ch, Modifiers::default())];
+    keyboard(w);
+    sync(w);
+}
+#[test]
+fn files_are_marked_viewed_by_key_or_click_until_edited_again() {
+    let mut w = world();
+    let mut v = review();
+    v["changed_files"] = json!([
+        {"path":"src/main.rs","lines_added":1,"lines_removed":1},
+        {"path":"src/lib.rs","lines_added":5,"lines_removed":0},
+        {"path":"README.md","lines_added":2,"lines_removed":0}
+    ]);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, v.clone());
+    // j goes to the first file, in Changes.
+    press(&mut w, 'j');
+    let s = w.resource::<State>().unwrap();
+    assert!(s.changes);
+    assert_eq!(s.cursor.as_deref(), Some("src/main.rs"));
+    // v marks it and moves on to the next not yet viewed.
+    press(&mut w, 'v');
+    assert_eq!(
+        w.resource::<State>().unwrap().cursor.as_deref(),
+        Some("src/lib.rs")
+    );
+    assert!(
+        texts(&w).contains(&"3 changed files · 1 viewed".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    // o opens the file under the cursor; marking it viewed folds it away.
+    press(&mut w, 'o');
+    assert!(
+        w.resource::<State>()
+            .unwrap()
+            .expanded
+            .contains("src/lib.rs")
+    );
+    act(&mut w, Action::Viewed("src/lib.rs".into()));
+    assert!(
+        !w.resource::<State>()
+            .unwrap()
+            .expanded
+            .contains("src/lib.rs")
+    );
+    assert!(texts(&w).contains(&"3 changed files · 2 viewed".to_owned()));
+    // Clicking it again unmarks it.
+    act(&mut w, Action::Viewed("src/lib.rs".into()));
+    assert!(texts(&w).contains(&"3 changed files · 1 viewed".to_owned()));
+    // A new revision that edits a viewed file again takes its mark away.
+    v["attempt_id"] = json!("attempt3");
+    v["evidence_id"] = json!("evidence3");
+    v["candidates"] = json!([{"attempt_id":"attempt3","attempt_seq":3}]);
+    v["changed_files"][0]["lines_added"] = json!(6);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, v);
+    act(&mut w, Action::Changes);
+    assert!(texts(&w).contains(&"3 changed files".to_owned()));
+    // 1 goes back to Summary.
+    press(&mut w, '1');
+    assert!(!w.resource::<State>().unwrap().changes);
+}
+#[test]
+fn review_keys_wait_while_a_text_field_has_focus() {
+    let mut w = seeded();
+    let field = w.spawn((TextField, Label::new("")));
+    w.resource_mut::<Focus>().unwrap().entity = Some(field);
+    press(&mut w, 'j');
+    assert!(w.resource::<State>().unwrap().cursor.is_none());
+    assert_eq!(w.resource::<Input>().unwrap().keys.len(), 1);
+}
+/// One file of the open pull request viewed, the keyboard on the next.
+pub(crate) fn view_first_file(w: &mut World) {
+    act(w, Action::Step(1));
+    act(w, Action::ViewedCursor);
+}

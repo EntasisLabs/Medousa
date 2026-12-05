@@ -164,6 +164,14 @@ enum Action {
     HostedLink(String),
     HostedAccounts,
     Fold(String),
+    /// Mark a file of the open review viewed, or not.
+    Viewed(String),
+    /// Keys: move the file cursor, open it, mark it, change review or tab.
+    Step(i32),
+    OpenCursor,
+    ViewedCursor,
+    NextReview(i32),
+    Tab(u8),
     Approve,
     Request,
     Apply,
@@ -234,6 +242,12 @@ struct State {
     toggled: HashSet<String>,
     /// What you last read of each review, kept on this device.
     seen: seen::Seen,
+    /// The file the keyboard is on, in the open review.
+    cursor: Option<String>,
+    /// A file header to scroll into view once it is laid out.
+    reveal: Option<Entity>,
+    /// The cursor moved by key: show its header when next drawn.
+    follow: bool,
 }
 /// One review in the queue, from either source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +369,158 @@ fn forge_shapes(review: &Value) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+/// The open review, whichever source: its key, revision and files, each with
+/// its shape. None until its files are read.
+/// A review's key, its revision, and each file's path and shape.
+type OpenFiles = (String, String, Vec<(String, String)>);
+fn open_files(s: &State) -> Option<OpenFiles> {
+    if let Some(r) = &s.hosted.open {
+        let files = s.hosted.files.as_ref()?;
+        return Some((
+            hosted::key(&r.reference),
+            r.head_revision.clone(),
+            hosted::shapes(files),
+        ));
+    }
+    let work = s.work.as_ref()?;
+    if s.review.is_null() {
+        return None;
+    }
+    Some((
+        seen::forge(work),
+        string(&s.review, "evidence_id"),
+        forge_shapes(&s.review),
+    ))
+}
+/// How many of the open review's files you have viewed, of all.
+fn viewed_count(s: &State) -> (usize, usize) {
+    open_files(s).map_or((0, 0), |(key, _, files)| {
+        let viewed = files
+            .iter()
+            .filter(|(p, shape)| s.seen.is_viewed(&key, p, shape))
+            .count();
+        (viewed, files.len())
+    })
+}
+fn file_open(s: &State, path: &str) -> bool {
+    if s.hosted.open.is_some() {
+        s.hosted.expanded.contains(path)
+    } else {
+        s.expanded.contains(path)
+    }
+}
+/// Opens or closes a file's diff, whichever source.
+fn toggle_diff(s: &mut State, path: &str) {
+    if s.hosted.open.is_some() {
+        hosted::toggle_file(s, path.to_owned());
+    } else if known_file(s, path) && s.read_pending.is_none() && !s.expanded.remove(path) {
+        s.expanded.insert(path.to_owned());
+        s.file_errors.remove(path);
+        select_file(s, path);
+        load_next_file(s);
+    }
+}
+/// Marking a file viewed folds it away; unmarking leaves it as it is.
+fn mark_viewed(s: &mut State, path: &str) -> bool {
+    let Some((key, _, files)) = open_files(s) else {
+        return false;
+    };
+    let Some(shape) = files.iter().find(|(p, _)| p == path).map(|f| f.1.clone()) else {
+        return false;
+    };
+    let viewed = s.seen.toggle_viewed(&key, path, &shape);
+    if viewed && file_open(s, path) {
+        toggle_diff(s, path);
+    }
+    s.cursor = Some(path.to_owned());
+    viewed
+}
+fn show_changes(s: &mut State) {
+    if s.hosted.open.is_some() {
+        hosted::lens(s, hosted::Lens::Changes);
+    } else {
+        s.changes = true;
+    }
+}
+/// j and k: the next or previous file, in Changes.
+fn step(s: &mut State, delta: i32) {
+    let Some((_, _, files)) = open_files(s) else {
+        return;
+    };
+    if files.is_empty() {
+        return;
+    }
+    show_changes(s);
+    let at = s
+        .cursor
+        .as_ref()
+        .and_then(|c| files.iter().position(|(p, _)| p == c));
+    let i = match at {
+        None if delta < 0 => files.len() - 1,
+        None => 0,
+        Some(i) => (i as i64 + delta as i64).clamp(0, files.len() as i64 - 1) as usize,
+    };
+    s.cursor = Some(files[i].0.clone());
+    s.follow = true;
+}
+/// v: mark the file under the cursor, then move to the next you haven't viewed.
+fn viewed_cursor(s: &mut State) {
+    let Some(path) = s.cursor.clone() else {
+        step(s, 1);
+        return;
+    };
+    show_changes(s);
+    if !mark_viewed(s, &path) {
+        return;
+    }
+    let Some((key, _, files)) = open_files(s) else {
+        return;
+    };
+    let at = files.iter().position(|(p, _)| *p == path).unwrap_or(0);
+    if let Some((next, _)) = files
+        .iter()
+        .skip(at + 1)
+        .chain(files.iter().take(at))
+        .find(|(p, shape)| !s.seen.is_viewed(&key, p, shape))
+    {
+        s.cursor = Some(next.clone());
+    }
+    s.follow = true;
+}
+/// [ and ]: the review before or after this one in Up next.
+fn step_review(s: &mut State, delta: i32) {
+    let list = up_next(s);
+    if list.is_empty() {
+        return;
+    }
+    let current = match (&s.hosted.open, &s.work) {
+        (Some(r), _) => Some(Next::Hosted(hosted::key(&r.reference))),
+        (None, Some(work)) => Some(Next::Forge(work.clone())),
+        _ => None,
+    };
+    let at = current.and_then(|c| list.iter().position(|(n, ..)| *n == c));
+    let n = list.len() as i64;
+    let i = match at {
+        None if delta < 0 => n - 1,
+        None => 0,
+        Some(i) => (i as i64 + delta as i64).rem_euclid(n),
+    } as usize;
+    match list[i].0.clone() {
+        Next::Forge(work) => open_review(s, work),
+        Next::Hosted(key) => {
+            if let Some(review) = s
+                .hosted
+                .rows
+                .iter()
+                .find(|r| hosted::key(&r.reference) == key)
+                .cloned()
+            {
+                hosted::open(s, review);
+            }
+        }
+    }
+    s.advanced = false;
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -492,6 +658,7 @@ fn open_review(s: &mut State, work: String) {
     s.about = false;
     s.work = Some(work.clone());
     s.seen.opened(&seen::forge(&work));
+    s.cursor = None;
     s.review = Value::Null;
     s.file = None;
     clear_files(s);
@@ -523,6 +690,81 @@ pub fn activate(w: &mut World) {
     }
     w.insert_resource(s);
 }
+/// Review keys, while Reviews is in front and no text field has the keys
+/// (a focused field takes its own keys first): j/k move between files, o
+/// opens one, v marks it viewed, [ and ] change review, 1–4 change tab, and
+/// c goes to the reply.
+pub fn keyboard(w: &mut World) {
+    if crate::terminal::focused(w)
+        || menus::is_open(w)
+        || w.resource::<State>().is_none()
+        || w.resource::<Input>()
+            .is_some_and(|i| !i.ime_preedit.is_empty() || !i.ime_commit.is_empty())
+        || w.resource::<Focus>()
+            .and_then(|f| f.entity)
+            .is_some_and(|e| w.has::<TextField>(e) || w.has::<Prompt>(e))
+    {
+        return;
+    }
+    let platform = w
+        .resource::<Platform>()
+        .copied()
+        .unwrap_or_else(Platform::host);
+    let keys = w
+        .resource_mut::<Input>()
+        .map(|i| std::mem::take(&mut i.keys))
+        .unwrap_or_default();
+    let mut kept = Vec::with_capacity(keys.len());
+    let mut consumed = false;
+    for event in keys {
+        let pressed = !event.released && !event.synthetic;
+        let found = [
+            ('j', Some(Action::Step(1))),
+            ('k', Some(Action::Step(-1))),
+            ('o', Some(Action::OpenCursor)),
+            ('v', Some(Action::ViewedCursor)),
+            (']', Some(Action::NextReview(1))),
+            ('[', Some(Action::NextReview(-1))),
+            ('1', Some(Action::Tab(1))),
+            ('2', Some(Action::Tab(2))),
+            ('3', Some(Action::Tab(3))),
+            ('4', Some(Action::Tab(4))),
+            ('c', None),
+        ]
+        .into_iter()
+        .find(|(ch, _)| pressed && Keystroke::character(*ch).matches(&event, platform));
+        match found {
+            // Holding j or k keeps moving; the rest act once.
+            Some((ch, Some(a))) if !event.repeat || matches!(ch, 'j' | 'k') => {
+                let id = view::next();
+                w.resource_mut::<State>().unwrap().actions.insert(id, a);
+                action(w, &HostIntent::Command(id));
+                consumed = true;
+            }
+            Some(('c', None)) if !event.repeat => {
+                if let Some(body) = w.resource::<State>().and_then(|s| s.body) {
+                    if let Some(f) = w.resource_mut::<Focus>() {
+                        f.entity = Some(body);
+                    }
+                    consumed = true;
+                } else {
+                    kept.push(event);
+                }
+            }
+            Some(_) => consumed = true,
+            None => kept.push(event),
+        }
+    }
+    if let Some(input) = w.resource_mut::<Input>() {
+        if consumed {
+            input.key = kept
+                .iter()
+                .find(|e| !e.released)
+                .and_then(|e| rndr_core::legacy_key(e, platform));
+        }
+        input.keys = kept;
+    }
+}
 pub fn sync(w: &mut World) {
     let Some(mut s) = w.resource_mut::<State>().map(std::mem::take) else {
         return;
@@ -530,6 +772,12 @@ pub fn sync(w: &mut World) {
     capture(w, &mut s);
     if s.seen.poll() {
         s.redraw = true;
+    }
+    // The cursor's header was drawn last frame; now it has a place to show.
+    if let Some(e) = s.reveal.take()
+        && w.get::<Rect>(e).is_some()
+    {
+        rndr_core::reveal_entity(w, e);
     }
     let viewport = w
         .resource::<Viewport>()
@@ -623,6 +871,32 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
                 open_review(&mut s, work);
                 s.advanced = false;
             }
+            Action::Viewed(path) => {
+                mark_viewed(&mut s, &path);
+            }
+            Action::Step(delta) => step(&mut s, delta),
+            Action::OpenCursor => {
+                if let Some(path) = s.cursor.clone() {
+                    show_changes(&mut s);
+                    toggle_diff(&mut s, &path);
+                }
+            }
+            Action::ViewedCursor => viewed_cursor(&mut s),
+            Action::NextReview(delta) => step_review(&mut s, delta),
+            Action::Tab(n) => match (s.hosted.open.is_some(), n) {
+                (true, 1) => hosted::lens(&mut s, hosted::Lens::Summary),
+                (true, 2) => hosted::lens(&mut s, hosted::Lens::Changes),
+                (true, 3) => hosted::lens(&mut s, hosted::Lens::Discussion),
+                (true, 4) => hosted::lens(&mut s, hosted::Lens::Checks),
+                (false, 1) => {
+                    s.changes = false;
+                    save_draft(&mut s);
+                    s.file = None;
+                    load_draft(&mut s);
+                }
+                (false, 2) => s.changes = true,
+                _ => {}
+            },
             Action::Candidate(attempt) => {
                 if let Some(work) = s.work.clone() {
                     save_draft(&mut s); s.review = Value::Null; s.file = None; clear_files(&mut s); s.file_pending = None; s.confirmation = None; load_draft(&mut s);

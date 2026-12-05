@@ -1466,6 +1466,7 @@ fn update(world: &mut World) {
         match crate::surfaces::effective(world) {
             crate::surfaces::SurfaceId::Code => crate::code::keyboard(world),
             crate::surfaces::SurfaceId::Notes => crate::notes::keyboard(world),
+            crate::surfaces::SurfaceId::Reviews => crate::reviews::keyboard(world),
             _ => {}
         }
     }

@@ -16,6 +16,9 @@ pub(super) struct Look {
     pub at: String,
     /// Path → a file's shape: its status and line counts.
     pub files: BTreeMap<String, String>,
+    /// Files you marked viewed, with their shape then. A file edited since
+    /// is no longer viewed.
+    pub viewed: BTreeMap<String, String>,
 }
 pub(super) type Looks = HashMap<String, Look>;
 /// The newest this many are kept; older reviews are long settled.
@@ -121,14 +124,27 @@ impl Seen {
         updated_at: &str,
         files: impl IntoIterator<Item = (String, String)>,
     ) {
+        let files: BTreeMap<String, String> = files.into_iter().collect();
+        // Viewed marks hold only while the file is as it was.
+        let viewed = self.looks.get(key).map_or_else(BTreeMap::new, |l| {
+            l.viewed
+                .iter()
+                .filter(|(p, shape)| files.get(*p) == Some(*shape))
+                .map(|(p, shape)| (p.clone(), shape.clone()))
+                .collect()
+        });
         let look = Look {
             revision: revision.to_owned(),
             updated_at: updated_at.to_owned(),
             at: chrono::Utc::now().to_rfc3339(),
-            files: files.into_iter().collect(),
+            files,
+            viewed,
         };
         let same = self.looks.get(key).is_some_and(|l| {
-            l.revision == look.revision && l.updated_at == look.updated_at && l.files == look.files
+            l.revision == look.revision
+                && l.updated_at == look.updated_at
+                && l.files == look.files
+                && l.viewed == look.viewed
         });
         if same {
             return;
@@ -157,6 +173,28 @@ impl Seen {
             look.updated_at = updated_at.to_owned();
             self.save();
         }
+    }
+    /// Whether you marked this file viewed, as it is now.
+    pub fn is_viewed(&self, key: &str, path: &str, shape: &str) -> bool {
+        self.looks
+            .get(key)
+            .is_some_and(|l| l.viewed.get(path).is_some_and(|s| s == shape))
+    }
+    /// Marks the file viewed, or not. Returns whether it now is.
+    pub fn toggle_viewed(&mut self, key: &str, path: &str, shape: &str) -> bool {
+        let look = self.looks.entry(key.to_owned()).or_default();
+        if look.at.is_empty() {
+            look.at = chrono::Utc::now().to_rfc3339();
+        }
+        let now = if look.viewed.get(path).is_some_and(|s| s == shape) {
+            look.viewed.remove(path);
+            false
+        } else {
+            look.viewed.insert(path.to_owned(), shape.to_owned());
+            true
+        };
+        self.save();
+        now
     }
     /// Whether a review you have read has moved since.
     pub fn updated(&self, key: &str, updated_at: &str) -> bool {

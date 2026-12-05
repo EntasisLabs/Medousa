@@ -280,6 +280,7 @@ pub(super) fn open(s: &mut State, review: HostedReview) {
     }
     let key = key(&review.reference);
     s.seen.opened(&key);
+    s.cursor = None;
     let h = &mut s.hosted;
     h.pending
         .retain(|_, r| matches!(r, Read::List { .. } | Read::Resolve));

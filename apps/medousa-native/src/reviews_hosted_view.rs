@@ -510,11 +510,7 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
     let e = styled(
         w,
         tools,
-        &format!(
-            "{} changed file{}",
-            files.len(),
-            if files.len() == 1 { "" } else { "s" }
-        ),
+        &file_count(s, files.len()),
         Typography::Caption,
         Token::Tertiary,
     );
@@ -536,16 +532,17 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
             "lines_added": file.additions,
             "lines_removed": file.deletions,
         });
-        if let Some(review) = &s.hosted.open
-            && let Some(mark) = s.seen.mark(
+        if let Some(review) = s.hosted.open.clone() {
+            let shape = super::super::seen::shape(&file.status, file.additions, file.deletions);
+            decorate(
+                s,
                 &data::key(&review.reference),
                 &review.head_revision,
-                &file.path,
-                &super::super::seen::shape(&file.status, file.additions, file.deletions),
-            )
-        {
-            value["since"] = json!(mark);
+                &mut value,
+                &shape,
+            );
         }
+        let viewed = value["viewed"] == true;
         file_header(
             w,
             header,
@@ -554,6 +551,7 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
             open,
             Action::HostedFile(file.path.clone()),
         );
+        viewed_toggle(w, header, s, &file.path, viewed);
         gutter(w, header);
         if !open {
             continue;

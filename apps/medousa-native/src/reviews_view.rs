@@ -516,9 +516,15 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
     let id = next();
     let mut props = ButtonProps::new(name, HostIntent::Command(id));
     props.enabled = s.mutation_pending.is_none();
-    let h =
-        controls::NavigationRow::mount(w, p, UiId(id), props, NavigationMeta::default()).unwrap();
+    let meta = NavigationMeta {
+        selected: file["cursor"] == true,
+        ..Default::default()
+    };
+    let h = controls::NavigationRow::mount(w, p, UiId(id), props, meta).unwrap();
     s.actions.insert(id, toggle);
+    if file["cursor"] == true && std::mem::take(&mut s.follow) {
+        s.reveal = Some(h.root);
+    }
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Px(36.),
@@ -548,11 +554,20 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
             items: Items::Center,
         },
     );
+    // A viewed file steps back.
+    let viewed = file["viewed"] == true;
     w.insert(
         h.label,
         rndr_ui::UiStyle {
             typography: Some(Typography::Emphasis),
-            foreground: Some(Token::Text.into()),
+            foreground: Some(
+                if viewed {
+                    Token::Secondary
+                } else {
+                    Token::Text
+                }
+                .into(),
+            ),
             ..Default::default()
         },
     );
@@ -596,6 +611,51 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
             fitted(w, e, 80.);
         }
     }
+}
+/// The open review's per-file state for its header: the keyboard's cursor,
+/// whether you've viewed it, and what changed since you looked.
+pub(super) fn decorate(s: &State, key: &str, revision: &str, file: &mut Value, shape: &str) {
+    let path = string(file, "path");
+    if let Some(mark) = s.seen.mark(key, revision, &path, shape) {
+        file["since"] = json!(mark);
+    }
+    file["viewed"] = json!(s.seen.is_viewed(key, &path, shape));
+    file["cursor"] = json!(s.cursor.as_deref() == Some(path.as_str()));
+}
+/// The check at a file header's end: viewed, or not yet.
+pub(super) fn viewed_toggle(w: &mut World, p: Entity, s: &mut State, path: &str, viewed: bool) {
+    let id = next();
+    let (icon, label) = if viewed {
+        (Icon::CircleCheck, "Viewed · V")
+    } else {
+        (Icon::Circle, "Mark as viewed · V")
+    };
+    let h = visual::icon_action(w, p, id, icon, label, true);
+    if viewed {
+        w.insert(
+            h.label,
+            rndr_ui::UiStyle {
+                foreground: Some(Token::SuccessText.into()),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+        sem.name = Some(format!(
+            "{} {path}",
+            if viewed { "Viewed:" } else { "Mark as viewed:" }
+        ));
+    }
+    s.actions.insert(id, Action::Viewed(path.to_owned()));
+}
+/// "18 changed files · 3 viewed".
+pub(super) fn file_count(s: &State, files: usize) -> String {
+    let mut text = format!("{files} changed file{}", if files == 1 { "" } else { "s" });
+    let (viewed, _) = super::viewed_count(s);
+    if viewed > 0 {
+        text.push_str(&format!(" · {viewed} viewed"));
+    }
+    text
 }
 /// What moved since you last read this review, in one line.
 pub(super) fn since_line(
@@ -1021,11 +1081,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         let count = styled(
             w,
             tools,
-            &format!(
-                "{} changed file{}",
-                files.len(),
-                if files.len() == 1 { "" } else { "s" }
-            ),
+            &file_count(s, files.len()),
             Typography::Caption,
             Token::Tertiary,
         );
@@ -1062,18 +1118,19 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             let named = path.clone();
             menus::attach(w, header, move |w| file_menu(w, &named));
             let mut file = file.clone();
-            if let Some(mark) = s.seen.mark(
+            let shape = super::seen::shape(
+                &string(&file, "status"),
+                file["lines_added"].as_u64().unwrap_or(0),
+                file["lines_removed"].as_u64().unwrap_or(0),
+            );
+            decorate(
+                s,
                 &super::seen::forge(&string(&review, "work_id")),
                 &string(&review, "evidence_id"),
-                &path,
-                &super::seen::shape(
-                    &string(&file, "status"),
-                    file["lines_added"].as_u64().unwrap_or(0),
-                    file["lines_removed"].as_u64().unwrap_or(0),
-                ),
-            ) {
-                file["since"] = json!(mark);
-            }
+                &mut file,
+                &shape,
+            );
+            let viewed = file["viewed"] == true;
             file_header(w, header, s, &file, open, Action::ToggleFile(path.clone()));
             for (icon, label, action, enabled) in [
                 (
@@ -1093,6 +1150,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 visual::icon_action(w, header, id, icon, label, enabled);
                 s.actions.insert(id, action);
             }
+            viewed_toggle(w, header, s, &path, viewed);
             gutter(w, header);
             if !open {
                 continue;
