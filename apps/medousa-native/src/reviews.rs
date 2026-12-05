@@ -127,6 +127,8 @@ enum Action {
     Restore(String),
     Symbols(String),
     Filter(u8),
+    FilterMenu,
+    StrategyMenu,
     Approve,
     Request,
     Apply,
@@ -187,6 +189,9 @@ struct State {
     about: bool,
     filter: u8,
     strategy: bool, // false: preserve branch; true: fast-forward only
+    /// Menu buttons as last drawn, for their menus to open under.
+    filter_button: Option<Entity>,
+    strategy_button: Option<Entity>,
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -386,6 +391,18 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     else {
         return false;
     };
+    // Menus only choose; picking an entry runs its action as a click would.
+    if matches!(a, Action::FilterMenu | Action::StrategyMenu) {
+        let s = w.resource::<State>().unwrap();
+        let menu = match a {
+            Action::FilterMenu => s.filter_button.map(|at| (at, filter_menu(s.filter))),
+            _ => s.strategy_button.map(|at| (at, strategy_menu(s.strategy))),
+        };
+        if let Some((at, menu)) = menu {
+            menus::open_below(w, at, menu);
+        }
+        return true;
+    }
     let mut s = std::mem::take(w.resource_mut::<State>().unwrap());
     capture(w, &mut s);
     if s.mutation_pending.is_none() {
@@ -479,6 +496,30 @@ fn run(w: &mut World, a: Action) {
     let id = view::next();
     w.resource_mut::<State>().unwrap().actions.insert(id, a);
     action(w, &HostIntent::Command(id));
+}
+fn filter_menu(filter: u8) -> Menu {
+    let mut menu = Menu::default().heading("Show");
+    for (value, label) in [(0, "All reviews"), (1, "Active"), (2, "Reviewed")] {
+        menu = menu
+            .item(label, move |w| run(w, Action::Filter(value)))
+            .checked(filter == value);
+    }
+    menu
+}
+fn strategy_menu(fast_forward: bool) -> Menu {
+    let pick = move |want: bool| {
+        move |w: &mut World| {
+            if want != fast_forward {
+                run(w, Action::Strategy)
+            }
+        }
+    };
+    Menu::default()
+        .heading("When approved")
+        .item("Keep reviewed branch", pick(false))
+        .checked(!fast_forward)
+        .item("Apply to starting branch", pick(true))
+        .checked(fast_forward)
 }
 fn review_menu(work: String, title: String) -> Menu {
     Menu::default()

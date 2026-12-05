@@ -682,3 +682,60 @@ pub(super) fn review_account(
         }
     }
 }
+
+/// GitHub before its review package is here: the card stays, and setting it
+/// up installs the package so signing in can follow in the same card.
+pub(super) fn review_setup(w: &mut World, s: &mut State, body: Entity) {
+    const PACKAGE: &str = "review-github";
+    let installing = s.busy.as_ref().is_some_and(|(_, id)| id == PACKAGE);
+    let h = Header {
+        title: "GitHub",
+        detail: "Pull requests and code reviews",
+        state: if installing {
+            "Installing…"
+        } else {
+            "Not set up"
+        },
+        connected: false,
+        logo: Some((GITHUB_LOGO, include_bytes!("../assets/github-mark.svg"))),
+    };
+    let expanded = s.review_account_open.as_deref() == Some("github");
+    let Some(content) = card_content(
+        w,
+        s,
+        body,
+        h,
+        expanded,
+        Action::ReviewAccount("github".into()),
+    ) else {
+        return;
+    };
+    if !s.local() {
+        // Packages live beside the daemon; this window can't install there.
+        quiet(
+            w,
+            content,
+            "Install GitHub reviews on the workshop's machine with `medousa pull review-github`, then sign in here.",
+        );
+        return;
+    }
+    quiet(
+        w,
+        content,
+        "Sign-in needs the GitHub reviews package. Setting up installs it, then you sign in with a code.",
+    );
+    let controls = row(w, content, 6.);
+    account_button(
+        w,
+        controls,
+        s,
+        if installing {
+            "Installing…"
+        } else {
+            "Set up GitHub"
+        },
+        Action::Install(PACKAGE.into()),
+        ButtonVariant::Primary,
+        s.busy.is_none(),
+    );
+}

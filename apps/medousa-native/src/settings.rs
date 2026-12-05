@@ -3275,7 +3275,13 @@ pub fn apply(w: &mut World, u: Update) {
             *s.progress.lock().unwrap() = None;
             match u.result {
                 // The catalog is read again so installed state is the disk's.
-                Ok(_) if !id.is_empty() => s.list_packages(),
+                Ok(_) if !id.is_empty() => {
+                    s.list_packages();
+                    // A review package brings its account card's sign-in.
+                    if id.starts_with("review-") {
+                        s.accounts_reading = Some(s.enqueue(Kind::Accounts));
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => s.message = e,
             }

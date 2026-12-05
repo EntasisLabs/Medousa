@@ -626,8 +626,10 @@ CPU fixture timings are not a guarantee of GPU/display or end-to-end input laten
 
 Choose **Reviews** in the left rail for the connected workshop's Forge queue.
 Search the queue by title or work ID. It is grouped into **Ready for review**,
-**In progress**, and **Reviewed**, with **All**, **Active**, and **Reviewed** filters.
-**Refresh** reads the latest evidence; it never seals, approves, or applies work.
+**In progress**, and **Reviewed**; each row shows when the work last moved, or
+**Needs attention**. The filter button beside the search shows **All reviews**,
+**Active** or **Reviewed**, and the refresh button beside it reads the latest
+evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an
 error, not proof of an empty queue.
 
@@ -669,7 +671,9 @@ resolved explicitly when the daemon permits review. **Request changes** requires
 a rationale. Rationale/comment drafts survive file and surface changes and are
 isolated by work and evidence for this window only, not recovered after quitting.
 
-Choose an integration strategy before **Approve**. Approval opens a separate
+Decisions are written in a card shaped like the chat composer, below the
+review. Its menu chooses what happens when approved — **Keep reviewed branch**
+or **Apply to starting branch** — before **Approve**. Approval opens a separate
 confirmation showing the candidate identity and does not apply it. **Apply** is
 another explicit confirmation using the recorded decision ID. Daemon allowed-actions
 govern all controls; stale evidence, blocking checks, policy findings and changed

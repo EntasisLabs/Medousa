@@ -645,9 +645,10 @@ pub(crate) fn seed_visual(w: &mut World, changes: bool, confirm: bool) {
         {"path":"tests/contracts.rs","lines_added":405,"lines_removed":0}
     ]);
     s.items = vec![
-        json!({"id":"work","title":"Terminal integration","human_phase":"review","state":"sealed"}),
-        json!({"id":"next","title":"Composer attachment handling","human_phase":"work","state":"running"}),
-        json!({"id":"done","title":"Chat navigation polish","human_phase":"complete","state":"applied"}),
+        json!({"id":"work","title":"Terminal integration","human_phase":"review","state":"sealed","updated_at":chrono::Utc::now().to_rfc3339()}),
+        json!({"id":"fix","title":"Daemon restart reconnect","human_phase":"needs_attention","state":"sealed","updated_at":chrono::Utc::now().to_rfc3339()}),
+        json!({"id":"next","title":"Composer attachment handling","human_phase":"work","state":"running","updated_at":(chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339()}),
+        json!({"id":"done","title":"Chat navigation polish","human_phase":"complete","state":"applied","updated_at":"2026-11-02T09:00:00Z"}),
     ];
     s.changes = changes;
     if changes {
@@ -1260,4 +1261,46 @@ fn comments_can_be_copied_and_resolved() {
 fn file_menu_visual_acceptance() {
     let mut a = menu_app();
     crate::menus::tests::render(&mut a, "review-menu", |w| labelled(w, "main.rs"));
+}
+#[test]
+fn filter_and_approval_target_are_quiet_menus() {
+    use crate::menus::tests::{labels, pick};
+    let mut a = menu_app();
+    let open = |a: &mut App, action: Action| {
+        a.world_mut()
+            .resource_mut::<State>()
+            .unwrap()
+            .actions
+            .insert(7, action);
+        assert!(super::action(a.world_mut(), &HostIntent::Command(7)));
+        for _ in 0..4 {
+            a.update();
+        }
+    };
+    open(&mut a, Action::FilterMenu);
+    assert!(labels(a.world()).ends_with(&[
+        "All reviews".into(),
+        "Active".into(),
+        "Reviewed".into()
+    ]));
+    pick(&mut a, "Reviewed");
+    assert_eq!(a.world().resource::<State>().unwrap().filter, 2);
+    // Choosing where an approval lands asks nothing of Forge.
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.changes = false;
+    s.file = None;
+    s.redraw = true;
+    for _ in 0..4 {
+        a.update();
+    }
+    open(&mut a, Action::StrategyMenu);
+    pick(&mut a, "Apply to starting branch");
+    assert!(a.world().resource::<State>().unwrap().strategy);
+    open(&mut a, Action::StrategyMenu);
+    pick(&mut a, "Apply to starting branch");
+    assert!(
+        a.world().resource::<State>().unwrap().strategy,
+        "picking the current choice keeps it"
+    );
+    assert!(take_commands(a.world_mut()).is_empty());
 }
