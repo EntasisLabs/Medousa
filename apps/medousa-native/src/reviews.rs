@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 #[path = "reviews_hosted.rs"]
 mod hosted;
+#[path = "reviews_seen.rs"]
+mod seen;
 #[cfg(test)]
 #[path = "reviews_tests.rs"]
 pub(crate) mod tests;
@@ -230,6 +232,8 @@ struct State {
     hosted: hosted::Hosted,
     /// Queue groups whose folded state differs from their default.
     toggled: HashSet<String>,
+    /// What you last read of each review, kept on this device.
+    seen: seen::Seen,
 }
 /// One review in the queue, from either source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +310,51 @@ fn advance(s: &mut State, from: Next) {
         }
     }
     s.advanced = true;
+}
+/// The newest revision of the open Forge review is what you have now read.
+/// An older candidate opened on purpose is not.
+fn record_forge(s: &mut State) {
+    let Some(work) = s.work.clone() else {
+        return;
+    };
+    let latest = s.review["candidates"]
+        .as_array()
+        .and_then(|c| c.iter().max_by_key(|c| c["attempt_seq"].as_u64()))
+        .map(|c| c["attempt_id"].clone());
+    if latest.is_some_and(|a| a != s.review["attempt_id"]) {
+        return;
+    }
+    let revision = string(&s.review, "evidence_id");
+    if revision.is_empty() {
+        return;
+    }
+    let updated_at = s
+        .items
+        .iter()
+        .find(|i| string(i, "id") == work)
+        .map(|i| string(i, "updated_at"))
+        .unwrap_or_default();
+    let files = forge_shapes(&s.review);
+    s.seen
+        .record(&seen::forge(&work), &revision, &updated_at, files);
+}
+/// Each changed file of a Forge review, with its shape.
+fn forge_shapes(review: &Value) -> Vec<(String, String)> {
+    review["changed_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            (
+                string(f, "path"),
+                seen::shape(
+                    &string(f, "status"),
+                    f["lines_added"].as_u64().unwrap_or(0),
+                    f["lines_removed"].as_u64().unwrap_or(0),
+                ),
+            )
+        })
+        .collect()
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -442,6 +491,7 @@ fn open_review(s: &mut State, work: String) {
     s.changes = false;
     s.about = false;
     s.work = Some(work.clone());
+    s.seen.opened(&seen::forge(&work));
     s.review = Value::Null;
     s.file = None;
     clear_files(s);
@@ -469,6 +519,7 @@ pub fn activate(w: &mut World) {
         s.loaded = true;
         refresh(&mut s);
         hosted::setup(&mut s);
+        s.seen.start();
     }
     w.insert_resource(s);
 }
@@ -477,6 +528,9 @@ pub fn sync(w: &mut World) {
         return;
     };
     capture(w, &mut s);
+    if s.seen.poll() {
+        s.redraw = true;
+    }
     let viewport = w
         .resource::<Viewport>()
         .map_or((true, 850), |v| (v.width >= 1100., v.height as u32));
@@ -1018,6 +1072,13 @@ pub fn apply(w: &mut World, u: Update) {
     match (u.command.kind, u.result) {
         (Kind::Queue, Ok(v)) => {
             s.items = v.as_array().cloned().unwrap_or_default();
+            // What moved while you were reading it is not news later.
+            if let Some(work) = s.work.clone()
+                && let Some(item) = s.items.iter().find(|i| string(i, "id") == work)
+            {
+                let at = string(item, "updated_at");
+                s.seen.touch(&seen::forge(&work), &at);
+            }
         }
         (Kind::Review { work, attempt }, Ok(v)) => {
             if s.work.as_ref() == Some(&work)
@@ -1029,6 +1090,7 @@ pub fn apply(w: &mut World, u: Update) {
                 save_draft(&mut s);
                 let changed = revision(&s.review) != revision(&v);
                 s.review = v;
+                record_forge(&mut s);
                 s.uncertain = false;
                 s.confirmation = None;
                 if changed {

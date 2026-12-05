@@ -633,7 +633,16 @@ opens them all. Each row shows when the work last moved, or **Needs attention**.
 After you request changes on or apply Forge work, or approve, request changes
 on, merge or close a pull request, the next review in **Up next** opens on its
 own. A comment, or a Forge approval that still awaits **Apply**, leaves you
-where you are. The filter button beside the search shows **All reviews**,
+where you are.
+
+Reviews remembers, on this device only, which revision of each review you last
+read. A review that has moved since shows **Updated** in the queue. When you
+open a newer revision, a line such as "Updated since you looked today: 1 file
+changed, 1 new file" appears on **Summary** and **Changes**, and in **Changes** each file that is new or differs
+from your last read is marked **New** or **Changed**. A file counts as
+changed when its status or line counts differ, so an edit that keeps both the
+same is not marked. Opening an older Forge candidate on purpose does not
+count as reading the review. The filter button beside the search shows **All reviews**,
 **Active** or **Reviewed**, and the refresh button beside it reads the latest
 evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an

@@ -358,8 +358,15 @@ fn forge_row(w: &mut World, q: Entity, s: &mut State, item: &Value) {
     let id = string(item, "id");
     // The group already says where it stands; a row adds what differs:
     // something to look at, or when it last moved.
+    let open = s.work.as_ref() == Some(&id);
     let meta = match string(item, "human_phase").as_str() {
         "needs_attention" => "Needs attention".to_owned(),
+        _ if !open
+            && s.seen
+                .updated(&super::seen::forge(&id), &string(item, "updated_at")) =>
+        {
+            "Updated".to_owned()
+        }
         _ => visual::relative_day_str(&string(item, "updated_at")),
     };
     let row = nav(
@@ -569,6 +576,15 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
     let folder = styled(w, face, dir, Typography::Caption, Token::Secondary);
     w.get_mut::<Layout>(folder).unwrap().width = Size::Fill;
     w.get_mut::<Label>(folder).unwrap().overflow = TextOverflow::Ellipsis;
+    // What differs from your last read of this review.
+    if let Some(mark) = file["since"].as_str() {
+        let text = if mark == "new" { "New" } else { "Changed" };
+        let e = styled(w, face, text, Typography::Caption, Token::InfoText);
+        fitted(w, e, 80.);
+        if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+            sem.description = format!("{text} since you looked");
+        }
+    }
     let added = file["lines_added"].as_u64().unwrap_or(0);
     let removed = file["lines_removed"].as_u64().unwrap_or(0);
     if added > 0 || removed > 0 {
@@ -579,6 +595,21 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
             let e = styled(w, face, &value, Typography::Caption, tone);
             fitted(w, e, 80.);
         }
+    }
+}
+/// What moved since you last read this review, in one line.
+pub(super) fn since_line(
+    w: &mut World,
+    p: Entity,
+    s: &State,
+    key: &str,
+    revision: &str,
+    files: &[(String, String)],
+) {
+    if let Some(text) = s.seen.summary(key, revision, files) {
+        let e = styled(w, p, &text, Typography::Caption, Token::InfoText);
+        fitted(w, e, 520.);
+        w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
     }
 }
 /// "No checks ran" is already the Checks panel's state, not an issue.
@@ -999,6 +1030,14 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             Token::Tertiary,
         );
         w.get_mut::<Layout>(count).unwrap().width = Size::Fill;
+        since_line(
+            w,
+            tools,
+            s,
+            &super::seen::forge(&string(&review, "work_id")),
+            &string(&review, "evidence_id"),
+            &super::forge_shapes(&review),
+        );
         button(
             w,
             tools,
@@ -1022,7 +1061,20 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             let header = line(w, section, 2.);
             let named = path.clone();
             menus::attach(w, header, move |w| file_menu(w, &named));
-            file_header(w, header, s, file, open, Action::ToggleFile(path.clone()));
+            let mut file = file.clone();
+            if let Some(mark) = s.seen.mark(
+                &super::seen::forge(&string(&review, "work_id")),
+                &string(&review, "evidence_id"),
+                &path,
+                &super::seen::shape(
+                    &string(&file, "status"),
+                    file["lines_added"].as_u64().unwrap_or(0),
+                    file["lines_removed"].as_u64().unwrap_or(0),
+                ),
+            ) {
+                file["since"] = json!(mark);
+            }
+            file_header(w, header, s, &file, open, Action::ToggleFile(path.clone()));
             for (icon, label, action, enabled) in [
                 (
                     Icon::FileCode,
@@ -1077,7 +1129,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                             "Truncated diff · only part of this file is shown.",
                         );
                     }
-                    symbols(w, section, s, file, &path);
+                    symbols(w, section, s, &file, &path);
                     // Build the bounded sealed context once per revision/file,
                     // not on every form edit or accordion redraw.
                     let available = s
@@ -1234,6 +1286,14 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             fitted(w, e, 320.);
             w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
         }
+        since_line(
+            w,
+            article,
+            s,
+            &super::seen::forge(&string(&review, "work_id")),
+            &string(&review, "evidence_id"),
+            &super::forge_shapes(&review),
+        );
         let outcome = string(synthesis, "outcome");
         if !outcome.trim().is_empty() && outcome.trim() != string(&review, "title").trim() {
             let section = column(w, article);

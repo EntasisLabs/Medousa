@@ -139,6 +139,11 @@ pub(super) fn row(w: &mut World, q: Entity, s: &mut State, review: &HostedReview
         review.reference.native_id
     );
     let selected = s.hosted.open_key().as_deref() == Some(key.as_str());
+    let meta = if !selected && s.seen.updated(&key, &review.updated_at) {
+        format!("Updated · {meta}")
+    } else {
+        meta
+    };
     nav(
         w,
         q,
@@ -307,6 +312,7 @@ fn summary(w: &mut World, p: Entity, s: &mut State, review: &HostedReview) {
     );
     fitted(w, e, 420.);
     w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
+    since(w, article, s, review);
     let section = column(w, article);
     w.get_mut::<Layout>(section).unwrap().gap = 6.;
     heading(w, section, "Description");
@@ -478,6 +484,20 @@ fn check_tone(c: &medousa_types::HostedReviewCheck) -> Token {
     }
 }
 
+/// What moved since you last read this pull request, once its files are in.
+fn since(w: &mut World, p: Entity, s: &State, review: &HostedReview) {
+    if let Some(files) = &s.hosted.files {
+        let shapes = data::shapes(files);
+        since_line(
+            w,
+            p,
+            s,
+            &data::key(&review.reference),
+            &review.head_revision,
+            &shapes,
+        );
+    }
+}
 fn changes(w: &mut World, p: Entity, s: &mut State) {
     let Some(files) = s.hosted.files.clone() else {
         match s.hosted.failed.get("files") {
@@ -499,6 +519,9 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
         Token::Tertiary,
     );
     w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    if let Some(review) = s.hosted.open.clone() {
+        since(w, tools, s, &review);
+    }
     gutter(w, tools);
     let list = column(w, p);
     w.get_mut::<Layout>(list).unwrap().gap = 0.;
@@ -508,11 +531,21 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
         w.get_mut::<Layout>(section).unwrap().gap = if open { 8. } else { 0. };
         visual::rule(w, section);
         let header = line(w, section, 2.);
-        let value = json!({
+        let mut value = json!({
             "path": file.path,
             "lines_added": file.additions,
             "lines_removed": file.deletions,
         });
+        if let Some(review) = &s.hosted.open
+            && let Some(mark) = s.seen.mark(
+                &data::key(&review.reference),
+                &review.head_revision,
+                &file.path,
+                &super::super::seen::shape(&file.status, file.additions, file.deletions),
+            )
+        {
+            value["since"] = json!(mark);
+        }
         file_header(
             w,
             header,

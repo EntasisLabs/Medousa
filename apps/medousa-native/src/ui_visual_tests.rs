@@ -2112,11 +2112,12 @@ fn native_pull_request_visual_acceptance() {
     use crate::reviews::tests as reviews;
     let mut exporter = rndr_render::Exporter::new().unwrap();
     std::fs::create_dir_all("verification").unwrap();
-    for (width, lens, name) in [
-        (1200, None, "summary-wide"),
-        (1200, Some("changes"), "changes-wide"),
-        (1200, Some("checks"), "checks-wide"),
-        (760, None, "summary-narrow"),
+    for (width, lens, name, pushed) in [
+        (1200, None, "summary-wide", false),
+        (1200, Some("changes"), "changes-wide", false),
+        (1200, Some("checks"), "checks-wide", false),
+        (760, None, "summary-narrow", false),
+        (1200, Some("changes"), "since-changes-wide", true),
     ] {
         let (mut app, _rx) = fixture();
         let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
@@ -2135,6 +2136,9 @@ fn native_pull_request_visual_acceptance() {
         reviews::seed_visual(app.world_mut(), false, false);
         reviews::hosted_world(app.world_mut());
         reviews::open_pull_request(app.world_mut());
+        if pushed {
+            reviews::push_again(app.world_mut());
+        }
         if let Some(lens) = lens {
             reviews::show_lens(app.world_mut(), lens);
         }

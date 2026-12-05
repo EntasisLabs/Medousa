@@ -1682,3 +1682,140 @@ fn a_decision_opens_the_next_review_but_a_comment_stays() {
     );
     assert!(!w.resource::<State>().unwrap().advanced);
 }
+fn texts(w: &World) -> Vec<String> {
+    w.query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect()
+}
+fn read_review(w: &mut World, v: Value) {
+    let serial = w.resource::<State>().unwrap().read_pending.unwrap();
+    apply(
+        w,
+        Update {
+            command: read_command(serial, "work"),
+            result: Ok(v),
+        },
+    );
+    sync(w);
+}
+#[test]
+fn a_new_revision_shows_what_changed_since_you_looked() {
+    let mut w = world();
+    let queued = |at: &str| {
+        vec![
+            json!({"id":"work","title":"Review terminal lifecycle","human_phase":"review","state":"sealed","updated_at":at}),
+        ]
+    };
+    w.resource_mut::<State>().unwrap().items = queued("2026-12-01T10:00:00Z");
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, review());
+    // A first read has nothing to compare with.
+    assert!(
+        !texts(&w)
+            .iter()
+            .any(|t| t.starts_with("Updated since you looked"))
+    );
+    let key = seen::forge("work");
+    let s = w.resource_mut::<State>().unwrap();
+    assert!(!s.seen.updated(&key, "2026-12-01T10:00:00Z"));
+    // While away, the agent seals another revision.
+    assert!(s.seen.updated(&key, "2026-12-02T10:00:00Z"));
+    s.items = queued("2026-12-02T10:00:00Z");
+    let mut next = review();
+    next["attempt_id"] = json!("attempt3");
+    next["evidence_id"] = json!("evidence3");
+    next["candidates"] =
+        json!([{"attempt_id":"attempt3","attempt_seq":3},{"attempt_id":"attempt","attempt_seq":2}]);
+    next["changed_files"] = json!([
+        {"path":"src/main.rs","lines_added":4,"lines_removed":1},
+        {"path":"src/lib.rs","lines_added":9,"lines_removed":0}
+    ]);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, next.clone());
+    assert!(
+        texts(&w)
+            .contains(&"Updated since you looked today: 1 file changed, 1 new file".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    act(&mut w, Action::Changes);
+    let shown = texts(&w);
+    assert!(shown.contains(&"Changed".to_owned()) && shown.contains(&"New".to_owned()));
+    // Reading it is what you have now seen: the queue no longer calls it new.
+    let s = w.resource::<State>().unwrap();
+    assert!(!s.seen.updated(&key, "2026-12-02T10:00:00Z"));
+    assert_eq!(s.seen.looks[&key].revision, "evidence3");
+    // An older candidate opened on purpose is not recorded as read.
+    let mut older = next;
+    older["attempt_id"] = json!("attempt");
+    older["evidence_id"] = json!("evidence");
+    let serial = 99;
+    w.resource_mut::<State>().unwrap().read_pending = Some(serial);
+    apply(
+        &mut w,
+        Update {
+            command: Command {
+                serial,
+                kind: Kind::Review {
+                    work: "work".into(),
+                    attempt: Some("attempt".into()),
+                },
+            },
+            result: Ok(older),
+        },
+    );
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "evidence3"
+    );
+}
+/// The open pull request is read again after another push: one file edited
+/// further, one new.
+pub(crate) fn push_again(w: &mut World) {
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    act(w, Action::HostedOpen(key));
+    let mut pushed = pull_request(41, "Native reviews polish");
+    pushed["head_revision"] = json!("head41b");
+    for c in take_commands(w) {
+        answer(w, c, json!({"kind":"review","review":pushed}));
+    }
+    for c in take_commands(w) {
+        let result = match read_op(&c) {
+            "files" => json!({"kind":"files","files":[
+                {"path":"apps/medousa-native/src/reviews_view.rs","previous_path":null,"status":"modified","additions":110,"deletions":12},
+                {"path":"docs/guides/reviews.md","previous_path":null,"status":"modified","additions":14,"deletions":2},
+                {"path":"docs/README.md","previous_path":null,"status":"modified","additions":1,"deletions":0}
+            ],"next_cursor":null}),
+            _ => json!({"kind":"checks","checks":[],"next_cursor":null}),
+        };
+        answer(w, c, result);
+    }
+}
+#[test]
+fn a_pull_request_pushed_to_again_shows_what_changed_since_you_looked() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "head41"
+    );
+    push_again(&mut w);
+    sync(&mut w);
+    assert!(
+        texts(&w)
+            .contains(&"Updated since you looked today: 1 file changed, 1 new file".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    let shown = texts(&w);
+    assert_eq!(shown.iter().filter(|t| *t == "Changed").count(), 1);
+    assert_eq!(shown.iter().filter(|t| *t == "New").count(), 1);
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "head41b"
+    );
+}

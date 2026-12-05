@@ -279,6 +279,7 @@ pub(super) fn open(s: &mut State, review: HostedReview) {
         s.read_pending = None;
     }
     let key = key(&review.reference);
+    s.seen.opened(&key);
     let h = &mut s.hosted;
     h.pending
         .retain(|_, r| matches!(r, Read::List { .. } | Read::Resolve));
@@ -313,6 +314,31 @@ fn read_open(s: &mut State) {
         s.hosted.discussion = None;
         read_discussion(s, None);
     }
+}
+/// Every file of the open pull request has been read at its head: that is
+/// what you have now seen.
+fn record(s: &mut State) {
+    let (Some(review), Some(files)) = (s.hosted.open.as_ref(), s.hosted.files.as_ref()) else {
+        return;
+    };
+    let shapes = shapes(files);
+    let (k, revision, at) = (
+        key(&review.reference),
+        review.head_revision.clone(),
+        review.updated_at.clone(),
+    );
+    s.seen.record(&k, &revision, &at, shapes);
+}
+pub(super) fn shapes(files: &[HostedReviewFile]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|f| {
+            (
+                f.path.clone(),
+                super::seen::shape(&f.status, f.additions, f.deletions),
+            )
+        })
+        .collect()
 }
 fn read_files(s: &mut State, cursor: Option<String>) {
     let Some(review) = s.hosted.open.clone() else {
@@ -667,6 +693,9 @@ pub(super) fn apply(s: &mut State, serial: u64, kind: Kind, result: Result<Value
                         .open
                         .as_ref()
                         .is_some_and(|r| r.head_revision != review.head_revision);
+                    if let Some(key) = s.hosted.open_key() {
+                        s.seen.touch(&key, &review.updated_at);
+                    }
                     s.hosted.open = Some(*review);
                     // A new head makes what was read for the old one stale.
                     if moved || s.hosted.files.is_none() {
@@ -694,6 +723,8 @@ pub(super) fn apply(s: &mut State, serial: u64, kind: Kind, result: Result<Value
                     all.extend(files);
                     if let Some(cursor) = next_cursor.filter(|_| all.len() < 3000) {
                         read_files(s, Some(cursor));
+                    } else {
+                        record(s);
                     }
                 }
                 (
