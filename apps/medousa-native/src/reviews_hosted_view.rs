@@ -342,6 +342,11 @@ fn summary(w: &mut World, p: Entity, s: &mut State, review: &HostedReview) {
     w.get_mut::<Layout>(section).unwrap().gap = 6.;
     styled(w, section, "Checks", Typography::Caption, Token::Tertiary);
     let (icon, tone, label) = match &s.hosted.checks {
+        None if s.hosted.failed.contains_key("checks") => (
+            Icon::CircleAlert,
+            Token::Secondary,
+            "Checks unavailable".to_owned(),
+        ),
         None => (Icon::Clock, Token::Secondary, "Loading checks…".to_owned()),
         Some(c) if c.is_empty() => (Icon::Circle, Token::Secondary, "No checks".to_owned()),
         Some(c) => {
@@ -425,7 +430,10 @@ fn check_tone(c: &medousa_types::HostedReviewCheck) -> Token {
 
 fn changes(w: &mut World, p: Entity, s: &mut State) {
     let Some(files) = s.hosted.files.clone() else {
-        caption(w, p, "Loading changed files…");
+        match s.hosted.failed.get("files") {
+            Some(e) => caption(w, p, &format!("Couldn't read the changed files. {e}")),
+            None => caption(w, p, "Loading changed files…"),
+        }
         return;
     };
     let tools = line(w, p, 4.);
@@ -509,7 +517,10 @@ fn changes(w: &mut World, p: Entity, s: &mut State) {
 
 fn discussion(w: &mut World, p: Entity, s: &mut State) {
     let Some(entries) = s.hosted.discussion.clone() else {
-        caption(w, p, "Loading discussion…");
+        match s.hosted.failed.get("discussion") {
+            Some(e) => caption(w, p, &format!("Couldn't read the discussion. {e}")),
+            None => caption(w, p, "Loading discussion…"),
+        }
         return;
     };
     if entries.is_empty() {
@@ -539,7 +550,10 @@ fn discussion(w: &mut World, p: Entity, s: &mut State) {
 
 fn checks(w: &mut World, p: Entity, s: &mut State) {
     let Some(checks) = s.hosted.checks.clone() else {
-        caption(w, p, "Loading checks…");
+        match s.hosted.failed.get("checks") {
+            Some(e) => caption(w, p, &format!("Couldn't read the checks. {e}")),
+            None => caption(w, p, "Loading checks…"),
+        }
         return;
     };
     if checks.is_empty() {

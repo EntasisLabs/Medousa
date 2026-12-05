@@ -123,6 +123,8 @@ pub(super) struct Hosted {
     pub discussion: Option<Vec<HostedReviewDiscussionEntry>>,
     pub checks: Option<Vec<HostedReviewCheck>>,
     pub diffs: HashMap<String, Result<Value, String>>,
+    /// Lists that couldn't be read, and why.
+    pub failed: HashMap<&'static str, String>,
     pub expanded: HashSet<String>,
     pub pending: HashMap<u64, Read>,
     pub writing: Option<u64>,
@@ -290,11 +292,12 @@ fn read_open(s: &mut State) {
         return;
     };
     let r = review.reference.clone();
+    // Files and checks follow once the pull request is read: a listing does
+    // not carry the head revision they are asked at.
     query(s, Read::Get, ReviewProviderOperation::Get { review: r });
     s.hosted.files = None;
     s.hosted.checks = None;
-    read_files(s, None);
-    read_checks(s, None);
+    s.hosted.failed.clear();
     if s.hosted.lens == Lens::Discussion || s.hosted.discussion.is_some() {
         s.hosted.discussion = None;
         read_discussion(s, None);
@@ -334,6 +337,9 @@ fn read_discussion(s: &mut State, cursor: Option<String>) {
 }
 pub(super) fn lens(s: &mut State, lens: Lens) {
     s.hosted.lens = lens;
+    if lens == Lens::Discussion && s.hosted.failed.remove("discussion").is_some() {
+        s.hosted.discussion = None;
+    }
     if lens == Lens::Discussion
         && s.hosted.discussion.is_none()
         && !s.hosted.loading(|r| matches!(r, Read::Discussion))
@@ -645,7 +651,32 @@ pub(super) fn apply(s: &mut State, serial: u64, kind: Kind, result: Result<Value
                 }
                 (Read::Get, Ok(ReviewProviderResult::Review { review })) if ours => {
                     remember(&mut s.hosted, &review);
+                    let moved = s
+                        .hosted
+                        .open
+                        .as_ref()
+                        .is_some_and(|r| r.head_revision != review.head_revision);
                     s.hosted.open = Some(*review);
+                    // A new head makes what was read for the old one stale.
+                    if moved || s.hosted.files.is_none() {
+                        s.hosted.files = None;
+                        s.hosted.diffs.clear();
+                        s.hosted
+                            .pending
+                            .retain(|_, r| !matches!(r, Read::Files | Read::Diff(_)));
+                        read_files(s, None);
+                    }
+                    if moved || s.hosted.checks.is_none() {
+                        s.hosted.checks = None;
+                        s.hosted.pending.retain(|_, r| !matches!(r, Read::Checks));
+                        read_checks(s, None);
+                    }
+                    for path in s.hosted.expanded.clone() {
+                        if !s.hosted.diffs.contains_key(&path) {
+                            s.hosted.expanded.remove(&path);
+                            toggle_file(s, path);
+                        }
+                    }
                 }
                 (Read::Files, Ok(ReviewProviderResult::Files { files, next_cursor })) if ours => {
                     let all = s.hosted.files.get_or_insert_with(Vec::new);
@@ -696,6 +727,16 @@ pub(super) fn apply(s: &mut State, serial: u64, kind: Kind, result: Result<Value
                     s.hosted.diffs.insert(path, Err(e));
                 }
                 (Read::List { .. } | Read::Resolve, Err(e)) => s.hosted.error = e,
+                // A failed list says so in its own place instead of loading forever.
+                (Read::Files, Err(e)) if ours => {
+                    s.hosted.failed.insert("files", e);
+                }
+                (Read::Checks, Err(e)) if ours => {
+                    s.hosted.failed.insert("checks", e);
+                }
+                (Read::Discussion, Err(e)) if ours => {
+                    s.hosted.failed.insert("discussion", e);
+                }
                 (_, Err(e)) if ours => s.hosted.message = e,
                 _ => {}
             }

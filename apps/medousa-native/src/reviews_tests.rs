@@ -1372,9 +1372,18 @@ pub(crate) fn open_pull_request(w: &mut World) {
         .actions
         .insert(7, Action::HostedOpen(key));
     assert!(action(w, &HostIntent::Command(7)));
+    // Reading the pull request comes first; its files and checks follow.
+    let first = take_commands(w);
+    assert!(
+        first.iter().all(|c| read_op(c) == "get"),
+        "files wait for the head revision"
+    );
+    for c in first {
+        let result = json!({"kind":"review","review":pull_request(41, "Native reviews polish")});
+        answer(w, c, result);
+    }
     for c in take_commands(w) {
         let result = match read_op(&c) {
-            "get" => json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
             "files" => json!({"kind":"files","files":[
                 {"path":"apps/medousa-native/src/reviews_view.rs","previous_path":null,"status":"modified","additions":110,"deletions":12},
                 {"path":"docs/guides/reviews.md","previous_path":null,"status":"modified","additions":10,"deletions":2}
@@ -1577,4 +1586,47 @@ fn merging_and_closing_are_confirmed_and_bound_to_the_read_revision() {
         let reads: Vec<_> = take_commands(&mut w);
         assert!(reads.iter().any(|c| read_op(c) == "get"));
     }
+}
+
+#[test]
+fn a_list_that_fails_says_so_instead_of_loading() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    let key = "github|github.com|entasis/medousa|42".to_owned();
+    act(&mut w, Action::HostedOpen(key));
+    let get = take_commands(&mut w).pop().unwrap();
+    answer(
+        &mut w,
+        get,
+        json!({"kind":"review","review":pull_request(42, "GitHub in Accounts")}),
+    );
+    for c in take_commands(&mut w) {
+        let Kind::HostedRead { query } = &c.kind else {
+            continue;
+        };
+        // Asked at the head the pull request reported, not the listing's.
+        if let medousa_types::ReviewProviderOperation::Checks { revision, .. } = &query.request {
+            assert_eq!(revision, "head42");
+        }
+        apply(
+            &mut w,
+            Update {
+                command: c,
+                result: Err("Invalid review revision.".into()),
+            },
+        );
+    }
+    let labels: Vec<_> = w
+        .query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect();
+    assert!(labels.iter().any(|l| l == "Checks unavailable"));
+    assert!(!labels.iter().any(|l| l == "Loading checks…"));
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text.starts_with("Couldn't read the changed files."))
+    );
 }
