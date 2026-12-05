@@ -6,6 +6,8 @@ use rndr_core::*;
 use rndr_ui::controls::HostIntent;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+#[path = "reviews_hosted.rs"]
+mod hosted;
 #[cfg(test)]
 #[path = "reviews_tests.rs"]
 pub(crate) mod tests;
@@ -78,6 +80,23 @@ enum Kind {
         revision: Revision,
         mutation: Mutation,
     },
+    /// Which review provider and account pull requests come from.
+    HostedSetup,
+    HostedRead {
+        query: medousa_types::ReviewProviderQuery,
+    },
+    HostedWrite {
+        write: hosted::Write,
+        mutation: medousa_types::ReviewProviderMutation,
+    },
+}
+impl Kind {
+    fn hosted(&self) -> bool {
+        matches!(
+            self,
+            Kind::HostedSetup | Kind::HostedRead { .. } | Kind::HostedWrite { .. }
+        )
+    }
 }
 #[derive(Clone, Debug)]
 enum Mutation {
@@ -129,6 +148,19 @@ enum Action {
     Filter(u8),
     FilterMenu,
     StrategyMenu,
+    HostedOpen(String),
+    HostedMore,
+    HostedLookup(String),
+    HostedFolderMenu,
+    HostedFolder(hosted::Folder),
+    HostedLens(hosted::Lens),
+    HostedFile(String),
+    HostedAsk(hosted::Write),
+    HostedSend,
+    HostedCancel,
+    HostedMenu,
+    HostedLink(String),
+    HostedAccounts,
     Approve,
     Request,
     Apply,
@@ -192,6 +224,7 @@ struct State {
     /// Menu buttons as last drawn, for their menus to open under.
     filter_button: Option<Entity>,
     strategy_button: Option<Entity>,
+    hosted: hosted::Hosted,
 }
 fn enqueue(s: &mut State, kind: Kind) -> u64 {
     s.serial += 1;
@@ -320,6 +353,10 @@ pub(crate) fn workspace_open(w: &mut World, work_id: &str) -> bool {
     true
 }
 fn open_review(s: &mut State, work: String) {
+    if s.hosted.open.is_some() {
+        hosted::close(s);
+        s.draft = Draft::default();
+    }
     save_draft(s);
     s.changes = false;
     s.about = false;
@@ -350,6 +387,7 @@ pub fn activate(w: &mut World) {
     if !s.loaded {
         s.loaded = true;
         refresh(&mut s);
+        hosted::setup(&mut s);
     }
     w.insert_resource(s);
 }
@@ -392,10 +430,15 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         return false;
     };
     // Menus only choose; picking an entry runs its action as a click would.
-    if matches!(a, Action::FilterMenu | Action::StrategyMenu) {
+    if matches!(
+        a,
+        Action::FilterMenu | Action::StrategyMenu | Action::HostedFolderMenu | Action::HostedMenu
+    ) {
         let s = w.resource::<State>().unwrap();
         let menu = match a {
             Action::FilterMenu => s.filter_button.map(|at| (at, filter_menu(s.filter))),
+            Action::HostedFolderMenu => s.hosted.folder_button.map(|at| (at, folder_menu(s))),
+            Action::HostedMenu => s.hosted.more_button.map(|at| (at, pull_request_menu(s))),
             _ => s.strategy_button.map(|at| (at, strategy_menu(s.strategy))),
         };
         if let Some((at, menu)) = menu {
@@ -403,11 +446,38 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
         }
         return true;
     }
+    match &a {
+        Action::HostedLink(url) => {
+            let _ = request_open_url(w, url);
+            return true;
+        }
+        Action::HostedAccounts => {
+            crate::settings::show_accounts(w);
+            return true;
+        }
+        _ => {}
+    }
     let mut s = std::mem::take(w.resource_mut::<State>().unwrap());
     capture(w, &mut s);
     if s.mutation_pending.is_none() {
         match a {
-            Action::Refresh => refresh(&mut s),
+            Action::Refresh => {
+                refresh(&mut s);
+                hosted::refresh(&mut s);
+            }
+            Action::HostedOpen(key) => {
+                if let Some(review) = s.hosted.rows.iter().find(|r| hosted::key(&r.reference) == key).cloned() {
+                    hosted::open(&mut s, review);
+                }
+            }
+            Action::HostedMore => hosted::list(&mut s, true),
+            Action::HostedLookup(value) => hosted::lookup(&mut s, &value),
+            Action::HostedFolder(folder) => hosted::choose_folder(&mut s, folder),
+            Action::HostedLens(lens) => hosted::lens(&mut s, lens),
+            Action::HostedFile(path) => hosted::toggle_file(&mut s, path),
+            Action::HostedAsk(write) => hosted::ask(&mut s, write),
+            Action::HostedSend => hosted::send(&mut s),
+            Action::HostedCancel => s.hosted.confirm = None,
             Action::Open(work) => {
                 open_review(&mut s, work);
             }
@@ -520,6 +590,60 @@ fn strategy_menu(fast_forward: bool) -> Menu {
         .checked(!fast_forward)
         .item("Apply to starting branch", pick(true))
         .checked(fast_forward)
+}
+fn folder_menu(s: &State) -> Menu {
+    let mut menu = Menu::default().heading("Pull requests");
+    for folder in hosted::Folder::ALL {
+        menu = menu
+            .item(folder.label(), move |w| {
+                run(w, Action::HostedFolder(folder))
+            })
+            .checked(s.hosted.repository.is_none() && s.hosted.folder == folder);
+    }
+    menu
+}
+/// What can be done to the open pull request besides answering it.
+fn pull_request_menu(s: &State) -> Menu {
+    let Some(review) = &s.hosted.open else {
+        return Menu::default();
+    };
+    let idle = s.hosted.writing.is_none();
+    let can = |action: &str| review.actions.iter().any(|a| a == action);
+    let mut merge = Menu::default();
+    let methods = if review.merge_methods.is_empty() {
+        vec!["merge".to_owned()]
+    } else {
+        review.merge_methods.clone()
+    };
+    for method in methods {
+        let method: &'static str = match method.as_str() {
+            "squash" => "squash",
+            "rebase" => "rebase",
+            _ => "merge",
+        };
+        merge = merge
+            .item(hosted::merge_label(method), move |w| {
+                run(w, Action::HostedAsk(hosted::Write::Merge(method)))
+            })
+            .enabled(idle && review.merge_conflicts != Some(true));
+    }
+    let mut menu = Menu::default();
+    if can("merge") {
+        menu = menu.submenu("Merge", merge);
+    }
+    for state in ["ready", "draft", "close", "reopen"] {
+        if can(state) {
+            menu = menu
+                .item(hosted::state_label(state), move |w| {
+                    run(w, Action::HostedAsk(hosted::Write::State(state)))
+                })
+                .enabled(idle);
+        }
+    }
+    let (url, copied) = (review.url.clone(), review.url.clone());
+    menu.separator()
+        .item("Open on GitHub", move |w| run(w, Action::HostedLink(url)))
+        .item("Copy link", move |w| menus::copy(w, copied))
 }
 fn review_menu(work: String, title: String) -> Menu {
     Menu::default()
@@ -705,6 +829,10 @@ fn mutation_body(r: &Revision, m: &Mutation) -> (ops::Operation, Value) {
     }
 }
 pub async fn execute(client: &MedousaClient, command: Command) -> Update {
+    if command.kind.hosted() {
+        let result = hosted::execute(client, &command.kind).await;
+        return Update { command, result };
+    }
     let result: Result<Value, medousa_sdk::SdkError> = async {
         match &command.kind {
             Kind::Queue => queue(client).await,
@@ -759,6 +887,10 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
                     client.http().post(&path, &body).await
                 }
             }
+            // Answered above.
+            Kind::HostedSetup | Kind::HostedRead { .. } | Kind::HostedWrite { .. } => Err(
+                medousa_sdk::SdkError::Serde("Unrouted review request".into()),
+            ),
         }
     }
     .await;
@@ -770,11 +902,19 @@ pub fn apply(w: &mut World, u: Update) {
     };
     capture(w, &mut s);
     let serial = u.command.serial;
+    if u.command.kind.hosted() {
+        hosted::apply(&mut s, serial, u.command.kind, u.result);
+        view::render(w, &mut s);
+        s.redraw = false;
+        w.insert_resource(s);
+        return;
+    }
     let expected = match &u.command.kind {
         Kind::Queue => s.queue_pending,
         Kind::Review { .. } => s.read_pending,
         Kind::File { .. } => s.file_pending,
         Kind::Mutate { .. } => s.mutation_pending,
+        _ => None,
     };
     if expected != Some(serial) {
         w.insert_resource(s);
@@ -785,6 +925,7 @@ pub fn apply(w: &mut World, u: Update) {
         Kind::Review { .. } => s.read_pending = None,
         Kind::File { .. } => s.file_pending = None,
         Kind::Mutate { .. } => s.mutation_pending = None,
+        _ => {}
     }
     match (u.command.kind, u.result) {
         (Kind::Queue, Ok(v)) => {
@@ -852,6 +993,8 @@ pub fn apply(w: &mut World, u: Update) {
             }
             s.confirmation = None;
         }
+        // Applied above.
+        (Kind::HostedSetup | Kind::HostedRead { .. } | Kind::HostedWrite { .. }, Ok(_)) => {}
     }
     if s.file_pending.is_none() {
         s.loading_path = None;

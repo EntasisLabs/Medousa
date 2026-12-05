@@ -685,8 +685,27 @@ reads cannot replace a newer selection.
 After an error or uncertain write, inspect and **Refresh** before deciding again.
 Writes are single-flight and are never replayed automatically. Opening Reviews
 does not acquire an editing lease, start work, prepare/seal an attempt, or restart
-the daemon. Hosted provider PR inboxes, reviewer requests and provider merge
-actions remain separate follow-up work; this workspace is Forge Reviews.
+the daemon.
+
+### Review GitHub pull requests
+
+With GitHub connected in **Settings → Accounts**, its pull requests are listed
+under the Forge sections. The menu beside **GitHub** switches between **Needs
+your review**, **Your pull requests** and **Participating**; **Load more**
+reads the next page. Paste a pull-request link or `owner/name` into the search
+to open it or list that repository. Without GitHub, the section offers **Set up
+in Accounts**. Requests use the newest connected account for that host.
+
+An open pull request has **Summary** (description, branches, change totals,
+checks and requested reviewers), **Changes** (file diffs load as each opens),
+**Discussion** and **Checks**. The same composer-shaped card offers
+**Comment**, **Request changes** and **Approve**, as the account allows. The
+**⋯** menu holds **Merge** (with the repository's merge methods), ready/draft,
+close/reopen, **Open on GitHub** and **Copy link**. Every answer and action asks
+for confirmation first; reviews and merges are tied to the revision being read,
+are sent once, and a failure keeps the written words. Editing the title,
+requesting reviewers, labels, inline line comments and re-running checks are
+still in the Tauri app only.
 
 
 ## Draw and compose in Create

@@ -1832,7 +1832,8 @@ pub(crate) fn render_dark(app: &mut App, name: &str) {
     render_sized(app, name, 1200, 800);
 }
 pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
-    app.world_mut().insert_resource(Viewport::new(width as f32, height as f32));
+    app.world_mut()
+        .insert_resource(Viewport::new(width as f32, height as f32));
     app.world_mut()
         .insert_resource(rndr_ui::InteractionMotion::snap());
     app.world_mut()
@@ -2103,4 +2104,55 @@ fn message_menu_visual_acceptance() {
     let sent = std::iter::from_fn(|| rx.try_recv().ok())
         .any(|r| matches!(r.command, Command::Fork(session, Some(2)) if session == "menu"));
     assert!(sent);
+}
+
+#[test]
+#[ignore = "GitHub pull requests in Reviews: Parley/GPU visual acceptance"]
+fn native_pull_request_visual_acceptance() {
+    use crate::reviews::tests as reviews;
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    for (width, lens, name) in [
+        (1200, None, "summary-wide"),
+        (1200, Some("changes"), "changes-wide"),
+        (1200, Some("checks"), "checks-wide"),
+        (760, None, "summary-narrow"),
+    ] {
+        let (mut app, _rx) = fixture();
+        let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
+        app.world_mut().insert_resource(engine);
+        app.world_mut()
+            .insert_resource(Viewport::new(width as f32, 850.));
+        publish_system_appearance(
+            app.world_mut(),
+            SystemAppearance {
+                dark: Some(true),
+                ..Default::default()
+            },
+        );
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Reviews);
+        crate::reviews::take_commands(app.world_mut());
+        reviews::seed_visual(app.world_mut(), false, false);
+        reviews::hosted_world(app.world_mut());
+        reviews::open_pull_request(app.world_mut());
+        if let Some(lens) = lens {
+            reviews::show_lens(app.world_mut(), lens);
+        }
+        for _ in 0..4 {
+            rndr_paint::frame(&mut app);
+        }
+        let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, width, 850, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            format!("verification/native-pull-request-{name}.png"),
+            &image.rgba,
+            image.width,
+            image.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
 }

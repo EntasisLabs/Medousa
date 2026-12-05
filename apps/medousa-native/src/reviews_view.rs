@@ -6,6 +6,8 @@ use rndr_ui::{
     text,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "reviews_hosted_view.rs"]
+mod hosted;
 #[derive(Clone)]
 struct FileDiff(String, Revision, bool);
 impl Component for FileDiff {}
@@ -317,7 +319,7 @@ fn nav(
 }
 /// medousa-home's file row: chevron, file glyph, bold name, quiet folder,
 /// then coloured line counts. One navigation control toggles the diff.
-fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool) {
+fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool, toggle: Action) {
     let path = string(file, "path");
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
     let id = next();
@@ -325,7 +327,7 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
     props.enabled = s.mutation_pending.is_none();
     let h =
         controls::NavigationRow::mount(w, p, UiId(id), props, NavigationMeta::default()).unwrap();
-    s.actions.insert(id, Action::ToggleFile(path.clone()));
+    s.actions.insert(id, toggle);
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Px(36.),
@@ -692,6 +694,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     }
     clear(w, q);
     s.filter_button = None;
+    s.hosted.folder_button = None;
+    s.hosted.more_button = None;
     clear(w, p);
     clear(w, form);
     s.actions.clear();
@@ -769,6 +773,11 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     }
     if items.is_empty() {
         caption(w, q, "No Forge undertakings yet.");
+    }
+    hosted::queue(w, q, s);
+    if s.hosted.open.is_some() {
+        hosted::detail(w, p, form, s);
+        return;
     }
     if !s.message.is_empty() {
         caption(w, p, &s.message);
@@ -871,7 +880,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             let header = line(w, section, 2.);
             let named = path.clone();
             menus::attach(w, header, move |w| file_menu(w, &named));
-            file_header(w, header, s, file, open);
+            file_header(w, header, s, file, open, Action::ToggleFile(path.clone()));
             for (icon, label, action, enabled) in [
                 (
                     Icon::FileCode,

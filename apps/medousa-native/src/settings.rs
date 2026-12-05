@@ -886,6 +886,13 @@ pub(crate) fn show_packages(w: &mut World) {
 pub(crate) fn show_connection(w: &mut World) {
     show(w, Section::Connection);
 }
+/// Settings → Accounts with the GitHub card open, to sign in or set it up.
+pub(crate) fn show_accounts(w: &mut World) {
+    if let Some(s) = state_mut(w) {
+        s.review_account_open = Some("github".into());
+    }
+    show(w, Section::Accounts);
+}
 pub(crate) fn show_chatgpt(w: &mut World) {
     if let Some(s) = state_mut(w) {
         s.open.insert("chatgpt");

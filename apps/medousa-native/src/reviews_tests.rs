@@ -1304,3 +1304,277 @@ fn filter_and_approval_target_are_quiet_menus() {
     );
     assert!(take_commands(a.world_mut()).is_empty());
 }
+
+pub(crate) fn pull_request(id: u64, title: &str) -> Value {
+    json!({
+        "reference": {"provider_id":"github","host":"github.com","repository":"entasis/medousa","native_id": id.to_string()},
+        "url": format!("https://github.com/entasis/medousa/pull/{id}"),
+        "title": title, "body": "Moves the review queue onto RNDR rows.\n\nAdds a composer-shaped decision card.",
+        "author": "octocat", "state": "open", "native_state": "OPEN",
+        "base_branch": "main", "head_branch": "native-reviews",
+        "base_revision": "base", "head_revision": format!("head{id}"),
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "additions": 120, "deletions": 14, "changed_files": 2,
+        "actions": ["comment","approve","request_changes","merge","close","draft"],
+        "requested_reviewers": ["theelevators"], "merge_methods": ["squash","merge"]
+    })
+}
+fn hosted_command(w: &mut World, pick: fn(&Kind) -> bool) -> Command {
+    take_commands(w)
+        .into_iter()
+        .find(|c| pick(&c.kind))
+        .expect("hosted command")
+}
+fn read_op(c: &Command) -> &'static str {
+    match &c.kind {
+        Kind::HostedRead { query } => query.request.name(),
+        _ => "",
+    }
+}
+fn answer(w: &mut World, command: Command, result: Value) {
+    apply(
+        w,
+        Update {
+            command,
+            result: Ok(result),
+        },
+    );
+}
+/// Reviews with GitHub found, signed in, and an inbox of two.
+pub(crate) fn hosted_world(w: &mut World) {
+    let s = w.resource_mut::<State>().unwrap();
+    s.loaded = true;
+    s.hosted.setup_pending = None;
+    hosted::setup(s);
+    let setup = hosted_command(w, |k| matches!(k, Kind::HostedSetup));
+    answer(
+        w,
+        setup,
+        json!({"provider":{"protocol_version":1,"id":"github","label":"GitHub","hosts":["github.com"],"operations":["inbox","get","files","diff","checks","discussion","comment","submit_review"]},"connection":"conn_a"}),
+    );
+    let inbox = hosted_command(w, |k| matches!(k, Kind::HostedRead { .. }));
+    assert_eq!(read_op(&inbox), "inbox");
+    let Kind::HostedRead { query } = &inbox.kind else {
+        unreachable!()
+    };
+    assert_eq!(query.connection_id.as_deref(), Some("conn_a"));
+    answer(
+        w,
+        inbox,
+        json!({"kind":"reviews","reviews":[pull_request(41, "Native reviews polish"), pull_request(42, "GitHub in Accounts")],"next_cursor":"page2"}),
+    );
+}
+/// Open #41 and answer its first reads.
+pub(crate) fn open_pull_request(w: &mut World) {
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    w.resource_mut::<State>()
+        .unwrap()
+        .actions
+        .insert(7, Action::HostedOpen(key));
+    assert!(action(w, &HostIntent::Command(7)));
+    for c in take_commands(w) {
+        let result = match read_op(&c) {
+            "get" => json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
+            "files" => json!({"kind":"files","files":[
+                {"path":"apps/medousa-native/src/reviews_view.rs","previous_path":null,"status":"modified","additions":110,"deletions":12},
+                {"path":"docs/guides/reviews.md","previous_path":null,"status":"modified","additions":10,"deletions":2}
+            ],"next_cursor":null}),
+            "checks" => json!({"kind":"checks","checks":[
+                {"id":"1","name":"clippy","status":"completed","conclusion":"success","url":"https://github.com/entasis/medousa/runs/1"},
+                {"id":"2","name":"native tests","status":"in_progress","conclusion":null,"url":null}
+            ],"next_cursor":null}),
+            _ => continue,
+        };
+        answer(w, c, result);
+    }
+}
+
+#[test]
+fn provider_patches_keep_their_line_numbers() {
+    let v = hosted::hunks("@@ -3,2 +3,3 @@ fn main\n keep\n-old\n+new\n+added\n\\ No newline");
+    let lines = v["hunks"][0]["lines"].as_array().unwrap();
+    assert_eq!(v["hunks"][0]["new_count"], 3);
+    let numbers: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            (
+                l["kind"].as_str().unwrap(),
+                l["old_line"].as_u64(),
+                l["new_line"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            ("context", Some(3), Some(3)),
+            ("deletion", Some(4), None),
+            ("addition", None, Some(4)),
+            ("addition", None, Some(5)),
+        ]
+    );
+}
+
+#[test]
+fn pull_requests_list_under_forge_and_links_open_them() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    let labels: Vec<_> = w
+        .query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect();
+    assert!(labels.iter().any(|l| l == "GitHub  2"));
+    assert!(labels.iter().any(|l| l == "Native reviews polish"));
+    act(&mut w, Action::HostedMore);
+    let more = hosted_command(&mut w, |k| matches!(k, Kind::HostedRead { .. }));
+    let Kind::HostedRead { query } = &more.kind else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&query.request, medousa_types::ReviewProviderOperation::Inbox { cursor: Some(c), .. } if c == "page2")
+    );
+    // A pasted link resolves; owner/name lists that repository.
+    let s = w.resource::<State>().unwrap();
+    assert!(matches!(
+        hosted::lookup_kind(s, "https://github.com/entasis/medousa/pull/9"),
+        Some(hosted::Lookup::Url(_))
+    ));
+    assert!(matches!(
+        hosted::lookup_kind(s, "entasis/medousa"),
+        Some(hosted::Lookup::Repository(_))
+    ));
+    assert!(hosted::lookup_kind(s, "terminal lifecycle").is_none());
+    assert!(hosted::lookup_kind(s, "https://example.com/a/b").is_none());
+}
+
+#[test]
+fn opening_a_pull_request_reads_it_and_sets_forge_aside() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert!(s.work.is_none() && s.review.is_null());
+    assert_eq!(s.hosted.files.as_ref().unwrap().len(), 2);
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "1 running")
+    );
+    // A file's diff loads when it opens.
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    act(&mut w, Action::HostedFile("docs/guides/reviews.md".into()));
+    let diff = hosted_command(&mut w, |k| matches!(k, Kind::HostedRead { .. }));
+    assert_eq!(read_op(&diff), "diff");
+    answer(
+        &mut w,
+        diff,
+        json!({"kind":"diff","path":"docs/guides/reviews.md","patch":"@@ -1 +1 @@\n-old\n+new","message":null}),
+    );
+    assert!(
+        w.query::<Semantics>()
+            .iter()
+            .any(|(_, s)| s.name.as_deref() == Some("Changes to docs/guides/reviews.md"))
+    );
+    // Opening Forge work again closes the pull request.
+    act(&mut w, Action::Open("work".into()));
+    assert!(w.resource::<State>().unwrap().hosted.open.is_none());
+}
+
+#[test]
+fn answers_are_confirmed_sent_once_and_keep_their_words_on_failure() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    act(&mut w, Action::HostedAsk(hosted::Write::RequestChanges));
+    let s = w.resource::<State>().unwrap();
+    assert!(s.hosted.confirm.is_none(), "a change request needs words");
+    body(&mut w, "Split the view from the state.");
+    act(&mut w, Action::HostedAsk(hosted::Write::RequestChanges));
+    assert!(take_commands(&mut w).is_empty(), "asking writes nothing");
+    act(&mut w, Action::HostedSend);
+    let write = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    let Kind::HostedWrite { mutation, .. } = &write.kind else {
+        unreachable!()
+    };
+    let request = serde_json::to_value(&mutation.request).unwrap();
+    assert_eq!(request["operation"], "submit_review");
+    assert_eq!(request["decision"], "request_changes");
+    assert_eq!(request["revision"], "head41");
+    assert_eq!(request["body"], "Split the view from the state.");
+    // While it is out, nothing else is sent.
+    act(&mut w, Action::HostedAsk(hosted::Write::Approve));
+    act(&mut w, Action::HostedSend);
+    assert!(
+        take_commands(&mut w)
+            .iter()
+            .all(|c| !matches!(c.kind, Kind::HostedWrite { .. }))
+    );
+    apply(
+        &mut w,
+        Update {
+            command: write,
+            result: Err("Pull request head changed".into()),
+        },
+    );
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.hosted.message, "Pull request head changed");
+    assert_eq!(s.draft.body, "Split the view from the state.");
+    assert!(s.hosted.writing.is_none());
+}
+/// For pictures: switch the open pull request to a lens, with a diff open.
+pub(crate) fn show_lens(w: &mut World, lens: &str) {
+    let lens = match lens {
+        "changes" => hosted::Lens::Changes,
+        "checks" => hosted::Lens::Checks,
+        _ => hosted::Lens::Discussion,
+    };
+    act(w, Action::HostedLens(lens));
+    if lens == hosted::Lens::Changes {
+        act(
+            w,
+            Action::HostedFile("apps/medousa-native/src/reviews_view.rs".into()),
+        );
+        let diff = hosted_command(w, |k| matches!(k, Kind::HostedRead { .. }));
+        let patch = format!(
+            "@@ -10,3 +10,12 @@ fn render\n context();\n-old_row();\n{}",
+            (1..=10)
+                .map(|i| format!("+let row_{i} = nav(w, q, s, title, meta);\n"))
+                .collect::<String>()
+        );
+        answer(
+            w,
+            diff,
+            json!({"kind":"diff","path":"apps/medousa-native/src/reviews_view.rs","patch":patch,"message":null}),
+        );
+    }
+}
+
+#[test]
+fn merging_and_closing_are_confirmed_and_bound_to_the_read_revision() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    for (write, operation, field, value) in [
+        (hosted::Write::Merge("squash"), "merge", "method", "squash"),
+        (hosted::Write::State("close"), "set_state", "state", "close"),
+    ] {
+        act(&mut w, Action::HostedAsk(write));
+        assert!(take_commands(&mut w).is_empty());
+        act(&mut w, Action::HostedSend);
+        let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+        let Kind::HostedWrite { mutation, .. } = &sent.kind else {
+            unreachable!()
+        };
+        let request = serde_json::to_value(&mutation.request).unwrap();
+        assert_eq!(request["operation"], operation);
+        assert_eq!(request[field], value);
+        if operation == "merge" {
+            assert_eq!(request["revision"], "head41");
+        }
+        answer(&mut w, sent, json!({"kind":"updated","message":"Merged."}));
+        // Success reads the pull request again rather than guessing its state.
+        let reads: Vec<_> = take_commands(&mut w);
+        assert!(reads.iter().any(|c| read_op(c) == "get"));
+    }
+}
