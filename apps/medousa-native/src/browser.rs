@@ -27,6 +27,8 @@ struct Tab {
     asleep: bool,
     /// The last page of this tab kept in history.
     seen: String,
+    /// Page zoom, 1 at actual size.
+    zoom: f64,
 }
 impl Tab {
     fn new(id: u64) -> Self {
@@ -40,6 +42,7 @@ impl Tab {
             loading: false,
             asleep: false,
             seen: String::new(),
+            zoom: 1.,
         }
     }
 }
@@ -56,6 +59,9 @@ enum Command {
     Forward,
     Reload,
     Stop,
+    /// Search the page for this text, backwards if asked.
+    Find(String, bool),
+    Zoom(f64),
 }
 #[derive(Clone)]
 enum Action {
@@ -80,6 +86,13 @@ enum Action {
     Step(i32),
     /// The tab at this place; past the end, the last.
     Nth(usize),
+    /// Show the find bar, with what it holds chosen.
+    Find,
+    /// The next match, or the one before.
+    FindNext(bool),
+    FindClose,
+    /// Zoom the page in, out, or back to actual size.
+    Zoom(i32),
     Go,
     Command(Command),
 }
@@ -120,6 +133,17 @@ struct State {
     editing: bool,
     /// The sweep is running.
     sweeping: bool,
+    /// The find bar, its field and what it says about the search.
+    find_bar: Entity,
+    find: Entity,
+    find_note: Entity,
+    finding: bool,
+    /// What the page was last searched for; a search that finds nothing
+    /// says so.
+    sought: String,
+    missed: bool,
+    /// Shows the page zoom when it is not actual size; choosing it resets.
+    zoom: Entity,
 }
 fn row(w: &mut World, p: Entity, height: f32) -> Entity {
     let e = w.spawn((Layout {
@@ -132,7 +156,7 @@ fn row(w: &mut World, p: Entity, height: f32) -> Entity {
     set_parent(w, e, p);
     e
 }
-fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width: f32) {
+fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width: f32) -> Entity {
     let mut props = ButtonProps::new(text, HostIntent::Command(key));
     props.variant = ButtonVariant::Quiet;
     props.name = Some(match &action {
@@ -144,6 +168,10 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
         Action::Command(Command::Forward) => "Forward".into(),
         Action::Command(Command::Reload) => "Reload page".into(),
         Action::Command(Command::Stop) => "Stop loading".into(),
+        Action::FindNext(false) => "Next match".into(),
+        Action::FindNext(true) => "Previous match".into(),
+        Action::FindClose => "Done finding".into(),
+        Action::Zoom(_) => "Actual size".into(),
         _ => text.into(),
     });
     let icon = match &action {
@@ -154,6 +182,9 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
         Action::Command(Command::Forward) => Some(Icon::ChevronRight),
         Action::Command(Command::Reload) => Some(Icon::RefreshCw),
         Action::Command(Command::Stop) => Some(Icon::X),
+        Action::FindNext(false) => Some(Icon::ChevronDown),
+        Action::FindNext(true) => Some(Icon::ChevronUp),
+        Action::FindClose => Some(Icon::X),
         _ => None,
     };
     let handle = if let Some(icon) = icon {
@@ -167,6 +198,8 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
             Action::Command(Command::Forward) => Some(Keystroke::character(']')),
             Action::Command(Command::Reload) => Some(Keystroke::character('r')),
             Action::Command(Command::Stop) => Some(Keystroke::character('.')),
+            Action::FindNext(false) => Some(Keystroke::character('g')),
+            Action::FindNext(true) => Some(Keystroke::character('g').shift()),
             _ => None,
         };
         let platform = w
@@ -194,6 +227,7 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
     w.get_mut::<Label>(handle.label).unwrap().overflow = TextOverflow::Ellipsis;
     w.insert(e, action);
     w.insert(e, ActivationHandler(activate));
+    e
 }
 pub fn mount(w: &mut World, parent: Entity) {
     let root = w.spawn((Layout {
@@ -313,6 +347,15 @@ pub fn mount(w: &mut World, parent: Entity) {
         .cloned()
         .unwrap_or_default();
     w.insert(address, theme.typography(Typography::Label));
+    let zoom = button(w, address_frame, "100%", Action::Zoom(0), 0x42520009, 52.);
+    w.insert(zoom, Hidden);
+    w.insert(
+        zoom,
+        Align {
+            items: Items::Center,
+            justify: Justify::Center,
+        },
+    );
     let spacer = w.spawn((Layout {
         width: Size::Fill,
         height: Size::Px(1.),
@@ -321,6 +364,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     set_parent(w, spacer, bar);
     button(w, bar, "", Action::Ask, 0x42520005, 32.);
     button(w, bar, "", Action::New, 0x4252ffff, 32.);
+    let (find_bar, find, find_note) = find_bar(w, root);
     // Loading: a short bar sweeps along a hairline track.
     let progress = w.spawn((Layout {
         width: Size::Fill,
@@ -379,8 +423,104 @@ pub fn mount(w: &mut World, parent: Entity) {
         dirty: true,
         editing: false,
         sweeping: false,
+        find_bar,
+        find,
+        find_note,
+        finding: false,
+        sought: String::new(),
+        missed: false,
+        zoom,
     });
     sync(w);
+}
+/// Find in page: a field, what the search found, and the way through it.
+/// Hidden until ⌘F.
+fn find_bar(w: &mut World, root: Entity) -> (Entity, Entity, Entity) {
+    let bar = row(w, root, 44.);
+    w.get_mut::<Layout>(bar).unwrap().gap = 2.;
+    w.insert(
+        bar,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    crate::native_style::plane(w, bar, crate::native_style::navigation());
+    w.insert(bar, Hidden);
+    let frame = w.spawn((Layout {
+        width: Size::Px(260.),
+        height: Size::Px(32.),
+        ..Layout::row()
+    },));
+    set_parent(w, frame, bar);
+    crate::native_style::plane(w, frame, crate::native_style::raised());
+    w.insert(frame, Radius(10.));
+    w.insert(
+        frame,
+        crate::native_style::SemanticBorder(crate::native_style::stroke()),
+    );
+    let color = crate::native_style::color(w, crate::native_style::stroke());
+    w.insert(frame, Border { color, width: 1. });
+    let field = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            padding: 6.,
+            ..Layout::row()
+        },
+        Label::new(""),
+        TextField,
+        Focusable,
+        Placeholder::new("Find in page"),
+        Semantics {
+            name: Some("Find in page".into()),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, field, frame);
+    let theme = w
+        .resource::<rndr_ui::UiTheme>()
+        .cloned()
+        .unwrap_or_default();
+    w.insert(field, theme.typography(Typography::Label));
+    button(w, bar, "", Action::FindNext(true), 0x42520006, 28.);
+    button(w, bar, "", Action::FindNext(false), 0x42520007, 28.);
+    let note = rndr_ui::text(w, bar, "", Typography::Secondary).unwrap();
+    let spacer = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Px(1.),
+        ..Layout::row()
+    },));
+    set_parent(w, spacer, bar);
+    button(w, bar, "", Action::FindClose, 0x42520008, 28.);
+    (bar, field, note)
+}
+/// Page zoom steps, as other browsers take them.
+const ZOOMS: [f64; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.,
+];
+/// The zoom one step in or out from `now`; `0` is actual size.
+fn zoom_step(now: f64, step: i32) -> f64 {
+    match step {
+        0 => 1.,
+        s if s > 0 => ZOOMS
+            .into_iter()
+            .find(|z| *z > now + 0.001)
+            .unwrap_or(ZOOMS[ZOOMS.len() - 1]),
+        _ => ZOOMS
+            .into_iter()
+            .rev()
+            .find(|z| *z < now - 0.001)
+            .unwrap_or(ZOOMS[0]),
+    }
+}
+/// A page is in front, so zoom keys zoom it rather than Medousa's reading
+/// text.
+pub fn owns_zoom(w: &World) -> bool {
+    crate::surfaces::effective(w) == crate::surfaces::SurfaceId::Web
+        && w.resource::<State>().is_some_and(|s| {
+            !s.shown && s.tabs.iter().any(|t| t.id == s.active && !t.url.is_empty())
+        })
 }
 /// Width of the loading sweep, in points.
 const SWEEP: f32 = 120.;
@@ -546,6 +686,9 @@ fn perform(w: &mut World, action: Action) {
                 }
                 let url = t.url.clone();
                 s.active = id;
+                // An open find bar searches the page now in front.
+                s.sought.clear();
+                s.missed = false;
                 show_address(w, s.address, &url);
                 s.dirty = true;
             }
@@ -570,6 +713,8 @@ fn perform(w: &mut World, action: Action) {
             // The tab that took its place comes forward, else the one before.
             if !s.tabs.iter().any(|t| t.id == s.active) {
                 s.active = s.tabs[at.min(s.tabs.len() - 1)].id;
+                s.sought.clear();
+                s.missed = false;
             }
             let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
             show_address(w, s.address, &t.url);
@@ -731,6 +876,62 @@ fn perform(w: &mut World, action: Action) {
             }
             s.dirty = true;
         }
+        Action::Find => {
+            if !s.tabs.iter().any(|t| t.id == s.active && !t.url.is_empty()) {
+                return;
+            }
+            s.finding = true;
+            // Shown first: a hidden field can't take the keys.
+            w.remove::<Hidden>(s.find_bar);
+            let text = w
+                .get::<Label>(s.find)
+                .map(|l| l.text.clone())
+                .unwrap_or_default();
+            let _ = request_focus(w, s.find);
+            w.insert(
+                s.find,
+                Caret {
+                    index: text.len(),
+                    anchor: 0,
+                },
+            );
+            s.dirty = true;
+        }
+        Action::FindNext(back) => {
+            let text = w
+                .get::<Label>(s.find)
+                .map(|l| l.text.clone())
+                .unwrap_or_default();
+            if !s.finding || text.is_empty() {
+                w.insert_resource(s);
+                perform(w, Action::Find);
+                return;
+            }
+            s.sought = text.clone();
+            s.commands.push((s.active, Command::Find(text, back)));
+        }
+        Action::FindClose => {
+            s.finding = false;
+            s.missed = false;
+            if let Some(focus) = w.resource_mut::<Focus>()
+                && focus.entity == Some(s.find)
+            {
+                focus.entity = None;
+            }
+            s.dirty = true;
+        }
+        Action::Zoom(step) => {
+            let Some(t) = s
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == s.active && !t.url.is_empty())
+            else {
+                return;
+            };
+            t.zoom = zoom_step(t.zoom, step);
+            s.commands.push((s.active, Command::Zoom(t.zoom)));
+            s.dirty = true;
+        }
         Action::Command(c) => {
             let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
             let available = match c {
@@ -738,7 +939,7 @@ fn perform(w: &mut World, action: Action) {
                 Command::Forward => t.forward,
                 Command::Stop => t.loading,
                 Command::Reload => !t.url.is_empty(),
-                Command::Navigate(_) => true,
+                Command::Navigate(_) | Command::Find(..) | Command::Zoom(_) => true,
             };
             if available {
                 s.commands.push((s.active, c));
@@ -1118,6 +1319,22 @@ pub fn keyboard(w: &mut World) {
     {
         return;
     }
+    // The keymap has already read ⌘+ and ⌘−; with a page in front they
+    // zoom the page, and reading zoom leaves them alone.
+    if owns_zoom(w) {
+        let fired = w
+            .resource::<KeymapFired>()
+            .map(|k| k.actions.clone())
+            .unwrap_or_default();
+        for action in fired {
+            match action.as_str() {
+                "reading.zoom-in" => perform(w, Action::Zoom(1)),
+                "reading.zoom-out" => perform(w, Action::Zoom(-1)),
+                "reading.zoom-reset" => perform(w, Action::Zoom(0)),
+                _ => {}
+            }
+        }
+    }
     let platform = w
         .resource::<Platform>()
         .copied()
@@ -1138,6 +1355,8 @@ pub fn keyboard(w: &mut World) {
                 let _ = n;
                 kept.push(event);
             }
+            // Return goes through matches only from the find field.
+            Some(Key::Enter(_)) if !in_find(w) => kept.push(event),
             // Holding a key steps once; only moving keeps going.
             Some(key) if !event.repeat || matches!(key, Key::Step(_) | Key::Move(_)) => {
                 press(w, key);
@@ -1166,6 +1385,13 @@ enum Key {
     Step(i32),
     Nth(usize),
     Move(i32),
+    /// Return in the find field, with ⇧ to go back.
+    Enter(bool),
+}
+/// The find field has the keys.
+fn in_find(w: &World) -> bool {
+    w.resource::<State>()
+        .is_some_and(|s| w.resource::<Focus>().and_then(|f| f.entity) == Some(s.find))
 }
 /// Suggestions are up and the address has the keys.
 fn choosing(w: &World) -> bool {
@@ -1213,6 +1439,22 @@ fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
     if Keystroke::named(NamedKey::Escape).matches(event, platform) {
         return Some(Key::Escape);
     }
+    if Keystroke::named(NamedKey::Enter)
+        .shift()
+        .matches(event, platform)
+    {
+        return Some(Key::Enter(true));
+    }
+    if Keystroke::named(NamedKey::Enter).matches(event, platform) {
+        return Some(Key::Enter(false));
+    }
+    if Keystroke::character('g')
+        .primary()
+        .shift()
+        .matches(event, platform)
+    {
+        return Some(Key::Plain(|| Action::FindNext(true)));
+    }
     if primary('l') {
         return Some(Key::Address);
     }
@@ -1222,6 +1464,8 @@ fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
     }
     [
         ('t', Key::Plain(|| Action::New)),
+        ('f', Key::Plain(|| Action::Find)),
+        ('g', Key::Plain(|| Action::FindNext(false))),
         ('w', Key::Act(Action::Close)),
         ('r', Key::Act(|_| Action::Command(Command::Reload))),
         ('[', Key::Act(|_| Action::Command(Command::Back))),
@@ -1236,7 +1480,7 @@ fn press(w: &mut World, key: Key) {
     let Some(s) = w.resource::<State>() else {
         return;
     };
-    let (active, address) = (s.active, s.address);
+    let (active, address, finding) = (s.active, s.address, s.finding);
     let editing = w.resource::<Focus>().and_then(|f| f.entity) == Some(address);
     match key {
         Key::Address => {
@@ -1251,7 +1495,10 @@ fn press(w: &mut World, key: Key) {
             }
             sync(w);
         }
+        // Then it puts the find bar away.
+        Key::Escape if finding => perform(w, Action::FindClose),
         Key::Escape => perform(w, Action::Command(Command::Stop)),
+        Key::Enter(back) => perform(w, Action::FindNext(back)),
         Key::Act(make) => perform(w, make(active)),
         Key::Plain(make) => perform(w, make()),
         Key::Step(n) => perform(w, Action::Step(n)),
@@ -1353,7 +1600,32 @@ pub fn update(w: &mut World) {
     if events::<Submitted>(w).iter().any(|e| e.entity == s.address) {
         perform(w, Action::Go);
     }
+    find_as_you_type(w);
     sync(w);
+}
+/// The page is searched as you type; clearing the field clears what it said.
+fn find_as_you_type(w: &mut World) {
+    let Some(s) = w.resource::<State>() else {
+        return;
+    };
+    if !s.finding {
+        return;
+    }
+    let text = w
+        .get::<Label>(s.find)
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    if text == s.sought {
+        return;
+    }
+    if text.is_empty() {
+        let s = w.resource_mut::<State>().unwrap();
+        s.sought.clear();
+        s.missed = false;
+        s.dirty = true;
+        return;
+    }
+    perform(w, Action::FindNext(false));
 }
 /// Browser-only styling on RNDR's semantic strip; interaction stays RNDR-owned.
 pub fn layout(w: &mut World) {
@@ -1501,6 +1773,24 @@ fn sync(w: &mut World) {
             },
         );
         w.get_mut::<Label>(s.status).unwrap().text = t.status.clone();
+        if s.finding {
+            w.remove::<Hidden>(s.find_bar);
+        } else {
+            w.insert(s.find_bar, Hidden);
+        }
+        w.get_mut::<Label>(s.find_note).unwrap().text =
+            if s.missed { "No matches" } else { "" }.into();
+        if (t.zoom - 1.).abs() < 0.001 || t.url.is_empty() {
+            w.insert(s.zoom, Hidden);
+        } else {
+            w.remove::<Hidden>(s.zoom);
+            let percent = format!("{}%", (t.zoom * 100.).round());
+            let parent = w.get::<Parent>(s.zoom).unwrap().entity;
+            let mut props = ButtonProps::new(&percent, HostIntent::Command(0x42520009));
+            props.variant = ButtonVariant::Quiet;
+            props.name = Some(format!("Zoomed to {percent} · actual size"));
+            Button::mount(w, parent, UiId(0x42520009), props).unwrap();
+        }
         // Routine loading/ready text is not an extra toolbar row.
         if t.status.starts_with("Enter ") || t.status == "Loading…" || t.status == "Ready" {
             w.insert(s.status, Hidden);
@@ -1677,6 +1967,8 @@ impl Host {
                     b.stop();
                     Ok(())
                 }
+                Command::Find(text, back) => b.find(&text, back),
+                Command::Zoom(zoom) => b.set_zoom(zoom),
             };
             if let Err(error) = result {
                 if let Some(t) = s.tabs.iter_mut().find(|t| t.id == id) {
@@ -1748,6 +2040,13 @@ impl Host {
                             {
                                 replace_field_text(w, s.address, &site_name(&t.url));
                             }
+                            s.dirty = true;
+                        }
+                    }
+                    BrowserEvent::Found { text, found } => {
+                        // Only the latest search of the page in front speaks.
+                        if *id == s.active && text == s.sought && s.missed == found {
+                            s.missed = !found;
                             s.dirty = true;
                         }
                     }
@@ -2434,11 +2733,28 @@ mod tests {
             (1200, 850, true, "page"),
             (1200, 850, true, "tabs"),
             (760, 540, false, "tabs-narrow"),
+            (1200, 850, true, "find"),
+            (760, 540, false, "find-narrow"),
             (1200, 850, true, "start"),
             (1200, 850, true, "suggest"),
             (1200, 850, false, "start-light"),
         ] {
+            if name == "find" {
+                // Searching a zoomed page for something it doesn't hold.
+                let w = app.world_mut();
+                perform(w, Action::Find);
+                let find = w.resource::<State>().unwrap().find;
+                replace_field_text(w, find, "borrow checker");
+                perform(w, Action::Zoom(1));
+                perform(w, Action::Zoom(1));
+                let s = w.resource_mut::<State>().unwrap();
+                s.sought = "borrow checker".into();
+                s.missed = true;
+                s.dirty = true;
+                sync(w);
+            }
             if name == "start" {
+                perform(app.world_mut(), Action::FindClose);
                 // History and a closed tab to come back to, on a new tab.
                 let w = app.world_mut();
                 let r = w.resource_mut::<Remembered>().unwrap();
@@ -2624,5 +2940,131 @@ mod tests {
         crate::surfaces::select(w, crate::surfaces::SurfaceId::Chat);
         crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
         assert_eq!(w.resource::<State>().unwrap().active, id);
+    }
+    fn sent(w: &World) -> Vec<String> {
+        let s = w.resource::<State>().unwrap();
+        s.commands
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Command::Find(text, back) => Some(format!("find {text} {back}")),
+                Command::Zoom(z) => Some(format!("zoom {z}")),
+                _ => None,
+            })
+            .collect()
+    }
+    #[test]
+    fn find_searches_as_you_type_and_steps_through_matches() {
+        let mut app = paged(&["https://one.test/"]);
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        w.resource_mut::<State>().unwrap().commands.clear();
+        assert_eq!(key(w, KeyEvent::character('f', cmd(false))), 0);
+        let s = w.resource::<State>().unwrap().clone();
+        assert!(s.finding && !w.has::<Hidden>(s.find_bar));
+        assert_eq!(w.resource::<Focus>().unwrap().entity, Some(s.find));
+        replace_field_text(w, s.find, "rust");
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(sent(w), ["find rust false"]);
+        // Return goes on, ⇧Return back, ⌘G and ⇧⌘G the same.
+        let enter = |shift| {
+            KeyEvent::named(
+                NamedKey::Enter,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(key(w, enter(false)), 0);
+        assert_eq!(key(w, enter(true)), 0);
+        assert_eq!(key(w, KeyEvent::character('g', cmd(true))), 0);
+        assert_eq!(
+            sent(w),
+            [
+                "find rust false",
+                "find rust false",
+                "find rust true",
+                "find rust true"
+            ]
+        );
+        // Nothing found says so, once the page answers.
+        w.resource_mut::<State>().unwrap().missed = true;
+        w.resource_mut::<State>().unwrap().dirty = true;
+        sync(w);
+        let note = w.resource::<State>().unwrap().find_note;
+        assert_eq!(w.get::<Label>(note).unwrap().text, "No matches");
+        // Escape puts the bar away; Return in the address is the address's.
+        assert_eq!(
+            key(w, KeyEvent::named(NamedKey::Escape, Modifiers::default())),
+            0
+        );
+        let s = w.resource::<State>().unwrap().clone();
+        assert!(!s.finding && w.has::<Hidden>(s.find_bar));
+        request_focus(w, s.address);
+        assert_eq!(key(w, enter(false)), 1);
+    }
+    #[test]
+    fn find_needs_a_page() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        assert_eq!(key(w, KeyEvent::character('f', cmd(false))), 0);
+        assert!(!w.resource::<State>().unwrap().finding);
+        assert!(!owns_zoom(w));
+    }
+    #[test]
+    fn zoom_keys_zoom_the_page_in_front_and_leave_reading_text_alone() {
+        let mut app = paged(&["https://one.test/", "https://two.test/"]);
+        let w = app.world_mut();
+        w.resource_mut::<State>().unwrap().commands.clear();
+        // The address lets go, so the page is in front.
+        w.resource_mut::<Focus>().unwrap().entity = None;
+        sync(w);
+        assert!(owns_zoom(w));
+        let scale = w.resource::<rndr_ui::UiTheme>().unwrap().reading_scale;
+        let fire = |w: &mut World, action: &str| {
+            w.resource_mut::<KeymapFired>().unwrap().actions = vec![action.into()];
+            crate::native_style::reading_zoom(w);
+            keyboard(w);
+        };
+        fire(w, "reading.zoom-in");
+        fire(w, "reading.zoom-in");
+        let s = w.resource::<State>().unwrap().clone();
+        assert_eq!(s.tabs[1].zoom, 1.25);
+        assert_eq!(s.tabs[0].zoom, 1.);
+        assert!(!w.has::<Hidden>(s.zoom));
+        // The button's text is drawn next frame.
+        app.update();
+        let w = app.world_mut();
+        let mut labels = Vec::new();
+        let mut stack = vec![s.zoom];
+        while let Some(e) = stack.pop() {
+            labels.extend(w.get::<Label>(e).map(|l| l.text.clone()));
+            stack.extend(children_of(w, e));
+        }
+        assert_eq!(labels, ["125%"]);
+        assert_eq!(
+            w.resource::<rndr_ui::UiTheme>().unwrap().reading_scale,
+            scale
+        );
+        // Each tab keeps its own zoom.
+        perform(w, Action::Select(1));
+        assert!(w.has::<Hidden>(s.zoom));
+        perform(w, Action::Select(2));
+        fire(w, "reading.zoom-reset");
+        assert_eq!(sent(w), ["zoom 1.1", "zoom 1.25", "zoom 1"]);
+        assert!(w.has::<Hidden>(s.zoom));
+    }
+    #[test]
+    fn zoom_steps_stop_at_either_end() {
+        assert_eq!(zoom_step(1., 1), 1.1);
+        assert_eq!(zoom_step(1., -1), 0.9);
+        assert_eq!(zoom_step(3., 1), 3.);
+        assert_eq!(zoom_step(0.5, -1), 0.5);
+        assert_eq!(zoom_step(1.3, -1), 1.25);
+        assert_eq!(zoom_step(2., 0), 1.);
     }
 }

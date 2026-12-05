@@ -308,6 +308,10 @@ pub fn install_zoom(world: &mut World) {
 }
 
 pub fn reading_zoom(world: &mut World) {
+    // A web page in front takes the zoom keys for itself.
+    if crate::browser::owns_zoom(world) {
+        return;
+    }
     let actions = world
         .resource::<KeymapFired>()
         .map(|k| k.actions.clone())

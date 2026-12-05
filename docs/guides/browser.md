@@ -46,8 +46,11 @@ existing navigation editor.
   | **⌘[** / **⌘]** | Back / forward |
   | **⌘1**–**⌘8**, **⌘9** | That tab; **⌘9** is always the last |
   | **⌃Tab** / **⌃⇧Tab** | Next / previous tab, wrapping around |
-  | **Esc** | Stop editing the address and put the site back, or stop loading |
+  | **Esc** | Stop editing the address and put the site back, close find, or stop loading |
   | **⇧⌘A** | Ask Medousa about the page in front |
+  | **⌘F** | Find in the page |
+  | **⌘G** / **⇧⌘G** | Next / previous match |
+  | **⌘+** / **⌘−** / **⌘0** | Zoom the page in / out / back to actual size |
 
   Closing the tab in front brings forward the one that took its place.
 - Tabs keep their page state when switching destinations. The page is hidden
@@ -57,6 +60,17 @@ existing navigation editor.
   menu, or **⇧⌘A**) opens a new chat that starts with the page's title and
   address, ready for your question. Only the title and address go into the
   chat; the browser does not read the page for Medousa.
+- **Find in page** (**⌘F**) opens a bar under the toolbar and searches as you
+  type, ignoring case and wrapping at the end. **Enter** and **⇧Enter**, the
+  arrow buttons, or **⌘G** and **⇧⌘G** move between matches; **No matches**
+  says when there are none. **Esc** or **×** closes the bar. Switching tabs
+  searches the page now in front. WebKit does the searching; the page runs no
+  script for it.
+- **⌘+** and **⌘−** zoom the page in front, and **⌘0** returns it to actual
+  size. Each tab keeps its own zoom for as long as it stays open, and the
+  address shows it, such as **125%**, when it isn't actual size. Click that to
+  reset. Elsewhere in Medousa, and on a new tab, the same keys still zoom
+  Medousa's reading text.
 - Your tabs come back after quitting. Each one loads when you first show it,
   so reopening Medousa doesn't load them all at once.
 - As you type in the address, suggestions appear in place of the page: going
@@ -79,8 +93,8 @@ Medousa command bridge, or agent browser-tool access are installed in a page.
 The `native-browser` Cargo feature can be built independently of the private
 WebKit artifact feature. Unsupported builds show an explicit unavailable state.
 
-This initial native view does not implement workshop-world selection,
-find-in-page, or host JavaScript evaluation.
+This initial native view does not implement workshop-world selection or host
+JavaScript evaluation. Find and page zoom are macOS only.
 Login persistence follows the RNDR backend and needs native interactive
 validation; this is not full Tauri-browser parity.
 
