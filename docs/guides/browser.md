@@ -51,7 +51,18 @@ existing navigation editor.
   Closing the tab in front brings forward the one that took its place.
 - Tabs keep their page state when switching destinations. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
-  or intercept those controls. Tabs are not restored after quitting the app.
+  or intercept those controls.
+- Your tabs come back after quitting. Each one loads when you first show it,
+  so reopening Medousa doesn't load them all at once.
+- As you type in the address, suggestions appear in place of the page: going
+  to the address or searching for what you typed first, then tabs already
+  open (**Switch to tab**), then pages from your history. Use **↑** / **↓** to
+  choose and **Enter** to open; **Esc** returns to the page.
+- A new tab, or the address with nothing typed yet, shows the sites you visit
+  most and up to five recently closed tabs. **Clear history** forgets both.
+- History, open tabs and closed tabs are kept only on this device, in
+  Medousa's config folder (`native-browser.json`). They are never sent to a
+  workshop. Up to 1,000 pages are kept, oldest let go first.
 - Downloads require a native save dialog. Uploads require choosing local files
   in a native file dialog. Cancelling selects no files or download destination;
   requests from inactive/covered tabs are cancelled. These are files on the
@@ -64,7 +75,7 @@ The `native-browser` Cargo feature can be built independently of the private
 WebKit artifact feature. Unsupported builds show an explicit unavailable state.
 
 This initial native view does not implement workshop-world selection,
-find-in-page, host JavaScript evaluation, or cross-restart tab restoration.
+find-in-page, or host JavaScript evaluation.
 Login persistence follows the RNDR backend and needs native interactive
 validation; this is not full Tauri-browser parity.
 

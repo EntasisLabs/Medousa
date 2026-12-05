@@ -7,6 +7,9 @@ use rndr_ui::{
     tabs::{TabId, TabSpec, TabStrip, TabStripEvent, TabStripEventKind, TabStripProps},
 };
 use std::time::Duration;
+#[path = "browser_memory.rs"]
+mod memory;
+use memory::Remembered;
 
 const MAX_TABS: usize = 16;
 /// Closed pages ⇧⌘T can bring back.
@@ -20,6 +23,10 @@ struct Tab {
     back: bool,
     forward: bool,
     loading: bool,
+    /// Restored but not yet loaded: it loads when you first show it.
+    asleep: bool,
+    /// The last page of this tab kept in history.
+    seen: String,
 }
 impl Tab {
     fn new(id: u64) -> Self {
@@ -31,8 +38,16 @@ impl Tab {
             back: false,
             forward: false,
             loading: false,
+            asleep: false,
+            seen: String::new(),
         }
     }
+}
+/// A suggestion under the address.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    Go(String),
+    Switch(u64),
 }
 #[derive(Clone)]
 enum Command {
@@ -51,6 +66,14 @@ enum Action {
     Duplicate(u64),
     /// The last closed tab, back where it was.
     Reopen,
+    /// That closed tab, counting from the newest.
+    ReopenAt(usize),
+    /// Open a suggestion.
+    Pick(usize),
+    /// Open this page in the tab in front.
+    Visit(String),
+    /// Forget history and closed tabs.
+    Forget,
     /// The tab `n` places along, wrapping.
     Step(i32),
     /// The tab at this place; past the end, the last.
@@ -75,8 +98,18 @@ struct State {
     /// A thin track under the toolbar while the page loads, and its sweep.
     progress: Entity,
     sweep: Entity,
-    /// What an empty tab shows instead of a blank page.
-    blank: Entity,
+    /// Shown instead of the page on an empty tab, or while you edit the
+    /// address: suggestions, or the pages you go back to.
+    start: Entity,
+    /// What the start view was last built from; it is rebuilt when this changes.
+    start_key: String,
+    /// The start view covers the page.
+    shown: bool,
+    /// What was typed in the address, kept while a suggestion has the keys.
+    typed: String,
+    /// The suggestions offered, and the one Enter takes.
+    picks: Vec<Pick>,
+    pick: usize,
     commands: Vec<(u64, Command)>,
     /// Pages closed, newest last, with the place each tab had.
     closed: Vec<(String, usize)>,
@@ -308,14 +341,15 @@ pub fn mount(w: &mut World, parent: Entity) {
         ..Layout::column()
     },));
     set_parent(w, viewport, root);
-    let blank = crate::native_style::landing(
-        w,
-        viewport,
-        Icon::Globe,
-        "Where to?",
-        "Type an address, or anything to search the web.",
-    )
-    .root;
+    let start = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        ..Layout::column()
+    },));
+    set_parent(w, start, viewport);
+    let mut remembered = Remembered::default();
+    remembered.start();
+    w.insert_resource(remembered);
     w.insert_resource(State {
         tabs: vec![Tab::new(1)],
         active: 1,
@@ -328,7 +362,12 @@ pub fn mount(w: &mut World, parent: Entity) {
         site,
         progress,
         sweep,
-        blank,
+        start,
+        start_key: String::new(),
+        shown: true,
+        typed: String::new(),
+        picks: Vec::new(),
+        pick: 0,
         commands: Vec::new(),
         closed: Vec::new(),
         dirty: true,
@@ -492,9 +531,16 @@ fn perform(w: &mut World, action: Action) {
             let _ = request_focus(w, s.address);
         }
         Action::Select(id) => {
-            if let Some(t) = s.tabs.iter().find(|t| t.id == id) {
+            if let Some(t) = s.tabs.iter_mut().find(|t| t.id == id) {
+                // A tab kept from last time loads when it is first shown.
+                if std::mem::take(&mut t.asleep) {
+                    t.loading = true;
+                    t.status = "Loading…".into();
+                    s.commands.push((id, Command::Navigate(t.url.clone())));
+                }
+                let url = t.url.clone();
                 s.active = id;
-                show_address(w, s.address, &t.url);
+                show_address(w, s.address, &url);
                 s.dirty = true;
             }
         }
@@ -524,10 +570,15 @@ fn perform(w: &mut World, action: Action) {
             s.dirty = true;
         }
         Action::Reload(id) => s.commands.push((id, Command::Reload)),
-        Action::Reopen => {
-            let Some((url, at)) = s.closed.pop() else {
+        Action::Reopen | Action::ReopenAt(_) => {
+            let newest = match action {
+                Action::ReopenAt(n) => s.closed.len().checked_sub(n + 1),
+                _ => s.closed.len().checked_sub(1),
+            };
+            let Some((url, at)) = newest.map(|i| s.closed.remove(i)) else {
                 return;
             };
+            rest(w, s.address);
             // An empty tab in front is used rather than kept.
             let blank = s
                 .tabs
@@ -555,6 +606,40 @@ fn perform(w: &mut World, action: Action) {
             s.active = id;
             show_address(w, s.address, &url);
             s.dirty = true;
+        }
+        Action::Pick(n) => {
+            let Some(pick) = s.picks.get(n).cloned() else {
+                return;
+            };
+            // Chosen: what is opened now is the pick, not what was typed.
+            s.pick = 0;
+            s.picks.clear();
+            w.insert_resource(s);
+            match pick {
+                Pick::Go(url) => perform(w, Action::Visit(url)),
+                Pick::Switch(id) => {
+                    let address = w.resource::<State>().unwrap().address;
+                    rest(w, address);
+                    perform(w, Action::Select(id));
+                }
+            }
+            return;
+        }
+        Action::Visit(url) => {
+            s.pick = 0;
+            s.picks.clear();
+            w.insert_resource(s.clone());
+            replace_field_text(w, s.address, &url);
+            perform(w, Action::Go);
+            return;
+        }
+        Action::Forget => {
+            s.closed.clear();
+            if let Some(r) = w.resource_mut::<Remembered>() {
+                r.memory.history.clear();
+                r.memory.closed.clear();
+            }
+            s.start_key.clear();
         }
         Action::Step(n) => {
             let len = s.tabs.len() as i32;
@@ -588,6 +673,13 @@ fn perform(w: &mut World, action: Action) {
             s.commands.push((tab.id, Command::Navigate(url)));
             s.tabs.insert(i + 1, tab);
             s.dirty = true;
+        }
+        // Enter on a suggestion other than what was typed opens that.
+        Action::Go if s.pick > 0 && s.pick < s.picks.len() => {
+            let n = s.pick;
+            w.insert_resource(s);
+            perform(w, Action::Pick(n));
+            return;
         }
         Action::Go => {
             let raw = w
@@ -635,6 +727,348 @@ fn perform(w: &mut World, action: Action) {
     sync(w);
     frame_wake(w).wake();
 }
+/// Lets go of the address, if it has the keys.
+fn rest(w: &mut World, address: Entity) {
+    if let Some(f) = w.resource_mut::<Focus>()
+        && f.entity == Some(address)
+    {
+        f.entity = None;
+    }
+}
+fn clear(w: &mut World, e: Entity) {
+    for child in children_of(w, e) {
+        despawn(w, child);
+    }
+}
+fn hook(w: &mut World, e: Entity, action: Action) {
+    w.insert(e, action);
+    w.insert(e, ActivationHandler(activate));
+}
+/// The suggestions for what was typed: going there or searching it first,
+/// then tabs already open, then pages from history.
+fn suggestions(
+    s: &State,
+    history: &memory::Memory,
+    typed: &str,
+) -> Vec<(Pick, Icon, String, String)> {
+    let mut out = Vec::new();
+    let Ok(url) = destination(typed) else {
+        return out;
+    };
+    if url.starts_with("https://www.google.com/search?") {
+        out.push((
+            Pick::Go(url),
+            Icon::Search,
+            format!("Search for “{}”", typed.trim()),
+            "Google".into(),
+        ));
+    } else {
+        let site = site_name(&url);
+        out.push((
+            Pick::Go(url.clone()),
+            Icon::Globe,
+            format!("Go to {site}"),
+            url,
+        ));
+    }
+    let lower = typed.trim().to_lowercase();
+    for t in s
+        .tabs
+        .iter()
+        .filter(|t| t.id != s.active && !t.url.is_empty())
+    {
+        if out.len() >= 4 {
+            break;
+        }
+        if format!("{} {}", t.url, t.title)
+            .to_lowercase()
+            .contains(&lower)
+        {
+            out.push((
+                Pick::Switch(t.id),
+                Icon::Layers,
+                t.title.clone(),
+                "Switch to tab".into(),
+            ));
+        }
+    }
+    for v in history.matching(typed, 8) {
+        if out.len() >= 8 {
+            break;
+        }
+        if s.tabs.iter().any(|t| t.url == v.url)
+            || out.iter().any(|(p, ..)| *p == Pick::Go(v.url.clone()))
+        {
+            continue;
+        }
+        let title = if v.title.is_empty() {
+            site_name(&v.url)
+        } else {
+            v.title.clone()
+        };
+        out.push((
+            Pick::Go(v.url.clone()),
+            Icon::Clock,
+            title,
+            site_name(&v.url),
+        ));
+    }
+    out
+}
+/// Shows or hides the start view, and rebuilds it when what it shows changed.
+fn start_view(w: &mut World, s: &mut State) {
+    let focus = w.resource::<Focus>().and_then(|f| f.entity);
+    let in_address = focus == Some(s.address);
+    let within = in_address || focus.is_some_and(|f| crate::surfaces::descendant(w, f, s.start));
+    let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+    let empty = t.url.is_empty();
+    let page = (!empty).then(|| site_name(&t.url));
+    if in_address {
+        let typed = w
+            .get::<Label>(s.address)
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        // Typing again starts from what was typed.
+        if typed != s.typed {
+            s.typed = typed;
+            s.pick = 0;
+        }
+    } else if !within {
+        s.typed.clear();
+        s.pick = 0;
+    }
+    s.shown = empty || within;
+    if s.shown {
+        w.remove::<Hidden>(s.start);
+    } else {
+        w.insert(s.start, Hidden);
+        s.start_key.clear();
+        s.picks.clear();
+        return;
+    }
+    // What was typed only counts while it is the address's own: a page's
+    // own address in the field is not a search.
+    let typed = if within && Some(s.typed.as_str()) != Some(t.url.as_str()) {
+        s.typed.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let remembered = w.resource::<Remembered>();
+    let (history_len, last) = remembered.map_or((0, 0), |r| {
+        (
+            r.memory.history.len(),
+            r.memory.history.last().map_or(0, |v| v.last),
+        )
+    });
+    let titles: String = s.tabs.iter().map(|t| t.title.as_str()).collect();
+    let key = format!(
+        "{typed}|{}|{history_len}|{last}|{}|{titles}|{page:?}",
+        s.pick,
+        s.closed.len()
+    );
+    if key == s.start_key {
+        return;
+    }
+    s.start_key = key;
+    clear(w, s.start);
+    s.picks.clear();
+    let history = w
+        .resource::<Remembered>()
+        .map(|r| r.memory.clone())
+        .unwrap_or_default();
+    if !typed.is_empty() {
+        let found = suggestions(s, &history, &typed);
+        let outer = w.spawn((Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            padding: 16.,
+            ..Layout::column()
+        },));
+        set_parent(w, outer, s.start);
+        w.insert(
+            outer,
+            Align {
+                items: Items::Center,
+                ..Default::default()
+            },
+        );
+        let list = w.spawn((Layout {
+            width: Size::Px(680.),
+            gap: 2.,
+            ..Layout::column()
+        },));
+        set_parent(w, list, outer);
+        if found.is_empty() {
+            let note = rndr_ui::text(
+                w,
+                list,
+                "Only web addresses open here.",
+                Typography::Secondary,
+            )
+            .unwrap();
+            w.get_mut::<Layout>(note).unwrap().width = Size::Fill;
+        }
+        for (i, (pick, icon, title, meta)) in found.into_iter().enumerate() {
+            let id = 0x4254_0000 + i as u64;
+            let h = rndr_ui::controls::NavigationRow::mount(
+                w,
+                list,
+                UiId(id),
+                ButtonProps::new(
+                    format!("{}  {title}", icon.scalar()),
+                    HostIntent::Command(id),
+                ),
+                rndr_ui::controls::NavigationMeta {
+                    selected: i == s.pick,
+                    secondary: Some(meta),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            *w.get_mut::<Layout>(h.root).unwrap() = Layout {
+                width: Size::Fill,
+                height: Size::Px(crate::native_style::ROW_HEIGHT),
+                padding: 0.,
+                ..Layout::column()
+            };
+            w.insert(h.root, Radius(crate::native_style::CONTROL_RADIUS));
+            w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+            crate::native_style::trailing_meta(w, h);
+            hook(w, h.root, Action::Pick(i));
+            s.picks.push(pick);
+        }
+        return;
+    }
+    let l = crate::native_style::landing(
+        w,
+        s.start,
+        Icon::Globe,
+        "Where to?",
+        &match &page {
+            Some(site) => format!("Type an address or a search. Esc goes back to {site}."),
+            None => "Type an address, or anything to search the web.".into(),
+        },
+    );
+    for (i, v) in history.most_visited(8).into_iter().enumerate() {
+        let id = 0x4255_0000 + i as u64;
+        let h = crate::native_style::landing_tile(
+            w,
+            l.actions,
+            id,
+            Icon::Globe,
+            &site_name(&v.url),
+            true,
+        );
+        hook(w, h.root, Action::Visit(v.url.clone()));
+    }
+    if !s.closed.is_empty() {
+        crate::native_style::landing_section(w, l.list, "Recently closed");
+        for (n, (url, _)) in s.closed.iter().rev().take(5).enumerate() {
+            let id = 0x4256_0000 + n as u64;
+            let title = history
+                .history
+                .iter()
+                .rev()
+                .find(|v| v.url == *url && !v.title.is_empty())
+                .map_or_else(|| site_name(url), |v| v.title.clone());
+            let h = crate::native_style::landing_row(w, l.list, id, &title, Some(site_name(url)));
+            hook(w, h.root, Action::ReopenAt(n));
+        }
+    }
+    if !history.history.is_empty() || !s.closed.is_empty() {
+        let id = 0x4257_0000;
+        let mut props = ButtonProps::new("Clear history", HostIntent::Command(id));
+        props.variant = ButtonVariant::Quiet;
+        let h = Button::mount(w, l.list, UiId(id), props).unwrap();
+        hook(w, h.root, Action::Forget);
+    }
+}
+/// Takes in what was kept last time, then keeps what is open now.
+fn remember(w: &mut World) {
+    let loaded = w.resource_mut::<Remembered>().and_then(|r| r.poll());
+    if let Some(memory) = loaded {
+        restore(w, memory);
+    }
+    let Some(s) = w.resource::<State>() else {
+        return;
+    };
+    let tabs: Vec<memory::Kept> = s
+        .tabs
+        .iter()
+        .filter(|t| !t.url.is_empty())
+        .map(|t| memory::Kept {
+            url: t.url.clone(),
+            title: t.title.clone(),
+        })
+        .collect();
+    let active = s
+        .tabs
+        .iter()
+        .filter(|t| !t.url.is_empty())
+        .position(|t| t.id == s.active)
+        .unwrap_or(0);
+    let closed = s.closed.clone();
+    let Some(r) = w.resource_mut::<Remembered>() else {
+        return;
+    };
+    // Nothing open is kept until last time's tabs have been offered back.
+    if r.ready {
+        r.memory.tabs = tabs;
+        r.memory.active = active;
+        r.memory.closed = closed;
+    }
+    r.save();
+}
+/// Last time's tabs come back, asleep, if nothing has been opened since.
+/// The one in front loads when the browser is first shown.
+fn restore(w: &mut World, memory: memory::Memory) {
+    let Some(mut s) = w.resource::<State>().cloned() else {
+        return;
+    };
+    s.closed = memory.closed;
+    let untouched = s.tabs.len() == 1 && s.tabs[0].url.is_empty() && s.commands.is_empty();
+    let kept: Vec<_> = memory
+        .tabs
+        .into_iter()
+        .filter(|k| destination(&k.url).is_ok_and(|u| u == k.url))
+        .take(MAX_TABS)
+        .collect();
+    if untouched && !kept.is_empty() {
+        s.tabs = kept
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut t = Tab::new(i as u64 + 1);
+                t.title = if k.title.is_empty() {
+                    site_name(&k.url)
+                } else {
+                    k.title
+                };
+                t.seen = k.url.clone();
+                t.url = k.url;
+                t.asleep = true;
+                t.status = "Ready".into();
+                t
+            })
+            .collect();
+        s.next = s.tabs.len() as u64 + 1;
+        s.active = s.tabs[memory.active.min(s.tabs.len() - 1)].id;
+        let front = s
+            .tabs
+            .iter()
+            .find(|t| t.id == s.active)
+            .unwrap()
+            .url
+            .clone();
+        let address = s.address;
+        s.dirty = true;
+        w.insert_resource(s);
+        show_address(w, address, &front);
+        sync(w);
+        return;
+    }
+    w.insert_resource(s);
+}
 /// The browser's chords, and Escape. Read while the browser is in front,
 /// before anything else takes the keys; ⌘ chords work while you type in
 /// the address.
@@ -661,8 +1095,13 @@ pub fn keyboard(w: &mut World) {
             .then(|| chord(&event, platform))
             .flatten();
         match found {
-            // Holding a key steps once; only tab-to-tab keeps going.
-            Some(key) if !event.repeat || matches!(key, Key::Step(_)) => {
+            // Arrows move through suggestions, and are left alone otherwise.
+            Some(Key::Move(n)) if !choosing(w) => {
+                let _ = n;
+                kept.push(event);
+            }
+            // Holding a key steps once; only moving keeps going.
+            Some(key) if !event.repeat || matches!(key, Key::Step(_) | Key::Move(_)) => {
                 press(w, key);
                 consumed = true;
             }
@@ -688,6 +1127,15 @@ enum Key {
     Plain(fn() -> Action),
     Step(i32),
     Nth(usize),
+    Move(i32),
+}
+/// Suggestions are up and the address has the keys.
+fn choosing(w: &World) -> bool {
+    w.resource::<State>().is_some_and(|s| {
+        s.shown
+            && !s.picks.is_empty()
+            && w.resource::<Focus>().and_then(|f| f.entity) == Some(s.address)
+    })
 }
 fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
     let primary = |ch| Keystroke::character(ch).primary().matches(event, platform);
@@ -710,6 +1158,12 @@ fn chord(event: &KeyEvent, platform: Platform) -> Option<Key> {
         .matches(event, platform)
     {
         return Some(Key::Step(1));
+    }
+    if Keystroke::named(NamedKey::ArrowDown).matches(event, platform) {
+        return Some(Key::Move(1));
+    }
+    if Keystroke::named(NamedKey::ArrowUp).matches(event, platform) {
+        return Some(Key::Move(-1));
     }
     if Keystroke::named(NamedKey::Escape).matches(event, platform) {
         return Some(Key::Escape);
@@ -757,6 +1211,12 @@ fn press(w: &mut World, key: Key) {
         Key::Plain(make) => perform(w, make()),
         Key::Step(n) => perform(w, Action::Step(n)),
         Key::Nth(n) => perform(w, Action::Nth(n)),
+        Key::Move(n) => {
+            let s = w.resource_mut::<State>().unwrap();
+            let last = s.picks.len().saturating_sub(1) as i32;
+            s.pick = (s.pick as i32 + n).clamp(0, last) as usize;
+            sync(w);
+        }
     }
 }
 fn tab_menu(w: &mut World, id: u64) -> Menu {
@@ -793,8 +1253,16 @@ fn tab_menu(w: &mut World, id: u64) -> Menu {
         .enabled(s.tabs.len() > 1)
 }
 pub fn update(w: &mut World) {
+    remember(w);
     if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
         return;
+    }
+    if let Some(front) = w
+        .resource::<State>()
+        .and_then(|s| s.tabs.iter().find(|t| t.id == s.active && t.asleep))
+        .map(|t| t.id)
+    {
+        perform(w, Action::Select(front));
     }
     let Some(s) = w.resource::<State>().cloned() else {
         return;
@@ -956,11 +1424,6 @@ fn sync(w: &mut World) {
             w.insert(s.tabs_bar, Hidden);
         }
         let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
-        if t.url.is_empty() {
-            w.remove::<Hidden>(s.blank);
-        } else {
-            w.insert(s.blank, Hidden);
-        }
         let (icon, tone, name) = match reqwest::Url::parse(&t.url).ok() {
             None => (Icon::Search, crate::native_style::secondary(), "Search"),
             Some(u) if u.scheme() == "https" => (
@@ -995,6 +1458,7 @@ fn sync(w: &mut World) {
         }
         s.dirty = false;
     }
+    start_view(w, &mut s);
     let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
     // Taking the keys shows the whole address, chosen, ready to replace;
     // letting go shows the site's name again.
@@ -1126,6 +1590,8 @@ impl Host {
         use rndr_browser::{Browser, BrowserEvent, ClientRect, LoadOutcome};
         let active = crate::surfaces::active(w) == crate::surfaces::SurfaceId::Web;
         let visible = active && c.visible && !occluded(w);
+        // The start view covers the page while you edit the address.
+        let covered = w.resource::<State>().is_some_and(|s| s.shown);
         let Some(mut s) = w.resource::<State>().cloned() else {
             return None;
         };
@@ -1171,7 +1637,7 @@ impl Host {
         let mut prompted = false;
         let mut opened = Vec::new();
         for (id, b) in &mut self.browsers {
-            if visible && *id == s.active && rect.w > 0. && rect.h > 0. {
+            if visible && !covered && *id == s.active && rect.w > 0. && rect.h > 0. {
                 if let Ok(bounds) = ClientRect::try_new(rect.x, rect.y, rect.w, rect.h) {
                     if b.set_bounds(bounds).is_ok() {
                         b.show();
@@ -1188,6 +1654,7 @@ impl Host {
                 match event {
                     BrowserEvent::Navigation(nav) => {
                         if let Some(t) = s.tabs.iter_mut().find(|t| t.id == *id) {
+                            let nav_title = nav.title.clone();
                             t.url = nav.url;
                             t.title = if nav.title.is_empty() {
                                 "Browser".into()
@@ -1197,6 +1664,23 @@ impl Host {
                             t.back = nav.can_go_back;
                             t.forward = nav.can_go_forward;
                             t.loading = nav.load == LoadOutcome::Loading;
+                            // A page that finished loading is kept in history
+                            // once; a title that comes later is kept too.
+                            let web = t.url.starts_with("https://") || t.url.starts_with("http://");
+                            if let Some(r) = w.resource_mut::<Remembered>()
+                                && web
+                            {
+                                if nav.load == LoadOutcome::Finished && t.seen != t.url {
+                                    t.seen = t.url.clone();
+                                    r.memory.visit(
+                                        &t.url,
+                                        &nav_title,
+                                        chrono::Utc::now().timestamp(),
+                                    );
+                                } else if t.seen == t.url {
+                                    r.memory.retitle(&t.url, &nav_title);
+                                }
+                            }
                             t.status = match nav.load {
                                 LoadOutcome::Loading => "Loading…",
                                 LoadOutcome::Failed => {
@@ -1465,11 +1949,11 @@ mod tests {
         crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
         let s = w.resource::<State>().unwrap().clone();
         assert!(w.has::<Hidden>(s.tabs_bar));
-        assert!(!w.has::<Hidden>(s.blank));
+        assert!(!w.has::<Hidden>(s.start));
         assert!(w.has::<Hidden>(s.progress));
         replace_field_text(w, s.address, "example.org");
         perform(w, Action::Go);
-        assert!(w.has::<Hidden>(s.blank));
+        assert!(w.has::<Hidden>(s.start));
         // Loading: the sweep runs until the page answers.
         assert!(!w.has::<Hidden>(s.progress));
         assert!(rndr_core::motion::is_playing(
@@ -1479,7 +1963,7 @@ mod tests {
         ));
         perform(w, Action::New);
         assert!(!w.has::<Hidden>(s.tabs_bar));
-        assert!(!w.has::<Hidden>(s.blank));
+        assert!(!w.has::<Hidden>(s.start));
         assert!(w.has::<Hidden>(s.progress));
         perform(w, Action::Close(1));
         assert!(w.has::<Hidden>(s.tabs_bar));
@@ -1633,6 +2117,197 @@ mod tests {
             [(_, Command::Stop)]
         ));
     }
+    fn labels(w: &World) -> Vec<String> {
+        w.query::<Label>()
+            .iter()
+            .map(|(_, l)| l.text.clone())
+            .collect()
+    }
+    #[test]
+    fn history_ranks_pages_you_go_back_to() {
+        let mut m = memory::Memory::default();
+        m.visit("https://www.rust-lang.org/", "Rust", 1);
+        m.visit("https://docs.rs/serde", "serde - Rust", 2);
+        m.visit("https://www.rust-lang.org/learn", "Learn Rust", 3);
+        m.visit("https://docs.rs/serde", "", 4);
+        m.visit("https://docs.rs/serde", "", 5);
+        // One tile per site, the most visited first; a later empty title
+        // keeps the one it had.
+        let most: Vec<_> = m.most_visited(8).iter().map(|v| v.url.clone()).collect();
+        assert_eq!(
+            most,
+            ["https://docs.rs/serde", "https://www.rust-lang.org/learn"]
+        );
+        assert_eq!(m.history.last().unwrap().title, "serde - Rust");
+        // A site starting with what you typed comes first, then by visits.
+        let found: Vec<_> = m
+            .matching("rust", 8)
+            .iter()
+            .map(|v| v.url.clone())
+            .collect();
+        assert_eq!(found[0], "https://www.rust-lang.org/learn");
+        assert_eq!(found.len(), 3);
+        assert!(m.matching("rust learn", 8).len() == 1);
+        assert!(m.matching("  ", 8).is_empty());
+    }
+    #[test]
+    fn last_time_s_tabs_come_back_asleep_and_load_when_shown() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        let memory = memory::Memory {
+            tabs: vec![
+                memory::Kept {
+                    url: "https://one.test/".into(),
+                    title: "One".into(),
+                },
+                memory::Kept {
+                    url: "javascript:alert(1)".into(),
+                    title: "Never".into(),
+                },
+                memory::Kept {
+                    url: "https://two.test/".into(),
+                    title: String::new(),
+                },
+            ],
+            active: 1,
+            closed: vec![("https://gone.test/".into(), 0)],
+            ..Default::default()
+        };
+        restore(w, memory);
+        let s = w.resource::<State>().unwrap();
+        let kept: Vec<_> = s.tabs.iter().map(|t| (t.title.clone(), t.asleep)).collect();
+        assert_eq!(kept, [("One".into(), true), ("two.test".into(), true)]);
+        assert!(
+            s.commands.is_empty(),
+            "nothing loads before the browser is shown"
+        );
+        assert_eq!(s.closed.len(), 1);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        update(w);
+        let s = w.resource::<State>().unwrap();
+        let front = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+        assert_eq!(front.url, "https://two.test/");
+        assert!(matches!(&s.commands[..], [(_, Command::Navigate(u))] if u == "https://two.test/"));
+        assert!(s.tabs[0].asleep);
+        let first = s.tabs[0].id;
+        perform(w, Action::Select(first));
+        assert!(!w.resource::<State>().unwrap().tabs[0].asleep);
+        // What is open is kept for next time.
+        remember(w);
+        let r = w.resource::<Remembered>().unwrap();
+        assert_eq!(r.memory.tabs.len(), 2);
+        assert_eq!(r.memory.active, 0);
+    }
+    #[test]
+    fn typing_suggests_open_tabs_and_history_and_arrows_choose() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        w.insert_resource(Platform::Mac);
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        {
+            let r = w.resource_mut::<Remembered>().unwrap();
+            r.memory
+                .visit("https://www.rust-lang.org/learn", "Learn Rust", 1);
+            r.memory.visit("https://example.org/", "Example", 2);
+        }
+        let s = w.resource::<State>().unwrap().clone();
+        replace_field_text(w, s.address, "docs.rs/rustc");
+        perform(w, Action::Go);
+        key(w, KeyEvent::character('t', cmd(false)));
+        // An empty tab shows the pages you go back to.
+        assert!(labels(w).iter().any(|l| l == "Where to?"));
+        assert!(labels(w).iter().any(|l| l == "rust-lang.org"));
+        replace_field_text(w, s.address, "rust");
+        sync(w);
+        let rows = w.resource::<State>().unwrap().picks.clone();
+        assert_eq!(
+            rows,
+            [
+                Pick::Go(destination("rust").unwrap()),
+                Pick::Switch(1),
+                Pick::Go("https://www.rust-lang.org/learn".into()),
+            ]
+        );
+        // ↓↓ then Enter opens the page from history in this tab.
+        assert_eq!(
+            key(
+                w,
+                KeyEvent::named(NamedKey::ArrowDown, Modifiers::default())
+            ),
+            0
+        );
+        key(
+            w,
+            KeyEvent::named(NamedKey::ArrowDown, Modifiers::default()),
+        );
+        key(
+            w,
+            KeyEvent::named(NamedKey::ArrowDown, Modifiers::default()),
+        );
+        assert_eq!(w.resource::<State>().unwrap().pick, 2);
+        perform(w, Action::Go);
+        let s = w.resource::<State>().unwrap();
+        let front = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+        assert_eq!(front.url, "https://www.rust-lang.org/learn");
+        assert!(!s.shown);
+        let address = s.address;
+        // With nothing suggested, arrows are left alone.
+        assert_eq!(
+            key(
+                w,
+                KeyEvent::named(NamedKey::ArrowDown, Modifiers::default())
+            ),
+            1
+        );
+        // Picking an open tab goes to it instead of opening it twice.
+        request_focus(w, address);
+        sync(w);
+        replace_field_text(w, address, "rustc");
+        sync(w);
+        let n = w
+            .resource::<State>()
+            .unwrap()
+            .picks
+            .iter()
+            .position(|p| *p == Pick::Switch(1))
+            .unwrap();
+        perform(w, Action::Pick(n));
+        let s = w.resource::<State>().unwrap();
+        assert_eq!((s.active, s.tabs.len()), (1, 2));
+    }
+    #[test]
+    fn closed_tabs_wait_on_the_new_tab_page_until_history_is_cleared() {
+        let mut app = crate::ui::app();
+        app.update();
+        let w = app.world_mut();
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        let s = w.resource::<State>().unwrap().clone();
+        replace_field_text(w, s.address, "one.test");
+        perform(w, Action::Go);
+        perform(w, Action::New);
+        replace_field_text(w, s.address, "two.test");
+        perform(w, Action::Go);
+        perform(w, Action::Close(1));
+        perform(w, Action::New);
+        assert!(labels(w).iter().any(|l| l == "Recently closed"));
+        perform(w, Action::ReopenAt(0));
+        let s = w.resource::<State>().unwrap();
+        let front = s.tabs.iter().find(|t| t.id == s.active).unwrap();
+        assert_eq!(front.url, "https://one.test/");
+        assert_eq!(s.tabs.len(), 2, "the empty tab was used");
+        perform(w, Action::Close(s.active));
+        perform(w, Action::New);
+        assert!(labels(w).iter().any(|l| l == "Clear history"));
+        perform(w, Action::Forget);
+        assert!(w.resource::<State>().unwrap().closed.is_empty());
+        assert!(
+            !labels(w)
+                .iter()
+                .any(|l| l == "Recently closed" || l == "Clear history")
+        );
+    }
     #[test]
     fn modals_and_popups_suspend_guest() {
         let mut w = World::new();
@@ -1686,7 +2361,41 @@ mod tests {
             (1200, 850, true, "page"),
             (1200, 850, true, "tabs"),
             (760, 540, false, "tabs-narrow"),
+            (1200, 850, true, "start"),
+            (1200, 850, true, "suggest"),
+            (1200, 850, false, "start-light"),
         ] {
+            if name == "start" {
+                // History and a closed tab to come back to, on a new tab.
+                let w = app.world_mut();
+                let r = w.resource_mut::<Remembered>().unwrap();
+                for (i, (url, title)) in [
+                    ("https://www.rust-lang.org/learn", "Learn Rust"),
+                    ("https://docs.rs/serde", "serde - Rust"),
+                    ("https://github.com/EntasisLabs", "EntasisLabs"),
+                    ("https://news.ycombinator.com/", "Hacker News"),
+                    ("http://localhost:3000/", "Dev server"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    for _ in 0..(5 - i) {
+                        r.memory.visit(url, title, i as i64);
+                    }
+                }
+                let s = w.resource_mut::<State>().unwrap();
+                s.closed.push(("https://news.ycombinator.com/".into(), 1));
+                perform(w, Action::New);
+            }
+            if name == "suggest" {
+                let w = app.world_mut();
+                let address = w.resource::<State>().unwrap().address;
+                request_focus(w, address);
+                sync(w);
+                replace_field_text(w, address, "rust");
+                sync(w);
+                perform_key_down(w);
+            }
             if name == "page" || name == "tabs" {
                 // A page loading, read at rest: its site's name and padlock.
                 let w = app.world_mut();
@@ -1740,6 +2449,9 @@ mod tests {
             )
             .unwrap();
         }
+    }
+    fn perform_key_down(w: &mut World) {
+        press(w, Key::Move(1));
     }
     fn paged(urls: &[&str]) -> App {
         let mut app = crate::ui::app();
