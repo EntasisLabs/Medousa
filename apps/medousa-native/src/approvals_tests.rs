@@ -388,6 +388,84 @@ fn answering_a_card_sends_it_away_and_a_failure_brings_it_back() {
 }
 
 #[test]
+fn an_approved_card_withdraws_and_a_refused_one_can_be_put_away() {
+    let mut app = pending_history_app();
+    let labels = |w: &World, text: &str| {
+        w.query::<Label>()
+            .iter()
+            .filter(|(_, l)| l.text == text)
+            .count()
+    };
+    // Three approvals wait for Start; refusing them now takes the approval back.
+    assert_eq!(labels(app.world(), "Withdraw"), 3);
+    assert_eq!(labels(app.world(), "Deny"), 1);
+    assert_eq!(labels(app.world(), "Dismiss"), 0);
+    let withdraw = app
+        .world()
+        .resource::<Approvals>()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|(_, c)| {
+            matches!(&c.operation, Operation::Proposal { id, verb: ProposalVerb::Deny, .. }
+                if id == "proposal-0")
+        })
+        .map(|(e, _)| *e)
+        .unwrap();
+    assert!(activate(app.world_mut(), withdraw));
+    let command = drain_commands(app.world_mut()).pop().unwrap();
+    apply(
+        app.world_mut(),
+        ApprovalUpdate {
+            command,
+            result: Err("this work has already started; stop it from its thread".into()),
+        },
+    );
+    for _ in 0..4 {
+        app.update();
+    }
+    // The refused card comes back, and can be put away on this device.
+    let dismiss = *app
+        .world()
+        .resource::<Approvals>()
+        .unwrap()
+        .dismiss
+        .keys()
+        .next()
+        .unwrap();
+    assert_eq!(
+        app.world().resource::<Approvals>().unwrap().dismiss.len(),
+        1
+    );
+    let card = app.world().get::<Parent>(dismiss).unwrap().entity;
+    assert!(activate(app.world_mut(), dismiss));
+    assert!(
+        drain_commands(app.world_mut()).is_empty(),
+        "dismissing asks nothing of the daemon"
+    );
+    for _ in 0..60 {
+        app.update();
+    }
+    assert!(app.world().get::<InlineCard>(card).is_none());
+    assert_eq!(app.world().query::<InlineCard>().len(), 3);
+    // A later refresh that still lists it keeps it away.
+    let mut rows = vec![];
+    for index in 0..4 {
+        let mut row = proposal();
+        row.proposal.proposal_id = format!("proposal-{index}");
+        row.binding = None;
+        row.decision = None;
+        decision(&mut row, true);
+        rows.push(row);
+    }
+    apply(app.world_mut(), inbox(rows));
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(app.world().query::<InlineCard>().len(), 3);
+}
+
+#[test]
 #[ignore = "Synthetic pending-inbox Parley/GPU visual acceptance"]
 fn pending_inbox_dark_visual_acceptance() {
     let mut app = pending_history_app();

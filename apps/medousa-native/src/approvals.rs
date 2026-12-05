@@ -97,6 +97,8 @@ struct Session {
     /// Decided requests on their way out: hidden while their answer is in
     /// flight, and back with the error if it fails.
     leaving: HashSet<String>,
+    /// Requests put away on this device after their answer was refused.
+    dismissed: HashSet<String>,
     revision: u64,
 }
 #[derive(Default)]
@@ -104,6 +106,8 @@ struct Approvals {
     sessions: HashMap<String, Session>,
     queue: Vec<ApprovalCommand>,
     actions: HashMap<Entity, ApprovalCommand>,
+    /// Dismiss buttons and the request each puts away.
+    dismiss: HashMap<Entity, String>,
     visible: Option<String>,
     rendered: u64,
     selected: Option<String>,
@@ -427,6 +431,7 @@ pub fn sync(
     }
     state.selected = selected.clone();
     state.actions.clear();
+    state.dismiss.clear();
     state.visible = session.map(str::to_owned);
     state.rendered = revision;
     if let Some(session) = session {
@@ -548,7 +553,8 @@ pub fn sync(
                     },
                 ),
                 (
-                    "Deny".into(),
+                    // Once approved, refusing takes the approval back.
+                    if approved { "Withdraw" } else { "Deny" }.into(),
                     Operation::Proposal {
                         channel: p.request.channel.channel_id.clone(),
                         id: p.proposal_id.clone(),
@@ -601,7 +607,7 @@ pub fn sync(
         let mut selected_found = false;
         for (key, title, mut inline, choices) in cards {
             let pending = s.pending.contains(&key);
-            if pending && s.leaving.contains(&key) {
+            if (pending && s.leaving.contains(&key)) || s.dismissed.contains(&key) {
                 continue;
             }
             let destination = if let Some(detail) = host {
@@ -615,6 +621,14 @@ pub fn sync(
                 }
                 let open = OpenRequest(format!("approval:{key}"), heading.to_owned());
                 let card = inline_card(world, root, &inline, open);
+                // A refused answer can leave a request nobody can settle;
+                // it can at least be put away here.
+                if s.errors.contains_key(&key) && !pending {
+                    let id = serial();
+                    let quiet = controls::ButtonVariant::Quiet;
+                    let button = inline_button(world, card, id, "Dismiss", quiet, true);
+                    state.dismiss.insert(button, key.clone());
+                }
                 // The decision reads right to left: the answer that moves the
                 // request along sits at the edge.
                 for (index, (label, operation)) in choices.iter().enumerate().rev() {
@@ -761,6 +775,25 @@ pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
     let Some(state) = world.resource_mut::<Approvals>() else {
         return false;
     };
+    if let Some(key) = state.dismiss.get(&intent.entity).cloned() {
+        if let Some(s) = state
+            .visible
+            .clone()
+            .and_then(|v| state.sessions.get_mut(&v))
+        {
+            s.dismissed.insert(key);
+            s.revision += 1;
+        }
+        let card = world
+            .get::<Parent>(intent.entity)
+            .map(|p| p.entity)
+            .filter(|card| world.has::<InlineCard>(*card));
+        if let Some(card) = card {
+            world.insert(card, Leaving);
+            crate::native_style::ease(world, card, motion::Prop::Opacity, 0.);
+        }
+        return true;
+    }
     let Some(mut command) = state.actions.get(&intent.entity).cloned() else {
         return false;
     };

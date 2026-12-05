@@ -418,8 +418,12 @@ with the rest scrolling. Each shows what the request asks, a badge for its kind
 to open its thread with the whole request. Answering sends the card away; if the
 answer can't be delivered, the card returns with the reason. **Approve** and
 **Start** remain separate explicit actions: an approved request keeps its card,
-marked approved, until you start it or deny it. Opening, closing or replying to a
-thread never starts work. Historical pending requests remain reviewable and do
+marked approved, until you start it or **Withdraw** the approval. Withdrawing
+works only before the work starts; started work is stopped from its thread. An
+approval that is withdrawn, or that was never started within 24 hours, leaves the
+list on its own. A card whose answer was refused also offers **Dismiss**, which
+puts it away on this device only (until the app restarts) without telling the
+daemon anything. Opening, closing or replying to a thread never starts work. Historical pending requests remain reviewable and do
 not automatically open the side panel. Completed requests retain their
 collaboration history rather than showing obsolete action controls.
 
