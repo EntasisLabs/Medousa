@@ -99,6 +99,8 @@ enum Action {
 impl Component for Action {}
 #[derive(Clone)]
 struct State {
+    /// The whole browser, which the Workspace can borrow for a pane.
+    root: Entity,
     tabs: Vec<Tab>,
     active: u64,
     next: u64,
@@ -401,6 +403,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     remembered.start();
     w.insert_resource(remembered);
     w.insert_resource(State {
+        root,
         tabs: vec![Tab::new(1)],
         active: 1,
         next: 2,
@@ -514,6 +517,46 @@ fn zoom_step(now: f64, step: i32) -> f64 {
             .unwrap_or(ZOOMS[0]),
     }
 }
+/// The browser is on screen: its own destination, or a Workspace pane
+/// showing it.
+pub(crate) fn in_front(w: &World) -> bool {
+    use crate::surfaces::{SurfaceId, active};
+    match active(w) {
+        SurfaceId::Web => true,
+        SurfaceId::Workspace => in_pane(w),
+        _ => false,
+    }
+}
+/// The Workspace has the browser in a pane it is showing.
+fn in_pane(w: &World) -> bool {
+    let Some(mut e) = w.resource::<State>().map(|s| s.root) else {
+        return false;
+    };
+    for _ in 0..128 {
+        if w.has::<Hidden>(e) {
+            return false;
+        }
+        match w.get::<Parent>(e) {
+            Some(p) => e = p.entity,
+            None => return true,
+        }
+    }
+    false
+}
+/// The browser for a Workspace pane: the page in front's title, and the
+/// whole browser, tabs and all.
+pub(crate) fn workspace_item(w: &World) -> Option<(String, Entity)> {
+    let s = w.resource::<State>()?;
+    let t = s.tabs.iter().find(|t| t.id == s.active)?;
+    let title = if t.url.is_empty() {
+        "Browser".to_owned()
+    } else if t.title.trim().is_empty() || t.title == "New tab" {
+        site_name(&t.url)
+    } else {
+        t.title.clone()
+    };
+    Some((title, s.root))
+}
 /// A page is in front, so zoom keys zoom it rather than Medousa's reading
 /// text.
 pub fn owns_zoom(w: &World) -> bool {
@@ -622,9 +665,12 @@ fn destination(raw: &str) -> Result<String, &'static str> {
 /// Returns false when the browser couldn't come forward, such as while a
 /// note has unsaved changes.
 pub(crate) fn open(w: &mut World, raw: &str) -> bool {
-    crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
-    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
-        return false;
+    // Beside a chat in the Workspace, links open in that pane.
+    if !(crate::surfaces::active(w) == crate::surfaces::SurfaceId::Workspace && in_pane(w)) {
+        crate::surfaces::select(w, crate::surfaces::SurfaceId::Web);
+        if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
+            return false;
+        }
     }
     // A page already open comes forward instead of opening twice.
     let open = destination(raw).ok().and_then(|url| {
@@ -654,7 +700,7 @@ pub(crate) fn follow(w: &mut World, url: &str) {
     }
 }
 fn activate(w: &mut World, e: Entity) {
-    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
+    if !in_front(w) {
         return;
     }
     let Some(action) = w.get::<Action>(e).cloned() else {
@@ -1552,7 +1598,7 @@ fn tab_menu(w: &mut World, id: u64) -> Menu {
 }
 pub fn update(w: &mut World) {
     remember(w);
-    if crate::surfaces::active(w) != crate::surfaces::SurfaceId::Web {
+    if !in_front(w) {
         return;
     }
     if let Some(front) = w
@@ -1931,7 +1977,7 @@ impl rndr_render::NativeHost for Host {
 impl Host {
     fn browse(&mut self, w: &mut World, c: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
         use rndr_browser::{Browser, BrowserEvent, ClientRect, LoadOutcome};
-        let active = crate::surfaces::active(w) == crate::surfaces::SurfaceId::Web;
+        let active = in_front(w);
         let visible = active && c.visible && !occluded(w);
         // The start view covers the page while you edit the address.
         let covered = w.resource::<State>().is_some_and(|s| s.shown);

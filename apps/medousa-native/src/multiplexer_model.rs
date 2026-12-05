@@ -55,6 +55,9 @@ pub enum Resource {
         work_id: String,
         workshop_id: String,
     },
+    /// The device browser, with its own tabs. It belongs to this device, not
+    /// a workshop, and there is one of it.
+    Browser,
 }
 impl Resource {
     pub fn kind(&self) -> &'static str {
@@ -67,6 +70,7 @@ impl Resource {
             Self::UntitledCode { .. } => "untitled-code",
             Self::Create { .. } => "create",
             Self::Review { .. } => "review",
+            Self::Browser => "browser",
         }
     }
     pub fn to_json(&self) -> Value {
@@ -110,6 +114,7 @@ impl Resource {
                 work_id,
                 workshop_id,
             } => json!({"kind":"review","work_id":work_id,"workshop_id":workshop_id}),
+            Self::Browser => json!({"kind":"browser"}),
         }
     }
     pub fn from_json(v: &Value) -> ModelResult<Self> {
@@ -149,6 +154,7 @@ impl Resource {
                 work_id: text(v, "work_id", MAX_TEXT)?,
                 workshop_id: text(v, "workshop_id", MAX_TEXT)?,
             },
+            "browser" => Self::Browser,
             _ => return Err("Unknown resource kind".into()),
         };
         Ok(result)
@@ -215,6 +221,7 @@ impl Resource {
                 valid(work_id)?;
                 valid(workshop_id)
             }
+            Self::Browser => Ok(()),
         }
     }
 }
@@ -1194,6 +1201,7 @@ mod tests {
                 work_id: "work".into(),
                 workshop_id: "remote".into(),
             },
+            Resource::Browser,
         ];
         let mut m = Multiplexer::default();
         for r in &resources {

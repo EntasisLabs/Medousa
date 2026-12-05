@@ -24,7 +24,7 @@ pub(super) enum Pick {
 }
 
 /// Kind, group label, icon, "new" title, and the fallback to its own view.
-pub(super) const KINDS: [(SurfaceId, &str, Icon, Option<&str>, &str); 6] = [
+pub(super) const KINDS: [(SurfaceId, &str, Icon, Option<&str>, &str); 7] = [
     (
         SurfaceId::Chat,
         "Chats",
@@ -60,6 +60,13 @@ pub(super) const KINDS: [(SurfaceId, &str, Icon, Option<&str>, &str); 6] = [
         Icon::CheckCheck,
         None,
         "Open Reviews…",
+    ),
+    (
+        SurfaceId::Web,
+        "Browser",
+        Icon::Globe,
+        None,
+        "Open Browser…",
     ),
 ];
 

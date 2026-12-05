@@ -53,7 +53,14 @@ existing navigation editor.
   | **⌘+** / **⌘−** / **⌘0** | Zoom the page in / out / back to actual size |
 
   Closing the tab in front brings forward the one that took its place.
-- Tabs keep their page state when switching destinations. The page is hidden
+- Tabs keep their page state when switching destinations.
+- <a id="browse-beside-a-chat-or-review"></a>**Browse beside a chat or
+  review.** In **Workspace**, split a pane and choose **Browser** from **Open
+  or create…**. The browser comes into that pane with its tabs, toolbar and
+  keys, and web links you follow in the chat beside it open there instead of
+  switching to the Browser destination. There is one browser: going to the
+  **Browser** destination brings it back there, and returning to Workspace puts
+  it back in its pane. The page is hidden
   while another destination, modal, or host popup is active so it cannot cover
   or intercept those controls.
 - **Ask Medousa about this page** (the sparkles button beside **+**, a tab's

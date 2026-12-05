@@ -173,7 +173,7 @@ conversation, note, file, review, canvas, or shell.
   appear under **Recently opened**.
 - Use **Split right** / **Split down** to add groups, or drag a tab to a group's
   edge to split. Drag tabs within or between groups to reorder or move them.
-  Groups can mix chat, shell, note, code, review, and Create tabs. Split sashes
+  Groups can mix chat, shell, note, code, review, Create, and Browser tabs. Split sashes
   resize nested groups. **Zoom / restore pane** temporarily expands the focused
   group without changing the arrangement. The pane glides between its place and
   the whole desktop, unless the system's reduced-motion setting is on.
@@ -201,6 +201,12 @@ new-chat/new-shell draft remains explicit rather than creating a replacement or
 opening a same-named file elsewhere. **Open resource** retries. If that content
 kind is bound to another workshop, first choose the owning workshop in its focused
 view and return; existing unsaved-edit guards still apply.
+
+The device browser can sit in a pane too: choose **Browser** in **Open or
+create…**, for example beside a chat or a review. It is the same browser as the
+**Browser** destination, with its tabs, and it belongs to this device rather
+than a workshop, so its pane reads **This device**. See
+[Browser surfaces](browser.md#browse-beside-a-chat-or-review).
 
 Create and Reviews currently expose their canonical open document/review, rather
 than multiple independent simultaneous editors of that kind. Switching that

@@ -964,7 +964,7 @@ fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
         "{popup:?}"
     );
     let tabs = children_of(app.world(), h.header);
-    assert_eq!(tabs.len(), 7);
+    assert_eq!(tabs.len(), 8);
     let list = *app.world().get::<Rect>(h.list).unwrap();
     for tab in tabs {
         let rect = app.world().get::<Rect>(tab).unwrap();
@@ -977,7 +977,7 @@ fn workspace_picker_moves_between_categories_scoped_items_and_global_search() {
         (NamedKey::Tab, Some(SurfaceId::Terminal)),
         (NamedKey::ArrowLeft, Some(SurfaceId::Chat)),
         (NamedKey::ArrowLeft, None),
-        (NamedKey::ArrowLeft, Some(SurfaceId::Reviews)),
+        (NamedKey::ArrowLeft, Some(SurfaceId::Web)),
     ] {
         let key = KeyEvent::named(key, Modifiers::default());
         let input = app.world_mut().resource_mut::<Input>().unwrap();
@@ -1868,4 +1868,76 @@ fn headers_stay_clear_of_the_traffic_lights_while_a_pane_glides() {
             }
         }
     }
+}
+
+#[test]
+fn the_device_browser_opens_in_a_pane_beside_a_chat() {
+    let mut app = fixture();
+    let a = chat(&mut app, "session-a", "draft");
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    // Offered like anything else that can go in a pane.
+    let picks = picker::ids(app.world(), None);
+    assert!(
+        picks
+            .iter()
+            .any(|(t, p)| t == "Browser" && matches!(p, picker::Pick::Open(Resource::Browser, _)))
+    );
+    assert!(picks.iter().any(|(t, _)| t == "Open Browser…"));
+    assert!(!crate::browser::in_front(app.world()));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(Resource::Browser));
+    app.update();
+    let w = app.world();
+    let (_, root) = crate::browser::workspace_item(w).unwrap();
+    let bodies: Vec<_> = w
+        .resource::<State>()
+        .unwrap()
+        .chrome
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .map(|g| g.body)
+        .collect();
+    assert!(bodies.iter().any(|b| surfaces::descendant(w, root, *b)));
+    assert!(bodies.iter().any(|b| surfaces::descendant(w, a.root, *b)));
+    assert!(crate::browser::in_front(w));
+    assert_eq!(surfaces::effective(w), SurfaceId::Web);
+    // A link followed here loads in the pane; the Workspace stays.
+    assert!(crate::browser::open(
+        app.world_mut(),
+        "https://example.org/"
+    ));
+    assert_eq!(surfaces::active(app.world()), SurfaceId::Workspace);
+    let (title, _) = crate::browser::workspace_item(app.world()).unwrap();
+    assert_eq!(title, "example.org");
+    // Leaving gives the browser back to its own destination.
+    surfaces::select(app.world_mut(), SurfaceId::Chat);
+    app.update();
+    assert!(!crate::browser::in_front(app.world()));
+    surfaces::select(app.world_mut(), SurfaceId::Web);
+    app.update();
+    assert!(crate::browser::in_front(app.world()));
+    assert_eq!(
+        title,
+        crate::browser::workspace_item(app.world()).unwrap().0
+    );
+}
+
+#[test]
+#[ignore = "GPU acceptance; writes verification/workspace-browser.png"]
+fn browser_beside_chat_visual_acceptance() {
+    let mut app = fixture();
+    let a = chat(
+        &mut app,
+        "session-a",
+        "What does this page say about lifetimes?",
+    );
+    enter(&mut app);
+    command(&mut app, Action::Open(a.resource.clone()));
+    command(&mut app, Action::Split(Edge::Right));
+    command(&mut app, Action::Open(Resource::Browser));
+    crate::browser::open(app.world_mut(), "https://doc.rust-lang.org/book/");
+    ui::visual_tests::render_sized(&mut app, "workspace-browser", 1400, 860);
 }
