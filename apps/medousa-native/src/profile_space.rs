@@ -32,6 +32,12 @@ const ME: f64 = 30.;
 /// Facts circle close in. Preferences sit outside the people.
 const FACTS: f64 = 62.;
 const PREFERENCES: f64 = 210.;
+/// Notes tied to no session sit on a ring outside the preferences.
+const NOTE_RING: f64 = 250.;
+/// Notes placed at once: the ones tied to a session first, then the newest.
+const NOTES_SHOWN: usize = 60;
+/// The parts of how a memory felt, in posture order.
+pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy", "ψ"];
 /// Memories sit on orbits squashed this much top to bottom.
 const SQUASH: f64 = 0.72;
 const MEMORY_ZOOM: f64 = 6.;
@@ -69,6 +75,8 @@ pub(super) enum Item {
     Entry(String),
     Session(String),
     Moment(String),
+    /// A note, by its path in the vault.
+    Note(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +109,8 @@ struct Group {
     body: usize,
     orbit: f64,
     moments: Vec<usize>,
+    /// Notes written in this session.
+    notes: Vec<usize>,
     newest: DateTime<Utc>,
 }
 
@@ -160,7 +170,7 @@ fn clip(s: &str, n: usize) -> String {
     out
 }
 
-fn build(entries: &[Entry], nodes: &[LocusNodeSummary]) -> Scene {
+fn build(entries: &[Entry], nodes: &[LocusNodeSummary], notes: &[VaultNoteSummary]) -> Scene {
     let mut bodies = vec![Body {
         item: Item::Me,
         at: [0., 0.],
@@ -241,7 +251,7 @@ fn build(entries: &[Entry], nodes: &[LocusNodeSummary]) -> Scene {
         .map(|(_, m)| size(m.len() as f64).2)
         .fold(66., f64::max);
     let spacing = widest * 1.15;
-    let start = PREFERENCES + 40. + widest;
+    let start = NOTE_RING + 30. + widest;
     let mut groups = vec![];
     for (i, (id, moments)) in sessions.into_iter().enumerate() {
         let count = moments.len() as f64;
@@ -313,10 +323,131 @@ fn build(entries: &[Entry], nodes: &[LocusNodeSummary]) -> Scene {
             body,
             orbit,
             moments: members,
+            notes: vec![],
             newest,
         });
     }
-    Scene { bodies, groups }
+    let mut scene = Scene { bodies, groups };
+    place_notes(&mut scene, notes);
+    scene
+}
+
+/// The session a note was written in, from its `chat:` tag: the session
+/// whose id starts with the longest such prefix.
+fn note_session<'a>(note: &VaultNoteSummary, ids: &[&'a str]) -> Option<&'a str> {
+    note.tags
+        .iter()
+        .filter_map(|t| {
+            t.trim()
+                .to_lowercase()
+                .strip_prefix("chat:")
+                .map(|p| p.trim().to_string())
+        })
+        .filter(|p| !p.is_empty())
+        .flat_map(|p| {
+            let n = p.len();
+            ids.iter()
+                .filter(move |id| id.to_lowercase().starts_with(&p))
+                .map(move |id| (*id, n))
+                .collect::<Vec<_>>()
+        })
+        .max_by_key(|(_, n)| *n)
+        .map(|(id, _)| id)
+}
+
+/// Notes as small pages: beside the session they were written in, on its
+/// outer edge, or on a ring of their own around the person.
+fn place_notes(scene: &mut Scene, notes: &[VaultNoteSummary]) {
+    let ids: Vec<String> = scene.groups.iter().map(|g| g.id.clone()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut ranked: Vec<(&VaultNoteSummary, Option<&str>)> =
+        notes.iter().map(|n| (n, note_session(n, &ids))).collect();
+    ranked.sort_by_key(|(n, linked)| (linked.is_none(), std::cmp::Reverse(n.modified_at_utc)));
+    ranked.truncate(NOTES_SHOWN);
+    let loose = ranked.iter().filter(|(_, l)| l.is_none()).count().max(1) as f64;
+    let mut k = 0.;
+    for (note, linked) in ranked {
+        let s = seed(&note.path);
+        let (at, host) = match linked.and_then(|id| scene.groups.iter().position(|g| g.id == id)) {
+            Some(g) => {
+                let group = &scene.groups[g];
+                let c = scene.bodies[group.body].at;
+                let a = s * TAU + group.notes.len() as f64 * GOLDEN + std::f64::consts::PI;
+                let r = group.orbit + 18.;
+                ([c[0] + a.cos() * r, c[1] + a.sin() * r * SQUASH], Some(g))
+            }
+            None => {
+                let a = 2. + k / loose * TAU;
+                k += 1.;
+                ([a.cos() * NOTE_RING, a.sin() * NOTE_RING], None)
+            }
+        };
+        let i = scene.bodies.len();
+        scene.bodies.push(Body {
+            item: Item::Note(note.path.clone()),
+            at,
+            r: 5.,
+            tint: Tint::Hue(Token::HueOrange),
+            label: clip(
+                if note.title.trim().is_empty() {
+                    &note.path
+                } else {
+                    &note.title
+                },
+                32,
+            ),
+            detail: "Note".into(),
+            seed: s,
+            drift: 2.,
+            host: host.map(|g| scene.groups[g].body),
+            trust: None,
+        });
+        if let Some(g) = host {
+            scene.groups[g].notes.push(i);
+        }
+    }
+}
+
+/// The strongest part of how a memory felt.
+fn strongest(t: Tint) -> Option<usize> {
+    let Tint::Posture(p) = t else {
+        return None;
+    };
+    let w = weights(p);
+    (0..5).max_by(|a, b| w[*a].total_cmp(&w[*b]))
+}
+
+/// How much body `i` shows under the feeling filter: memories that felt
+/// mostly some other way fade, and so do sessions with none that match.
+fn felt_shows(scene: &Scene, i: usize, felt: Option<usize>) -> bool {
+    let Some(part) = felt else {
+        return true;
+    };
+    let b = &scene.bodies[i];
+    match &b.item {
+        Item::Moment(_) => strongest(b.tint) == Some(part),
+        Item::Session(_) => scene.groups.iter().find(|g| g.body == i).is_some_and(|g| {
+            g.moments
+                .iter()
+                .any(|m| strongest(scene.bodies[*m].tint) == Some(part))
+        }),
+        _ => true,
+    }
+}
+
+/// The feeling filter's menu.
+pub(super) fn felt_menu(felt: Option<usize>) -> crate::menus::Menu {
+    let mut menu = crate::menus::Menu::default()
+        .item("Any feeling", |w| run(w, Action::Felt(None)))
+        .checked(felt.is_none());
+    for (k, name) in PARTS.iter().enumerate() {
+        menu = menu
+            .item(format!("Mostly {name}"), move |w| {
+                run(w, Action::Felt(Some(k)))
+            })
+            .checked(felt == Some(k));
+    }
+    menu
 }
 
 /// A memory's posture as plain numbers.
@@ -433,26 +564,32 @@ impl Space {
         }
     }
     /// The bodies the keyboard moves between at this level.
-    fn reachable(&self) -> Vec<usize> {
+    fn reachable(&self, felt: Option<usize>) -> Vec<usize> {
         let scene = &self.scene;
-        match &self.level {
+        let all: Vec<usize> = match &self.level {
             Level::You => scene
                 .bodies
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| matches!(b.item, Item::Me | Item::Entry(_)))
+                .filter(|(_, b)| {
+                    matches!(b.item, Item::Me | Item::Entry(_))
+                        || (matches!(b.item, Item::Note(_)) && b.host.is_none())
+                })
                 .map(|(i, _)| i)
                 .collect(),
             Level::Sessions => scene.groups.iter().map(|g| g.body).collect(),
             Level::Session(id) => scene
                 .group(id)
-                .map(|g| g.moments.clone())
+                .map(|g| [g.moments.clone(), g.notes.clone()].concat())
                 .unwrap_or_default(),
             Level::Memory(key) => scene
                 .group_of(key)
                 .map(|g| g.moments.clone())
                 .unwrap_or_default(),
-        }
+        };
+        all.into_iter()
+            .filter(|&i| felt_shows(scene, i, felt))
+            .collect()
     }
     /// The body under view point `at`, if one shows large enough to choose.
     fn hit(&self, at: [f32; 2]) -> Option<usize> {
@@ -582,6 +719,21 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
         }),
         _ => None,
     };
+    let place = match s.felt {
+        Some(k) => {
+            let n = sp
+                .scene
+                .bodies
+                .iter()
+                .filter(|b| matches!(b.item, Item::Moment(_)) && strongest(b.tint) == Some(k))
+                .count();
+            Some(match n {
+                1 => format!("1 memory felt mostly like {}", PARTS[k]),
+                n => format!("{n} memories felt mostly like {}", PARTS[k]),
+            })
+        }
+        None => place,
+    };
     let hint = rndr_ui::text(
         w,
         bar,
@@ -592,6 +744,19 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
     w.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Ellipsis;
     view::quiet(w, hint);
+    let id = next();
+    s.actions.insert(id, Action::FeltMenu);
+    let label = match s.felt {
+        Some(k) => format!("Felt: {}", PARTS[k]),
+        None => "Felt: any".into(),
+    };
+    let enabled = s
+        .space
+        .scene
+        .bodies
+        .iter()
+        .any(|b| matches!(b.tint, Tint::Posture(_)));
+    s.felt_button = Some(style::document_action(w, bar, id, &label, enabled).root);
     let well = style::inset_well(
         w,
         parent,
@@ -759,6 +924,11 @@ fn choose(s: &mut State, i: usize) {
         }
         Item::Session(id) => go(s, Level::Session(id)),
         Item::Moment(k) => go(s, Level::Memory(k)),
+        Item::Note(path) => {
+            let sel = Selected::Note(path);
+            s.selected = (s.selected.as_ref() != Some(&sel)).then_some(sel);
+            s.redraw = true;
+        }
     }
 }
 
@@ -780,9 +950,14 @@ pub(super) fn take_wheel(w: &mut World, s: &mut State) {
 /// keep the camera on its level, and publish the space to assistive
 /// technology.
 pub(super) fn update(w: &mut World, s: &mut State) {
+    let felt = s.felt;
     if s.space.stale {
         s.space.stale = false;
-        s.space.scene = build(&s.entries, s.nodes.as_deref().unwrap_or(&[]));
+        s.space.scene = build(
+            &s.entries,
+            s.nodes.as_deref().unwrap_or(&[]),
+            s.notes.as_deref().unwrap_or(&[]),
+        );
         // A session or memory that's gone takes the camera out a level.
         let sp = &s.space;
         let gone = match &sp.level {
@@ -891,7 +1066,7 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     };
     let held = sp.press.is_some();
     sp.surface.keep_awake(w, drifting || held);
-    sky(w, sp, drifting);
+    sky(w, sp, drifting, felt);
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
     }
@@ -913,7 +1088,7 @@ fn publish(w: &mut World, s: &mut State) {
     let Some(rect) = w.get::<Rect>(owner).copied() else {
         return;
     };
-    let reach = s.space.reachable();
+    let reach = s.space.reachable(s.felt);
     let fresh: Vec<Item> = reach
         .iter()
         .map(|&i| s.space.scene.bodies[i].item.clone())
@@ -990,7 +1165,7 @@ fn keys(w: &mut World, _owner: Entity, e: &KeyEvent) -> bool {
 }
 
 pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
-    let reach = s.space.reachable();
+    let reach = s.space.reachable(s.felt);
     let sp = &s.space;
     let current = sp
         .cursor
@@ -1091,7 +1266,7 @@ pub(super) fn place(s: &State, item: &Item) -> Option<([f64; 2], f64)> {
 /// Hand the atmosphere this frame's clouds, in view points: the person,
 /// what Medousa knows, each session and memory, and the memory being read
 /// as its orb. The largest clouds win when there are too many.
-fn sky(w: &mut World, sp: &Space, drifting: bool) {
+fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     let Some(ui) = w.resource::<UiTheme>() else {
         return;
     };
@@ -1121,6 +1296,7 @@ fn sky(w: &mut World, sp: &Space, drifting: bool) {
                     (orbit * 0.75, 0.8)
                 }
                 Item::Moment(_) => (b.r * 3., 0.6),
+                Item::Note(_) => (b.r * 2.4, 0.35),
             };
             let r = reach * z;
             let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
@@ -1131,7 +1307,7 @@ fn sky(w: &mut World, sp: &Space, drifting: bool) {
             let quiet = match reading {
                 Some(at) if at != i => 0.35,
                 _ => 1.,
-            };
+            } * if felt_shows(scene, i, felt) { 1. } else { 0.15 };
             Some(Blob {
                 at: [x as f32, y as f32],
                 r: r as f32,
@@ -1269,6 +1445,7 @@ impl CanvasPainter for Painter {
         let selected = match &s.selected {
             Some(Selected::Entry(id)) => Some(Item::Entry(id.clone())),
             Some(Selected::Memory(k)) => Some(Item::Moment(k.clone())),
+            Some(Selected::Note(p)) => Some(Item::Note(p.clone())),
             None => None,
         };
         let lit = |item: &Item| {
@@ -1333,9 +1510,17 @@ impl CanvasPainter for Painter {
         });
 
         // While a memory is read, the rest of the space steps back.
-        let dim = |i: usize| match reading {
-            Some(r) if r != i => 0.35,
-            _ => 1.,
+        let dim = |i: usize| {
+            let filtered = if felt_shows(scene, i, s.felt) {
+                1.
+            } else {
+                0.2
+            };
+            filtered
+                * match reading {
+                    Some(r) if r != i => 0.35,
+                    _ => 1.,
+                }
         };
         if let Some((i, w)) = petals {
             let at = scene.pos(i, t);
@@ -1410,9 +1595,22 @@ impl CanvasPainter for Painter {
             } else {
                 mix(tint, ui.color(Token::Raised), 0.15)
             };
+            let shape = match b.item {
+                // A note is a small page.
+                Item::Note(_) => Path::round_rect(
+                    Rect {
+                        x: (at[0] - b.r) as f32,
+                        y: (at[1] - b.r) as f32,
+                        w: (b.r * 2.) as f32,
+                        h: (b.r * 2.) as f32,
+                    },
+                    (b.r * 0.35) as f32,
+                ),
+                _ => circle(at, b.r),
+            };
             if !orb {
                 canvas.fill_stroke(
-                    circle(at, b.r),
+                    shape,
                     alpha(fill, dim(i)),
                     FillRule::NonZero,
                     alpha(tint, 0.9 * dim(i)),
@@ -1449,7 +1647,7 @@ impl CanvasPainter for Painter {
                     Item::Me => true,
                     Item::Entry(_) => z >= if b.r < 6. { 1.6 } else { 0.7 },
                     Item::Session(_) => b.r * z >= 7. && !matches!(sp.level, Level::Memory(_)),
-                    Item::Moment(_) => z >= 4. || (hub.is_some() && b.host == hub),
+                    Item::Moment(_) | Item::Note(_) => z >= 4. || (hub.is_some() && b.host == hub),
                 };
             if !shown {
                 continue;
@@ -1516,9 +1714,14 @@ impl CanvasPainter for Painter {
             let b = &scene.bodies[body];
             let on = current == Some(body) || sp.hovered.as_ref() == Some(&b.item);
             let r = if on { 5. } else { 3.5 };
+            let shows = if felt_shows(scene, body, s.felt) {
+                1.
+            } else {
+                0.25
+            };
             canvas.fill(
                 circle([f64::from(x), y], r),
-                color(ui, b.tint),
+                alpha(color(ui, b.tint), shows),
                 FillRule::NonZero,
             );
             if on {

@@ -230,6 +230,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         shelves(w, s, page);
     }
     memories(w, s, page);
+    notes(w, s, page);
     let root = s.root;
     side(w, s, root, false);
 }
@@ -239,6 +240,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
 fn top(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
     header(w, s, page);
     teach_field(w, s, page, refocus);
+    importing(w, s, page);
     let Some(e) = s.error.clone() else {
         return;
     };
@@ -395,6 +397,11 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
     }
     let id = act(s, Action::Refresh);
     style::document_action(w, row, id, "Refresh", !s.loading());
+    if s.profiles.is_some() {
+        let id = act(s, Action::Menu);
+        let h = style::icon_action(w, row, id, Icon::Ellipsis, "More", s.mutation.is_none());
+        s.more = Some(h.root);
+    }
 }
 
 fn teach_field(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
@@ -640,14 +647,26 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         return;
     };
     let entry = match &sel {
-        Selected::Entry(id) => s.entries.iter().find(|e| &e.id == id).cloned().map(Ok),
+        Selected::Entry(id) => s
+            .entries
+            .iter()
+            .find(|e| &e.id == id)
+            .cloned()
+            .map(Card::Entry),
         Selected::Memory(key) => s
             .nodes
             .iter()
             .flatten()
             .find(|n| &n.sync_key == key)
             .cloned()
-            .map(Err),
+            .map(Card::Memory),
+        Selected::Note(path) => s
+            .notes
+            .iter()
+            .flatten()
+            .find(|n| &n.path == path)
+            .cloned()
+            .map(Card::Note),
     };
     let Some(entry) = entry else {
         s.selected = None;
@@ -694,15 +713,53 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         },
     );
     let kind = match &entry {
-        Ok(e) => e.shelf.label(),
-        Err(_) => "Memory",
+        Card::Entry(e) => e.shelf.label(),
+        Card::Memory(_) => "Memory",
+        Card::Note(_) => "Note",
     };
     let k = text(w, head, kind, Typography::Secondary);
     style::section_heading(w, k);
     let id = act(s, Action::Close);
     style::icon_action(w, head, id, Icon::X, "Close", true);
     match entry {
-        Ok(e) => {
+        Card::Note(n) => {
+            let title = if n.title.trim().is_empty() {
+                &n.path
+            } else {
+                &n.title
+            };
+            text(w, card, title, Typography::Heading);
+            let t = text(
+                w,
+                card,
+                &format!(
+                    "Changed {}",
+                    style::relative_day(n.modified_at_utc).to_lowercase()
+                ),
+                Typography::Caption,
+            );
+            quiet(w, t);
+            let tags: Vec<&str> = n
+                .tags
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !t.starts_with("chat:"))
+                .collect();
+            if !tags.is_empty() {
+                let t = text(w, card, &tags.join(" · "), Typography::Caption);
+                quiet(w, t);
+            }
+            let p = text(w, card, &n.path, Typography::Caption);
+            quiet(w, p);
+            // Notes opens the workshop it is about; only offer it when that
+            // is this one.
+            let same = crate::workshops::binding(w, crate::surfaces::SurfaceId::Notes) == s.binding;
+            if same {
+                let id = act(s, Action::OpenNote(n.path.clone()));
+                style::document_action(w, card, id, "Open in Notes", true);
+            }
+        }
+        Card::Entry(e) => {
             text(w, card, &e.title, Typography::Heading);
             if !e.detail.is_empty() && e.detail != e.title {
                 let d = text(w, card, &e.detail, Typography::Secondary);
@@ -717,7 +774,7 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             let id = act(s, Action::Correct(e.correction.clone()));
             style::document_action(w, card, id, "Correct…", true);
         }
-        Err(n) => {
+        Card::Memory(n) => {
             let when = format!(
                 "{} · {}",
                 style::relative_day(n.timestamp),
@@ -742,6 +799,90 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             }
         }
     }
+}
+
+/// What the chosen profile file would add, and the choice to go ahead.
+fn importing(w: &mut World, s: &mut State, page: Entity) {
+    let Some((bundle, preview)) = s.pending.as_ref() else {
+        return;
+    };
+    let well = style::inset_well(
+        w,
+        page,
+        Layout {
+            width: Size::Fill,
+            gap: 10.,
+            padding: 12.,
+            ..Layout::row()
+        },
+        10.,
+    );
+    w.insert(
+        well,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let into = if preview.created_profile {
+        "as a new profile"
+    } else {
+        "to the profile it came from"
+    };
+    let line = format!(
+        "Importing “{}” adds {}, {} and {} {into}.",
+        bundle.display_name.trim(),
+        count(preview.contacts_imported, "person", "people"),
+        count(preview.relationships_imported, "connection", "connections"),
+        count(preview.locus_nodes_imported, "memory", "memories"),
+    );
+    text(w, well, &line, Typography::Secondary);
+    let busy = s.mutation.is_some();
+    let id = act(s, Action::CancelImport);
+    style::document_action(w, well, id, "Cancel", !busy);
+    let id = act(s, Action::ConfirmImport);
+    style::document_action(w, well, id, "Import", !busy);
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The workshop's notes, newest first.
+fn notes(w: &mut World, s: &mut State, page: Entity) {
+    let Some(mut notes) = s.notes.clone() else {
+        return;
+    };
+    if notes.is_empty() {
+        return;
+    }
+    notes.sort_by_key(|n| std::cmp::Reverse(n.modified_at_utc));
+    let l = list(w, page, "Notes");
+    for n in notes.iter().take(SHOWN) {
+        let sel = Selected::Note(n.path.clone());
+        let selected = s.selected.as_ref() == Some(&sel);
+        let id = act(s, Action::Select(sel));
+        let title = if n.title.trim().is_empty() {
+            &n.path
+        } else {
+            &n.title
+        };
+        row(
+            w,
+            l,
+            id,
+            title,
+            Some(style::relative_day(n.modified_at_utc)),
+            selected,
+        );
+    }
+}
+
+/// What a card is about.
+enum Card {
+    Entry(Entry),
+    Memory(LocusNodeSummary),
+    Note(VaultNoteSummary),
 }
 
 /// The person's profiles, the active one checked.

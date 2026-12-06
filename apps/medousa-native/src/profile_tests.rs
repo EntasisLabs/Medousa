@@ -206,6 +206,32 @@ fn sessions() -> Vec<LocusNodeSummary> {
     ]
 }
 
+/// One note written in session `a`, and one on its own.
+fn notes() -> Vec<VaultNoteSummary> {
+    let note = |path: &str, title: &str, tags: &[&str]| VaultNoteSummary {
+        path: path.into(),
+        title: title.into(),
+        modified_at_utc: chrono::Utc::now(),
+        kind: "note".into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+    };
+    vec![
+        note("plans/profile.md", "Profile plan", &["chat:a", "design"]),
+        note("ideas.md", "Ideas", &[]),
+    ]
+}
+
+fn bundle_json() -> Value {
+    json!({
+        "format_version": 1,
+        "profile_id": "user:work",
+        "display_name": "Work",
+        "exported_at": "2026-12-01T10:00:00Z",
+        "identity": {"user_id": "user:work", "channel_id": "default", "identity_context": {}},
+        "locus": {"profile_slug": "work", "sessions": [], "node_count": 0}
+    })
+}
+
 /// Open the profile with what Medousa knows and two sessions of memories.
 fn open_space() -> (App, tempfile::TempDir) {
     let (mut app, dir) = app();
@@ -220,6 +246,13 @@ fn open_space() -> (App, tempfile::TempDir) {
                 Kind::Nodes => Response::Nodes(LocusNodesListResponse {
                     retrieved: 4,
                     nodes: sessions(),
+                }),
+                Kind::Notes => Response::Notes(VaultNotesListResponse {
+                    notes: notes(),
+                    vault_generation: None,
+                    next_cursor: None,
+                    truncated: false,
+                    reset_required: false,
                 }),
                 _ => continue,
             });
@@ -627,6 +660,8 @@ fn profile_space_visual_acceptance() {
         "profile-space-memory",
         Some(space::Level::Memory("a2".into())),
     );
+    run(app.world_mut(), Action::Felt(Some(1)));
+    capture(&mut app, "profile-space-felt", Some(space::Level::Sessions));
 }
 
 #[test]
@@ -644,4 +679,149 @@ fn profile_visual_acceptance() {
         Action::Select(Selected::Memory("new".into())),
     );
     crate::ui::visual_tests::render_sized(&mut app, "profile", 1280, 860);
+}
+
+#[test]
+fn notes_sit_beside_the_session_they_were_written_in() {
+    let (mut app, _dir) = open_space();
+    let s = state(app.world());
+    let (hub, _) = space::place(s, &space::Item::Session("a".into())).unwrap();
+    let (tied, _) = space::place(s, &space::Item::Note("plans/profile.md".into())).unwrap();
+    let (loose, _) = space::place(s, &space::Item::Note("ideas.md".into())).unwrap();
+    assert!(
+        (tied[0] - hub[0]).hypot(tied[1] - hub[1]) < 200.,
+        "the chat: tag ties the note to its session"
+    );
+    assert!(
+        (loose[0].hypot(loose[1]) - 250.).abs() < 10.,
+        "a note of its own circles you"
+    );
+    // At the session, the keyboard reaches its note; choosing it opens its card.
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Session("a".into()),
+    );
+    take_commands(app.world_mut());
+    app.update();
+    assert!(key(&mut app, NamedKey::End));
+    assert!(key(&mut app, NamedKey::Enter));
+    assert_eq!(
+        state(app.world()).selected,
+        Some(Selected::Note("plans/profile.md".into()))
+    );
+    // The list shows notes too.
+    show(&mut app, Mode::List);
+    assert!(
+        state(app.world())
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Select(Selected::Note(p)) if p == "ideas.md"))
+    );
+}
+
+#[test]
+fn filtering_by_feeling_leaves_only_memories_that_felt_that_way() {
+    let (mut app, _dir) = open_space();
+    // Every fixture memory felt most like stability.
+    run(app.world_mut(), Action::Felt(Some(1)));
+    space::go(state_mut(app.world_mut()), space::Level::Sessions);
+    take_commands(app.world_mut());
+    app.update();
+    key(&mut app, NamedKey::Home);
+    assert!(
+        state(app.world()).space.cursor.is_none(),
+        "no session holds a memory that felt mostly like friction"
+    );
+    run(app.world_mut(), Action::Felt(Some(0)));
+    app.update();
+    assert!(key(&mut app, NamedKey::Home));
+    assert!(matches!(
+        state(app.world()).space.cursor,
+        Some(space::Item::Session(_))
+    ));
+}
+
+#[test]
+fn profile_files_read_as_bundles_and_names_become_file_names() {
+    let plain = serde_json::to_vec(&bundle_json()).unwrap();
+    assert_eq!(bundle(&plain).unwrap().display_name, "Work");
+    let wrapped = serde_json::to_vec(&json!({"bundle": bundle_json()})).unwrap();
+    assert_eq!(bundle(&wrapped).unwrap().profile_id, "user:work");
+    assert!(bundle(b"not json").is_err());
+    assert!(bundle(br#"{"hello": 1}"#).is_err());
+    assert_eq!(file_label("Dee's Work!", "user:x"), "dee-s-work");
+    assert_eq!(file_label("  ", "user:abc123456"), "userabc1");
+}
+
+#[test]
+fn exporting_saves_the_active_profile_and_importing_asks_first() {
+    let (mut app, _dir) = open_space();
+    run(app.world_mut(), Action::Export);
+    let commands = take_commands(app.world_mut());
+    assert!(matches!(
+        &commands[..],
+        [Command { kind: Kind::Export(id, label), .. }] if id == "user:default" && label == "personal"
+    ));
+    let command = commands.into_iter().next().unwrap();
+    apply(
+        app.world_mut(),
+        Update {
+            command,
+            result: Ok(Response::Exported(true)),
+        },
+    );
+    assert_eq!(
+        state(app.world()).notice.as_deref(),
+        Some("Exported your profile.")
+    );
+
+    run(app.world_mut(), Action::Import);
+    let command = take_commands(app.world_mut()).into_iter().next().unwrap();
+    assert!(matches!(command.kind, Kind::Pick), "choose a file first");
+    let preview = ImportUserProfileResponse {
+        dry_run: true,
+        profile_id: "user:work".into(),
+        created_profile: true,
+        identity_user_imported: true,
+        contacts_imported: 2,
+        relationships_imported: 1,
+        locus_nodes_imported: 40,
+        locus_sessions_touched: 3,
+        message: String::new(),
+    };
+    let bundle: ProfileExportBundle = serde_json::from_value(bundle_json()).unwrap();
+    apply(
+        app.world_mut(),
+        Update {
+            command,
+            result: Ok(Response::Picked(Some((Box::new(bundle), preview.clone())))),
+        },
+    );
+    app.update();
+    assert!(state(app.world()).pending.is_some(), "nothing imports yet");
+    assert!(take_commands(app.world_mut()).is_empty());
+    let shown = app.world().query::<Label>().iter().any(|(_, l)| {
+        l.text
+            .contains("adds 2 people, 1 connection and 40 memories as a new profile")
+    });
+    assert!(shown, "the dry run says what importing adds");
+
+    run(app.world_mut(), Action::ConfirmImport);
+    let command = take_commands(app.world_mut()).into_iter().next().unwrap();
+    assert!(matches!(command.kind, Kind::Import(_)));
+    apply(
+        app.world_mut(),
+        Update {
+            command,
+            result: Ok(Response::Imported(ImportUserProfileResponse {
+                dry_run: false,
+                message: "Imported Work.".into(),
+                ..preview
+            })),
+        },
+    );
+    let s = state(app.world());
+    assert_eq!(s.notice.as_deref(), Some("Imported Work."));
+    assert!(s.pending.is_none());
+    assert!(s.profiles_read.is_some(), "everything is read again");
 }

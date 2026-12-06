@@ -32,6 +32,11 @@ You sit in the middle, as your own orb. Around you:
 - **Facts** are small yellow orbs close in.
 - **Preferences** are green, on the outer ring.
 
+Your **notes** from Notes are small orange pages. A note written in a chat
+sits just outside that session's orbit. Notes from no chat circle you,
+outside your preferences. Click one for its card. **Open in Notes** shows it
+there, when Notes is about the same workshop as your profile.
+
 Further out are your **sessions**, newest nearest you. A session's size
 shows how much it holds. Its memories circle it, each coloured by how it
 felt: blue for stability, red for friction, yellow for logic, green for
@@ -51,6 +56,11 @@ Choose where to look with **You**, **All sessions**, **Session** and
 
 **Session** and **Memory** return to the last ones you looked at, or start
 at the newest.
+
+**Felt** filters memories by how they felt. Choose a feeling, such as
+**Mostly Logic**, and memories that felt most strongly some other way fade,
+along with sessions that hold none that match. The line beside the levels
+says how many match. **Any feeling** shows them all again.
 
 - **Click** a session or memory to go to it. Click a person, preference or
   fact to open its card. Click your own orb to come back to **You**.
@@ -82,6 +92,8 @@ moves without gliding.
 - **Recent memories**: your newest saved session memories, with when each
   happened. **Show more** lists older ones.
 
+The list also shows your newest **Notes**.
+
 In either view, what you click opens in a card: beside the list, or as
 frosted glass over the space. **×** closes the
 card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
@@ -107,6 +119,16 @@ the field starts with the right wording, ready for you to finish.
 
 Your profile is read from and saved to the workshop. Nothing about it is kept
 on this device.
+
+## Export and import
+
+**⋯** beside **Refresh** has **Export profile…** and **Import profile…**.
+
+- **Export profile…** saves the active profile to a file on this device:
+  who Medousa knows you as, the people around you, and your saved memories.
+- **Import profile…** opens a file saved that way. Before anything changes,
+  Medousa says what importing it adds, and whether it becomes a new profile.
+  Choose **Import** to go ahead, or **Cancel**.
 
 ## Related
 

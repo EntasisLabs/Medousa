@@ -5,9 +5,11 @@
 use crate::routing::Binding;
 use medousa_sdk::MedousaClient;
 use medousa_types::{
-    IdentityContextRequest, IdentityRememberRequest, IdentityRememberResponse,
-    ListUserProfilesResponse, LocusNodeSummary, LocusNodesListResponse,
-    SetActiveUserProfileRequest, SetActiveUserProfileResponse,
+    ExportUserProfileRequest, ExportUserProfileResponse, IdentityContextRequest,
+    IdentityRememberRequest, IdentityRememberResponse, ImportUserProfileRequest,
+    ImportUserProfileResponse, ListUserProfilesResponse, LocusNodeSummary, LocusNodesListResponse,
+    SetActiveUserProfileRequest, SetActiveUserProfileResponse, VaultNoteSummary,
+    VaultNotesListResponse, VaultNotesQuery, profile::ProfileExportBundle,
 };
 use rndr_core::*;
 use rndr_ui::{
@@ -37,6 +39,10 @@ fn next() -> u64 {
 }
 /// Recent memories read at once.
 const RECENT: usize = 200;
+/// Notes read for the space; the ones tied to a session come first.
+const NOTES: usize = 100;
+/// The largest profile file read for import, as the daemon allows.
+const IMPORT_BYTES: usize = 8 * 1024 * 1024;
 /// Recent memories listed before "Show more".
 const SHOWN: usize = 12;
 
@@ -52,6 +58,14 @@ enum Kind {
     Session(String),
     Remember(IdentityRememberRequest),
     Activate(String),
+    /// The workshop's notes, to place beside the sessions they came from.
+    Notes,
+    /// Save the profile with this id to a file on this device, named for
+    /// the label.
+    Export(String, String),
+    /// Choose a profile file on this device and see what importing it does.
+    Pick,
+    Import(Box<ProfileExportBundle>),
 }
 pub struct Update {
     command: Command,
@@ -63,6 +77,12 @@ enum Response {
     Nodes(LocusNodesListResponse),
     Remembered(IdentityRememberResponse),
     Activated,
+    Notes(VaultNotesListResponse),
+    /// Whether a file was saved; the person may cancel.
+    Exported(bool),
+    /// The file chosen and what importing it would do, or nothing chosen.
+    Picked(Option<(Box<ProfileExportBundle>, ImportUserProfileResponse)>),
+    Imported(ImportUserProfileResponse),
 }
 
 /// Where an entry sits in the profile.
@@ -117,6 +137,7 @@ enum Mode {
 enum Selected {
     Entry(String),
     Memory(String),
+    Note(String),
 }
 
 #[derive(Clone)]
@@ -129,6 +150,16 @@ enum Action {
     Activate(String),
     More,
     Refresh,
+    /// The header's menu: export and import.
+    Menu,
+    Export,
+    Import,
+    ConfirmImport,
+    CancelImport,
+    /// Choose which feeling the space shows, from the menu.
+    FeltMenu,
+    Felt(Option<usize>),
+    OpenNote(String),
 }
 
 struct State {
@@ -171,6 +202,16 @@ struct State {
     /// The Space/List and level controls, for their selection changes.
     modes: Option<Entity>,
     levels: Option<Entity>,
+    notes_read: Option<u64>,
+    notes: Option<Vec<VaultNoteSummary>>,
+    /// A profile file chosen for import, waiting for the person to confirm
+    /// what the dry run said it would do.
+    pending: Option<(Box<ProfileExportBundle>, ImportUserProfileResponse)>,
+    /// The part of how memories felt the space shows; the rest fade.
+    felt: Option<usize>,
+    /// Anchors for the header menu and the feeling menu.
+    more: Option<Entity>,
+    felt_button: Option<Entity>,
 }
 impl State {
     fn new(root: Entity, avatar: Entity, face: Entity, glyph: Entity) -> Self {
@@ -207,6 +248,12 @@ impl State {
             space: space::Space::default(),
             modes: None,
             levels: None,
+            notes_read: None,
+            notes: None,
+            pending: None,
+            felt: None,
+            more: None,
+            felt_button: None,
         }
     }
     fn enqueue(&mut self, kind: Kind) -> u64 {
@@ -225,6 +272,9 @@ impl State {
         }
         if self.started && self.nodes_read.is_none() {
             self.nodes_read = Some(self.enqueue(Kind::Nodes));
+        }
+        if self.started && self.notes_read.is_none() {
+            self.notes_read = Some(self.enqueue(Kind::Notes));
         }
         self.redraw = true;
     }
@@ -251,6 +301,14 @@ impl State {
                 .map(|r| r.display_name.clone())
                 .filter(|n| !n.trim().is_empty())
         })
+    }
+    /// Read everything again: after a switch or an import.
+    fn reload(&mut self) {
+        self.profiles_read = None;
+        self.context_read = None;
+        self.nodes_read = None;
+        self.notes_read = None;
+        self.refresh();
     }
     fn loading(&self) -> bool {
         self.profiles_read.is_some() || self.context_read.is_some() || self.nodes_read.is_some()
@@ -441,6 +499,70 @@ fn run(w: &mut World, a: Action) {
                     s.mutation = Some(s.enqueue(Kind::Activate(id)));
                 }
             }
+            Action::Menu => {
+                if let Some(anchor) = s.more {
+                    let busy = s.mutation.is_some();
+                    let menu = crate::menus::Menu::default()
+                        .item("Export profile…", move |w| {
+                            if !busy {
+                                run(w, Action::Export);
+                            }
+                        })
+                        .item("Import profile…", move |w| {
+                            if !busy {
+                                run(w, Action::Import);
+                            }
+                        });
+                    crate::menus::open_below(w, anchor, menu);
+                }
+                return;
+            }
+            Action::Export => {
+                let Some(p) = s.profiles.as_ref() else {
+                    return;
+                };
+                if s.mutation.is_some() {
+                    return;
+                }
+                let id = p.active_profile_id.clone();
+                let name = p
+                    .profiles
+                    .iter()
+                    .find(|r| r.profile_id == id)
+                    .map(|r| r.display_name.clone())
+                    .unwrap_or_default();
+                s.notice = Some("Exporting your profile…".into());
+                s.mutation = Some(s.enqueue(Kind::Export(id.clone(), file_label(&name, &id))));
+            }
+            Action::Import => {
+                if s.mutation.is_some() {
+                    return;
+                }
+                s.pending = None;
+                s.mutation = Some(s.enqueue(Kind::Pick));
+            }
+            Action::ConfirmImport => {
+                if s.mutation.is_some() {
+                    return;
+                }
+                let Some((bundle, _)) = s.pending.take() else {
+                    return;
+                };
+                s.notice = Some("Importing…".into());
+                s.mutation = Some(s.enqueue(Kind::Import(bundle)));
+            }
+            Action::CancelImport => s.pending = None,
+            Action::FeltMenu => {
+                if let Some(anchor) = s.felt_button {
+                    crate::menus::open_below(w, anchor, space::felt_menu(s.felt));
+                }
+                return;
+            }
+            Action::Felt(part) => s.felt = part,
+            Action::OpenNote(path) => {
+                crate::notes::open_path(w, path, None);
+                return;
+            }
         }
         s.redraw = true;
     });
@@ -451,8 +573,127 @@ pub fn take_commands(w: &mut World) -> Vec<Command> {
 }
 
 pub async fn execute(client: &MedousaClient, command: Command) -> Update {
-    let http = client.http();
     let result = match &command.kind {
+        Kind::Notes => client
+            .vault()
+            .list_notes(&VaultNotesQuery {
+                limit: Some(NOTES),
+                ..Default::default()
+            })
+            .await
+            .map(Response::Notes)
+            .map_err(|e| e.to_string()),
+        Kind::Export(id, label) => export(client, id, label).await,
+        Kind::Pick => pick(client).await,
+        Kind::Import(bundle) => client
+            .http()
+            .post::<ImportUserProfileResponse, _>(
+                "/v1/identity/profiles/import",
+                &ImportUserProfileRequest {
+                    bundle: (**bundle).clone(),
+                    dry_run: false,
+                },
+            )
+            .await
+            .map(Response::Imported)
+            .map_err(|e| e.to_string()),
+        kind => read(client, kind).await,
+    };
+    Update { command, result }
+}
+
+/// Save the profile to a file the person chooses on this device.
+async fn export(client: &MedousaClient, id: &str, label: &str) -> Result<Response, String> {
+    let bundle = client
+        .http()
+        .post::<ExportUserProfileResponse, _>(
+            "/v1/identity/profiles/export",
+            &ExportUserProfileRequest {
+                profile_id: id.to_string(),
+                session_limit: 500,
+                node_limit_per_session: 500,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .bundle;
+    let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Export your profile to this device")
+        .set_file_name(format!("medousa-profile-{label}.json"))
+        .add_filter("Medousa profile", &["json"])
+        .save_file()
+        .await
+    else {
+        return Ok(Response::Exported(false));
+    };
+    let path = file.path().to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::write(path, text))
+        .await
+        .map_err(|_| "The device save task failed".to_owned())?
+        .map_err(|_| "The file couldn't be written. Choose a writable place.".to_owned())?;
+    Ok(Response::Exported(true))
+}
+
+/// Choose a profile file on this device and ask the workshop what
+/// importing it would do, changing nothing yet.
+async fn pick(client: &MedousaClient) -> Result<Response, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Import a profile")
+        .add_filter("Medousa profile", &["json"])
+        .pick_file()
+        .await
+    else {
+        return Ok(Response::Picked(None));
+    };
+    let bytes = file.read().await;
+    let bundle = bundle(&bytes)?;
+    let preview = client
+        .http()
+        .post::<ImportUserProfileResponse, _>(
+            "/v1/identity/profiles/import",
+            &ImportUserProfileRequest {
+                bundle: bundle.clone(),
+                dry_run: true,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Response::Picked(Some((Box::new(bundle), preview))))
+}
+
+/// A profile file's bundle: as Medousa exports it, or wrapped in the
+/// export response.
+pub(crate) fn bundle(bytes: &[u8]) -> Result<ProfileExportBundle, String> {
+    if bytes.len() > IMPORT_BYTES {
+        return Err("That file is too large to import.".into());
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| "That file isn't a Medousa profile.".to_string())?;
+    let inner = match value.get("bundle") {
+        Some(b) if b.is_object() => b.clone(),
+        _ => value,
+    };
+    serde_json::from_value(inner).map_err(|_| "That file isn't a Medousa profile.".to_string())
+}
+
+/// A file name part for a profile: its name in lowercase words.
+fn file_label(name: &str, id: &str) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        id.chars().filter(|c| c.is_alphanumeric()).take(8).collect()
+    } else {
+        words.join("-")
+    }
+}
+
+async fn read(client: &MedousaClient, kind: &Kind) -> Result<Response, String> {
+    let http = client.http();
+    match kind {
         Kind::Profiles => http
             .get::<ListUserProfilesResponse>("/v1/identity/profiles")
             .await
@@ -498,9 +739,11 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
             )
             .await
             .map(|_| Response::Activated),
+        Kind::Notes | Kind::Export(..) | Kind::Pick | Kind::Import(_) => {
+            unreachable!("answered in execute")
+        }
     }
-    .map_err(|e| e.to_string());
-    Update { command, result }
+    .map_err(|e| e.to_string())
 }
 
 pub fn apply(w: &mut World, u: Update) {
@@ -514,7 +757,10 @@ fn apply_state(s: &mut State, u: Update) {
         Kind::Context(_) => s.context_read == serial,
         Kind::Nodes => s.nodes_read == serial,
         Kind::Session(_) => s.session_read.as_ref().map(|(n, _)| *n) == serial,
-        Kind::Remember(_) | Kind::Activate(_) => s.mutation == serial,
+        Kind::Notes => s.notes_read == serial,
+        Kind::Remember(_) | Kind::Activate(_) | Kind::Export(..) | Kind::Pick | Kind::Import(_) => {
+            s.mutation == serial
+        }
     };
     if !current {
         return;
@@ -587,12 +833,56 @@ fn apply_state(s: &mut State, u: Update) {
             match result {
                 Ok(_) => {
                     s.selected = None;
-                    s.profiles_read = None;
-                    s.context_read = None;
-                    s.nodes_read = None;
-                    s.refresh();
+                    s.reload();
                 }
                 Err(e) => s.notice = Some(format!("Couldn't switch profiles: {e}")),
+            }
+        }
+        (Kind::Notes, result) => {
+            s.notes_read = None;
+            match result {
+                Ok(Response::Notes(n)) => {
+                    s.notes = Some(n.notes);
+                    s.space.stale = true;
+                }
+                Err(e) => s.error = Some(e),
+                _ => {}
+            }
+        }
+        (Kind::Export(..), result) => {
+            s.mutation = None;
+            s.notice = match result {
+                Ok(Response::Exported(true)) => Some("Exported your profile.".into()),
+                Ok(_) => None,
+                Err(e) => Some(format!("Couldn't export your profile: {e}")),
+            };
+        }
+        (Kind::Pick, result) => {
+            s.mutation = None;
+            match result {
+                Ok(Response::Picked(picked)) => {
+                    s.pending = picked;
+                    s.notice = None;
+                }
+                Err(e) => s.notice = Some(format!("Couldn't import that file: {e}")),
+                _ => {}
+            }
+        }
+        (Kind::Import(_), result) => {
+            s.mutation = None;
+            match result {
+                Ok(Response::Imported(r)) => {
+                    let message = r.message.trim();
+                    s.notice = Some(if message.is_empty() {
+                        "Imported the profile.".into()
+                    } else {
+                        message.to_string()
+                    });
+                    s.selected = None;
+                    s.reload();
+                }
+                Err(e) => s.notice = Some(format!("Couldn't import the profile: {e}")),
+                _ => {}
             }
         }
     }
