@@ -28,7 +28,8 @@ everything again, and export and import.
 ## Your profile as a space
 
 The space answers one question: what does Medousa know? You sit in the
-middle, as your own orb, with a thread out to each of six areas around you.
+middle, as your own orb, with a thread out to each of six areas around you:
+the more an area holds, the heavier its thread.
 Each area is a hub with what's in it branching off, named on its outer side
 with how many things it holds, such as **Projects · 18**. Point at an area
 and it lights up with a thin ring in its own colour, and its name opens into
@@ -77,11 +78,12 @@ The camera glides between three levels:
 | Level | What it shows |
 |-------|---------------|
 | **Everything** | You and the six areas, named, each with up to twelve of its things. Until you move, the line under **Everything** says how to get around |
-| **An area** | Its groups, each named, with every item named beside it. Its sentence shows under where you are |
+| **An area** | Everything in it, its groups named and each item named beside it where there's room. Its sentence shows under where you are |
 | **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
 
 A card for a person lists **Also shows up in**: the work, memories and notes
-that mention them by name. Choose one to glide across to it. **Open in
+that mention them by name, joined to it by a dashed line while it's open
+or you point at it. Choose one to glide across to it. **Open in
 Notes**, on a note's card, shows it there when Notes is about the same
 workshop as your profile.
 
@@ -113,9 +115,13 @@ With the keyboard, **Tab** to the space. Then:
 
 Screen readers hear each area with its sentence, and each item by name.
 
+What you point at lifts a little, and while you're in an area the others
+fade back, easing in and out. Zooming in spreads things apart rather than
+making them larger, so nothing swells to fill the space.
+
 Orbs drift slowly, except while you read a memory or the window is in the
 background. With **Reduce motion** on in your system settings, they hold
-still and the camera moves without gliding.
+still, and the camera moves and things lift and fade without easing.
 
 ## Your profile as a list
 

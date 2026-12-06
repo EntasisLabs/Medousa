@@ -853,6 +853,46 @@ fn a_full_area_shows_twelve_from_above_and_an_empty_one_sleeps() {
 }
 
 #[test]
+fn going_into_an_area_fades_the_others_gradually_and_back() {
+    let (mut app, _dir) = open_space();
+    let clock = rndr_core::ManualClock::handle();
+    app.set_clock(clock.clone());
+    land(&mut app);
+    let frame = |app: &mut App| {
+        clock.advance(std::time::Duration::from_millis(16));
+        app.update();
+    };
+    let others = |app: &App| space::presence_of(state(app.world()), space::Region::Projects);
+    assert_eq!(others(&app), 1.);
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::People),
+    );
+    frame(&mut app);
+    frame(&mut app);
+    let first = others(&app);
+    assert!(first < 1. && first > 0.3, "it starts to fade: {first}");
+    assert_eq!(
+        space::presence_of(state(app.world()), space::Region::People),
+        1.,
+        "the area you're in stays"
+    );
+    for _ in 0..40 {
+        frame(&mut app);
+    }
+    assert!((others(&app) - 0.3).abs() < 1e-9, "then rests faded");
+    space::go(state_mut(app.world_mut()), space::Level::All);
+    frame(&mut app);
+    frame(&mut app);
+    let back = others(&app);
+    assert!(back > 0.3 && back < 1., "and comes back the same way: {back}");
+    for _ in 0..40 {
+        frame(&mut app);
+    }
+    assert_eq!(others(&app), 1.);
+}
+
+#[test]
 fn an_area_glows_only_while_you_point_at_it() {
     let (mut app, _dir) = open_space();
     land(&mut app);
@@ -1001,6 +1041,9 @@ fn profile_space_visual_acceptance() {
         space::install(app.world_mut());
         crate::ui::visual_tests::render_sized(app, name, 1280, 860);
     };
+    // The first render installs the text engine the glass measures by; the
+    // app builds again on its next frame, and so does this.
+    capture(&mut app, "profile-space-all", None);
     capture(&mut app, "profile-space-all", None);
     // The same view in a light appearance: no stars, and the edges fall
     // off only a little.

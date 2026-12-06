@@ -48,6 +48,18 @@ const ORB: f64 = 8.;
 /// An area's hub, and a group's node off it.
 const HUB: f64 = 14.;
 const SUB: f64 = 8.;
+/// How large you, a hub, a group's node and an item ever look, in view
+/// points, however close the camera comes: zoomed in, things spread
+/// apart rather than swelling into discs.
+const MOST_ME: f64 = 44.;
+const MOST_HUB: f64 = 20.;
+const MOST_SUB: f64 = 12.;
+const MOST_ITEM: f64 = 16.;
+/// How much what you point at lifts, and how long that and an area's
+/// fade take, in seconds.
+const LIFT: f64 = 0.08;
+const LIFT_TIME: f64 = 0.14;
+const FOCUS_TIME: f64 = 0.3;
 /// How far the areas sit from the person, at least.
 const AREA_RING: f64 = 320.;
 const MEMORY_ZOOM: f64 = 6.;
@@ -269,6 +281,15 @@ pub(super) struct Space {
     pub(super) said: Option<String>,
     /// The person has moved around: the hint on how to stops showing.
     pub(super) touched: bool,
+    /// The glass's words were measured by the app's own text engine.
+    measured: bool,
+    /// What last lifted under the pointer, and how far it has, 0 to 1.
+    lifted: Option<Target>,
+    lift: f64,
+    /// The area last gone into, and how far the others have faded for
+    /// it, 0 to 1: they fade in and out rather than at once.
+    focused: Option<Region>,
+    focus: f64,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -290,6 +311,11 @@ impl Default for Space {
             read: HashSet::new(),
             said: None,
             touched: false,
+            measured: false,
+            lifted: None,
+            lift: 0.,
+            focused: None,
+            focus: 0.,
         }
     }
 }
@@ -1030,6 +1056,27 @@ impl Space {
             Level::Item(t) => self.scene.chip(t).map(|i| self.scene.chips[i].region),
         }
     }
+    /// How much area `region` shows, 0 to 1: the others fade while you're
+    /// in one, and while a memory is read.
+    fn presence(&self, region: Region, faded: f64, reading: f64) -> f64 {
+        let away = self.focused.is_some_and(|r| r != region);
+        let f = if away {
+            1. - (1. - faded) * self.focus
+        } else {
+            1.
+        };
+        f * if self.reading().is_some() { reading } else { 1. }
+    }
+    /// How much `t` is lifted: up to [`LIFT`] larger, eased in, while the
+    /// pointer is on it.
+    fn lifted(&self, t: &Target) -> f64 {
+        if self.lifted.as_ref() == Some(t) && self.hovered.as_ref() == Some(t) {
+            let e = self.lift.clamp(0., 1.);
+            1. + LIFT * e * e * (3. - 2. * e)
+        } else {
+            1.
+        }
+    }
     /// The area the pointer, or the keyboard when its focus shows, is on,
     /// from above.
     fn near(&self, keyboard: bool) -> Option<Region> {
@@ -1129,13 +1176,20 @@ impl Space {
             .iter()
             .enumerate()
             .filter(|(i, c)| c.r * z >= 3. && self.scene.shows(*i, open))
-            .map(|(i, c)| (i, d(self.scene.pos(i, self.time)) - c.r))
+            .map(|(i, c)| {
+                let r = if self.reading() == Some(i) {
+                    c.r
+                } else {
+                    drawn(c.r, z, MOST_ITEM)
+                };
+                (i, d(self.scene.pos(i, self.time)) - r)
+            })
             .filter(|(_, gap)| *gap * z <= 6.)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, _)) = chip {
             return Some(Target::Chip(self.scene.chips[i].thing.clone()));
         }
-        if d([0., 0.]) <= ME + 6. / z {
+        if d([0., 0.]) <= drawn(ME, z, MOST_ME) + 6. / z {
             return Some(Target::Me);
         }
         self.scene
@@ -1584,7 +1638,14 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     let ui = w.resource::<UiTheme>().cloned().unwrap_or_default();
     let style = ui.typography(Typography::Caption);
     let wide = rndr_core::text_engine(w).layout(&said, &style, &[], f32::INFINITY).width;
-    let room = room.min(wide.ceil() + 2.);
+    // Until the app's text engine is in, words measure by a rough guess:
+    // take the full measure, and build again once it's there.
+    s.space.measured = engine_ready(w);
+    let room = if s.space.measured {
+        room.min(wide.ceil() + 2.)
+    } else {
+        room
+    };
     let cell = inset(w, glass, 8., 8., 6.);
     let t = rndr_ui::text(w, cell, &said, Typography::Caption).unwrap();
     w.get_mut::<Layout>(t).unwrap().width = Size::Px(room);
@@ -1698,6 +1759,9 @@ fn feelings(w: &mut World, s: &mut State, well: Entity) {
 /// keep the camera on its level, light the sky, and publish the space to
 /// assistive technology.
 pub(super) fn update(w: &mut World, s: &mut State) {
+    if !s.space.measured && engine_ready(w) {
+        s.redraw = true;
+    }
     if s.space.stale {
         s.space.stale = false;
         let name = s.person();
@@ -1801,13 +1865,34 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     }
     let over = at.and_then(|at| sp.hit(at)).filter(choosable);
     sp.hovered = over.clone();
+    // What the pointer is on lifts, and the other areas fade while you're
+    // in one, easing rather than at once; under reduced motion, at once.
+    if sp.hovered != sp.lifted {
+        sp.lifted = sp.hovered.clone();
+        sp.lift = 0.;
+    }
+    let ease = |v: f64, to: f64, secs: f64| {
+        if reduced {
+            to
+        } else if v < to {
+            (v + delta.clamp(0., 0.1) / secs).min(to)
+        } else {
+            (v - delta.clamp(0., 0.1) / secs).max(to)
+        }
+    };
+    sp.lift = ease(sp.lift, 1., LIFT_TIME);
+    if open.is_some() {
+        sp.focused = open;
+    }
+    sp.focus = ease(sp.focus, if open.is_some() { 1. } else { 0. }, FOCUS_TIME);
+    let easing = (sp.lifted.is_some() && sp.lift < 1.) || (sp.focus > 0. && sp.focus < 1.);
     let cursor = match (&sp.press, &over) {
         (Some(p), _) if p.moved => Some(CursorStyle::Grabbing),
         (_, Some(_)) => Some(CursorStyle::Hand),
         _ => at.map(|_| CursorStyle::Arrow),
     };
     let held = sp.press.is_some();
-    sp.surface.keep_awake(w, drifting || held);
+    sp.surface.keep_awake(w, drifting || held || easing);
     sky(w, sp, drifting, felt);
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
@@ -1849,13 +1934,8 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
             });
         }
     };
-    let quiet = |region: Region| {
-        (match open {
-            Some(r) if r != region => 0.4,
-            _ => 1.,
-        }) * if reading.is_some() { 0.35 } else { 1. }
-    };
-    add([0., 0.], ME * 2.6, 1., ui.color(Token::Accent));
+    let quiet = |region: Region| sp.presence(region, 0.4, 0.35);
+    add([0., 0.], drawn(ME, z, MOST_ME) * 2.6, 1., ui.color(Token::Accent));
     for zone in scene.zones.iter().filter(|z| lit == Some(z.region)) {
         add(
             zone.at,
@@ -1884,9 +1964,14 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         } else {
             1.
         };
+        let r = if reading == Some(i) {
+            c.r
+        } else {
+            drawn(c.r, z, MOST_ITEM)
+        };
         add(
             scene.pos(i, sp.time),
-            c.r * 2.6,
+            r * 2.6,
             0.55 * quiet(c.region) * shows * lit,
             color(ui, c.tint),
         );
@@ -2149,6 +2234,12 @@ pub(super) fn zones(s: &State) -> Vec<(Region, [f64; 2], f64, usize, usize)> {
         .collect()
 }
 
+/// How much an area shows, 0 to 1, as the painter fades it.
+#[cfg(test)]
+pub(super) fn presence_of(s: &State, r: Region) -> f64 {
+    s.space.presence(r, 0.3, 0.4)
+}
+
 /// How many of an area's items show where the camera is.
 #[cfg(test)]
 pub(super) fn shown(s: &State, r: Region) -> usize {
@@ -2224,6 +2315,18 @@ fn alpha(c: Color, a: f32) -> Color {
 
 fn circle(at: [f64; 2], r: f64) -> Path {
     Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
+}
+
+/// Whether the app's text engine, with its fonts, is in to measure by,
+/// rather than core's temporary bitmap one.
+fn engine_ready(w: &World) -> bool {
+    w.resource::<std::sync::Arc<dyn rndr_core::TextEngine>>().is_some()
+        && !rndr_core::has_implicit_text_engine(w)
+}
+
+/// `r` space units, no larger than `most` view points at zoom `z`.
+fn drawn(r: f64, z: f64, most: f64) -> f64 {
+    r.min(most / z)
 }
 
 /// How wide and tall `words` set at `px` view points, wrapped at `wrap`,
@@ -2461,28 +2564,26 @@ impl CanvasPainter for Painter {
             .into_iter()
             .filter(|&j| scene.shows(j, open))
             .collect();
-        let fade = |region: Region| {
-            (match open {
-                Some(r) if r != region => 0.3,
-                _ => 1.,
-            }) * if reading.is_some() { 0.4 } else { 1. }
-        };
+        let fade = |region: Region| sp.presence(region, 0.3, 0.4);
         let hub_of = |region: Region| scene.zone(region).map_or([0., 0.], |z| z.at);
+        // How large each thing looks: never more than a few dozen points
+        // across, and what the pointer is on a little larger.
+        let me_r = drawn(ME, z, MOST_ME) * sp.lifted(&Target::Me);
+        let hub_r = |zone: &Zone| {
+            let r = if zone.count == 0 { HUB * 0.7 } else { HUB };
+            drawn(r, z, MOST_HUB) * sp.lifted(&Target::Zone(zone.region))
+        };
+        let sub_r = drawn(SUB, z, MOST_SUB);
+        let chip_r = |i: usize| {
+            let c = &scene.chips[i];
+            if reading == Some(i) {
+                c.r
+            } else {
+                drawn(c.r, z, MOST_ITEM) * sp.lifted(&Target::Chip(c.thing.clone()))
+            }
+        };
 
-        // A dotted line from each area to its neighbours around you.
-        let n = scene.zones.len();
-        for (k, zone) in scene.zones.iter().enumerate() {
-            let next = &scene.zones[(k + 1) % n];
-            let mut path = Path::builder();
-            path.move_to([zone.at[0] as f32, zone.at[1] as f32])
-                .line_to([next.at[0] as f32, next.at[1] as f32]);
-            canvas.stroke(
-                path.build(),
-                alpha(text, 0.07 * (fade(zone.region) * fade(next.region)) as f32),
-                line(1.).dashed(vec![px(2.) as f32, px(6.) as f32]),
-            );
-        }
-        // A curved thread from you to each area.
+        // A curved thread from you to each area, heavier the more it holds.
         for zone in &scene.zones {
             let [x, y] = zone.at;
             let len = x.hypot(y).max(1.);
@@ -2496,7 +2597,7 @@ impl CanvasPainter for Painter {
             let (strength, stroke) = if zone.count == 0 {
                 (0.12, line(1.).dashed(vec![px(3.) as f32, px(4.) as f32]))
             } else {
-                (0.22, line(1.))
+                (0.22, line(1. + ((zone.count as f64).sqrt() * 0.3).min(2.)))
             };
             canvas.stroke(
                 path.build(),
@@ -2519,9 +2620,12 @@ impl CanvasPainter for Painter {
                 );
             }
         }
+        // Items hang off their group by a faint spoke, only seen close up
+        // or on the area you point at.
         for (i, c) in scene.chips.iter().enumerate() {
             let at = scene.pos(i, t);
-            if !scene.shows(i, open) || !seen(at, c.r + 200.) {
+            let close = open == Some(c.region) || near == Some(c.region);
+            if !close || !scene.shows(i, open) || !seen(at, c.r + 200.) {
                 continue;
             }
             let from = scene.clusters[c.cluster].at;
@@ -2535,7 +2639,7 @@ impl CanvasPainter for Painter {
                 .line_to([at[0] as f32, at[1] as f32]);
             canvas.stroke(
                 path.build(),
-                alpha(color(ui, c.tint), (0.3 * fade(c.region) * shows) as f32),
+                alpha(color(ui, c.tint), (0.16 * fade(c.region) * shows) as f32),
                 line(1.),
             );
         }
@@ -2549,7 +2653,11 @@ impl CanvasPainter for Painter {
                 let mut path = Path::builder();
                 path.move_to([a[0] as f32, a[1] as f32])
                     .quad_to([mid[0] as f32, mid[1] as f32], [b[0] as f32, b[1] as f32]);
-                canvas.stroke(path.build(), alpha(text, 0.45), line(1.5));
+                canvas.stroke(
+                    path.build(),
+                    alpha(text, 0.5),
+                    line(1.5).dashed(vec![px(4.) as f32, px(4.) as f32]),
+                );
             }
         }
 
@@ -2617,7 +2725,7 @@ impl CanvasPainter for Painter {
         let dim = if reading.is_some() { 0.4 } else { 1. };
         for (tilt, way) in [(0.5, 1.), (-0.65, -1.)] {
             let turn: f64 = tilt + t * 0.04 * way;
-            let (a, b) = (ME * 2.3, ME * 0.8);
+            let (a, b) = (me_r * 2.3, me_r * 0.8);
             let mut path = Path::builder();
             for step in 0..=72 {
                 let u = f64::from(step) / 72. * TAU;
@@ -2635,19 +2743,19 @@ impl CanvasPainter for Painter {
             canvas.stroke(path.build(), alpha(me, 0.35 * dim), line(1.));
         }
         canvas.fill_stroke(
-            circle([0., 0.], ME),
+            circle([0., 0.], me_r),
             alpha(mix(me, text, 0.15), 0.9 * dim),
             FillRule::NonZero,
             alpha(mix(me, text, 0.5), 0.9 * dim),
             line(1.5),
         );
         canvas.fill(
-            circle([0., 0.], ME * 0.72),
+            circle([0., 0.], me_r * 0.72),
             alpha(mix(me, text, 0.35), 0.5 * dim),
             FillRule::NonZero,
         );
         if sp.hovered == Some(Target::Me) {
-            canvas.stroke(circle([0., 0.], ME + px(4.)), alpha(me, 0.9), line(2.));
+            canvas.stroke(circle([0., 0.], me_r + px(4.)), alpha(me, 0.9), line(2.));
         }
         // Each area's hub, and each group's node off it.
         // Hubs are neutral; an area shows its own colour only as a thin
@@ -2658,10 +2766,11 @@ impl CanvasPainter for Painter {
             // and only outlined.
             let dormant = zone.count == 0;
             let f = fade(zone.region) as f32 * if dormant { 0.6 } else { 1. };
-            let (size, edge) = if dormant {
-                (HUB * 0.7, line(1.).dashed(vec![px(3.) as f32, px(3.) as f32]))
+            let size = hub_r(zone);
+            let edge = if dormant {
+                line(1.).dashed(vec![px(3.) as f32, px(3.) as f32])
             } else {
-                (HUB, line(1.))
+                line(1.)
             };
             canvas.fill_stroke(
                 circle(zone.at, size),
@@ -2672,20 +2781,20 @@ impl CanvasPainter for Painter {
             );
             if near == Some(zone.region) || open == Some(zone.region) {
                 let hue = ui.color(zone.region.hue());
-                canvas.stroke(circle(zone.at, HUB + px(4.)), alpha(hue, 0.9), line(1.5));
+                canvas.stroke(circle(zone.at, size + px(4.)), alpha(hue, 0.9), line(1.5));
             }
             if keyboard && sp.cursor == Some(Target::Zone(zone.region)) {
-                canvas.stroke(circle(zone.at, HUB + px(7.)), focus_ring, line(2.));
+                canvas.stroke(circle(zone.at, size + px(7.)), focus_ring, line(2.));
             }
         }
         for c in scene.clusters.iter().filter(|c| c.node) {
-            if !seen(c.at, SUB) {
+            if !seen(c.at, sub_r) {
                 continue;
             }
             let tint = color(ui, c.tint);
             let f = fade(c.region) as f32;
             canvas.fill_stroke(
-                circle(c.at, SUB),
+                circle(c.at, sub_r),
                 alpha(
                     mix(
                         tint,
@@ -2717,18 +2826,19 @@ impl CanvasPainter for Painter {
             } else {
                 (fade(c.region) * shows * (0.5 + 0.5 * c.fresh)) as f32
             };
+            let cr = chip_r(i);
             let shape = match c.thing {
                 // A note is a small page.
                 Thing::Note(_) => Path::round_rect(
                     Rect {
-                        x: (at[0] - c.r) as f32,
-                        y: (at[1] - c.r) as f32,
-                        w: (c.r * 2.) as f32,
-                        h: (c.r * 2.) as f32,
+                        x: (at[0] - cr) as f32,
+                        y: (at[1] - cr) as f32,
+                        w: (cr * 2.) as f32,
+                        h: (cr * 2.) as f32,
                     },
-                    (c.r * 0.35) as f32,
+                    (cr * 0.35) as f32,
                 ),
-                _ => circle(at, c.r),
+                _ => circle(at, cr),
             };
             // The atmosphere draws the memory being read as its orb.
             if reading != Some(i) {
@@ -2753,10 +2863,10 @@ impl CanvasPainter for Painter {
             }
             if picked == Some(i) || hover_chip == Some(i) || lit.contains(&i) {
                 let ring = if lit.contains(&i) { text } else { tint };
-                canvas.stroke(circle(at, c.r + px(4.)), alpha(ring, 0.9), line(2.));
+                canvas.stroke(circle(at, cr + px(4.)), alpha(ring, 0.9), line(2.));
             }
             if keyboard && sp.cursor == Some(Target::Chip(c.thing.clone())) {
-                canvas.stroke(circle(at, c.r + px(7.)), focus_ring, line(2.));
+                canvas.stroke(circle(at, cr + px(7.)), focus_ring, line(2.));
             }
         }
 
@@ -2776,7 +2886,7 @@ impl CanvasPainter for Painter {
             tags.push(Tag {
                 lines: vec![vec![Run::new(name, 14., 600, text)]],
                 at: [0., 0.],
-                r: ME * z,
+                r: me_r * z,
                 first: [0., 1.],
                 must: true,
                 card: false,
@@ -2833,11 +2943,10 @@ impl CanvasPainter for Painter {
                 said.wrap = 240.;
                 lines.push(vec![said]);
             }
-            let dormant = zone.count == 0;
             tags.push(Tag {
                 lines,
                 at: zone.at,
-                r: if dormant { HUB * 0.7 } else { HUB } * z,
+                r: hub_r(zone) * z,
                 first: zone.heading,
                 must: true,
                 card: pointed,
@@ -2858,7 +2967,7 @@ impl CanvasPainter for Painter {
             tags.push(Tag {
                 lines,
                 at: c.at,
-                r: SUB * z,
+                r: sub_r * z,
                 first: [c.at[0] - hx, c.at[1] - hy],
                 must: false,
                 card: false,
@@ -2899,7 +3008,7 @@ impl CanvasPainter for Painter {
                     if on { text } else { quiet },
                 )]],
                 at,
-                r: c.r * z,
+                r: chip_r(i) * z,
                 first: [at[0] - from[0], at[1] - from[1]],
                 must: on,
                 card: false,
@@ -2908,17 +3017,16 @@ impl CanvasPainter for Painter {
         }
 
         // What labels keep clear of: every node that shows, in view points.
-        let mut nodes: Vec<([f64; 2], f64)> = vec![(view([0., 0.]), ME * z)];
+        let mut nodes: Vec<([f64; 2], f64)> = vec![(view([0., 0.]), me_r * z)];
         for zone in &scene.zones {
-            let r = if zone.count == 0 { HUB * 0.7 } else { HUB };
-            nodes.push((view(zone.at), r * z + 2.));
+            nodes.push((view(zone.at), hub_r(zone) * z + 2.));
         }
         for c in scene.clusters.iter().filter(|c| c.node) {
-            nodes.push((view(c.at), SUB * z + 2.));
+            nodes.push((view(c.at), sub_r * z + 2.));
         }
         for (i, c) in scene.chips.iter().enumerate() {
             if scene.shows(i, open) && c.r * z >= 1. {
-                let r = if reading == Some(i) { c.r * 4.6 } else { c.r };
+                let r = if reading == Some(i) { c.r * 4.6 } else { chip_r(i) };
                 nodes.push((view(scene.pos(i, t)), r * z + 2.));
             }
         }
