@@ -2,7 +2,7 @@
 
 In the RNDR-based native app, your avatar sits at the foot of the navigation
 rail, just above **Settings**. It shows your initials, on a small version of
-your orb from the space below: lit in the colours of how your memories felt
+your orb from the space: lit in the colours of how your memories felt
 on average, or in the accent colour until they're read. The initials come
 from the name you asked Medousa to call you, or the name of your active
 profile. Until Medousa knows either, it shows a person icon. Click it to open your profile. While the
@@ -26,51 +26,60 @@ profile opens as a space.
 
 ## Your profile as a space
 
-You sit in the middle, as your own orb. Around you:
+The space answers one question: what does Medousa know? You sit in the
+middle, as your own orb, with a thread out to each of six areas around you.
+Each area is a hub with what's in it branching off, on a soft halo in its
+own colour. Point at an area to read what Medousa knows there in a sentence:
 
-- **People** are pink, and connections to no one listed are purple. The more
-  Medousa trusts someone, the closer they sit and the brighter the line to
-  them.
-- **Facts** are small yellow orbs close in.
-- **Preferences** are green, on the outer ring.
+- **About you**: the name you go by, your timezone, and the facts Medousa
+  knows about you.
+- **People**: who Medousa knows, and who it trusts most. People branch off
+  in groups by how they relate to you: work, family, friends and others.
+  The more Medousa trusts someone, the larger their orb. **Connections** to
+  no one listed are purple.
+- **Projects**: your work in Code, grouped by the project it's in, busiest
+  first. Each piece of work is coloured by its stage: red when something
+  failed or is blocked, yellow in review, green when it's done, purple as a
+  draft, blue while it runs.
+- **Lately**: your recent sessions, newest first going clockwise, each named
+  with when it happened. A session's memories branch off it, coloured by how
+  they felt: blue for stability, red for friction, yellow for logic, green
+  for autonomy, purple for ψ. A note written in a chat sits with that
+  session.
+- **Notes**: the notes you wrote that aren't from a recent chat.
+- **Preferences**: the preferences you've saved, such as your timezone.
 
-Your **notes** from Notes are small orange pages. A note written in a chat
-sits just outside that session's orbit. Notes from no chat circle you,
-outside your preferences. Click one for its card. **Open in Notes** shows it
-there, when Notes is about the same workshop as your profile.
+Notes are small orange pages. Older things look faded, and things Medousa
+isn't sure of yet have a dashed edge. Each orb glows as a soft cloud, and
+clouds that come close run together. In a dark appearance, stars sit behind
+them and shift as you move.
 
-Further out are your **sessions**, newest nearest you. A session's size
-shows how much it holds. Its memories circle it, each coloured by how it
-felt: blue for stability, red for friction, yellow for logic, green for
-autonomy, purple for ψ. A session takes the colours of its memories. Each
-glows as a soft cloud, and clouds that come close run together. In a dark
-appearance, stars sit behind them and shift as you move.
-
-Choose where to look with **You**, **All sessions**, **Session** and
-**Memory**, on the frosted glass along the top of the space. The camera
-glides there:
+The camera glides between three levels:
 
 | Level | What it shows |
 |-------|---------------|
-| **You** | You, and what Medousa knows about you |
-| **All sessions** | Every session at once |
-| **Session** | One session and its memories, named. Opening a session reads all of its memories, not just the newest ones |
-| **Memory** | One memory up close, as a lit orb in the colours of how it felt. Its posture opens as five petals, longer where the feeling was stronger, and its card floats over the right of the space |
+| **Everything** | You and the six areas, named. The line at the foot of the space says how to get around |
+| **An area** | Its groups, each named, with every item named beside it. Its sentence moves to the bar along the top |
+| **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
 
-**Session** and **Memory** return to the last ones you looked at, or start
-at the newest.
+A card for a person lists **Also shows up in**: the work, memories and notes
+that mention them by name. Choose one to glide across to it. **Open in
+Notes**, on a note's card, shows it there when Notes is about the same
+workshop as your profile.
+
+The bar along the top shows where you are, such as **Everything › People ›
+Sam**. Click a step to go back to it. Or type into **Ask what Medousa
+knows…** and press **Enter** to go straight to it, such as *Sam* or
+*projects*. If Medousa doesn't know anything about it, the bar says so.
 
 **Felt** filters memories by how they felt. Choose a feeling, such as
-**Mostly Logic**, and memories that felt most strongly some other way fade,
-along with sessions that hold none that match. The line beside the levels
-says how many match. **Any feeling** shows them all again.
+**Mostly Logic**, and memories that felt most strongly some other way fade.
+The bar says how many match. **Any feeling** shows them all again.
 
-- **Click** a session or memory to go to it. Click a person, preference or
-  fact to open its card. Click your own orb to come back to **You**.
+- **Click** an area to move in to it, and anything inside to open it. Click
+  your own orb to see everything again.
 - **Drag** or **scroll** to move around. **Pinch**, or scroll while holding
   **⌘** (**Ctrl** on Windows and Linux), to zoom.
-- **Timeline**, on the frosted glass along the foot of the space, places
-  each session by when it last happened. Click a dot to go to that session.
 
 With the keyboard, **Tab** to the space. Then:
 
@@ -79,12 +88,11 @@ With the keyboard, **Tab** to the space. Then:
 - **Enter** or **Space** chooses.
 - **Escape** goes out a level.
 
-Screen readers hear each item by name.
+Screen readers hear each area with its sentence, and each item by name.
 
-Sessions and memories drift slowly, except while you read a memory or the
-window is in the background. With
-**Reduce motion** on in your system settings, they hold still and the camera
-moves without gliding.
+Orbs drift slowly, except while you read a memory or the window is in the
+background. With **Reduce motion** on in your system settings, they hold
+still and the camera moves without gliding.
 
 ## Your profile as a list
 

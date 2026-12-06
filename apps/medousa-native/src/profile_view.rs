@@ -195,13 +195,14 @@ fn clear(w: &mut World, e: Entity) {
 pub(super) fn render(w: &mut World, s: &mut State) {
     let focused = w.resource::<Focus>().and_then(|x| x.entity);
     let refocus = s.teach.is_some_and(|f| focused == Some(f));
+    let asking = s.ask.is_some_and(|f| focused == Some(f));
     let space = focused.is_some() && focused == rndr_paint::pan_zoom::slot_entity(w, space::SLOT);
     clear(w, s.root);
     s.actions.clear();
     s.teach = None;
+    s.ask = None;
     s.switch = None;
     s.modes = None;
-    s.levels = None;
     if s.mode == Mode::Space && s.binding.is_some() {
         // The space takes the whole width below the header.
         let main = node(
@@ -221,6 +222,9 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         let well = space::view(w, s, main, SIDE);
         if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
             request_focus(w, slot);
+        }
+        if asking && let Some(field) = s.ask {
+            request_focus(w, field);
         }
         // The card floats over the space as glass.
         side(w, s, well, true);
@@ -704,6 +708,13 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             .find(|n| &n.path == path)
             .cloned()
             .map(Card::Note),
+        Selected::Work(id) => s
+            .work
+            .iter()
+            .flatten()
+            .find(|v| v["id"].as_str() == Some(id))
+            .cloned()
+            .map(Card::Work),
     };
     let Some(entry) = entry else {
         s.selected = None;
@@ -753,12 +764,49 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         Card::Entry(e) => e.shelf.label(),
         Card::Memory(_) => "Memory",
         Card::Note(_) => "Note",
+        Card::Work(_) => "Work",
     };
     let k = text(w, head, kind, Typography::Secondary);
     style::section_heading(w, k);
     let id = act(s, Action::Close);
     style::icon_action(w, head, id, Icon::X, "Close", true);
     match entry {
+        Card::Work(v) => {
+            text(
+                w,
+                card,
+                v["title"].as_str().unwrap_or("Untitled work"),
+                Typography::Heading,
+            );
+            let phase = v["human_phase"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('_', " ");
+            let repo = v["target"]["repo_path"].as_str().unwrap_or_default();
+            let place = std::path::Path::new(repo)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(repo);
+            let when = v["updated_at"]
+                .as_str()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| style::relative_day(t.with_timezone(&chrono::Utc)).to_lowercase());
+            let line = [
+                (!phase.is_empty()).then(|| phase.clone()),
+                (!place.is_empty()).then(|| format!("in {place}")),
+                when.map(|d| format!("changed {d}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let t = text(w, card, &line, Typography::Caption);
+            quiet(w, t);
+            let brief = v["brief"].as_str().unwrap_or_default().trim();
+            if !brief.is_empty() {
+                text(w, card, brief, Typography::Reading);
+            }
+        }
         Card::Note(n) => {
             let title = if n.title.trim().is_empty() {
                 &n.path
@@ -833,6 +881,18 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                     // ψ isn't a share of anything; it reads as a number.
                     bar(w, card, name, value, name != "ψ");
                 }
+            }
+        }
+    }
+    // In the space, where else this shows up, to glide across to.
+    if s.mode == Mode::Space {
+        let also = space::also(s, &sel);
+        if !also.is_empty() {
+            let k = text(w, card, "Also shows up in", Typography::Secondary);
+            style::section_heading(w, k);
+            for (label, thing) in also {
+                let id = act(s, Action::Visit(space::Level::Item(thing)));
+                style::document_action(w, card, id, &label, true);
             }
         }
     }
@@ -917,6 +977,7 @@ fn notes(w: &mut World, s: &mut State, page: Entity) {
 
 /// What a card is about.
 enum Card {
+    Work(Value),
     Entry(Entry),
     Memory(LocusNodeSummary),
     Note(VaultNoteSummary),

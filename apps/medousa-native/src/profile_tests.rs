@@ -233,6 +233,22 @@ fn bundle_json() -> Value {
 }
 
 /// Open the profile with what Medousa knows and two sessions of memories.
+/// Forge work in two projects; the launch mentions Sam.
+fn work() -> Value {
+    json!([
+        {"id": "w1", "title": "Ship the launch page", "brief": "Sam wants it before Friday",
+         "human_phase": "in_review", "target": {"kind": "git", "repo_path": "/code/launch"},
+         "updated_at": "2026-12-04T10:00:00Z"},
+        {"id": "w2", "title": "Write the press note", "brief": "",
+         "human_phase": "draft", "target": {"kind": "git", "repo_path": "/code/launch"},
+         "updated_at": "2026-12-02T10:00:00Z"},
+        {"id": "w3", "title": "Split the engine crate", "brief": "",
+         "human_phase": "running", "target": {"kind": "git", "repo_path": "/code/medousa"},
+         "updated_at": "2026-11-20T10:00:00Z"}
+    ])
+}
+
+/// The profile open on its space, with everything answered.
 fn open_space() -> (App, tempfile::TempDir) {
     let (mut app, dir) = app();
     answer(app.world_mut());
@@ -254,6 +270,7 @@ fn open_space() -> (App, tempfile::TempDir) {
                     truncated: false,
                     reset_required: false,
                 }),
+                Kind::Work => Response::Work(work()),
                 _ => continue,
             });
             apply(app.world_mut(), Update { command, result });
@@ -262,6 +279,202 @@ fn open_space() -> (App, tempfile::TempDir) {
     app.update();
     app.update();
     (app, dir)
+}
+
+/// Land the camera where it's going, and draw.
+fn land(app: &mut App) {
+    app.update();
+    space::settle(state_mut(app.world_mut()));
+    app.update();
+}
+
+/// Where `t` shows in the window, at its middle.
+fn on_screen(app: &App, t: &space::Target) -> [f32; 2] {
+    let s = state(app.world());
+    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
+    let (at, _) = space::place(s, t).unwrap();
+    let [x, y] = space::camera(s).content_to_view(at);
+    [rect.x + x as f32, rect.y + y as f32]
+}
+
+fn click(app: &mut App, at: [f32; 2]) {
+    pointer(app, at, true, true, false);
+    pointer(app, at, false, false, true);
+    pointer(app, at, false, false, false);
+    take_commands(app.world_mut());
+    land(app);
+}
+
+fn titles(clusters: Vec<(String, Vec<String>)>) -> Vec<String> {
+    clusters.into_iter().map(|(t, _)| t).collect()
+}
+
+#[test]
+fn the_space_answers_what_medousa_knows_a_level_at_a_time() {
+    let (mut app, _dir) = open_space();
+    let s = state(app.world());
+    assert_eq!(s.mode, Mode::Space, "the profile opens on its space");
+    assert_eq!(s.space.level, space::Level::All);
+    let said = |r| space::sentence_of(state(app.world()), r).unwrap();
+    assert_eq!(
+        said(space::Region::You),
+        "You go by Dee Vaz and keep Europe/Lisbon time. It knows 2 facts about you."
+    );
+    assert_eq!(
+        said(space::Region::People),
+        "Sam and Alex. It trusts Sam most."
+    );
+    assert_eq!(
+        said(space::Region::Projects),
+        "2 projects with 3 pieces of work. Busiest lately: launch."
+    );
+    assert_eq!(
+        said(space::Region::Preferences),
+        "3 preferences: Display Name, Reply Length and Timezone."
+    );
+    assert!(
+        said(space::Region::Lately)
+            .starts_with("Memories from 2 sessions lately. The newest, “Memory a3”")
+    );
+    // People gather by how they relate, not by kind; projects by repository.
+    assert_eq!(
+        titles(space::clusters_of(
+            state(app.world()),
+            space::Region::People
+        )),
+        ["Work", "Others", "Connections"]
+    );
+    assert_eq!(
+        space::clusters_of(state(app.world()), space::Region::Projects),
+        [
+            (
+                "launch".to_string(),
+                vec![
+                    "Ship the launch page".to_string(),
+                    "Write the press note".to_string()
+                ]
+            ),
+            (
+                "medousa".to_string(),
+                vec!["Split the engine crate".to_string()]
+            )
+        ]
+    );
+
+    // Choosing an area glides in to it; choosing a thing opens it.
+    land(&mut app);
+    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
+    click(&mut app, people);
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Region(space::Region::People)
+    );
+    let sam = space::Target::Chip(space::Thing::Entry("contact:c1".into()));
+    let at = on_screen(&app, &sam);
+    click(&mut app, at);
+    let s = state(app.world());
+    assert_eq!(
+        s.space.level,
+        space::Level::Item(space::Thing::Entry("contact:c1".into()))
+    );
+    assert_eq!(s.selected, Some(Selected::Entry("contact:c1".into())));
+
+    // Sam's card says where else Sam shows up, and following it glides
+    // across to the project.
+    let also = space::also(s, &Selected::Entry("contact:c1".into()));
+    assert_eq!(
+        also,
+        [(
+            "Ship the launch page · launch".to_string(),
+            space::Thing::Work("w1".into())
+        )]
+    );
+    let visit = s
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Visit(space::Level::Item(space::Thing::Work(id))) if id == "w1"))
+        .map(|(id, _)| *id)
+        .expect("the card offers the project");
+    press(&mut app, visit);
+    let s = state(app.world());
+    assert_eq!(
+        s.space.level,
+        space::Level::Item(space::Thing::Work("w1".into()))
+    );
+    assert_eq!(s.selected, Some(Selected::Work("w1".into())));
+    // The breadcrumb says where the camera is, and leads back out.
+    assert_eq!(
+        space::crumbs(s),
+        [
+            ("Everything".to_string(), Some(space::Level::All)),
+            (
+                "Projects".to_string(),
+                Some(space::Level::Region(space::Region::Projects))
+            ),
+            ("Ship the launch page".to_string(), None),
+        ]
+    );
+    assert!(s.actions.values().any(|a| matches!(
+        a,
+        Action::Visit(space::Level::Region(space::Region::Projects))
+    )));
+
+    // Escape steps back out, a level at a time.
+    assert!(key(&mut app, NamedKey::Escape));
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Region(space::Region::Projects)
+    );
+    assert!(state(app.world()).selected.is_none(), "the card closes");
+    assert!(key(&mut app, NamedKey::Escape));
+    assert_eq!(state(app.world()).space.level, space::Level::All);
+    assert!(!key(&mut app, NamedKey::Escape), "nothing further out");
+}
+
+#[test]
+fn asking_glides_to_the_answer_and_the_keyboard_walks_the_space() {
+    let (mut app, _dir) = open_space();
+    assert!(
+        app.world()
+            .has::<Focusable>(rndr_paint::pan_zoom::slot_entity(app.world(), space::SLOT).unwrap())
+    );
+    space::ask(state_mut(app.world_mut()), "  sam ");
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Item(space::Thing::Entry("contact:c1".into()))
+    );
+    space::ask(state_mut(app.world_mut()), "projects");
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Region(space::Region::Projects)
+    );
+    space::ask(state_mut(app.world_mut()), "kites");
+    assert_eq!(
+        state(app.world()).space.said.as_deref(),
+        Some("Medousa doesn't know anything about “kites” yet.")
+    );
+
+    space::go(state_mut(app.world_mut()), space::Level::All);
+    land(&mut app);
+    // From about you, right is people; Enter goes in.
+    assert!(key(&mut app, NamedKey::Home));
+    assert!(key(&mut app, NamedKey::ArrowRight));
+    assert_eq!(
+        state(app.world()).space.cursor,
+        Some(space::Target::Zone(space::Region::People))
+    );
+    assert!(key(&mut app, NamedKey::Enter));
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Region(space::Region::People)
+    );
+    // Inside, the keyboard reaches the people; Enter opens one.
+    assert!(key(&mut app, NamedKey::Home));
+    assert!(key(&mut app, NamedKey::Enter));
+    assert!(matches!(
+        state(app.world()).selected,
+        Some(Selected::Entry(_))
+    ));
 }
 
 fn press(app: &mut App, id: u64) {
@@ -443,53 +656,12 @@ fn stale_answers_and_another_workshop_leave_the_profile_alone() {
 }
 
 #[test]
-fn memories_gather_into_sessions_around_the_person() {
-    let (app, _dir) = open_space();
-    let s = state(app.world());
-    assert_eq!(s.mode, Mode::Space, "the profile opens as a space");
-    assert_eq!(s.space.level, space::Level::You);
-    let (me, _) = space::place(s, &space::Item::Me).unwrap();
-    assert!(me[0].hypot(me[1]) < 1.);
-    let far = |id: &str| {
-        let (at, _) = space::place(s, &space::Item::Session(id.into())).unwrap();
-        at[0].hypot(at[1])
-    };
-    assert!(far("a") > 210. && far("b") > far("a"), "newest nearest you");
-    let sam = space::place(s, &space::Item::Entry("contact:c1".into()))
-        .unwrap()
-        .0;
-    let alex = space::place(s, &space::Item::Entry("contact:c2".into()))
-        .unwrap()
-        .0;
-    assert!(
-        sam[0].hypot(sam[1]) < alex[0].hypot(alex[1]),
-        "trust draws Sam in closer than Alex"
-    );
-    let (hub, _) = space::place(s, &space::Item::Session("a".into())).unwrap();
-    for key in ["a1", "a2", "a3"] {
-        let (at, r) = space::place(s, &space::Item::Moment(key.into())).unwrap();
-        let gap = (at[0] - hub[0]).hypot(at[1] - hub[1]);
-        assert!(gap > r && gap < 160., "{key} circles its session");
-    }
-}
-
-#[test]
-fn the_keyboard_walks_from_you_into_a_memory_and_back() {
+fn opening_a_memory_reads_its_session_and_lights_it_as_an_orb() {
     let (mut app, _dir) = open_space();
-    assert!(
-        app.world()
-            .has::<Focusable>(rndr_paint::pan_zoom::slot_entity(app.world(), space::SLOT).unwrap())
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Item(space::Thing::Memory("a2".into())),
     );
-    {
-        let s = state_mut(app.world_mut());
-        let level = space::level_for(s, 2).unwrap();
-        assert_eq!(
-            level,
-            space::Level::Session("a".into()),
-            "the newest session"
-        );
-        space::go(s, level);
-    }
     // The session's own memories are read past the newest 200.
     let commands = take_commands(app.world_mut());
     let [command] = &commands[..] else {
@@ -508,29 +680,19 @@ fn the_keyboard_walks_from_you_into_a_memory_and_back() {
             })),
         },
     );
-    app.update();
-    assert!(space::place(state(app.world()), &space::Item::Moment("a0".into())).is_some());
-
-    assert!(key(&mut app, NamedKey::Home));
-    assert!(key(&mut app, NamedKey::Enter));
-    let s = state_mut(app.world_mut());
-    let space::Level::Memory(k) = s.space.level.clone() else {
-        panic!("Enter opens a memory")
-    };
+    land(&mut app);
+    let s = state(app.world());
+    assert!(space::place(s, &space::Target::Chip(space::Thing::Memory("a0".into()))).is_some());
     assert_eq!(
         s.selected,
-        Some(Selected::Memory(k.clone())),
+        Some(Selected::Memory("a2".into())),
         "its card opens"
     );
+
     // The card floats over the space; the camera moves clear of it.
-    app.update();
-    let s = state_mut(app.world_mut());
-    space::settle(s);
-    app.update();
-    let s = state(app.world());
     let camera = space::camera(s);
     assert_eq!(camera.zoom, 6.);
-    let (at, _) = space::place(s, &space::Item::Moment(k)).unwrap();
+    let (at, _) = space::place(s, &space::Target::Chip(space::Thing::Memory("a2".into()))).unwrap();
     let view = camera.content_to_view(at);
     let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
     // The card floats over the right: 320 wide, with 24 to spare.
@@ -546,14 +708,9 @@ fn the_keyboard_walks_from_you_into_a_memory_and_back() {
     assert!(key(&mut app, NamedKey::Escape));
     assert_eq!(
         state(app.world()).space.level,
-        space::Level::Session("a".into())
+        space::Level::Region(space::Region::Lately)
     );
-    assert!(state(app.world()).selected.is_none(), "the card closes");
-    assert!(key(&mut app, NamedKey::Escape));
-    assert_eq!(state(app.world()).space.level, space::Level::Sessions);
-    assert!(key(&mut app, NamedKey::Escape));
-    assert_eq!(state(app.world()).space.level, space::Level::You);
-    assert!(!key(&mut app, NamedKey::Escape), "nothing further out");
+    assert!(space::sky_now(app.world()).orb.is_none());
 }
 
 fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: bool) {
@@ -565,15 +722,6 @@ fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: boo
     input.pointer.released = released;
     input.pointer.button = PointerButton::Left;
     app.update();
-}
-
-/// Where `item` shows in the window.
-fn on_screen(app: &App, item: space::Item) -> [f32; 2] {
-    let s = state(app.world());
-    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
-    let (at, _) = space::place(s, &item).unwrap();
-    let [x, y] = space::camera(s).content_to_view(at);
-    [rect.x + x as f32, rect.y + y as f32]
 }
 
 #[test]
@@ -619,58 +767,48 @@ fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
 #[test]
 fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
     let (mut app, _dir) = open_space();
-    space::go(state_mut(app.world_mut()), space::Level::Sessions);
-    take_commands(app.world_mut());
-    app.update();
-    space::settle(state_mut(app.world_mut()));
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Lately),
+    );
+    land(&mut app);
 
     // A drag pans and chooses nothing.
-    let from = on_screen(&app, space::Item::Session("b".into()));
+    let b1 = space::Target::Chip(space::Thing::Memory("b1".into()));
+    let from = on_screen(&app, &b1);
     let before = space::camera(state(app.world()));
     pointer(&mut app, from, true, true, false);
     pointer(&mut app, [from[0] + 40., from[1] + 30.], false, true, false);
     pointer(&mut app, [from[0] + 40., from[1] + 30.], false, false, true);
     let after = space::camera(state(app.world()));
     assert!((after.pan_x - before.pan_x - 40.).abs() < 1.);
-    assert_eq!(state(app.world()).space.level, space::Level::Sessions);
-
-    // A click takes the camera to the session.
-    let at = on_screen(&app, space::Item::Session("b".into()));
-    pointer(&mut app, at, true, true, false);
-    pointer(&mut app, at, false, false, true);
-    pointer(&mut app, at, false, false, false);
     assert_eq!(
         state(app.world()).space.level,
-        space::Level::Session("b".into())
+        space::Level::Region(space::Region::Lately)
+    );
+
+    // A click takes the camera to the memory.
+    let at = on_screen(&app, &b1);
+    click(&mut app, at);
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Item(space::Thing::Memory("b1".into()))
     );
 }
 
 #[test]
-fn the_levels_and_timeline_float_as_glass_and_dots_take_clicks() {
-    let (mut app, _dir) = open_space();
-    space::go(state_mut(app.world_mut()), space::Level::Sessions);
-    take_commands(app.world_mut());
-    app.update();
-    space::settle(state_mut(app.world_mut()));
+fn the_breadcrumb_and_ask_float_as_glass() {
+    let (app, _dir) = open_space();
     let w = app.world();
-    let levels = state(w).levels.unwrap();
-    let bar = w.get::<Parent>(levels).unwrap().entity;
+    let ask = state(w).ask.expect("the ask field");
+    let bar = w.get::<Parent>(ask).unwrap().entity;
     assert!(w.has::<Absolute>(bar) && w.has::<BackdropBlur>(bar));
-    let strip = rndr_paint::pan_zoom::slot_entity(w, space::TIMELINE_SLOT).unwrap();
-    let glass = w.get::<Parent>(strip).unwrap().entity;
-    assert!(w.has::<BackdropBlur>(glass) && w.has::<IgnorePointer>(glass));
-
-    // A dot on the glass goes to its session; the press falls through to
-    // the space beneath.
-    let rect = rndr_paint::pan_zoom::slot_rect(w, space::SLOT).unwrap();
-    let [x, y] = space::dot(state(w), "a").unwrap();
-    let at = [rect.x + x, rect.y + y];
-    pointer(&mut app, at, true, true, false);
-    pointer(&mut app, at, false, false, true);
-    pointer(&mut app, at, false, false, false);
-    assert_eq!(
-        state(app.world()).space.level,
-        space::Level::Session("a".into())
+    assert!(
+        state(w)
+            .actions
+            .values()
+            .all(|a| !matches!(a, Action::Visit(_))),
+        "at everything, the breadcrumb has nowhere further out to go"
     );
 }
 
@@ -682,34 +820,47 @@ fn profile_space_visual_acceptance() {
         if let Some(level) = level {
             space::go(state_mut(app.world_mut()), level);
         }
-        app.update();
-        space::settle(state_mut(app.world_mut()));
-        app.update();
+        land(app);
+        // Each capture is a new GPU device; the effects register afresh
+        // for it.
         space::install(app.world_mut());
         crate::ui::visual_tests::render_sized(app, name, 1280, 860);
     };
-    capture(&mut app, "profile-space-you", None);
+    capture(&mut app, "profile-space-all", None);
     // The same view in a light appearance: paler clouds, no stars.
-    // Each capture is a new GPU device; register the effect afresh for it.
     space::install(app.world_mut());
     crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-light", 1280, 860, false);
     capture(
         &mut app,
-        "profile-space-sessions",
-        Some(space::Level::Sessions),
+        "profile-space-people",
+        Some(space::Level::Region(space::Region::People)),
     );
     capture(
         &mut app,
-        "profile-space-session",
-        Some(space::Level::Session("a".into())),
+        "profile-space-sam",
+        Some(space::Level::Item(space::Thing::Entry("contact:c1".into()))),
+    );
+    capture(
+        &mut app,
+        "profile-space-projects",
+        Some(space::Level::Region(space::Region::Projects)),
+    );
+    capture(
+        &mut app,
+        "profile-space-lately",
+        Some(space::Level::Region(space::Region::Lately)),
     );
     capture(
         &mut app,
         "profile-space-memory",
-        Some(space::Level::Memory("a2".into())),
+        Some(space::Level::Item(space::Thing::Memory("a2".into()))),
     );
     run(app.world_mut(), Action::Felt(Some(1)));
-    capture(&mut app, "profile-space-felt", Some(space::Level::Sessions));
+    capture(
+        &mut app,
+        "profile-space-felt",
+        Some(space::Level::Region(space::Region::Lately)),
+    );
 }
 
 #[test]
@@ -730,29 +881,27 @@ fn profile_visual_acceptance() {
 }
 
 #[test]
-fn notes_sit_beside_the_session_they_were_written_in() {
+fn notes_and_sessions_sit_lately_in_the_order_they_happened() {
     let (mut app, _dir) = open_space();
     let s = state(app.world());
-    let (hub, _) = space::place(s, &space::Item::Session("a".into())).unwrap();
-    let (tied, _) = space::place(s, &space::Item::Note("plans/profile.md".into())).unwrap();
-    let (loose, _) = space::place(s, &space::Item::Note("ideas.md".into())).unwrap();
+    let lately = space::clusters_of(s, space::Region::Lately);
+    assert_eq!(titles(lately.clone()), ["Memory a3", "Memory b1"]);
     assert!(
-        (tied[0] - hub[0]).hypot(tied[1] - hub[1]) < 200.,
+        lately[0].1.contains(&"Profile plan".to_string()),
         "the chat: tag ties the note to its session"
     );
-    assert!(
-        (loose[0].hypot(loose[1]) - 250.).abs() < 10.,
-        "a note of its own circles you"
+    assert_eq!(
+        space::clusters_of(s, space::Region::Notes),
+        [("Notes".to_string(), vec!["Ideas".to_string()])],
+        "a note of its own sits with your notes"
     );
-    // At the session, the keyboard reaches its note; choosing it opens its card.
-    space::go(
-        state_mut(app.world_mut()),
-        space::Level::Session("a".into()),
+    assert_eq!(
+        space::sentence_of(s, space::Region::Notes).unwrap(),
+        "1 note of your own. The newest is “Ideas”."
     );
-    take_commands(app.world_mut());
-    app.update();
-    assert!(key(&mut app, NamedKey::End));
-    assert!(key(&mut app, NamedKey::Enter));
+
+    // Asking for the note opens its card.
+    space::ask(state_mut(app.world_mut()), "profile plan");
     assert_eq!(
         state(app.world()).selected,
         Some(Selected::Note("plans/profile.md".into()))
@@ -770,23 +919,17 @@ fn notes_sit_beside_the_session_they_were_written_in() {
 #[test]
 fn filtering_by_feeling_leaves_only_memories_that_felt_that_way() {
     let (mut app, _dir) = open_space();
+    assert_eq!(space::showing(state(app.world())).len(), 4);
     // Every fixture memory felt most like stability.
     run(app.world_mut(), Action::Felt(Some(1)));
-    space::go(state_mut(app.world_mut()), space::Level::Sessions);
-    take_commands(app.world_mut());
     app.update();
-    key(&mut app, NamedKey::Home);
     assert!(
-        state(app.world()).space.cursor.is_none(),
-        "no session holds a memory that felt mostly like friction"
+        space::showing(state(app.world())).is_empty(),
+        "no memory felt mostly like friction"
     );
     run(app.world_mut(), Action::Felt(Some(0)));
     app.update();
-    assert!(key(&mut app, NamedKey::Home));
-    assert!(matches!(
-        state(app.world()).space.cursor,
-        Some(space::Item::Session(_))
-    ));
+    assert_eq!(space::showing(state(app.world())).len(), 4);
 }
 
 #[test]

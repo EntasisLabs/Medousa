@@ -1,13 +1,16 @@
-//! The profile as a space. The person's orb sits in the middle, with the
-//! people, preferences and facts Medousa knows around it. Their sessions
-//! spread further out, each with its memories on an orbit. The camera glides
-//! between four levels: You, All sessions, one Session, and one Memory. In
-//! between, the person can pan and zoom anywhere.
+//! The profile as a space that answers "what does Medousa know?".
 //!
-//! Layout and sizes follow Resonantia's Weaver. Sessions sit on a
-//! golden-angle spiral and memories fan out on a squashed orbit. A session's
-//! size comes from how much it holds and a memory's from its ψ. Colours come
-//! from the theme's hues, mixed by how each memory felt.
+//! The person's orb sits in the middle. Around it, four areas each answer
+//! part of the question in a sentence: about you, the people around you,
+//! your projects, and what happened lately. Each area is a cloud of orbs,
+//! gathered into clusters by how things relate. The camera glides between
+//! three levels in one plane: everything, one area, and one thing. A memory
+//! up close opens into its posture; anything else opens its card, which says
+//! where else it shows up. Following that glides across the space.
+//!
+//! Text keeps a steady size on screen, and shows only once there's room to
+//! read it, so each level reads at its own zoom. Colours come from the
+//! theme's hues; a memory's are mixed by how it felt.
 use super::atmosphere::{self, Blob, Orb, Sky};
 use super::*;
 use crate::native_style as style;
@@ -16,151 +19,266 @@ use rndr_paint::pan_zoom::{self, Camera, PanZoom};
 use rndr_paint::{
     Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, Stroke, TextSource,
 };
-use rndr_ui::{
-    SegmentedControl, Token, Typography, UiId, UiTheme,
-    selection::{OptionId, SelectOption, SelectionProps},
-};
+use rndr_ui::{Token, Typography, UiTheme};
 use std::collections::{BTreeMap, HashSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 /// The space's `SurfaceSlot`.
 pub(super) const SLOT: u64 = 0x5052_5350;
-/// π(3 − √5): consecutive sessions and memories turn by it, so none line up.
-const GOLDEN: f64 = 2.399_963_229_728_653;
-/// The person's orb.
-const ME: f64 = 30.;
-/// Facts circle close in. Preferences sit outside the people.
-const FACTS: f64 = 62.;
-const PREFERENCES: f64 = 210.;
-/// Notes tied to no session sit on a ring outside the preferences.
-const NOTE_RING: f64 = 250.;
-/// Notes placed at once: the ones tied to a session first, then the newest.
-const NOTES_SHOWN: usize = 60;
-/// The parts of how a memory felt, in posture order.
-pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy", "ψ"];
-/// Memories sit on orbits squashed this much top to bottom.
-const SQUASH: f64 = 0.72;
-const MEMORY_ZOOM: f64 = 6.;
-/// The timeline strip's height, floating as glass along the space's foot.
-const TIMELINE: f32 = 32.;
-/// Where the track starts inside the strip, after its name.
-const TIMELINE_LEFT: f32 = 76.;
-/// The timeline's own slot, painted on the glass strip.
-pub(super) const TIMELINE_SLOT: u64 = 0x5052_544C;
-/// About the level bar's height, floating as glass along the space's top.
+/// About the bar's height, floating as glass along the space's top.
 pub(super) const BAR: f32 = 50.;
 /// The gap between the glass and the edge of the space.
 pub(super) const GLASS: f32 = 10.;
+/// The parts of how a memory felt, in posture order.
+pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy", "ψ"];
+const HUES: [Token; 5] = [
+    Token::HueBlue,
+    Token::HueRed,
+    Token::HueYellow,
+    Token::HueGreen,
+    Token::HuePurple,
+];
+/// The person's orb, and an item's, in space units.
+const ME: f64 = 32.;
+const ORB: f64 = 8.;
+/// An area's hub, and a group's node off it.
+const HUB: f64 = 14.;
+const SUB: f64 = 8.;
+/// How far the areas sit from the person, at least.
+const AREA_RING: f64 = 320.;
+const MEMORY_ZOOM: f64 = 6.;
+const ITEM_ZOOM: f64 = 2.6;
+/// Sessions shown lately, and items per cluster; a session whose own
+/// memories were read shows more.
+const SESSIONS: usize = 8;
+const PER_CLUSTER: usize = 12;
+const PER_SESSION: usize = 40;
 /// A press that moves this far, in view points, pans instead of choosing.
 const DRAG_SLOP: f32 = 4.;
-const LEVELS: [&str; 4] = ["You", "All sessions", "Session", "Memory"];
 
-/// Where the camera is about.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub(super) enum Level {
-    #[default]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Region {
     You,
-    Sessions,
-    Session(String),
-    Memory(String),
+    People,
+    Projects,
+    Lately,
+    Notes,
+    Preferences,
 }
-impl Level {
-    fn index(&self) -> u64 {
+/// Clockwise from the top.
+const REGIONS: [Region; 6] = [
+    Region::You,
+    Region::People,
+    Region::Projects,
+    Region::Lately,
+    Region::Notes,
+    Region::Preferences,
+];
+impl Region {
+    pub(super) fn title(self) -> &'static str {
         match self {
-            Self::You => 0,
-            Self::Sessions => 1,
-            Self::Session(_) => 2,
-            Self::Memory(_) => 3,
+            Self::You => "About you",
+            Self::People => "People",
+            Self::Projects => "Projects",
+            Self::Lately => "Lately",
+            Self::Notes => "Notes",
+            Self::Preferences => "Preferences",
+        }
+    }
+    /// Which way from the person the area sits.
+    fn heading(self) -> [f64; 2] {
+        let k = REGIONS.iter().position(|r| *r == self).unwrap_or(0) as f64;
+        let a = -PI / 2. + k * TAU / REGIONS.len() as f64;
+        [a.cos(), a.sin()]
+    }
+    fn hue(self) -> Token {
+        match self {
+            Self::You => Token::HuePurple,
+            Self::People => Token::HuePink,
+            Self::Projects => Token::HueBlue,
+            Self::Lately => Token::HueOrange,
+            Self::Notes => Token::HueYellow,
+            Self::Preferences => Token::HueGreen,
         }
     }
 }
 
-/// Something placed in the space.
+/// Something the space shows, by where its card comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Item {
-    Me,
+pub(super) enum Thing {
     Entry(String),
-    Session(String),
-    Moment(String),
-    /// A note, by its path in the vault.
+    Work(String),
+    Memory(String),
     Note(String),
+}
+impl Thing {
+    fn selected(&self) -> Selected {
+        match self {
+            Self::Entry(id) => Selected::Entry(id.clone()),
+            Self::Work(id) => Selected::Work(id.clone()),
+            Self::Memory(k) => Selected::Memory(k.clone()),
+            Self::Note(p) => Selected::Note(p.clone()),
+        }
+    }
+    pub(super) fn of(sel: &Selected) -> Self {
+        match sel {
+            Selected::Entry(id) => Self::Entry(id.clone()),
+            Selected::Work(id) => Self::Work(id.clone()),
+            Selected::Memory(k) => Self::Memory(k.clone()),
+            Selected::Note(p) => Self::Note(p.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(super) enum Level {
+    #[default]
+    All,
+    Region(Region),
+    Item(Thing),
+}
+
+/// What the pointer or keyboard is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Me,
+    Zone(Region),
+    Chip(Thing),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tint {
-    Accent,
     Hue(Token),
-    /// Stability, friction, logic, autonomy and ψ.
     Posture([f64; 5]),
 }
 
-struct Body {
-    item: Item,
+struct Zone {
+    region: Region,
+    at: [f64; 2],
+    r: f64,
+    sentence: String,
+}
+struct Cluster {
+    region: Region,
+    title: String,
+    /// When, for a session: the Lately timeline's label.
+    when: String,
+    at: [f64; 2],
+    /// How far its items ring it.
+    r: f64,
+    tint: Tint,
+    /// Drawn as its own node off the area's hub; an area of one group
+    /// rings its hub instead.
+    node: bool,
+}
+struct Chip {
+    thing: Thing,
+    region: Region,
+    cluster: usize,
+    title: String,
+    detail: String,
     at: [f64; 2],
     r: f64,
     tint: Tint,
-    label: String,
-    /// Spoken by assistive technology, with the label.
-    detail: String,
+    /// 1 for today, falling toward 0 over a few months.
+    fresh: f64,
+    /// Below one, Medousa isn't sure of it yet.
+    sure: f64,
+    /// Lowercase words to find mentions and answers in.
+    words: String,
     seed: f64,
-    /// How far it drifts.
-    drift: f64,
-    /// The session a memory circles: it drifts with it.
-    host: Option<usize>,
-    /// A person's trust, drawn as the thread to the person's orb.
-    trust: Option<f64>,
-}
-
-struct Group {
-    id: String,
-    body: usize,
-    orbit: f64,
-    moments: Vec<usize>,
-    /// Notes written in this session.
-    notes: Vec<usize>,
-    newest: DateTime<Utc>,
 }
 
 #[derive(Default)]
 struct Scene {
-    bodies: Vec<Body>,
-    groups: Vec<Group>,
+    zones: Vec<Zone>,
+    clusters: Vec<Cluster>,
+    chips: Vec<Chip>,
+    /// People and what mentions them, as chip pairs.
+    links: Vec<(usize, usize)>,
+}
+impl Scene {
+    fn chip(&self, t: &Thing) -> Option<usize> {
+        self.chips.iter().position(|c| &c.thing == t)
+    }
+    fn zone(&self, r: Region) -> Option<&Zone> {
+        self.zones.iter().find(|z| z.region == r)
+    }
+    fn linked(&self, i: usize) -> Vec<usize> {
+        self.links
+            .iter()
+            .filter_map(|&(a, b)| match (a == i, b == i) {
+                (true, _) => Some(b),
+                (_, true) => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Where chip `i` is at `t` seconds of drift.
+    fn pos(&self, i: usize, t: f64) -> [f64; 2] {
+        let c = &self.chips[i];
+        let a = t * (0.18 + c.seed * 0.12) + c.seed * TAU;
+        let sway = 2.5;
+        [c.at[0] + a.cos() * sway, c.at[1] + (a * 1.3).sin() * sway]
+    }
 }
 
-impl Scene {
-    fn find(&self, item: &Item) -> Option<usize> {
-        self.bodies.iter().position(|b| &b.item == item)
-    }
-    fn group(&self, id: &str) -> Option<&Group> {
-        self.groups.iter().find(|g| g.id == id)
-    }
-    /// The session a memory belongs to.
-    fn group_of(&self, key: &str) -> Option<&Group> {
-        let host = self.bodies[self.find(&Item::Moment(key.into()))?].host?;
-        self.groups.iter().find(|g| g.body == host)
-    }
-    /// Where body `i` is at `t` seconds, drifting with its session.
-    fn pos(&self, i: usize, t: f64) -> [f64; 2] {
-        let b = &self.bodies[i];
-        let [x, y] = add(b.at, sway(b, t));
-        match b.host {
-            Some(h) => add([x, y], sway(&self.bodies[h], t)),
-            None => [x, y],
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    from: [f32; 2],
+    last: [f32; 2],
+    moved: bool,
+}
+
+pub(super) struct Space {
+    pub(super) level: Level,
+    camera: Camera,
+    surface: PanZoom,
+    scene: Scene,
+    pub(super) stale: bool,
+    size: [f32; 2],
+    /// View points on the right that the floating card covers.
+    inset: f32,
+    /// The camera still frames the level: the person hasn't moved it.
+    framed: bool,
+    /// The size and inset the camera last framed the level for.
+    framed_for: [f32; 3],
+    /// Seconds of drift so far.
+    time: f64,
+    hovered: Option<Target>,
+    pub(super) cursor: Option<Target>,
+    press: Option<Press>,
+    access: Vec<(Target, u64)>,
+    /// Sessions whose own memories were read.
+    pub(super) read: HashSet<String>,
+    /// What the ask field found nothing for.
+    pub(super) said: Option<String>,
+}
+impl Default for Space {
+    fn default() -> Self {
+        Self {
+            level: Level::All,
+            camera: Camera::default(),
+            surface: PanZoom::new(SLOT),
+            scene: Scene::default(),
+            stale: true,
+            size: [0., 0.],
+            inset: 0.,
+            framed: true,
+            framed_for: [0.; 3],
+            time: 0.,
+            hovered: None,
+            cursor: None,
+            press: None,
+            access: vec![],
+            read: HashSet::new(),
+            said: None,
         }
     }
 }
 
-fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    [a[0] + b[0], a[1] + b[1]]
-}
-fn sway(b: &Body, t: f64) -> [f64; 2] {
-    let phase = b.seed * TAU;
-    [
-        (t * 0.22 + phase).sin() * b.drift,
-        (t * 0.19 + phase * 1.7).cos() * b.drift * SQUASH,
-    ]
-}
-/// A stable fraction for `s`, so a layout doesn't move between reads.
+// ---------------------------------------------------------------- building
+
 fn seed(s: &str) -> f64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -168,175 +286,146 @@ fn seed(s: &str) -> f64 {
     }
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
+
 fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
     if s.chars().count() <= n {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(n - 1).collect();
+    let mut out: String = s.chars().take(n.max(2) - 1).collect();
     out.push('…');
     out
 }
 
-fn build(entries: &[Entry], nodes: &[LocusNodeSummary], notes: &[VaultNoteSummary]) -> Scene {
-    let mut bodies = vec![Body {
-        item: Item::Me,
-        at: [0., 0.],
-        r: ME,
-        tint: Tint::Accent,
-        label: String::new(),
-        detail: String::new(),
-        seed: 0.,
-        drift: 0.,
-        host: None,
-        trust: None,
-    }];
-    let shelf =
-        |s: &[Shelf]| -> Vec<&Entry> { entries.iter().filter(|e| s.contains(&e.shelf)).collect() };
-    let ring = |bodies: &mut Vec<Body>,
-                list: Vec<&Entry>,
-                turn: f64,
-                place: &dyn Fn(&Entry) -> (f64, f64, Token)| {
-        let n = list.len().max(1) as f64;
-        for (i, e) in list.into_iter().enumerate() {
-            let (radius, r, hue) = place(e);
-            let a = turn + i as f64 / n * TAU;
-            bodies.push(Body {
-                item: Item::Entry(e.id.clone()),
-                at: [a.cos() * radius, a.sin() * radius],
-                r,
-                tint: Tint::Hue(hue),
-                label: clip(&e.title, 28),
-                detail: e.shelf.label().into(),
-                seed: seed(&e.id),
-                drift: 2.5,
-                host: None,
-                trust: e.trust,
-            });
-        }
-    };
-    ring(&mut bodies, shelf(&[Shelf::Fact]), 0.4, &|_| {
-        (FACTS, 4.5, Token::HueYellow)
-    });
-    // Trust pulls a person in.
-    ring(
-        &mut bodies,
-        shelf(&[Shelf::Person, Shelf::Connection]),
-        -0.6,
-        &|e| {
-            let hue = match e.shelf {
-                Shelf::Person => Token::HuePink,
-                _ => Token::HuePurple,
-            };
-            (
-                96. + (1. - e.trust.unwrap_or(0.5).clamp(0., 1.)) * 64.,
-                11.,
-                hue,
-            )
-        },
-    );
-    ring(&mut bodies, shelf(&[Shelf::Preference]), 1.1, &|_| {
-        (PREFERENCES, 7., Token::HueGreen)
-    });
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
 
-    // Sessions, newest nearest the person.
-    let mut by: BTreeMap<&str, Vec<&LocusNodeSummary>> = BTreeMap::new();
-    for n in nodes {
-        by.entry(n.session_id.as_str()).or_default().push(n);
+/// A list read aloud: "Sam", "Sam and Alex", "Sam, Alex and Kim".
+fn and(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
-    let mut sessions: Vec<(&str, Vec<&LocusNodeSummary>)> = by.into_iter().collect();
-    for (_, moments) in &mut sessions {
-        moments.sort_by_key(|n| n.timestamp);
-    }
-    sessions.sort_by_key(|(_, m)| std::cmp::Reverse(m.last().map(|n| n.timestamp)));
-    let size = |count: f64| {
-        let r = (8. + count * 1.65).min(28.);
-        let inner = (r + 8.) / SQUASH;
-        (r, inner, (inner + 20. + count.min(40.) * 1.6).max(66.))
-    };
-    let widest = sessions
-        .iter()
-        .map(|(_, m)| size(m.len() as f64).2)
-        .fold(66., f64::max);
-    let spacing = widest * 1.15;
-    let start = NOTE_RING + 30. + widest;
-    let mut groups = vec![];
-    for (i, (id, moments)) in sessions.into_iter().enumerate() {
-        let count = moments.len() as f64;
-        let s = seed(id);
-        let (r, inner, orbit) = size(count);
-        let angle = i as f64 * GOLDEN + s * 1.8;
-        let radial = (start * start + spacing * spacing * (i as f64 + 0.5)).sqrt();
-        let center = [angle.cos() * radial, angle.sin() * radial];
-        let postures: Vec<[f64; 5]> = moments.iter().filter_map(|n| feel(n)).collect();
-        let tint = if postures.is_empty() {
-            Tint::Hue(Token::HueBlue)
+}
+
+/// One cluster before it is placed: a title and its items.
+struct Draft {
+    title: String,
+    when: String,
+    items: Vec<Item>,
+}
+struct Item {
+    thing: Thing,
+    title: String,
+    detail: String,
+    when: Option<DateTime<Utc>>,
+    sure: f64,
+    r: f64,
+    tint: Tint,
+    words: String,
+}
+
+fn entry_item(e: &Entry, tint: Token) -> Item {
+    Item {
+        thing: Thing::Entry(e.id.clone()),
+        title: e.title.clone(),
+        detail: if e.detail == e.title {
+            String::new()
         } else {
-            let mut sum = [0.; 5];
-            for p in &postures {
-                for k in 0..5 {
-                    sum[k] += p[k] / postures.len() as f64;
-                }
-            }
-            Tint::Posture(sum)
-        };
-        let newest = moments.last().map_or_else(Utc::now, |n| n.timestamp);
-        let body = bodies.len();
-        bodies.push(Body {
-            item: Item::Session(id.to_string()),
-            at: center,
-            r,
-            tint,
-            label: clip(
-                &moments
-                    .last()
-                    .map(|n| view::headline(n))
-                    .unwrap_or_default(),
-                32,
-            ),
-            detail: match moments.len() {
-                1 => "1 memory".into(),
-                n => format!("{n} memories"),
-            },
-            seed: s,
-            drift: 8. + (count * 0.35).min(12.),
-            host: None,
-            trust: None,
-        });
-        let mut members = vec![];
-        for (k, n) in moments.iter().enumerate() {
-            let progress = (k as f64 + 0.5) / count;
-            let radius = inner + (orbit - inner) * progress.sqrt();
-            let a = s * TAU + k as f64 * GOLDEN;
-            let p = feel(n);
-            members.push(bodies.len());
-            bodies.push(Body {
-                item: Item::Moment(n.sync_key.clone()),
-                at: [
-                    center[0] + a.cos() * radius,
-                    center[1] + a.sin() * radius * SQUASH,
-                ],
-                r: (3.4 + n.psi.max(0.) * 1.08).clamp(3., 9.),
-                tint: p.map_or(Tint::Hue(Token::HueBlue), Tint::Posture),
-                label: clip(&view::headline(n), 40),
-                detail: style::relative_day(n.timestamp),
-                seed: seed(&n.sync_key),
-                drift: (2.2 + n.psi.max(0.) * 0.22 + p.map_or(0., |p| p[3]) * 2.1).min(6.),
-                host: Some(body),
-                trust: None,
-            });
-        }
-        groups.push(Group {
-            id: id.to_string(),
-            body,
-            orbit,
-            moments: members,
-            notes: vec![],
-            newest,
-        });
+            e.detail.clone()
+        },
+        when: None,
+        sure: e.confidence.unwrap_or(1.),
+        // Trust makes a person larger.
+        r: ORB + e.trust.unwrap_or(0.) * 5.,
+        tint: Tint::Hue(tint),
+        words: format!("{} {}", e.title, e.detail).to_lowercase(),
     }
-    let mut scene = Scene { bodies, groups };
-    place_notes(&mut scene, notes);
-    scene
+}
+
+fn note_item(n: &VaultNoteSummary) -> Item {
+    let title = if n.title.trim().is_empty() {
+        n.path.clone()
+    } else {
+        n.title.clone()
+    };
+    Item {
+        thing: Thing::Note(n.path.clone()),
+        words: format!("{title} {}", n.path).to_lowercase(),
+        title,
+        detail: "Note".into(),
+        when: Some(n.modified_at_utc),
+        sure: 1.,
+        r: ORB - 2.,
+        tint: Tint::Hue(Token::HueOrange),
+    }
+}
+
+/// Which kind of relationship a role names, by its words.
+fn circle_of(detail: &str) -> &'static str {
+    let d = detail.to_lowercase();
+    let said: Vec<&str> = d
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .collect();
+    let has = |words: &[&str]| {
+        words.iter().any(|w| {
+            said.iter()
+                .any(|s| s == w || s.strip_suffix('s') == Some(*w))
+        })
+    };
+    if has(&[
+        "manager",
+        "colleague",
+        "coworker",
+        "boss",
+        "report",
+        "client",
+        "team",
+        "lead",
+        "work",
+        "mentor",
+        "cofounder",
+        "co-founder",
+    ]) {
+        "Work"
+    } else if has(&[
+        "mother", "father", "mom", "dad", "sister", "brother", "partner", "wife", "husband", "son",
+        "daughter", "family", "parent", "child", "cousin", "aunt", "uncle",
+    ]) {
+        "Family"
+    } else if has(&["friend"]) {
+        "Friends"
+    } else {
+        "Others"
+    }
+}
+
+/// The repository a piece of Forge work is in, by its folder's name.
+fn repo(item: &Value) -> String {
+    item["target"]["repo_path"]
+        .as_str()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map_or_else(|| "Other work".into(), str::to_string)
+}
+
+/// A piece of work's colour, by the stage it's at.
+fn stage(phase: &str) -> Token {
+    let p = phase.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| p.contains(w));
+    if has(&["fail", "block", "conflict", "error"]) {
+        Token::HueRed
+    } else if has(&["review"]) {
+        Token::HueYellow
+    } else if has(&["accept", "merge", "done", "applied", "complete", "landed"]) {
+        Token::HueGreen
+    } else if has(&["draft", "new", "queued"]) {
+        Token::HuePurple
+    } else {
+        Token::HueBlue
+    }
 }
 
 /// The session a note was written in, from its `chat:` tag: the session
@@ -362,316 +451,609 @@ fn note_session<'a>(note: &VaultNoteSummary, ids: &[&'a str]) -> Option<&'a str>
         .map(|(id, _)| id)
 }
 
-/// Notes as small pages: beside the session they were written in, on its
-/// outer edge, or on a ring of their own around the person.
-fn place_notes(scene: &mut Scene, notes: &[VaultNoteSummary]) {
-    let ids: Vec<String> = scene.groups.iter().map(|g| g.id.clone()).collect();
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let mut ranked: Vec<(&VaultNoteSummary, Option<&str>)> =
-        notes.iter().map(|n| (n, note_session(n, &ids))).collect();
-    ranked.sort_by_key(|(n, linked)| (linked.is_none(), std::cmp::Reverse(n.modified_at_utc)));
-    ranked.truncate(NOTES_SHOWN);
-    let loose = ranked.iter().filter(|(_, l)| l.is_none()).count().max(1) as f64;
-    let mut k = 0.;
-    for (note, linked) in ranked {
-        let s = seed(&note.path);
-        let (at, host) = match linked.and_then(|id| scene.groups.iter().position(|g| g.id == id)) {
-            Some(g) => {
-                let group = &scene.groups[g];
-                let c = scene.bodies[group.body].at;
-                let a = s * TAU + group.notes.len() as f64 * GOLDEN + std::f64::consts::PI;
-                let r = group.orbit + 18.;
-                ([c[0] + a.cos() * r, c[1] + a.sin() * r * SQUASH], Some(g))
-            }
-            None => {
-                let a = 2. + k / loose * TAU;
-                k += 1.;
-                ([a.cos() * NOTE_RING, a.sin() * NOTE_RING], None)
-            }
-        };
-        let i = scene.bodies.len();
-        scene.bodies.push(Body {
-            item: Item::Note(note.path.clone()),
-            at,
-            r: 5.,
-            tint: Tint::Hue(Token::HueOrange),
-            label: clip(
-                if note.title.trim().is_empty() {
-                    &note.path
-                } else {
-                    &note.title
-                },
-                32,
-            ),
-            detail: "Note".into(),
-            seed: s,
-            drift: 2.,
-            host: host.map(|g| scene.groups[g].body),
-            trust: None,
-        });
-        if let Some(g) = host {
-            scene.groups[g].notes.push(i);
-        }
-    }
-}
-
-/// The strongest part of how a memory felt.
-fn strongest(t: Tint) -> Option<usize> {
-    let Tint::Posture(p) = t else {
-        return None;
-    };
-    let w = weights(p);
-    (0..5).max_by(|a, b| w[*a].total_cmp(&w[*b]))
-}
-
-/// How much body `i` shows under the feeling filter: memories that felt
-/// mostly some other way fade, and so do sessions with none that match.
-fn felt_shows(scene: &Scene, i: usize, felt: Option<usize>) -> bool {
-    let Some(part) = felt else {
-        return true;
-    };
-    let b = &scene.bodies[i];
-    match &b.item {
-        Item::Moment(_) => strongest(b.tint) == Some(part),
-        Item::Session(_) => scene.groups.iter().find(|g| g.body == i).is_some_and(|g| {
-            g.moments
-                .iter()
-                .any(|m| strongest(scene.bodies[*m].tint) == Some(part))
-        }),
-        _ => true,
-    }
-}
-
-/// The feeling filter's menu.
-pub(super) fn felt_menu(felt: Option<usize>) -> crate::menus::Menu {
-    let mut menu = crate::menus::Menu::default()
-        .item("Any feeling", |w| run(w, Action::Felt(None)))
-        .checked(felt.is_none());
-    for (k, name) in PARTS.iter().enumerate() {
-        menu = menu
-            .item(format!("Mostly {name}"), move |w| {
-                run(w, Action::Felt(Some(k)))
-            })
-            .checked(felt == Some(k));
-    }
-    menu
-}
-
 /// A memory's posture as plain numbers.
 fn feel(n: &LocusNodeSummary) -> Option<[f64; 5]> {
     posture(n).map(|p| p.map(|(_, v)| v))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Press {
-    item: Option<usize>,
-    from: [f32; 2],
-    last: [f32; 2],
-    moved: bool,
-    timeline: bool,
-}
-
-pub(super) struct Space {
-    pub(super) level: Level,
-    camera: Camera,
-    surface: PanZoom,
-    scene: Scene,
-    pub(super) stale: bool,
-    size: [f32; 2],
-    /// The camera still frames the level: the person hasn't moved it.
-    framed: bool,
-    /// Seconds of drift so far.
-    time: f64,
-    hovered: Option<Item>,
-    pub(super) cursor: Option<Item>,
-    press: Option<Press>,
-    access: Vec<(Item, u64)>,
-    /// Sessions whose own memories were read.
-    pub(super) read: HashSet<String>,
-    last_session: Option<String>,
-    last_memory: Option<String>,
-    /// View points on the right that the floating card covers.
-    inset: f32,
-    /// The size and inset the camera last framed the level for.
-    framed_for: [f32; 3],
-    /// The timeline strip, in view points: x, y, width, height.
-    strip: Option<[f32; 4]>,
-}
-impl Default for Space {
-    fn default() -> Self {
-        Self {
-            level: Level::You,
-            camera: Camera::default(),
-            surface: PanZoom::new(SLOT),
-            scene: Scene::default(),
-            stale: true,
-            size: [0., 0.],
-            framed: true,
-            time: 0.,
-            hovered: None,
-            cursor: None,
-            press: None,
-            access: vec![],
-            read: HashSet::new(),
-            last_session: None,
-            last_memory: None,
-            inset: 0.,
-            framed_for: [0.; 3],
-            strip: None,
+fn average(ps: impl Iterator<Item = [f64; 5]>) -> Option<[f64; 5]> {
+    let ps: Vec<[f64; 5]> = ps.collect();
+    if ps.is_empty() {
+        return None;
+    }
+    let mut sum = [0.; 5];
+    for p in &ps {
+        for k in 0..5 {
+            sum[k] += p[k] / ps.len() as f64;
         }
     }
+    Some(sum)
 }
 
-impl Space {
-    /// The top and height memories are centred in: below the level bar,
-    /// and above the timeline when there is one.
-    fn stage(&self) -> (f64, f64) {
-        let top = BAR + 2. * GLASS;
-        let foot = if self.scene.groups.is_empty() {
-            0.
-        } else {
-            TIMELINE + 2. * GLASS
-        };
-        (f64::from(top), f64::from(self.size[1] - top - foot).max(1.))
+/// The sessions shown lately, newest first, with their memories newest
+/// first.
+fn sessions(nodes: &[LocusNodeSummary]) -> Vec<(&str, Vec<&LocusNodeSummary>)> {
+    let mut by: BTreeMap<&str, Vec<&LocusNodeSummary>> = BTreeMap::new();
+    for n in nodes {
+        by.entry(n.session_id.as_str()).or_default().push(n);
     }
-    /// The camera that frames `level` in the current view.
-    fn frame(&self, level: &Level) -> Camera {
-        // Centred in what the card leaves uncovered.
-        let w = f64::from(self.size[0] - self.inset);
-        let (top, h) = self.stage();
-        let scene = &self.scene;
-        let t = self.time;
-        let (center, zoom) = match level {
-            Level::You => ([0., 0.], (w.min(h) / 2. / 260.).clamp(0.35, 1.2)),
-            Level::Sessions => {
-                let (mut lo, mut hi): ([f64; 2], [f64; 2]) = ([-260., -260.], [260., 260.]);
-                for g in &scene.groups {
-                    let [x, y] = scene.pos(g.body, t);
-                    let pad = g.orbit + 24.;
-                    lo = [lo[0].min(x - pad), lo[1].min(y - pad)];
-                    hi = [hi[0].max(x + pad), hi[1].max(y + pad)];
-                }
-                let zoom = ((w - 48.) / (hi[0] - lo[0]))
-                    .min((h - 48.) / (hi[1] - lo[1]))
-                    .clamp(0.04, 0.6);
-                ([(lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.], zoom)
+    let mut out: Vec<(&str, Vec<&LocusNodeSummary>)> = by.into_iter().collect();
+    for (_, m) in &mut out {
+        m.sort_by_key(|n| std::cmp::Reverse(n.timestamp));
+    }
+    out.sort_by_key(|(_, m)| std::cmp::Reverse(m.first().map(|n| n.timestamp)));
+    out.truncate(SESSIONS);
+    out
+}
+
+/// What the space is built from.
+struct Known<'a> {
+    entries: &'a [Entry],
+    nodes: &'a [LocusNodeSummary],
+    notes: &'a [VaultNoteSummary],
+    work: &'a [Value],
+    read: &'a HashSet<String>,
+}
+
+fn drafts(region: Region, k: &Known) -> Vec<Draft> {
+    let shelf = |s: Shelf, tint: Token| -> Vec<Item> {
+        k.entries
+            .iter()
+            .filter(|e| e.shelf == s)
+            .map(|e| entry_item(e, tint))
+            .collect()
+    };
+    let draft = |title: &str, items: Vec<Item>| Draft {
+        title: title.into(),
+        when: String::new(),
+        items,
+    };
+    let shown = sessions(k.nodes);
+    let ids: Vec<&str> = shown.iter().map(|(id, _)| *id).collect();
+    let mut out = vec![];
+    match region {
+        Region::You => out.push(draft("Facts", shelf(Shelf::Fact, Token::HuePurple))),
+        Region::Preferences => out.push(draft(
+            "Preferences",
+            shelf(Shelf::Preference, Token::HueGreen),
+        )),
+        Region::Notes => {
+            // Notes from no chat shown lately; the others sit with theirs.
+            let mut loose: Vec<&VaultNoteSummary> = k
+                .notes
+                .iter()
+                .filter(|n| note_session(n, &ids).is_none())
+                .collect();
+            loose.sort_by_key(|n| std::cmp::Reverse(n.modified_at_utc));
+            out.push(draft("Notes", loose.into_iter().map(note_item).collect()));
+        }
+        Region::People => {
+            let mut circles: BTreeMap<&str, Vec<Item>> = BTreeMap::new();
+            for e in k.entries.iter().filter(|e| e.shelf == Shelf::Person) {
+                circles
+                    .entry(circle_of(&e.detail))
+                    .or_default()
+                    .push(entry_item(e, Token::HuePink));
             }
-            Level::Session(id) => match scene.group(id) {
-                Some(g) => (
-                    scene.pos(g.body, t),
-                    ((w * 0.4) / (g.orbit + 24.))
-                        .min((h * 0.34) / (g.orbit * SQUASH + 28.))
-                        .clamp(0.8, 3.1),
+            for name in ["Work", "Family", "Friends", "Others"] {
+                if let Some(mut items) = circles.remove(name) {
+                    items.sort_by(|a, b| b.r.total_cmp(&a.r));
+                    out.push(draft(name, items));
+                }
+            }
+            out.push(draft(
+                "Connections",
+                shelf(Shelf::Connection, Token::HuePurple),
+            ));
+        }
+        Region::Projects => {
+            let updated = |w: &Value| {
+                w["updated_at"]
+                    .as_str()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.with_timezone(&Utc))
+            };
+            let mut by: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+            for w in k.work {
+                by.entry(repo(w)).or_default().push(w);
+            }
+            let mut projects: Vec<(String, Vec<&Value>)> = by.into_iter().collect();
+            for (_, items) in &mut projects {
+                items.sort_by_key(|w| std::cmp::Reverse(updated(w)));
+            }
+            projects.sort_by_key(|(_, items)| {
+                std::cmp::Reverse(items.first().and_then(|w| updated(w)))
+            });
+            for (name, items) in projects {
+                let items = items
+                    .into_iter()
+                    .map(|w| {
+                        let phase = w["human_phase"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .replace('_', " ");
+                        let title = w["title"].as_str().unwrap_or("Untitled work");
+                        Item {
+                            thing: Thing::Work(w["id"].as_str().unwrap_or_default().into()),
+                            words: format!("{title} {}", w["brief"].as_str().unwrap_or_default())
+                                .to_lowercase(),
+                            title: title.into(),
+                            tint: Tint::Hue(stage(&phase)),
+                            detail: phase,
+                            when: updated(w),
+                            sure: 1.,
+                            r: ORB,
+                        }
+                    })
+                    .collect();
+                out.push(draft(&name, items));
+            }
+        }
+        Region::Lately => {
+            for (id, moments) in shown {
+                let newest = moments.first().map(|n| n.timestamp);
+                let mut items: Vec<Item> = moments
+                    .iter()
+                    .take(if k.read.contains(id) {
+                        PER_SESSION
+                    } else {
+                        PER_CLUSTER
+                    })
+                    .map(|n| Item {
+                        thing: Thing::Memory(n.sync_key.clone()),
+                        title: view::headline(n),
+                        detail: n
+                            .timestamp
+                            .with_timezone(&chrono::Local)
+                            .format("%-I:%M %p")
+                            .to_string(),
+                        when: Some(n.timestamp),
+                        sure: 1.,
+                        r: ORB - 1. + (n.psi / 2.).clamp(0., 3.),
+                        tint: feel(n).map_or(Tint::Hue(Token::HueBlue), Tint::Posture),
+                        words: format!("{} {}", view::headline(n), n.context_summary)
+                            .to_lowercase(),
+                    })
+                    .collect();
+                items.extend(
+                    k.notes
+                        .iter()
+                        .filter(|n| note_session(n, &ids) == Some(id))
+                        .map(note_item),
+                );
+                out.push(Draft {
+                    title: clip(
+                        &moments
+                            .first()
+                            .map(|n| view::headline(n))
+                            .unwrap_or_default(),
+                        28,
+                    ),
+                    when: newest.map(style::relative_day).unwrap_or_default(),
+                    items,
+                });
+            }
+        }
+    }
+    out.retain(|d| !d.items.is_empty());
+    if region != Region::Lately {
+        for d in &mut out {
+            d.items.truncate(PER_CLUSTER);
+        }
+    }
+    out
+}
+
+/// What an area says from above: the answer, not a count.
+fn sentence(region: Region, name: Option<&str>, entries: &[Entry], drafts: &[Draft]) -> String {
+    let count = |s: Shelf| entries.iter().filter(|e| e.shelf == s).count();
+    match region {
+        Region::You => {
+            let tz = entries
+                .iter()
+                .find(|e| e.id == "pref:timezone")
+                .map(|e| e.detail.clone());
+            let who = match (name, tz) {
+                (Some(n), Some(tz)) => format!("You go by {n} and keep {tz} time."),
+                (Some(n), None) => format!("You go by {n}."),
+                (None, Some(tz)) => format!("You keep {tz} time."),
+                (None, None) => "Medousa is still getting to know you.".into(),
+            };
+            format!(
+                "{who} It knows {} about you.",
+                plural(count(Shelf::Fact), "fact", "facts")
+            )
+        }
+        Region::Preferences => {
+            let names: Vec<String> = entries
+                .iter()
+                .filter(|e| e.shelf == Shelf::Preference)
+                .map(|e| e.title.clone())
+                .collect();
+            match names.len() {
+                0 => "No preferences yet. Tell Medousa, like “I prefer short answers”.".into(),
+                n if n > 3 => format!(
+                    "{}: {}, and {} more.",
+                    plural(n, "preference", "preferences"),
+                    names[..3].join(", "),
+                    n - 3
                 ),
+                n => format!(
+                    "{}: {}.",
+                    plural(n, "preference", "preferences"),
+                    and(&names)
+                ),
+            }
+        }
+        Region::Notes => match drafts.first().and_then(|d| d.items.first()) {
+            None => "No notes of your own yet. Notes from a chat sit with it, under Lately.".into(),
+            Some(newest) => format!(
+                "{} of your own. The newest is “{}”.",
+                plural(drafts[0].items.len(), "note", "notes"),
+                newest.title
+            ),
+        },
+        Region::People => {
+            let mut people: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| e.shelf == Shelf::Person)
+                .collect();
+            if people.is_empty() {
+                return "No one yet. Tell Medousa about someone, like “Sam is my manager”.".into();
+            }
+            people.sort_by(|a, b| b.trust.unwrap_or(0.).total_cmp(&a.trust.unwrap_or(0.)));
+            let names: Vec<String> = people.iter().take(3).map(|e| e.title.clone()).collect();
+            let more = people.len().saturating_sub(3);
+            let list = if more > 0 {
+                format!("{}, and {} more", names.join(", "), more)
+            } else {
+                and(&names)
+            };
+            match people.first().filter(|p| p.trust.is_some()) {
+                Some(p) if people.len() > 1 => format!("{list}. It trusts {} most.", p.title),
+                _ => format!("{list}."),
+            }
+        }
+        Region::Projects => {
+            if drafts.is_empty() {
+                return "No projects yet. Work you start in Code shows up here.".into();
+            }
+            let pieces: usize = drafts.iter().map(|d| d.items.len()).sum();
+            format!(
+                "{} with {} of work. Busiest lately: {}.",
+                plural(drafts.len(), "project", "projects"),
+                plural(pieces, "piece", "pieces"),
+                drafts[0].title
+            )
+        }
+        Region::Lately => match drafts.first() {
+            None => "Nothing saved from your chats yet.".into(),
+            Some(d) => format!(
+                "Memories from {} lately. The newest, “{}”, is from {}.",
+                plural(drafts.len(), "session", "sessions"),
+                d.title,
+                d.when.to_lowercase()
+            ),
+        },
+    }
+}
+
+/// How fresh something is: 1 today, about half after a month.
+fn fresh(when: Option<DateTime<Utc>>) -> f64 {
+    when.map_or(1., |t| {
+        let days = (Utc::now() - t).num_hours().max(0) as f64 / 24.;
+        (1. / (1. + days / 30.)).clamp(0.15, 1.)
+    })
+}
+
+/// A cluster's tint: its memories' feeling, or the colour its items share.
+fn cluster_tint(region: Region, items: &[Item]) -> Tint {
+    let felt = average(items.iter().filter_map(|i| match i.tint {
+        Tint::Posture(p) => Some(p),
+        _ => None,
+    }));
+    match (felt, items.first().map(|i| i.tint)) {
+        (Some(p), _) => Tint::Posture(p),
+        (None, Some(t)) => t,
+        (None, None) => Tint::Hue(region.hue()),
+    }
+}
+
+fn build(name: Option<&str>, k: &Known) -> Scene {
+    let mut scene = Scene::default();
+    for region in REGIONS {
+        let ds = drafts(region, k);
+        let said = sentence(region, name, k.entries, &ds);
+        // A tree: the area's hub, a node for each of its groups around it
+        // when there's more than one, and each group's items around that.
+        let rings: Vec<f64> = ds
+            .iter()
+            .map(|d| {
+                let n = d.items.len() as f64;
+                let biggest = d.items.iter().map(|i| i.r).fold(ORB, f64::max);
+                (n * (biggest * 2. + 14.) / TAU).max(biggest * 2. + 34.)
+            })
+            .collect();
+        let grouped = ds.len() > 1;
+        // Nothing sits on the thread in from you: things start half a step
+        // round from it.
+        let h = region.heading();
+        let inward = (-h[1]).atan2(-h[0]);
+        let widest = rings.iter().copied().fold(0., f64::max);
+        let mut placed: Vec<[f64; 2]> = vec![];
+        let r = if grouped {
+            // Groups around the hub, clockwise from the top; lately, the
+            // newest session first.
+            let around: f64 = rings.iter().map(|q| q * 2. + 36.).sum();
+            let spoke = (around / TAU).max(widest + HUB + 44.);
+            let n = ds.len() as f64;
+            for j in 0..ds.len() {
+                let a = inward + (j as f64 + 0.5) / n * TAU;
+                placed.push([a.cos() * spoke, a.sin() * spoke]);
+            }
+            spoke + widest + ORB + 26.
+        } else {
+            placed.push([0., 0.]);
+            widest + ORB + 26.
+        };
+        let r = r.max(HUB + 50.);
+        let d = AREA_RING.max(r + ME + 120.);
+        let at = [h[0] * d, h[1] * d];
+        scene.zones.push(Zone {
+            region,
+            at,
+            r,
+            sentence: said,
+        });
+        for ((draft, ring), off) in ds.into_iter().zip(rings).zip(placed) {
+            let c = [at[0] + off[0], at[1] + off[1]];
+            let cluster = scene.clusters.len();
+            // Around a group's own node, or the hub, clear of the spoke in
+            // and of the name below.
+            let toward = if grouped {
+                (-off[1]).atan2(-off[0])
+            } else {
+                inward
+            };
+            let free = open_arc(&[(toward, 0.3), (PI / 2., 0.55)]);
+            scene.clusters.push(Cluster {
+                region,
+                tint: cluster_tint(region, &draft.items),
+                title: draft.title,
+                when: draft.when,
+                at: c,
+                r: ring,
+                node: grouped,
+            });
+            let n = draft.items.len().max(1) as f64;
+            for (j, it) in draft.items.into_iter().enumerate() {
+                let a = free[(((j as f64 + 0.5) / n) * free.len() as f64) as usize % free.len()];
+                let s = match &it.thing {
+                    Thing::Entry(x) | Thing::Work(x) | Thing::Memory(x) | Thing::Note(x) => seed(x),
+                };
+                scene.chips.push(Chip {
+                    thing: it.thing,
+                    region,
+                    cluster,
+                    title: it.title,
+                    detail: it.detail,
+                    at: [c[0] + a.cos() * ring, c[1] + a.sin() * ring],
+                    r: it.r,
+                    tint: it.tint,
+                    fresh: fresh(it.when),
+                    sure: it.sure,
+                    words: it.words,
+                    seed: s,
+                });
+            }
+        }
+    }
+    // Neighbouring areas mustn't overlap: push them out until they don't.
+    for _ in 0..6 {
+        let mut moved = false;
+        for a in 0..scene.zones.len() {
+            for b in a + 1..scene.zones.len() {
+                let (za, zb) = (&scene.zones[a], &scene.zones[b]);
+                let gap = (za.at[0] - zb.at[0]).hypot(za.at[1] - zb.at[1]) - za.r - zb.r - 60.;
+                if gap < 0. {
+                    for z in [a, b] {
+                        let h = scene.zones[z].region.heading();
+                        shift(&mut scene, z, [h[0] * -gap * 0.75, h[1] * -gap * 0.75]);
+                    }
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    // A person links to the work, memories and notes that mention them by
+    // name.
+    let people: Vec<(usize, String)> = scene
+        .chips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.region == Region::People)
+        .filter_map(|(i, c)| {
+            let first = c.title.split_whitespace().next()?.to_lowercase();
+            (first.chars().count() >= 3).then_some((i, first))
+        })
+        .collect();
+    for (p, name) in people {
+        for (i, c) in scene.chips.iter().enumerate() {
+            let about = matches!(c.thing, Thing::Work(_) | Thing::Memory(_) | Thing::Note(_));
+            if about
+                && c.words
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .any(|w| w == name)
+            {
+                scene.links.push((p, i));
+            }
+        }
+    }
+    scene
+}
+
+/// The angles around a circle, a degree apart, outside each `(angle,
+/// half width)` wedge.
+fn open_arc(wedges: &[(f64, f64)]) -> Vec<f64> {
+    let off = |a: f64, b: f64| ((a - b + PI).rem_euclid(TAU) - PI).abs();
+    let free: Vec<f64> = (0..360)
+        .map(|d| f64::from(d) / 360. * TAU)
+        .filter(|a| wedges.iter().all(|(w, half)| off(*a, *w) > *half))
+        .collect();
+    if free.is_empty() {
+        (0..360).map(|d| f64::from(d) / 360. * TAU).collect()
+    } else {
+        free
+    }
+}
+
+/// Move area `z` and everything in it by `d`.
+fn shift(scene: &mut Scene, z: usize, d: [f64; 2]) {
+    let region = scene.zones[z].region;
+    let add = |p: &mut [f64; 2]| {
+        p[0] += d[0];
+        p[1] += d[1];
+    };
+    add(&mut scene.zones[z].at);
+    for c in scene.clusters.iter_mut().filter(|c| c.region == region) {
+        add(&mut c.at);
+    }
+    for c in scene.chips.iter_mut().filter(|c| c.region == region) {
+        add(&mut c.at);
+    }
+}
+
+// ---------------------------------------------------------------- camera
+
+impl Space {
+    fn stage(&self) -> (f64, f64, f64) {
+        let top = f64::from(BAR + 2. * GLASS);
+        let w = f64::from(self.size[0] - self.inset);
+        (top, w, (f64::from(self.size[1]) - top).max(1.))
+    }
+    fn region_of(&self, level: &Level) -> Option<Region> {
+        match level {
+            Level::All => None,
+            Level::Region(r) => Some(*r),
+            Level::Item(t) => self.scene.chip(t).map(|i| self.scene.chips[i].region),
+        }
+    }
+    /// The memory being read up close.
+    fn reading(&self) -> Option<usize> {
+        match &self.level {
+            Level::Item(t @ Thing::Memory(_)) => self.scene.chip(t),
+            _ => None,
+        }
+    }
+    fn frame(&self, level: &Level) -> Camera {
+        let (top, w, h) = self.stage();
+        let fit = |c: [f64; 2], half: [f64; 2], most: f64| {
+            let z = ((w - 48.) / (half[0] * 2.))
+                .min((h - 48.) / (half[1] * 2.))
+                .clamp(0.04, most);
+            (c, z)
+        };
+        let (c, zoom) = match level {
+            Level::All => {
+                let (mut lo, mut hi) = ([-ME, -ME], [ME, ME]);
+                for z in &self.scene.zones {
+                    lo = [lo[0].min(z.at[0] - z.r), lo[1].min(z.at[1] - z.r)];
+                    hi = [hi[0].max(z.at[0] + z.r), hi[1].max(z.at[1] + z.r)];
+                }
+                fit(
+                    [(lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.],
+                    [(hi[0] - lo[0]) / 2., (hi[1] - lo[1]) / 2.],
+                    1.,
+                )
+            }
+            Level::Region(r) => match self.scene.zone(*r) {
+                Some(z) => fit(z.at, [z.r, z.r], 2.),
                 None => ([0., 0.], 1.),
             },
-            Level::Memory(key) => match scene.find(&Item::Moment(key.clone())) {
-                Some(i) => (scene.pos(i, t), MEMORY_ZOOM),
+            Level::Item(t) => match self.scene.chip(t) {
+                Some(i) => (
+                    self.scene.pos(i, self.time),
+                    if matches!(t, Thing::Memory(_)) {
+                        MEMORY_ZOOM
+                    } else {
+                        ITEM_ZOOM
+                    },
+                ),
                 None => ([0., 0.], 1.),
             },
         };
         Camera {
             zoom,
-            pan_x: w / 2. - center[0] * zoom,
-            pan_y: top + h / 2. - center[1] * zoom,
+            pan_x: w / 2. - c[0] * zoom,
+            pan_y: top + h / 2. - c[1] * zoom,
         }
     }
-    /// The bodies the keyboard moves between at this level.
-    fn reachable(&self, felt: Option<usize>) -> Vec<usize> {
-        let scene = &self.scene;
-        let all: Vec<usize> = match &self.level {
-            Level::You => scene
-                .bodies
+    /// What can be chosen at this level, in reading order.
+    fn reachable(&self) -> Vec<Target> {
+        match self.region_of(&self.level) {
+            None => REGIONS.iter().map(|r| Target::Zone(*r)).collect(),
+            Some(r) => self
+                .scene
+                .chips
                 .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    matches!(b.item, Item::Me | Item::Entry(_))
-                        || (matches!(b.item, Item::Note(_)) && b.host.is_none())
-                })
-                .map(|(i, _)| i)
+                .filter(|c| c.region == r)
+                .map(|c| Target::Chip(c.thing.clone()))
                 .collect(),
-            Level::Sessions => scene.groups.iter().map(|g| g.body).collect(),
-            Level::Session(id) => scene
-                .group(id)
-                .map(|g| [g.moments.clone(), g.notes.clone()].concat())
-                .unwrap_or_default(),
-            Level::Memory(key) => scene
-                .group_of(key)
-                .map(|g| g.moments.clone())
-                .unwrap_or_default(),
-        };
-        all.into_iter()
-            .filter(|&i| felt_shows(scene, i, felt))
-            .collect()
+        }
     }
-    /// The body under view point `at`, if one shows large enough to choose.
-    fn hit(&self, at: [f32; 2]) -> Option<usize> {
+    /// Where `t` is and how big, in space units.
+    fn place(&self, t: &Target) -> Option<([f64; 2], f64)> {
+        match t {
+            Target::Me => Some(([0., 0.], ME)),
+            Target::Zone(r) => self.scene.zone(*r).map(|z| (z.at, z.r)),
+            Target::Chip(thing) => self
+                .scene
+                .chip(thing)
+                .map(|i| (self.scene.pos(i, self.time), self.scene.chips[i].r)),
+        }
+    }
+    /// What's under view point `at`: an item big enough to aim at, the
+    /// person, or the area around them.
+    fn hit(&self, at: [f32; 2]) -> Option<Target> {
         let z = self.camera.zoom;
-        let c = self
+        let p = self
             .camera
             .view_to_content([f64::from(at[0]), f64::from(at[1])]);
+        let d = |c: [f64; 2]| (c[0] - p[0]).hypot(c[1] - p[1]);
+        let chip = self
+            .scene
+            .chips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.r * z >= 3.)
+            .map(|(i, c)| (i, d(self.scene.pos(i, self.time)) - c.r))
+            .filter(|(_, gap)| *gap * z <= 6.)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = chip {
+            return Some(Target::Chip(self.scene.chips[i].thing.clone()));
+        }
+        if d([0., 0.]) <= ME + 6. / z {
+            return Some(Target::Me);
+        }
         self.scene
-            .bodies
+            .zones
             .iter()
-            .enumerate()
-            .filter(|(_, b)| b.r * z >= 2.5)
-            .filter_map(|(i, b)| {
-                let [x, y] = self.scene.pos(i, self.time);
-                let gap = (c[0] - x).hypot(c[1] - y) * z - b.r * z;
-                (gap <= 6f64.max(10. - b.r * z)).then_some((i, gap))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-    }
-    /// The session dot on the timeline under view point `at`.
-    fn timeline_hit(&self, at: [f32; 2]) -> Option<usize> {
-        let track = timeline(self)?;
-        track
-            .iter()
-            .map(|&(g, x)| (g, (x - at[0]).abs()))
-            .filter(|(_, d)| *d <= 8.)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(g, _)| g)
-    }
-    fn on_timeline(&self, at: [f32; 2]) -> bool {
-        self.strip.is_some_and(|[x, y, w, h]| {
-            at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h
-        })
+            .find(|zone| d(zone.at) <= zone.r)
+            .map(|zone| Target::Zone(zone.region))
     }
 }
 
-/// Each session's x on the timeline, by when it last happened.
-fn timeline(sp: &Space) -> Option<Vec<(usize, f32)>> {
-    let groups = &sp.scene.groups;
-    let first = groups.iter().map(|g| g.newest).min()?;
-    let last = groups.iter().map(|g| g.newest).max()?;
-    let span = (last - first).num_seconds() as f32;
-    let [x, _, w, _] = sp.strip?;
-    let (left, right) = (x + TIMELINE_LEFT, x + w - 16.);
-    Some(
-        groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                let u = if span > 0. {
-                    (g.newest - first).num_seconds() as f32 / span
-                } else {
-                    0.5
-                };
-                (i, left + (right - left) * u)
-            })
-            .collect(),
-    )
-}
-
-/// Registers the painter. The slot itself is laid out by [`view`].
+/// Registers the painter, the atmosphere and the avatar's orb. The slot
+/// itself is laid out by [`view`].
 pub(super) fn install(w: &mut World) {
     if w.resource::<CanvasRegistry>().is_none() {
         w.insert_resource(CanvasRegistry::new());
     }
     if let Some(r) = w.resource_mut::<CanvasRegistry>() {
         r.insert(SLOT, Painter);
-        r.insert(TIMELINE_SLOT, Track);
     }
     w.insert_resource(MotionWatch { active: true });
     let sky = atmosphere::install(w, atmosphere::EFFECT);
@@ -680,23 +1062,10 @@ pub(super) fn install(w: &mut World) {
     w.insert_resource(Face(face));
 }
 
+/// The sky the atmosphere effect reads.
+struct Heavens(atmosphere::Shared);
 /// The sky the rail avatar's orb reads.
 struct Face(atmosphere::Shared);
-
-/// How the person's memories felt, on average.
-fn mood(nodes: &[LocusNodeSummary]) -> Option<[f64; 5]> {
-    let felt: Vec<[f64; 5]> = nodes.iter().filter_map(feel).collect();
-    if felt.is_empty() {
-        return None;
-    }
-    let mut sum = [0.; 5];
-    for p in &felt {
-        for k in 0..5 {
-            sum[k] += p[k] / felt.len() as f64;
-        }
-    }
-    Some(sum)
-}
 
 /// The rail avatar's orb: lit in the colours of how the person's memories
 /// felt on average, or the accent until those are read. `size` is the
@@ -705,7 +1074,11 @@ pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
     let Some(ui) = w.resource::<UiTheme>() else {
         return;
     };
-    let hues: [[f32; 4]; 5] = match s.nodes.as_deref().and_then(mood) {
+    let mood = s
+        .nodes
+        .as_deref()
+        .and_then(|n| average(n.iter().filter_map(feel)));
+    let hues: [[f32; 4]; 5] = match mood {
         Some(p) => {
             let weights = weights(p);
             std::array::from_fn(|k| {
@@ -734,112 +1107,222 @@ pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
     }
 }
 
-/// The sky the atmosphere effect reads.
-struct Heavens(atmosphere::Shared);
-
-/// The levels above the space, and the space in a well below them.
-/// `card` is the floating card's width while one is open. Returns the well,
-/// which the card floats in.
-pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
-    s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
-    // The levels float as glass along the top of the space.
-    let bar = w.spawn((
-        Layout {
-            gap: 8.,
-            padding: 4.,
-            ..Layout::row()
-        },
-        Absolute {
-            top: Some(GLASS),
-            left: Some(GLASS),
-            right: Some(GLASS),
-            ..Default::default()
-        },
-    ));
-    w.insert(
-        bar,
-        Align {
-            items: Items::Center,
-            ..Default::default()
-        },
-    );
-    style::plane(w, bar, Token::Glass);
-    style::frosted_sheet(w, bar);
-    let sp = &s.space;
-    let can = [
-        true,
-        !sp.scene.groups.is_empty(),
-        !sp.scene.groups.is_empty(),
-        sp.scene.groups.iter().any(|g| !g.moments.is_empty()),
-    ];
-    let options: Vec<SelectOption> = LEVELS
-        .iter()
-        .zip(can)
-        .enumerate()
-        .map(|(i, (label, enabled))| SelectOption {
-            enabled,
-            ..SelectOption::new(i as u64, *label)
-        })
-        .collect();
-    s.levels = SegmentedControl::mount(
-        w,
-        bar,
-        UiId(next()),
-        SelectionProps::new("Show"),
-        &options,
-        Some(OptionId(sp.level.index())),
-    )
-    .ok()
-    .map(|h| h.root);
-    let place = match &sp.level {
-        Level::Session(id) => sp
+pub(super) fn go(s: &mut State, level: Level) {
+    let sp = &mut s.space;
+    sp.said = None;
+    sp.cursor = match (&sp.level, &level) {
+        (_, Level::Item(t)) => Some(Target::Chip(t.clone())),
+        (Level::Item(t), Level::Region(_)) => Some(Target::Chip(t.clone())),
+        (Level::Region(r), Level::All) => Some(Target::Zone(*r)),
+        (Level::Item(t), Level::All) => sp
             .scene
-            .group(id)
-            .map(|g| sp.scene.bodies[g.body].label.clone()),
-        Level::Memory(key) => sp.scene.group_of(key).map(|g| {
-            let b = &sp.scene.bodies[g.body];
-            format!("{} · {}", b.label, b.detail)
-        }),
+            .chip(t)
+            .map(|i| Target::Zone(sp.scene.chips[i].region)),
         _ => None,
     };
-    let place = match s.felt {
-        Some(k) => {
-            let n = sp
-                .scene
-                .bodies
-                .iter()
-                .filter(|b| matches!(b.item, Item::Moment(_)) && strongest(b.tint) == Some(k))
-                .count();
-            Some(match n {
-                1 => format!("1 memory felt mostly like {}", PARTS[k]),
-                n => format!("{n} memories felt mostly like {}", PARTS[k]),
-            })
+    s.selected = match &level {
+        Level::Item(t) => Some(t.selected()),
+        _ => None,
+    };
+    // Opening a memory reads the rest of its session.
+    if let Level::Item(Thing::Memory(k)) = &level {
+        let session = s
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| &n.sync_key == k)
+            .map(|n| n.session_id.clone());
+        if let Some(id) = session {
+            let asked = s.session_read.as_ref().is_some_and(|(_, at)| *at == id);
+            if !s.space.read.contains(&id) && !asked && s.binding.is_some() {
+                let serial = next();
+                s.queue.push(Command {
+                    serial,
+                    kind: Kind::Session(id.clone()),
+                });
+                s.session_read = Some((serial, id));
+            }
         }
-        None => place,
+    }
+    let sp = &mut s.space;
+    sp.level = level;
+    sp.framed = true;
+    if sp.size[0] > 0. {
+        let to = sp.frame(&sp.level);
+        sp.surface.glide_to(sp.camera, to);
+    }
+    s.redraw = true;
+}
+
+/// One level out. Returns whether there was one.
+fn up(s: &mut State) -> bool {
+    let to = match &s.space.level {
+        Level::Item(_) => match s.space.region_of(&s.space.level) {
+            Some(r) => Level::Region(r),
+            None => Level::All,
+        },
+        Level::Region(_) => Level::All,
+        Level::All => return false,
     };
-    let hint = rndr_ui::text(
-        w,
-        bar,
-        &place.unwrap_or_else(|| "Scroll to move, pinch to zoom".into()),
-        Typography::Caption,
-    )
-    .unwrap();
-    w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
-    w.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Ellipsis;
-    view::quiet(w, hint);
-    let id = next();
-    s.actions.insert(id, Action::FeltMenu);
-    let label = match s.felt {
-        Some(k) => format!("Felt: {}", PARTS[k]),
-        None => "Felt: any".into(),
+    go(s, to);
+    true
+}
+
+fn choose(s: &mut State, t: Target) {
+    s.space.cursor = Some(t.clone());
+    match t {
+        Target::Me => go(s, Level::All),
+        Target::Zone(r) => {
+            if s.space.region_of(&s.space.level) != Some(r) {
+                go(s, Level::Region(r));
+            }
+        }
+        Target::Chip(thing) => {
+            if s.space.level == Level::Item(thing.clone()) {
+                up(s);
+            } else {
+                go(s, Level::Item(thing));
+            }
+        }
+    }
+}
+
+/// Merge a session's own memories into the ones read already.
+pub(super) fn merge(s: &mut State, id: String, more: Vec<LocusNodeSummary>) {
+    let nodes = s.nodes.get_or_insert_with(Vec::new);
+    let known: HashSet<String> = nodes.iter().map(|n| n.sync_key.clone()).collect();
+    nodes.extend(more.into_iter().filter(|n| !known.contains(&n.sync_key)));
+    nodes.sort_by_key(|n| std::cmp::Reverse(n.timestamp));
+    s.space.read.insert(id);
+    s.space.stale = true;
+}
+
+/// Find what the person asked about and glide to it.
+pub(super) fn ask(s: &mut State, query: &str) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    let score = |c: &Chip| {
+        let title = c.title.to_lowercase();
+        if title == q {
+            3
+        } else if title.starts_with(&q) {
+            2
+        } else if c.words.contains(&q) {
+            1
+        } else {
+            0
+        }
     };
-    let enabled = s
+    let best = s
         .space
         .scene
-        .bodies
+        .chips
         .iter()
-        .any(|b| matches!(b.tint, Tint::Posture(_)));
-    s.felt_button = Some(style::document_action(w, bar, id, &label, enabled).root);
+        .map(|c| (score(c), c))
+        .filter(|(k, _)| *k > 0)
+        .max_by_key(|(k, c)| (*k, (c.fresh * 100.) as i64))
+        .map(|(_, c)| c.thing.clone());
+    let region = REGIONS
+        .iter()
+        .find(|r| r.title().to_lowercase().contains(&q))
+        .copied();
+    match (best, region) {
+        (Some(t), _) => go(s, Level::Item(t)),
+        (None, Some(r)) => go(s, Level::Region(r)),
+        (None, None) => {
+            s.space.said = Some(format!(
+                "Medousa doesn't know anything about “{}” yet.",
+                query.trim()
+            ));
+            s.redraw = true;
+        }
+    }
+}
+
+/// Where else the selected thing shows up, for its card.
+pub(super) fn also(s: &State, sel: &Selected) -> Vec<(String, Thing)> {
+    let scene = &s.space.scene;
+    let Some(i) = scene.chip(&Thing::of(sel)) else {
+        return vec![];
+    };
+    scene
+        .linked(i)
+        .into_iter()
+        .map(|j| {
+            let c = &scene.chips[j];
+            let place = &scene.clusters[c.cluster].title;
+            (
+                format!("{} · {}", clip(&c.title, 30), clip(place, 20)),
+                c.thing.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The breadcrumb's steps: each level up to the current one, and where a
+/// step goes. The current one goes nowhere.
+pub(super) fn crumbs(s: &State) -> Vec<(String, Option<Level>)> {
+    let sp = &s.space;
+    let mut out = vec![("Everything".to_string(), Some(Level::All))];
+    if let Some(r) = sp.region_of(&sp.level) {
+        out.push((r.title().into(), Some(Level::Region(r))));
+    }
+    if let Level::Item(t) = &sp.level
+        && let Some(i) = sp.scene.chip(t)
+    {
+        out.push((clip(&sp.scene.chips[i].title, 32), None));
+    }
+    if let Some(last) = out.last_mut() {
+        last.1 = None;
+    }
+    out
+}
+
+/// The feeling filter's menu.
+pub(super) fn felt_menu(felt: Option<usize>) -> crate::menus::Menu {
+    let mut menu = crate::menus::Menu::default()
+        .item("Any feeling", |w| run(w, Action::Felt(None)))
+        .checked(felt.is_none());
+    for (k, name) in PARTS.iter().enumerate() {
+        menu = menu
+            .item(format!("Mostly {name}"), move |w| {
+                run(w, Action::Felt(Some(k)))
+            })
+            .checked(felt == Some(k));
+    }
+    menu
+}
+
+/// The strongest part of how a memory felt.
+fn strongest(t: Tint) -> Option<usize> {
+    let Tint::Posture(p) = t else {
+        return None;
+    };
+    let w = weights(p);
+    (0..5).max_by(|a, b| w[*a].total_cmp(&w[*b]))
+}
+
+/// Whether chip `i` shows under the feeling filter: memories that felt
+/// mostly some other way fade. Everything that isn't a memory shows.
+fn felt_shows(scene: &Scene, i: usize, felt: Option<usize>) -> bool {
+    let c = &scene.chips[i];
+    match (felt, &c.thing) {
+        (Some(part), Thing::Memory(_)) => strongest(c.tint) == Some(part),
+        _ => true,
+    }
+}
+
+pub(super) fn take_wheel(w: &mut World, s: &mut State) {
+    s.space.surface.take_wheel(w);
+}
+
+/// The breadcrumb, the feeling filter and the ask field float as glass
+/// along the top of the space, below the header. Returns the well, which
+/// the card floats in.
+pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
+    s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
     let well = style::inset_well(
         w,
         parent,
@@ -874,7 +1357,7 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
         },
         SurfaceSlot { id: SLOT },
         Semantics {
-            name: Some("Your profile as a space".into()),
+            name: Some("What Medousa knows".into()),
             ..Default::default()
         },
     ));
@@ -882,222 +1365,153 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     w.insert(slot, Focusable);
     w.insert(slot, KeyNavigation(keys));
     w.insert(slot, AccessOverlayActivate(assist));
+    let bar = w.spawn((
+        Layout {
+            gap: 6.,
+            padding: 4.,
+            ..Layout::row()
+        },
+        Absolute {
+            top: Some(GLASS),
+            left: Some(GLASS),
+            right: Some(GLASS),
+            ..Default::default()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    ));
     set_parent(w, bar, well);
-    // The timeline floats as glass along the foot. Presses fall through it
-    // to the space, which knows where its dots are.
-    if !s.space.scene.groups.is_empty() {
-        let strip = w.spawn((
-            Layout {
-                height: Size::Px(TIMELINE),
-                ..Layout::column()
-            },
-            Absolute {
-                left: Some(GLASS),
-                right: Some(GLASS),
-                bottom: Some(GLASS),
-                ..Default::default()
-            },
-            IgnorePointer,
-        ));
-        set_parent(w, strip, well);
-        style::plane(w, strip, Token::Glass);
-        style::frosted_sheet(w, strip);
-        let track = w.spawn((
-            Layout {
-                width: Size::Fill,
-                height: Size::Fill,
-                ..Layout::column()
-            },
-            SurfaceSlot { id: TIMELINE_SLOT },
-        ));
-        set_parent(w, track, strip);
+    style::plane(w, bar, Token::Glass);
+    style::frosted_sheet(w, bar);
+    let steps = crumbs(s);
+    let last = steps.len() - 1;
+    for (k, (name, to)) in steps.into_iter().enumerate() {
+        match to {
+            Some(level) => {
+                let id = next();
+                s.actions.insert(id, Action::Visit(level));
+                style::document_action(w, bar, id, &name, true);
+            }
+            None => {
+                let t = rndr_ui::text(w, bar, &name, Typography::Reading).unwrap();
+                w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+                w.insert(
+                    t,
+                    Padding {
+                        left: 8.,
+                        right: 8.,
+                        ..Padding::default()
+                    },
+                );
+            }
+        }
+        if k < last {
+            let t = rndr_ui::text(w, bar, "›", Typography::Reading).unwrap();
+            w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+            view::quiet(w, t);
+        }
     }
+    let said = match (&s.space.said, s.felt) {
+        (Some(said), _) => said.clone(),
+        (None, Some(k)) => {
+            let n = s
+                .space
+                .scene
+                .chips
+                .iter()
+                .filter(|c| matches!(c.thing, Thing::Memory(_)) && strongest(c.tint) == Some(k))
+                .count();
+            match n {
+                1 => format!("1 memory felt mostly like {}", PARTS[k]),
+                n => format!("{n} memories felt mostly like {}", PARTS[k]),
+            }
+        }
+        (None, None) => match &s.space.level {
+            Level::Region(r) => s
+                .space
+                .scene
+                .zone(*r)
+                .map(|z| z.sentence.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
+    };
+    let hint = rndr_ui::text(w, bar, &said, Typography::Caption).unwrap();
+    w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
+    w.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Ellipsis;
+    view::quiet(w, hint);
+    let id = next();
+    s.actions.insert(id, Action::FeltMenu);
+    let label = match s.felt {
+        Some(k) => format!("Felt: {}", PARTS[k]),
+        None => "Felt: any".into(),
+    };
+    let enabled = s
+        .space
+        .scene
+        .chips
+        .iter()
+        .any(|c| matches!(c.tint, Tint::Posture(_)));
+    s.felt_button = Some(style::document_action(w, bar, id, &label, enabled).root);
+    let field = w.spawn((
+        Layout {
+            width: Size::Px(260.),
+            height: Size::Px(36.),
+            padding: 8.,
+            ..Layout::column()
+        },
+        Label::new(s.ask_text.clone()),
+        Focusable,
+        Prompt {
+            submit_on_enter: true,
+            max_lines: 1,
+            ..Default::default()
+        },
+        Placeholder::new("Ask what Medousa knows…"),
+        Semantics {
+            name: Some("Ask what Medousa knows".into()),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, field, bar);
+    style::plane(w, field, Token::Content);
+    w.insert(field, Radius(8.));
+    s.ask = Some(field);
     well
 }
 
-/// The timeline strip in the space's view points, while it is laid out.
-fn strip(w: &World) -> Option<[f32; 4]> {
-    let space = pan_zoom::slot_rect(w, SLOT)?;
-    let r = pan_zoom::slot_rect(w, TIMELINE_SLOT)?;
-    Some([r.x - space.x, r.y - space.y, r.w, r.h])
-}
-
-/// The level a segmented option asks for: Session and Memory return to the
-/// last one visited, or start at the newest.
-pub(super) fn level_for(s: &State, option: u64) -> Option<Level> {
-    let sp = &s.space;
-    let groups = &sp.scene.groups;
-    Some(match option {
-        0 => Level::You,
-        1 => Level::Sessions,
-        2 => Level::Session(
-            sp.last_session
-                .clone()
-                .filter(|id| sp.scene.group(id).is_some())
-                .or_else(|| groups.first().map(|g| g.id.clone()))?,
-        ),
-        3 => {
-            let newest = || {
-                let g = groups.iter().find(|g| !g.moments.is_empty())?;
-                match &sp.scene.bodies[*g.moments.last()?].item {
-                    Item::Moment(k) => Some(k.clone()),
-                    _ => None,
-                }
-            };
-            Level::Memory(
-                sp.last_memory
-                    .clone()
-                    .filter(|k| sp.scene.find(&Item::Moment(k.clone())).is_some())
-                    .or_else(newest)?,
-            )
-        }
-        _ => return None,
-    })
-}
-
-/// Move the camera to `level`, choosing what it is about: a memory opens its
-/// card, a session reads the rest of its memories.
-pub(super) fn go(s: &mut State, level: Level) {
-    let from = s.space.level.clone();
-    let sp = &mut s.space;
-    sp.cursor = match (&from, &level) {
-        (_, Level::Memory(k)) => Some(Item::Moment(k.clone())),
-        (Level::Memory(k), Level::Session(_)) => Some(Item::Moment(k.clone())),
-        (Level::Session(id), Level::Sessions) => Some(Item::Session(id.clone())),
-        (Level::Memory(k), Level::Sessions) => {
-            sp.scene.group_of(k).map(|g| Item::Session(g.id.clone()))
-        }
-        (_, Level::You) => Some(Item::Me),
-        _ => None,
-    };
-    let session = match &level {
-        Level::Session(id) => Some(id.clone()),
-        Level::Memory(k) => sp.scene.group_of(k).map(|g| g.id.clone()),
-        _ => None,
-    };
-    if let Level::Memory(k) = &level {
-        sp.last_memory = Some(k.clone());
-        s.selected = Some(Selected::Memory(k.clone()));
-    } else if matches!(s.selected, Some(Selected::Memory(_))) {
-        s.selected = None;
-    }
-    if let Some(id) = session {
-        sp.last_session = Some(id.clone());
-        let asked = s.session_read.as_ref().is_some_and(|(_, at)| *at == id);
-        if !sp.read.contains(&id) && !asked && s.binding.is_some() {
-            let serial = next();
-            s.queue.push(Command {
-                serial,
-                kind: Kind::Session(id.clone()),
-            });
-            s.session_read = Some((serial, id));
-        }
-    }
-    let sp = &mut s.space;
-    sp.level = level;
-    sp.framed = true;
-    if sp.size[0] > 0. {
-        let to = sp.frame(&sp.level);
-        sp.surface.glide_to(sp.camera, to);
-    }
-    s.redraw = true;
-}
-
-/// One level out. Returns whether there was one.
-fn up(s: &mut State) -> bool {
-    let to = match &s.space.level {
-        Level::Memory(k) => match s.space.scene.group_of(k) {
-            Some(g) => Level::Session(g.id.clone()),
-            None => Level::Sessions,
-        },
-        Level::Session(_) => Level::Sessions,
-        Level::Sessions => Level::You,
-        Level::You => {
-            if s.selected.take().is_some() {
-                s.redraw = true;
-                return true;
-            }
-            return false;
-        }
-    };
-    go(s, to);
-    true
-}
-
-/// Choose body `i`: a person or fact opens its card, a session or memory
-/// takes the camera there, and the person's orb returns to You.
-fn choose(s: &mut State, i: usize) {
-    let Some(item) = s.space.scene.bodies.get(i).map(|b| b.item.clone()) else {
-        return;
-    };
-    s.space.cursor = Some(item.clone());
-    match item {
-        Item::Me => go(s, Level::You),
-        Item::Entry(id) => {
-            if s.space.level != Level::You {
-                go(s, Level::You);
-            }
-            let sel = Selected::Entry(id);
-            s.selected = (s.selected.as_ref() != Some(&sel)).then_some(sel);
-            s.space.cursor = Some(s.space.scene.bodies[i].item.clone());
-            s.redraw = true;
-        }
-        Item::Session(id) => go(s, Level::Session(id)),
-        Item::Moment(k) => go(s, Level::Memory(k)),
-        Item::Note(path) => {
-            let sel = Selected::Note(path);
-            s.selected = (s.selected.as_ref() != Some(&sel)).then_some(sel);
-            s.redraw = true;
-        }
-    }
-}
-
-/// Merge a session's own memories into the ones read already.
-pub(super) fn merge(s: &mut State, id: String, more: Vec<LocusNodeSummary>) {
-    let nodes = s.nodes.get_or_insert_with(Vec::new);
-    let known: HashSet<String> = nodes.iter().map(|n| n.sync_key.clone()).collect();
-    nodes.extend(more.into_iter().filter(|n| !known.contains(&n.sync_key)));
-    nodes.sort_by_key(|n| std::cmp::Reverse(n.timestamp));
-    s.space.read.insert(id);
-    s.space.stale = true;
-}
-
-pub(super) fn take_wheel(w: &mut World, s: &mut State) {
-    s.space.surface.take_wheel(w);
-}
-
 /// Each frame while the space shows: lay out what changed, take the input,
-/// keep the camera on its level, and publish the space to assistive
-/// technology.
+/// keep the camera on its level, light the sky, and publish the space to
+/// assistive technology.
 pub(super) fn update(w: &mut World, s: &mut State) {
-    let felt = s.felt;
     if s.space.stale {
         s.space.stale = false;
-        s.space.scene = build(
-            &s.entries,
-            s.nodes.as_deref().unwrap_or(&[]),
-            s.notes.as_deref().unwrap_or(&[]),
-        );
-        // A session or memory that's gone takes the camera out a level.
-        let sp = &s.space;
-        let gone = match &sp.level {
-            Level::Session(id) => sp.scene.group(id).is_none(),
-            Level::Memory(k) => sp.scene.find(&Item::Moment(k.clone())).is_none(),
-            _ => false,
+        let name = s.name();
+        let known = Known {
+            entries: &s.entries,
+            nodes: s.nodes.as_deref().unwrap_or(&[]),
+            notes: s.notes.as_deref().unwrap_or(&[]),
+            work: s.work.as_deref().unwrap_or(&[]),
+            read: &s.space.read,
         };
-        if gone {
-            s.space.level = Level::Sessions;
-            if matches!(s.selected, Some(Selected::Memory(_))) {
-                s.selected = None;
-            }
-            s.space.framed = true;
-            s.redraw = true;
+        let scene = build(name.as_deref(), &known);
+        let sp = &mut s.space;
+        sp.scene = scene;
+        if let Level::Item(t) = &sp.level
+            && sp.scene.chip(t).is_none()
+        {
+            sp.level = Level::All;
+            s.selected = None;
         }
-        if s.space.framed && !s.space.surface.gliding() && s.space.size[0] > 0. {
-            s.space.camera = s.space.frame(&s.space.level);
+        let sp = &mut s.space;
+        if sp.framed && !sp.surface.gliding() && sp.size[0] > 0. {
+            sp.camera = sp.frame(&sp.level);
         }
         s.redraw = true;
     }
+    let felt = s.felt;
     let reduced = rndr_core::motion::reduced_motion(w);
     let delta = w
         .resource::<rndr_core::Time>()
@@ -1111,11 +1525,6 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         sp.framed = false;
     }
     sp.size = [frame.rect.w, frame.rect.h];
-    sp.strip = if sp.scene.groups.is_empty() {
-        None
-    } else {
-        strip(w)
-    };
     let fit = [frame.rect.w, frame.rect.h, sp.inset];
     if fit != sp.framed_for {
         let first = sp.framed_for[0] <= 0.;
@@ -1129,12 +1538,12 @@ pub(super) fn update(w: &mut World, s: &mut State) {
             sp.surface.glide_to(sp.camera, to);
         }
     }
-    // Memories hold still while one is read, and under reduced motion.
-    // Nor while the window is in the background.
+    // Things drift, except while a memory is read, under reduced motion,
+    // or while the window is in the background.
     let away = w
         .resource::<rndr_core::WindowPhase>()
         .is_some_and(|p| p.armed && (!p.focused || !p.visible));
-    let drifting = !reduced && !away && !matches!(sp.level, Level::Memory(_));
+    let drifting = !reduced && !away && sp.reading().is_none();
     if drifting {
         sp.time += delta.clamp(0., 0.1);
     }
@@ -1143,13 +1552,10 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     let p = &input.pointer;
     let at = frame.pointer;
     if let Some(at) = at.filter(|_| p.pressed && p.button == PointerButton::Left) {
-        let timeline = sp.on_timeline(at);
         sp.press = Some(Press {
-            item: if timeline { None } else { sp.hit(at) },
             from: at,
             last: at,
             moved: false,
-            timeline,
         });
         sp.surface.set_captured(true);
     }
@@ -1157,35 +1563,30 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         if !press.moved && (at[0] - press.from[0]).hypot(at[1] - press.from[1]) >= DRAG_SLOP {
             press.moved = true;
         }
-        if press.moved && !press.timeline {
+        if press.moved {
             sp.camera.pan_x += f64::from(at[0] - press.last[0]);
             sp.camera.pan_y += f64::from(at[1] - press.last[1]);
             sp.framed = false;
         }
         press.last = at;
     }
+    // An area is only something to choose from outside it.
+    let open = sp.region_of(&sp.level);
+    let choosable = |t: &Target| match t {
+        Target::Zone(r) => open != Some(*r),
+        _ => true,
+    };
     let mut chosen = None;
-    let mut dated = None;
     if p.released || !p.down {
         if let Some(press) = sp.press.take().filter(|p| !p.moved) {
-            if press.timeline {
-                dated = sp.timeline_hit(press.from);
-            } else {
-                chosen = press.item;
-            }
+            chosen = sp.hit(press.from).filter(choosable);
         }
         sp.surface.set_captured(false);
     }
-    let over = at.and_then(|at| {
-        if sp.on_timeline(at) {
-            sp.timeline_hit(at).map(|g| sp.scene.groups[g].body)
-        } else {
-            sp.hit(at)
-        }
-    });
-    sp.hovered = over.map(|i| sp.scene.bodies[i].item.clone());
-    let cursor = match (&sp.press, over) {
-        (Some(p), _) if p.moved && !p.timeline => Some(CursorStyle::Grabbing),
+    let over = at.and_then(|at| sp.hit(at)).filter(choosable);
+    sp.hovered = over.clone();
+    let cursor = match (&sp.press, &over) {
+        (Some(p), _) if p.moved => Some(CursorStyle::Grabbing),
         (_, Some(_)) => Some(CursorStyle::Hand),
         _ => at.map(|_| CursorStyle::Arrow),
     };
@@ -1195,203 +1596,14 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
     }
-    if let Some(i) = chosen {
-        choose(s, i);
-    } else if let Some(g) = dated {
-        let id = s.space.scene.groups[g].id.clone();
-        go(s, Level::Session(id));
+    if let Some(t) = chosen {
+        choose(s, t);
     }
     publish(w, s);
 }
 
-/// The reachable bodies as list items on the slot, the keyboard's one
-/// focused.
-fn publish(w: &mut World, s: &mut State) {
-    let Some(owner) = pan_zoom::slot_entity(w, SLOT) else {
-        return;
-    };
-    let Some(rect) = w.get::<Rect>(owner).copied() else {
-        return;
-    };
-    let reach = s.space.reachable(s.felt);
-    let fresh: Vec<Item> = reach
-        .iter()
-        .map(|&i| s.space.scene.bodies[i].item.clone())
-        .filter(|item| s.space.access.iter().all(|(k, _)| k != item))
-        .collect();
-    for item in fresh {
-        let id = allocate_access_overlay_id(w);
-        s.space.access.push((item, id));
-    }
-    let sp = &s.space;
-    let name = s.name();
-    let nodes = reach
-        .iter()
-        .filter_map(|&i| {
-            let b = &sp.scene.bodies[i];
-            let id = sp.access.iter().find(|(k, _)| *k == b.item)?.1;
-            let at = sp.camera.content_to_view(sp.scene.pos(i, sp.time));
-            let r = (b.r * sp.camera.zoom).max(4.);
-            let focused = sp.cursor.as_ref() == Some(&b.item);
-            let label = match &b.item {
-                Item::Me => name.clone().unwrap_or_else(|| "You".into()),
-                _ => b.label.clone(),
-            };
-            Some(AccessNode {
-                id,
-                role: AccessRole::ListItem,
-                name: if b.detail.is_empty() {
-                    label
-                } else {
-                    format!("{label}, {}", b.detail)
-                },
-                value: String::new(),
-                bounds: Rect {
-                    x: rect.x + (at[0] - r) as f32,
-                    y: rect.y + (at[1] - r) as f32,
-                    w: (r * 2.) as f32,
-                    h: (r * 2.) as f32,
-                },
-                children: vec![],
-                focusable: true,
-                focused,
-                selected: focused,
-                enabled: true,
-                expanded: None,
-                level: None,
-            })
-        })
-        .collect();
-    w.insert(owner, AccessOverlay { nodes });
-}
-
-/// An assistive Click on a published body.
-fn assist(w: &mut World, _owner: Entity, id: u64) -> AccessCommandResult {
-    with(w, |_, s| {
-        let item = s.space.access.iter().find(|(_, v)| *v == id)?.0.clone();
-        let i = s.space.scene.find(&item)?;
-        choose(s, i);
-        Some(())
-    })
-    .flatten()
-    .map_or(AccessCommandResult::Rejected, |_| {
-        AccessCommandResult::Applied
-    })
-}
-
-/// Keys while the space has focus: arrows move between what's at this
-/// level, Home and End to the first and last, Enter or Space choose, and
-/// Escape goes out a level.
-fn keys(w: &mut World, _owner: Entity, e: &KeyEvent) -> bool {
-    if e.released {
-        return false;
-    }
-    with(w, |_, s| key(s, e)).unwrap_or(false)
-}
-
-pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
-    let reach = s.space.reachable(s.felt);
-    let sp = &s.space;
-    let current = sp
-        .cursor
-        .as_ref()
-        .and_then(|c| sp.scene.find(c))
-        .filter(|i| reach.contains(i));
-    let direction = match &e.logical {
-        LogicalKey::Named(NamedKey::ArrowLeft) => Some([-1., 0.]),
-        LogicalKey::Named(NamedKey::ArrowRight) => Some([1., 0.]),
-        LogicalKey::Named(NamedKey::ArrowUp) => Some([0., -1.]),
-        LogicalKey::Named(NamedKey::ArrowDown) => Some([0., 1.]),
-        _ => None,
-    };
-    let to = match (&e.logical, direction) {
-        (_, Some(d)) => match current {
-            Some(from) => toward(sp, &reach, from, d).or(Some(from)),
-            None => nearest(sp, &reach),
-        },
-        (LogicalKey::Named(NamedKey::Home), _) => reach.first().copied(),
-        (LogicalKey::Named(NamedKey::End), _) => reach.last().copied(),
-        (LogicalKey::Named(NamedKey::Enter | NamedKey::Space), _) => {
-            let Some(i) = current else {
-                return false;
-            };
-            if !e.repeat {
-                choose(s, i);
-            }
-            return true;
-        }
-        (LogicalKey::Named(NamedKey::Escape), _) => return up(s),
-        _ => return false,
-    };
-    if let Some(i) = to {
-        let item = s.space.scene.bodies[i].item.clone();
-        // Moving between memories at Memory level reads the next one.
-        if let (Level::Memory(_), Item::Moment(k)) = (&s.space.level, &item) {
-            go(s, Level::Memory(k.clone()));
-        }
-        s.space.cursor = Some(item);
-    }
-    true
-}
-
-/// Where the keyboard starts: what's nearest the middle of the view.
-fn nearest(sp: &Space, reach: &[usize]) -> Option<usize> {
-    let (top, h) = sp.stage();
-    let middle = sp
-        .camera
-        .view_to_content([f64::from(sp.size[0]) / 2., top + h / 2.]);
-    reach
-        .iter()
-        .map(|&i| {
-            let [x, y] = sp.scene.pos(i, sp.time);
-            (i, (x - middle[0]).hypot(y - middle[1]))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
-}
-
-/// The nearest body from `from` within about 60° of `d`, straight ahead
-/// before off to the side.
-fn toward(sp: &Space, reach: &[usize], from: usize, d: [f64; 2]) -> Option<usize> {
-    let [fx, fy] = sp.scene.pos(from, sp.time);
-    reach
-        .iter()
-        .filter(|&&i| i != from)
-        .filter_map(|&i| {
-            let [x, y] = sp.scene.pos(i, sp.time);
-            let (dx, dy) = (x - fx, y - fy);
-            let ahead = dx * d[0] + dy * d[1];
-            let distance = dx.hypot(dy);
-            (ahead > 0. && ahead >= distance * 0.5).then(|| (i, distance * (2. - ahead / distance)))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
-}
-
-#[cfg(test)]
-pub(super) fn settle(s: &mut State) {
-    let sp = &mut s.space;
-    sp.surface = PanZoom::new(SLOT);
-    sp.camera = sp.frame(&sp.level);
-}
-
-#[cfg(test)]
-pub(super) fn camera(s: &State) -> Camera {
-    s.space.camera
-}
-
-#[cfg(test)]
-pub(super) fn place(s: &State, item: &Item) -> Option<([f64; 2], f64)> {
-    let i = s.space.scene.find(item)?;
-    Some((
-        s.space.scene.pos(i, s.space.time),
-        s.space.scene.bodies[i].r,
-    ))
-}
-
-/// Hand the atmosphere this frame's clouds, in view points: the person,
-/// what Medousa knows, each session and memory, and the memory being read
-/// as its orb. The largest clouds win when there are too many.
+/// The glow behind what shows: the person, each area, its clusters and
+/// items, and the memory being read as a lit orb.
 fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     let Some(ui) = w.resource::<UiTheme>() else {
         return;
@@ -1399,60 +1611,67 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     let cam = sp.camera;
     let z = cam.zoom;
     let scene = &sp.scene;
-    let reading = match &sp.level {
-        Level::Memory(k) => scene.find(&Item::Moment(k.clone())),
-        _ => None,
-    };
+    let reading = sp.reading();
     let rgb = |c: Color| [c.r, c.g, c.b];
     let [width, height] = sp.size.map(f64::from);
-    let mut blobs: Vec<Blob> = scene
-        .bodies
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| {
-            let (reach, weight) = match &b.item {
-                Item::Me => (b.r * 2.6, 1.),
-                Item::Entry(_) => (b.r * 2.2, 0.5),
-                Item::Session(_) => {
-                    let orbit = scene
-                        .groups
-                        .iter()
-                        .find(|g| g.body == i)
-                        .map_or(b.r * 3., |g| g.orbit);
-                    (orbit * 0.75, 0.8)
-                }
-                Item::Moment(_) => (b.r * 3., 0.6),
-                Item::Note(_) => (b.r * 2.4, 0.35),
-            };
-            let r = reach * z;
-            let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
-            let seen = x > -r * 3. && y > -r * 3. && x < width + r * 3. && y < height + r * 3.;
-            if !seen || r < 1.5 {
-                return None;
-            }
-            let quiet = match reading {
-                Some(at) if at != i => 0.35,
-                _ => 1.,
-            } * if felt_shows(scene, i, felt) { 1. } else { 0.15 };
-            Some(Blob {
+    let open = sp.region_of(&sp.level);
+    let mut blobs = vec![];
+    let mut add = |at: [f64; 2], reach: f64, weight: f64, color: Color| {
+        let r = reach * z;
+        let [x, y] = cam.content_to_view(at);
+        let seen = x > -r * 3. && y > -r * 3. && x < width + r * 3. && y < height + r * 3.;
+        if seen && r >= 1.5 {
+            blobs.push(Blob {
                 at: [x as f32, y as f32],
                 r: r as f32,
-                weight: (weight * quiet) as f32,
-                color: rgb(color(ui, b.tint)),
-            })
-        })
-        .collect();
+                weight: weight as f32,
+                color: rgb(color),
+            });
+        }
+    };
+    let quiet = |region: Region| {
+        (match open {
+            Some(r) if r != region => 0.4,
+            _ => 1.,
+        }) * if reading.is_some() { 0.35 } else { 1. }
+    };
+    add([0., 0.], ME * 2.6, 1., ui.color(Token::Accent));
+    for zone in &scene.zones {
+        add(
+            zone.at,
+            zone.r * 0.85,
+            0.16 * quiet(zone.region),
+            ui.color(zone.region.hue()),
+        );
+    }
+    for c in &scene.clusters {
+        add(c.at, c.r * 0.8, 0.45 * quiet(c.region), color(ui, c.tint));
+    }
+    for (i, c) in scene.chips.iter().enumerate() {
+        let shows = if felt_shows(scene, i, felt) { 1. } else { 0.15 };
+        let lit = if reading == Some(i) {
+            1. / quiet(c.region)
+        } else {
+            1.
+        };
+        add(
+            scene.pos(i, sp.time),
+            c.r * 2.6,
+            0.55 * quiet(c.region) * shows * lit,
+            color(ui, c.tint),
+        );
+    }
     blobs.sort_by(|a, b| b.r.total_cmp(&a.r));
     blobs.truncate(atmosphere::MAX);
     let orb = reading.and_then(|i| {
-        let Tint::Posture(p) = scene.bodies[i].tint else {
+        let Tint::Posture(p) = scene.chips[i].tint else {
             return None;
         };
         let weights = weights(p);
         let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
         Some(Orb {
             at: [x as f32, y as f32],
-            r: (scene.bodies[i].r * z) as f32,
+            r: (scene.chips[i].r * z) as f32,
             hues: std::array::from_fn(|k| {
                 let c = ui.color(HUES[k]);
                 [c.r, c.g, c.b, weights[k] as f32]
@@ -1483,19 +1702,208 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     }
 }
 
-#[cfg(test)]
-pub(super) fn face_now(w: &World) -> Sky {
-    w.resource::<Face>().map(|f| f.0.get()).unwrap_or_default()
+/// What can be chosen as list items on the slot, the keyboard's one
+/// focused.
+fn publish(w: &mut World, s: &mut State) {
+    let Some(owner) = pan_zoom::slot_entity(w, SLOT) else {
+        return;
+    };
+    let Some(rect) = w.get::<Rect>(owner).copied() else {
+        return;
+    };
+    let reach = s.space.reachable();
+    for t in &reach {
+        if s.space.access.iter().all(|(k, _)| k != t) {
+            let id = allocate_access_overlay_id(w);
+            s.space.access.push((t.clone(), id));
+        }
+    }
+    let sp = &s.space;
+    let nodes = reach
+        .iter()
+        .filter_map(|t| {
+            let id = sp.access.iter().find(|(k, _)| k == t)?.1;
+            let (c, r) = sp.place(t)?;
+            let [x, y] = sp.camera.content_to_view(c);
+            let r = (r * sp.camera.zoom).max(4.);
+            let name = match t {
+                Target::Me => "You".into(),
+                Target::Zone(region) => {
+                    let said = sp
+                        .scene
+                        .zone(*region)
+                        .map(|z| z.sentence.as_str())
+                        .unwrap_or("");
+                    format!("{}. {said}", region.title())
+                }
+                Target::Chip(thing) => {
+                    let c = &sp.scene.chips[sp.scene.chip(thing)?];
+                    if c.detail.is_empty() {
+                        c.title.clone()
+                    } else {
+                        format!("{}, {}", c.title, c.detail)
+                    }
+                }
+            };
+            let focused = sp.cursor.as_ref() == Some(t);
+            Some(AccessNode {
+                id,
+                role: AccessRole::ListItem,
+                name,
+                value: String::new(),
+                bounds: Rect {
+                    x: rect.x + (x - r) as f32,
+                    y: rect.y + (y - r) as f32,
+                    w: (r * 2.) as f32,
+                    h: (r * 2.) as f32,
+                },
+                children: vec![],
+                focusable: true,
+                focused,
+                selected: focused,
+                enabled: true,
+                expanded: None,
+                level: None,
+            })
+        })
+        .collect();
+    w.insert(owner, AccessOverlay { nodes });
 }
 
-/// Where session `g`'s dot sits on the timeline, in view points.
-#[cfg(test)]
-pub(super) fn dot(s: &State, id: &str) -> Option<[f32; 2]> {
+/// An assistive Click on a published item.
+fn assist(w: &mut World, _owner: Entity, id: u64) -> AccessCommandResult {
+    with(w, |_, s| {
+        let t = s.space.access.iter().find(|(_, v)| *v == id)?.0.clone();
+        choose(s, t);
+        Some(())
+    })
+    .flatten()
+    .map_or(AccessCommandResult::Rejected, |_| {
+        AccessCommandResult::Applied
+    })
+}
+
+fn keys(w: &mut World, _owner: Entity, e: &KeyEvent) -> bool {
+    if e.released {
+        return false;
+    }
+    with(w, |_, s| key(s, e)).unwrap_or(false)
+}
+
+/// Arrows move between what's at this level, Home and End to the first and
+/// last, Enter or Space choose, and Escape goes out a level.
+pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
+    let reach = s.space.reachable();
     let sp = &s.space;
-    let g = sp.scene.groups.iter().position(|g| g.id == id)?;
-    let [_, y, _, h] = sp.strip?;
-    let x = timeline(sp)?.into_iter().find(|t| t.0 == g)?.1;
-    Some([x, y + h / 2.])
+    let current = sp.cursor.clone().filter(|c| reach.contains(c));
+    let direction = match &e.logical {
+        LogicalKey::Named(NamedKey::ArrowLeft) => Some([-1., 0.]),
+        LogicalKey::Named(NamedKey::ArrowRight) => Some([1., 0.]),
+        LogicalKey::Named(NamedKey::ArrowUp) => Some([0., -1.]),
+        LogicalKey::Named(NamedKey::ArrowDown) => Some([0., 1.]),
+        _ => None,
+    };
+    let to = match (&e.logical, direction) {
+        (_, Some(d)) => match &current {
+            Some(from) => toward(sp, &reach, from, d).or(current.clone()),
+            None => reach.first().cloned(),
+        },
+        (LogicalKey::Named(NamedKey::Home), _) => reach.first().cloned(),
+        (LogicalKey::Named(NamedKey::End), _) => reach.last().cloned(),
+        (LogicalKey::Named(NamedKey::Enter | NamedKey::Space), _) => {
+            let Some(t) = current else {
+                return false;
+            };
+            if !e.repeat {
+                choose(s, t);
+            }
+            return true;
+        }
+        (LogicalKey::Named(NamedKey::Escape), _) => return up(s),
+        _ => return false,
+    };
+    if let Some(t) = to {
+        // Moving between things while one is open opens the next.
+        if let (Level::Item(_), Target::Chip(thing)) = (&s.space.level, &t) {
+            go(s, Level::Item(thing.clone()));
+        }
+        s.space.cursor = Some(t);
+    }
+    true
+}
+
+/// The nearest target from `from` in direction `d`, favouring what lies
+/// straight ahead.
+fn toward(sp: &Space, reach: &[Target], from: &Target, d: [f64; 2]) -> Option<Target> {
+    let a = sp.place(from)?.0;
+    reach
+        .iter()
+        .filter(|t| *t != from)
+        .filter_map(|t| {
+            let b = sp.place(t)?.0;
+            let v = [b[0] - a[0], b[1] - a[1]];
+            let ahead = v[0] * d[0] + v[1] * d[1];
+            let side = (v[0] * d[1] - v[1] * d[0]).abs();
+            (ahead > 1.).then_some((t.clone(), ahead + side * 2.))
+        })
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(t, _)| t)
+}
+
+// ---------------------------------------------------------------- tests
+
+/// Land the camera on its level at once.
+#[cfg(test)]
+pub(super) fn settle(s: &mut State) {
+    s.space.surface = PanZoom::new(SLOT);
+    s.space.camera = s.space.frame(&s.space.level);
+}
+
+#[cfg(test)]
+pub(super) fn camera(s: &State) -> Camera {
+    s.space.camera
+}
+
+/// Where `t` is and how big, in space units.
+#[cfg(test)]
+pub(super) fn place(s: &State, t: &Target) -> Option<([f64; 2], f64)> {
+    s.space.place(t)
+}
+
+#[cfg(test)]
+pub(super) fn sentence_of(s: &State, r: Region) -> Option<String> {
+    s.space.scene.zone(r).map(|z| z.sentence.clone())
+}
+
+/// An area's clusters, in order, with their items' titles.
+#[cfg(test)]
+pub(super) fn clusters_of(s: &State, r: Region) -> Vec<(String, Vec<String>)> {
+    let sc = &s.space.scene;
+    sc.clusters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.region == r)
+        .map(|(i, c)| {
+            let items = sc
+                .chips
+                .iter()
+                .filter(|k| k.cluster == i)
+                .map(|k| k.title.clone())
+                .collect();
+            (c.title.clone(), items)
+        })
+        .collect()
+}
+
+/// The memories that show under the feeling filter.
+#[cfg(test)]
+pub(super) fn showing(s: &State) -> Vec<String> {
+    let sc = &s.space.scene;
+    (0..sc.chips.len())
+        .filter(|&i| matches!(sc.chips[i].thing, Thing::Memory(_)))
+        .filter(|&i| felt_shows(sc, i, s.felt))
+        .map(|i| sc.chips[i].title.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1505,13 +1913,12 @@ pub(super) fn sky_now(w: &World) -> Sky {
         .unwrap_or_default()
 }
 
-const HUES: [Token; 5] = [
-    Token::HueBlue,
-    Token::HueRed,
-    Token::HueYellow,
-    Token::HueGreen,
-    Token::HuePurple,
-];
+#[cfg(test)]
+pub(super) fn face_now(w: &World) -> Sky {
+    w.resource::<Face>().map(|f| f.0.get()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- painting
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::rgba(
@@ -1530,10 +1937,10 @@ fn weights(p: [f64; 5]) -> [f64; 5] {
     w
 }
 
-/// A posture's colour: its two strongest parts, mixed by how strong each is.
+/// A colour for a tint: a posture's two strongest parts, mixed by how
+/// strong each is.
 fn color(ui: &UiTheme, t: Tint) -> Color {
     match t {
-        Tint::Accent => ui.color(Token::Accent),
         Tint::Hue(k) => ui.color(k),
         Tint::Posture(p) => {
             let w = weights(p);
@@ -1555,6 +1962,42 @@ fn circle(at: [f64; 2], r: f64) -> Path {
     Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
 }
 
+/// About how wide `words` set at `px` reads, in view points.
+fn across(words: &str, px: f64) -> f64 {
+    words.chars().count() as f64 * px * 0.56
+}
+
+/// Words at `px` screen points with their top left at `at`, wrapped at
+/// `wrap` screen points.
+#[allow(clippy::too_many_arguments)]
+fn words(
+    canvas: &mut Canvas,
+    world: &World,
+    ui: &UiTheme,
+    text: &str,
+    at: [f64; 2],
+    px: f64,
+    wrap: f64,
+    z: f64,
+    color: Color,
+    weight: u16,
+) {
+    let mut style = ui.typography(Typography::Caption);
+    style.size = (px / z) as f32;
+    style.weight = weight;
+    canvas.text(
+        world,
+        TextSource {
+            text: text.to_string(),
+            style,
+            spans: vec![],
+            max_width: (wrap / z) as f32,
+            origin: [at[0] as f32, at[1] as f32],
+            color,
+        },
+    );
+}
+
 struct Painter;
 
 impl CanvasPainter for Painter {
@@ -1562,10 +2005,10 @@ impl CanvasPainter for Painter {
         let Some(s) = world.resource::<Slot>().and_then(|s| s.0.as_ref()) else {
             return;
         };
-        let Some(rect) = pan_zoom::slot_rect(world, SLOT) else {
-            return;
-        };
-        let Some(ui) = world.resource::<UiTheme>() else {
+        let (Some(rect), Some(ui)) = (
+            pan_zoom::slot_rect(world, SLOT),
+            world.resource::<UiTheme>(),
+        ) else {
             return;
         };
         let sp = &s.space;
@@ -1578,108 +2021,163 @@ impl CanvasPainter for Painter {
         let seen = |at: [f64; 2], r: f64| {
             at[0] + r >= vx && at[0] - r <= vx + vw && at[1] + r >= vy && at[1] - r <= vy + vh
         };
-        let line = |px: f64| Stroke::solid((px / z) as f32);
-        let faint = alpha(ui.color(Token::Text), 0.10);
+        // Screen points in space units, so lines and text keep their size.
+        let px = |v: f64| v / z;
+        let line = |v: f64| Stroke::solid(px(v) as f32);
         let text = ui.color(Token::Text);
         let quiet = ui.color(Token::Secondary);
+        let accent = ui.color(Token::Accent);
+        let raised = ui.color(Token::Raised);
+        let focus_ring = ui.color(Token::Focus);
         let keyboard =
             pan_zoom::slot_entity(world, SLOT).is_some_and(|e| focus_ring_visible(world, e));
-        let selected = match &s.selected {
-            Some(Selected::Entry(id)) => Some(Item::Entry(id.clone())),
-            Some(Selected::Memory(k)) => Some(Item::Moment(k.clone())),
-            Some(Selected::Note(p)) => Some(Item::Note(p.clone())),
-            None => None,
+        let open = sp.region_of(&sp.level);
+        let reading = sp.reading();
+        let picked = match &sp.level {
+            Level::Item(th) => scene.chip(th),
+            _ => None,
         };
-        let lit = |item: &Item| {
-            sp.hovered.as_ref() == Some(item)
-                || selected.as_ref() == Some(item)
-                || (keyboard && sp.cursor.as_ref() == Some(item))
+        let hover_chip = match &sp.hovered {
+            Some(Target::Chip(th)) => scene.chip(th),
+            _ => None,
         };
-
-        // The rings around the person, and a thread to each person as
-        // strong as Medousa's trust in them.
-        for r in [FACTS, PREFERENCES] {
-            canvas.stroke(circle([0., 0.], r), faint, line(1.));
+        // The area the pointer or keyboard is on, from above.
+        let near = match (&sp.hovered, &sp.cursor) {
+            (Some(Target::Zone(r)), _) => Some(*r),
+            (_, Some(Target::Zone(r))) if keyboard => Some(*r),
+            _ => None,
         }
-        for (i, b) in scene.bodies.iter().enumerate() {
-            if let Some(trust) = b.trust {
-                let at = scene.pos(i, t);
+        .filter(|_| open.is_none());
+        let lit: Vec<usize> = picked
+            .or(hover_chip)
+            .map(|i| scene.linked(i))
+            .unwrap_or_default();
+        let fade = |region: Region| {
+            (match open {
+                Some(r) if r != region => 0.3,
+                _ => 1.,
+            }) * if reading.is_some() { 0.4 } else { 1. }
+        };
+        let hub_of = |region: Region| scene.zone(region).map_or([0., 0.], |z| z.at);
+
+        // Each area sits on a faint halo, with a dotted line to its
+        // neighbours around you.
+        let n = scene.zones.len();
+        for (k, zone) in scene.zones.iter().enumerate() {
+            let next = &scene.zones[(k + 1) % n];
+            let mut path = Path::builder();
+            path.move_to([zone.at[0] as f32, zone.at[1] as f32])
+                .line_to([next.at[0] as f32, next.at[1] as f32]);
+            canvas.stroke(
+                path.build(),
+                alpha(text, 0.07 * (fade(zone.region) * fade(next.region)) as f32),
+                line(1.).dashed(vec![px(2.) as f32, px(6.) as f32]),
+            );
+        }
+        for zone in &scene.zones {
+            if !seen(zone.at, zone.r) {
+                continue;
+            }
+            let hue = ui.color(zone.region.hue());
+            let f = fade(zone.region) as f32;
+            let glow = if near == Some(zone.region) { 1.6 } else { 1. };
+            canvas.fill(
+                circle(zone.at, zone.r * 0.9),
+                alpha(mix(raised, hue, 0.12), 0.26 * f * glow),
+                FillRule::NonZero,
+            );
+        }
+        // A curved thread from you to each area.
+        for zone in &scene.zones {
+            let [x, y] = zone.at;
+            let len = x.hypot(y).max(1.);
+            let bend = len * 0.12;
+            let mid = [x / 2. - y / len * bend, y / 2. + x / len * bend];
+            let mut path = Path::builder();
+            path.move_to([0., 0.])
+                .quad_to([mid[0] as f32, mid[1] as f32], [x as f32, y as f32]);
+            let on = near == Some(zone.region) || open == Some(zone.region);
+            canvas.stroke(
+                path.build(),
+                alpha(
+                    if on {
+                        ui.color(zone.region.hue())
+                    } else {
+                        text
+                    },
+                    (if on { 0.55 } else { 0.22 }) * fade(zone.region) as f32,
+                ),
+                line(1.),
+            );
+        }
+        // Spokes: from each hub to its groups, and from each group to its
+        // items.
+        for c in &scene.clusters {
+            if c.node && seen(c.at, c.r) {
+                let [hx, hy] = hub_of(c.region);
                 let mut path = Path::builder();
-                path.move_to([0., 0.]).line_to([at[0] as f32, at[1] as f32]);
+                path.move_to([hx as f32, hy as f32])
+                    .line_to([c.at[0] as f32, c.at[1] as f32]);
                 canvas.stroke(
                     path.build(),
-                    alpha(color(ui, b.tint), 0.15 + 0.45 * trust as f32),
+                    alpha(ui.color(c.region.hue()), 0.4 * fade(c.region) as f32),
                     line(1.),
                 );
             }
         }
-        // Each session's orbit, and threads out to its memories, once the
-        // orbit shows large enough to read.
-        for g in &scene.groups {
-            let c = scene.pos(g.body, t);
-            if !seen(c, g.orbit) || g.orbit * z < 24. {
+        for (i, c) in scene.chips.iter().enumerate() {
+            let at = scene.pos(i, t);
+            if !seen(at, c.r + 200.) {
                 continue;
             }
-            let tint = color(ui, scene.bodies[g.body].tint);
+            let from = scene.clusters[c.cluster].at;
+            let shows = if felt_shows(scene, i, s.felt) {
+                1.
+            } else {
+                0.3
+            };
+            let mut path = Path::builder();
+            path.move_to([from[0] as f32, from[1] as f32])
+                .line_to([at[0] as f32, at[1] as f32]);
             canvas.stroke(
-                Path::ellipse(
-                    [c[0] as f32, c[1] as f32],
-                    [g.orbit as f32, (g.orbit * SQUASH) as f32],
-                ),
-                alpha(tint, 0.22),
-                line(1.).dashed(vec![(3. / z) as f32, (5. / z) as f32]),
+                path.build(),
+                alpha(color(ui, c.tint), (0.3 * fade(c.region) * shows) as f32),
+                line(1.),
             );
-            if g.orbit * z >= 90. {
-                for &m in &g.moments {
-                    let at = scene.pos(m, t);
-                    let mut path = Path::builder();
-                    path.move_to([c[0] as f32, c[1] as f32])
-                        .line_to([at[0] as f32, at[1] as f32]);
-                    canvas.stroke(path.build(), alpha(tint, 0.12), line(1.));
-                }
+        }
+        // Lines to where the open or hovered thing also shows up.
+        if let Some(from) = picked.or(hover_chip) {
+            let a = scene.pos(from, t);
+            for &j in &lit {
+                let b = scene.pos(j, t);
+                let bend = (b[0] - a[0]).hypot(b[1] - a[1]) * 0.18;
+                let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2. - bend];
+                let mut path = Path::builder();
+                path.move_to([a[0] as f32, a[1] as f32])
+                    .quad_to([mid[0] as f32, mid[1] as f32], [b[0] as f32, b[1] as f32]);
+                canvas.stroke(path.build(), alpha(accent, 0.6), line(1.5));
             }
         }
 
         // The memory being read opens into its posture: a petal for each
         // part, as long as it was strong.
-        let reading = match &sp.level {
-            Level::Memory(k) => scene.find(&Item::Moment(k.clone())),
-            _ => None,
-        };
-        let petals = reading.and_then(|i| match scene.bodies[i].tint {
-            Tint::Posture(p) => Some((i, weights(p))),
-            _ => None,
-        });
-
-        // While a memory is read, the rest of the space steps back.
-        let dim = |i: usize| {
-            let filtered = if felt_shows(scene, i, s.felt) {
-                1.
-            } else {
-                0.2
-            };
-            filtered
-                * match reading {
-                    Some(r) if r != i => 0.35,
-                    _ => 1.,
-                }
-        };
-        if let Some((i, w)) = petals {
+        if let Some(i) = reading
+            && let Tint::Posture(p) = scene.chips[i].tint
+        {
             let at = scene.pos(i, t);
-            let r = scene.bodies[i].r;
-            for (k, v) in w.iter().enumerate() {
+            let r = scene.chips[i].r;
+            for (k, v) in weights(p).iter().enumerate() {
                 let a = -std::f64::consts::FRAC_PI_2 + k as f64 * TAU / 5.;
                 let (dx, dy) = (a.cos(), a.sin());
-                let (px, py) = (-dy, dx);
+                let (nx, ny) = (-dy, dx);
                 let length = r * (1.3 + 3.2 * v);
                 let tip = [at[0] + dx * length, at[1] + dy * length];
                 let bend = |side: f64| {
                     [
-                        (at[0] + dx * length * 0.55 + px * length * 0.3 * side) as f32,
-                        (at[1] + dy * length * 0.55 + py * length * 0.3 * side) as f32,
+                        (at[0] + dx * length * 0.55 + nx * length * 0.3 * side) as f32,
+                        (at[1] + dy * length * 0.55 + ny * length * 0.3 * side) as f32,
                     ]
                 };
-                // Each petal grows from the orb's edge.
                 let base = [(at[0] + dx * r) as f32, (at[1] + dy * r) as f32];
                 let mut path = Path::builder();
                 path.move_to(base)
@@ -1694,11 +2192,9 @@ impl CanvasPainter for Painter {
                     alpha(hue, 0.8),
                     line(1.),
                 );
-                let name = ["Stability", "Friction", "Logic", "Autonomy", "ψ"][k];
-                // Beyond the tip: left of it on the left, centred above
-                // or below it in the middle.
-                let wide = across(name, 10.) / z;
-                let off = 6. / z;
+                let name = PARTS[k];
+                let wide = px(across(name, 10.));
+                let off = px(6.);
                 let x = if dx < -0.3 {
                     tip[0] - off - wide
                 } else if dx > 0.3 {
@@ -1706,14 +2202,15 @@ impl CanvasPainter for Painter {
                 } else {
                     tip[0] - wide / 2.
                 };
-                let y = tip[1] + dy * (off + 6. / z);
-                label(
+                let y = tip[1] + dy * (off + px(6.)) - px(6.);
+                words(
                     canvas,
                     world,
                     ui,
                     name,
                     [x, y],
                     10.,
+                    f64::INFINITY,
                     z,
                     alpha(hue, 0.95),
                     500,
@@ -1721,207 +2218,280 @@ impl CanvasPainter for Painter {
             }
         }
 
-        // The bodies, then rings for what's hovered, chosen, or the
-        // keyboard's.
-        let focus = ui.color(Token::Focus);
-        for (i, b) in scene.bodies.iter().enumerate() {
-            let at = scene.pos(i, t);
-            if !seen(at, b.r) {
-                continue;
-            }
-            let tint = color(ui, b.tint);
-            // The atmosphere draws the memory being read as its orb.
-            let orb = reading == Some(i);
-            let fill = if b.item == Item::Me {
-                tint
-            } else {
-                mix(tint, ui.color(Token::Raised), 0.15)
-            };
-            let shape = match b.item {
-                // A note is a small page.
-                Item::Note(_) => Path::round_rect(
-                    Rect {
-                        x: (at[0] - b.r) as f32,
-                        y: (at[1] - b.r) as f32,
-                        w: (b.r * 2.) as f32,
-                        h: (b.r * 2.) as f32,
-                    },
-                    (b.r * 0.35) as f32,
-                ),
-                _ => circle(at, b.r),
-            };
-            if !orb {
-                canvas.fill_stroke(
-                    shape,
-                    alpha(fill, dim(i)),
-                    FillRule::NonZero,
-                    alpha(tint, 0.9 * dim(i)),
-                    line(1.),
-                );
-            }
-            if sp.hovered.as_ref() == Some(&b.item) || selected.as_ref() == Some(&b.item) {
-                canvas.stroke(circle(at, b.r + 4. / z), alpha(tint, 0.9), line(2.));
-            }
-            if keyboard && sp.cursor.as_ref() == Some(&b.item) {
-                canvas.stroke(circle(at, b.r + 7. / z), focus, line(2.));
-            }
-        }
-
-        // Labels, when there's room to read them.
-        let name = s.name().unwrap_or_else(|| "You".into());
-        // A session's memories are named while it is in front, if there
-        // are few enough to read.
-        let hub = match &sp.level {
-            Level::Session(id) => scene
-                .group(id)
-                .filter(|g| g.moments.len() <= 12)
-                .map(|g| g.body),
-            _ => None,
-        };
-        for (i, b) in scene.bodies.iter().enumerate() {
-            let at = scene.pos(i, t);
-            if !seen(at, b.r + 200. / z) {
-                continue;
-            }
-            let on = lit(&b.item);
-            let shown = on
-                || match &b.item {
-                    Item::Me => true,
-                    Item::Entry(_) => z >= if b.r < 6. { 1.6 } else { 0.7 },
-                    Item::Session(_) => b.r * z >= 7. && !matches!(sp.level, Level::Memory(_)),
-                    Item::Moment(_) | Item::Note(_) => z >= 4. || (hub.is_some() && b.host == hub),
-                };
-            if !shown {
-                continue;
-            }
-            let (words, px, weight) = match &b.item {
-                Item::Me => (name.as_str(), 14., 600),
-                Item::Moment(_) if reading == Some(i) => (b.label.as_str(), 13., 600),
-                Item::Session(_) => (b.label.as_str(), 12., 500),
-                _ => (b.label.as_str(), if b.r < 6. { 11. } else { 12. }, 500),
-            };
-            let color = alpha(
-                if on || b.item == Item::Me {
-                    text
+        // You, inside two tilted orbits that turn slowly.
+        let me = ui.color(Token::Accent);
+        let dim = if reading.is_some() { 0.4 } else { 1. };
+        for (tilt, way) in [(0.5, 1.), (-0.65, -1.)] {
+            let turn: f64 = tilt + t * 0.04 * way;
+            let (a, b) = (ME * 2.3, ME * 0.8);
+            let mut path = Path::builder();
+            for step in 0..=72 {
+                let u = f64::from(step) / 72. * TAU;
+                let (x, y) = (u.cos() * a, u.sin() * b);
+                let p = [
+                    (x * turn.cos() - y * turn.sin()) as f32,
+                    (x * turn.sin() + y * turn.cos()) as f32,
+                ];
+                if step == 0 {
+                    path.move_to(p);
                 } else {
-                    quiet
-                },
-                dim(i),
-            );
-            // The memory being read is named under its posture.
-            let place = if reading == Some(i) {
-                [
-                    at[0] - across(words, px) / z / 2.,
-                    at[1] + b.r * 4.6 + 14. / z,
-                ]
-            } else {
-                [at[0] + b.r + 6. / z, at[1]]
-            };
-            label(canvas, world, ui, words, place, px, z, color, weight);
+                    path.line_to(p);
+                }
+            }
+            canvas.stroke(path.build(), alpha(me, 0.35 * dim), line(1.));
         }
-    }
-}
-
-/// Paints the timeline on its glass strip, in the space's view points.
-struct Track;
-
-impl CanvasPainter for Track {
-    fn paint(&self, world: &World, canvas: &mut Canvas) {
-        let Some(s) = world.resource::<Slot>().and_then(|s| s.0.as_ref()) else {
-            return;
-        };
-        let (Some(rect), Some(ui)) = (
-            pan_zoom::slot_rect(world, SLOT),
-            world.resource::<UiTheme>(),
-        ) else {
-            return;
-        };
-        let sp = &s.space;
-        let scene = &sp.scene;
-        let (Some(track), Some([x0, y0, w, h])) = (timeline(sp), strip(world)) else {
-            return;
-        };
-        canvas.set_camera(Affine::translate(rect.x, rect.y));
-        let faint = alpha(ui.color(Token::Text), 0.12);
-        let text = ui.color(Token::Text);
-        let quiet = ui.color(Token::Secondary);
-        let y = f64::from(y0 + h / 2.);
-        label(
-            canvas,
-            world,
-            ui,
-            "Timeline",
-            [f64::from(x0) + 12., y],
-            11.,
-            1.,
-            quiet,
-            600,
+        canvas.fill_stroke(
+            circle([0., 0.], ME),
+            alpha(mix(me, text, 0.15), 0.9 * dim),
+            FillRule::NonZero,
+            alpha(mix(me, text, 0.5), 0.9 * dim),
+            line(1.5),
         );
-        let mut path = Path::builder();
-        path.move_to([x0 + TIMELINE_LEFT, y as f32])
-            .line_to([x0 + w - 16., y as f32]);
-        canvas.stroke(path.build(), faint, Stroke::solid(1.));
-        let current = match &sp.level {
-            Level::Session(id) => scene.group(id).map(|g| g.body),
-            Level::Memory(k) => scene.group_of(k).map(|g| g.body),
-            _ => None,
-        };
-        for (g, x) in track {
-            let body = scene.groups[g].body;
-            let b = &scene.bodies[body];
-            let on = current == Some(body) || sp.hovered.as_ref() == Some(&b.item);
-            let r = if on { 5. } else { 3.5 };
-            let shows = if felt_shows(scene, body, s.felt) {
+        canvas.fill(
+            circle([0., 0.], ME * 0.72),
+            alpha(mix(me, text, 0.35), 0.5 * dim),
+            FillRule::NonZero,
+        );
+        if sp.hovered == Some(Target::Me) {
+            canvas.stroke(circle([0., 0.], ME + px(4.)), alpha(me, 0.9), line(2.));
+        }
+        // Each area's hub, and each group's node off it.
+        for zone in &scene.zones {
+            let hue = ui.color(zone.region.hue());
+            let f = fade(zone.region) as f32;
+            canvas.fill_stroke(
+                circle(zone.at, HUB),
+                alpha(mix(hue, text, 0.12), f),
+                FillRule::NonZero,
+                alpha(mix(hue, text, 0.5), f),
+                line(1.),
+            );
+            let on = near == Some(zone.region);
+            if on {
+                canvas.stroke(circle(zone.at, HUB + px(4.)), alpha(hue, 0.9), line(2.));
+            }
+            if keyboard && sp.cursor == Some(Target::Zone(zone.region)) {
+                canvas.stroke(circle(zone.at, HUB + px(7.)), focus_ring, line(2.));
+            }
+        }
+        for c in scene.clusters.iter().filter(|c| c.node) {
+            if !seen(c.at, SUB) {
+                continue;
+            }
+            let tint = color(ui, c.tint);
+            let f = fade(c.region) as f32;
+            canvas.fill_stroke(
+                circle(c.at, SUB),
+                alpha(mix(tint, raised, 0.2), f),
+                FillRule::NonZero,
+                alpha(tint, 0.9 * f),
+                line(1.),
+            );
+        }
+        // The items, with rings for what's hovered, open, linked, or the
+        // keyboard's.
+        for (i, c) in scene.chips.iter().enumerate() {
+            let at = scene.pos(i, t);
+            if !seen(at, c.r) {
+                continue;
+            }
+            let tint = color(ui, c.tint);
+            let shows = if felt_shows(scene, i, s.felt) {
                 1.
             } else {
-                0.25
+                0.2
             };
-            canvas.fill(
-                circle([f64::from(x), y], r),
-                alpha(color(ui, b.tint), shows),
-                FillRule::NonZero,
+            let dim = if reading == Some(i) {
+                1.
+            } else {
+                (fade(c.region) * shows * (0.5 + 0.5 * c.fresh)) as f32
+            };
+            let shape = match c.thing {
+                // A note is a small page.
+                Thing::Note(_) => Path::round_rect(
+                    Rect {
+                        x: (at[0] - c.r) as f32,
+                        y: (at[1] - c.r) as f32,
+                        w: (c.r * 2.) as f32,
+                        h: (c.r * 2.) as f32,
+                    },
+                    (c.r * 0.35) as f32,
+                ),
+                _ => circle(at, c.r),
+            };
+            // The atmosphere draws the memory being read as its orb.
+            if reading != Some(i) {
+                let mut edge = line(1.);
+                // What Medousa isn't sure of yet has a broken edge.
+                if c.sure < 0.6 {
+                    edge = edge.dashed(vec![px(3.) as f32, px(2.) as f32]);
+                }
+                canvas.fill_stroke(
+                    shape,
+                    alpha(mix(tint, raised, 0.15), dim),
+                    FillRule::NonZero,
+                    alpha(tint, 0.9 * dim),
+                    edge,
+                );
+            }
+            if picked == Some(i) || hover_chip == Some(i) || lit.contains(&i) {
+                let ring = if lit.contains(&i) { accent } else { tint };
+                canvas.stroke(circle(at, c.r + px(4.)), alpha(ring, 0.9), line(2.));
+            }
+            if keyboard && sp.cursor == Some(Target::Chip(c.thing.clone())) {
+                canvas.stroke(circle(at, c.r + px(7.)), focus_ring, line(2.));
+            }
+        }
+
+        // Words, each at the zoom it can be read.
+        let centred = |canvas: &mut Canvas,
+                       words_: &str,
+                       at: [f64; 2],
+                       size: f64,
+                       color: Color,
+                       weight: u16| {
+            let wide = across(words_, size);
+            words(
+                canvas,
+                world,
+                ui,
+                words_,
+                [at[0] - px(wide / 2.), at[1]],
+                size,
+                f64::INFINITY,
+                z,
+                color,
+                weight,
             );
-            if on {
-                canvas.stroke(
-                    circle([f64::from(x), y], r + 3.),
-                    alpha(text, 0.6),
-                    Stroke::solid(1.5),
+        };
+        if reading.is_none() {
+            let name = s.name().unwrap_or_else(|| "You".into());
+            centred(canvas, &name, [0., ME + px(10.)], 14., text, 600);
+        }
+        // Each area's name, in its colour, under its hub; from above, the
+        // one the pointer is on says what Medousa knows there.
+        for zone in &scene.zones {
+            if reading.is_some() || !seen(zone.at, zone.r) {
+                continue;
+            }
+            let hue = mix(ui.color(zone.region.hue()), text, 0.25);
+            let below = zone.at[1] + HUB + px(8.);
+            centred(
+                canvas,
+                zone.region.title(),
+                [zone.at[0], below],
+                13.,
+                alpha(hue, fade(zone.region) as f32),
+                600,
+            );
+            if near == Some(zone.region) {
+                let wrap = 240.;
+                let wide = across(&zone.sentence, 12.).min(wrap);
+                words(
+                    canvas,
+                    world,
+                    ui,
+                    &zone.sentence,
+                    [zone.at[0] - px(wide / 2.), below + px(20.)],
+                    12.,
+                    wrap,
+                    z,
+                    quiet,
+                    450,
                 );
             }
         }
+        // Inside an area, each group's name by its node, and for a session
+        // when it happened.
+        for c in scene.clusters.iter().filter(|c| c.node) {
+            if open != Some(c.region) || reading.is_some() || !seen(c.at, c.r + px(200.)) {
+                continue;
+            }
+            let title = clip(&c.title, 26);
+            let [hx, hy] = hub_of(c.region);
+            // On the side away from the hub, clear of the spoke.
+            let up = c.at[1] < hy - 1. || (c.at[0] - hx).abs() < 1. && c.at[1] < hy;
+            let y = if up {
+                c.at[1] - SUB - px(if c.when.is_empty() { 20. } else { 34. })
+            } else {
+                c.at[1] + SUB + px(6.)
+            };
+            centred(canvas, &title, [c.at[0], y], 12., text, 600);
+            if !c.when.is_empty() {
+                centred(canvas, &c.when, [c.at[0], y + px(15.)], 11., quiet, 500);
+            }
+        }
+        for (i, c) in scene.chips.iter().enumerate() {
+            let at = scene.pos(i, t);
+            let on = picked == Some(i) || hover_chip == Some(i) || lit.contains(&i);
+            let room = c.r * z >= 6. && open == Some(c.region);
+            if !(on || room) || !seen(at, c.r + px(200.)) {
+                continue;
+            }
+            if reading.is_some() && reading != Some(i) && !lit.contains(&i) {
+                continue;
+            }
+            let shows = if felt_shows(scene, i, s.felt) {
+                1.
+            } else {
+                0.3
+            };
+            if reading == Some(i) {
+                // Named under its posture.
+                let wide = across(&c.title, 13.).min(260.);
+                words(
+                    canvas,
+                    world,
+                    ui,
+                    &c.title,
+                    [at[0] - px(wide / 2.), at[1] + c.r * 4.6 + px(10.)],
+                    13.,
+                    260.,
+                    z,
+                    text,
+                    600,
+                );
+                continue;
+            }
+            // Beside it, on the side away from its group.
+            let from = scene.clusters[c.cluster].at;
+            let label = clip(&c.title, 30);
+            let x = if at[0] >= from[0] - 1. {
+                at[0] + c.r + px(6.)
+            } else {
+                at[0] - c.r - px(6.) - px(across(&label, 12.))
+            };
+            words(
+                canvas,
+                world,
+                ui,
+                &label,
+                [x, at[1] - px(7.)],
+                12.,
+                f64::INFINITY,
+                z,
+                alpha(if on { text } else { quiet }, shows),
+                if on { 600 } else { 500 },
+            );
+        }
+
+        // From above, how to get around, at the foot of the space.
+        if open.is_none() && picked.is_none() {
+            // The canvas keeps one camera, so the line goes where the
+            // view's corner is in the space.
+            let at = cam.view_to_content([16., f64::from(rect.h) - 30.]);
+            words(
+                canvas,
+                world,
+                ui,
+                "Drag to move · Scroll to zoom · Click an area to go in",
+                at,
+                12.,
+                f64::INFINITY,
+                z,
+                alpha(quiet, 0.8),
+                450,
+            );
+        }
     }
-}
-
-/// About how wide `words` set at `px` reads, in view points.
-fn across(words: &str, px: f32) -> f64 {
-    words.chars().count() as f64 * f64::from(px) * 0.56
-}
-
-#[allow(clippy::too_many_arguments)]
-fn label(
-    canvas: &mut Canvas,
-    world: &World,
-    ui: &UiTheme,
-    words: &str,
-    at: [f64; 2],
-    px: f32,
-    z: f64,
-    color: Color,
-    weight: u16,
-) {
-    let mut style = ui.typography(Typography::Caption);
-    style.size = px / z as f32;
-    style.weight = weight;
-    let size = style.size;
-    canvas.text(
-        world,
-        TextSource {
-            text: words.to_string(),
-            style,
-            spans: vec![],
-            max_width: f32::INFINITY,
-            origin: [at[0] as f32, at[1] as f32 - size * 0.62],
-            color,
-        },
-    );
 }

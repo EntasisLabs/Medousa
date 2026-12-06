@@ -66,6 +66,8 @@ enum Kind {
     /// Choose a profile file on this device and see what importing it does.
     Pick,
     Import(Box<ProfileExportBundle>),
+    /// The workshop's Forge work, gathered into projects on the map.
+    Work,
 }
 pub struct Update {
     command: Command,
@@ -83,6 +85,7 @@ enum Response {
     /// The file chosen and what importing it would do, or nothing chosen.
     Picked(Option<(Box<ProfileExportBundle>, ImportUserProfileResponse)>),
     Imported(ImportUserProfileResponse),
+    Work(Value),
 }
 
 /// Where an entry sits in the profile.
@@ -138,6 +141,7 @@ enum Selected {
     Entry(String),
     Memory(String),
     Note(String),
+    Work(String),
 }
 
 #[derive(Clone)]
@@ -160,6 +164,9 @@ enum Action {
     FeltMenu,
     Felt(Option<usize>),
     OpenNote(String),
+    /// Glide the space to a level, from the breadcrumb or a card's links.
+    Visit(space::Level),
+    Ask,
 }
 
 struct State {
@@ -199,9 +206,8 @@ struct State {
     redraw: bool,
     mode: Mode,
     space: space::Space,
-    /// The Space/List and level controls, for their selection changes.
+    /// The Space/List control, for its selection changes.
     modes: Option<Entity>,
-    levels: Option<Entity>,
     notes_read: Option<u64>,
     notes: Option<Vec<VaultNoteSummary>>,
     /// A profile file chosen for import, waiting for the person to confirm
@@ -212,6 +218,11 @@ struct State {
     /// Anchors for the header menu and the feeling menu.
     more: Option<Entity>,
     felt_button: Option<Entity>,
+    work_read: Option<u64>,
+    work: Option<Vec<Value>>,
+    /// The space's ask field and what it says.
+    ask: Option<Entity>,
+    ask_text: String,
 }
 impl State {
     fn new(root: Entity, avatar: Entity, face: Entity, glyph: Entity) -> Self {
@@ -247,13 +258,16 @@ impl State {
             mode: Mode::Space,
             space: space::Space::default(),
             modes: None,
-            levels: None,
             notes_read: None,
             notes: None,
             pending: None,
             felt: None,
             more: None,
             felt_button: None,
+            work_read: None,
+            work: None,
+            ask: None,
+            ask_text: String::new(),
         }
     }
     fn enqueue(&mut self, kind: Kind) -> u64 {
@@ -275,6 +289,9 @@ impl State {
         }
         if self.started && self.notes_read.is_none() {
             self.notes_read = Some(self.enqueue(Kind::Notes));
+        }
+        if self.started && self.work_read.is_none() {
+            self.work_read = Some(self.enqueue(Kind::Work));
         }
         self.redraw = true;
     }
@@ -308,6 +325,7 @@ impl State {
         self.context_read = None;
         self.nodes_read = None;
         self.notes_read = None;
+        self.work_read = None;
         self.refresh();
     }
     fn loading(&self) -> bool {
@@ -368,6 +386,14 @@ pub fn sync(w: &mut World) {
     if submitted {
         run(w, Action::Remember);
     }
+    let asked = with(w, |w, s| {
+        s.ask
+            .is_some_and(|field| events::<Submitted>(w).iter().any(|e| e.entity == field))
+    })
+    .unwrap_or(false);
+    if asked {
+        run(w, Action::Ask);
+    }
     let changes: Vec<SelectionChange> = events::<SelectionChange>(w).to_vec();
     with(w, |_, s| {
         for c in changes {
@@ -378,14 +404,11 @@ pub fn sync(w: &mut World) {
                 continue;
             };
             if Some(c.control) == s.modes {
-                s.mode = if id == 0 { Mode::Space } else { Mode::List };
+                s.mode = match id {
+                    0 => Mode::Space,
+                    _ => Mode::List,
+                };
                 s.redraw = true;
-            } else if Some(c.control) == s.levels {
-                match space::level_for(s, id) {
-                    Some(level) => space::go(s, level),
-                    // Snap the control back.
-                    None => s.redraw = true,
-                }
             }
         }
     });
@@ -412,6 +435,9 @@ pub fn sync(w: &mut World) {
         if let Some(text) = s.teach.and_then(|e| w.get::<Label>(e)) {
             s.teach_text = text.text.clone();
         }
+        if let Some(text) = s.ask.and_then(|e| w.get::<Label>(e)) {
+            s.ask_text = text.text.clone();
+        }
         let width = w.get::<Rect>(s.root).map_or(0., |r| r.w);
         if active && (width - s.width).abs() > 1. {
             s.width = width;
@@ -434,10 +460,9 @@ pub fn take_wheel(w: &mut World) {
     if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Profile {
         return;
     }
-    with(w, |w, s| {
-        if s.mode == Mode::Space {
-            space::take_wheel(w, s);
-        }
+    with(w, |w, s| match s.mode {
+        Mode::Space => space::take_wheel(w, s),
+        Mode::List => {}
     });
 }
 
@@ -564,6 +589,11 @@ fn run(w: &mut World, a: Action) {
                 crate::notes::open_path(w, path, None);
                 return;
             }
+            Action::Visit(level) => space::go(s, level),
+            Action::Ask => {
+                let q = s.ask_text.clone();
+                space::ask(s, &q);
+            }
         }
         s.redraw = true;
     });
@@ -583,6 +613,10 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
             })
             .await
             .map(Response::Notes)
+            .map_err(|e| e.to_string()),
+        Kind::Work => crate::code::list_projects(client)
+            .await
+            .map(Response::Work)
             .map_err(|e| e.to_string()),
         Kind::Export(id, label) => export(client, id, label).await,
         Kind::Pick => pick(client).await,
@@ -740,7 +774,7 @@ async fn read(client: &MedousaClient, kind: &Kind) -> Result<Response, String> {
             )
             .await
             .map(|_| Response::Activated),
-        Kind::Notes | Kind::Export(..) | Kind::Pick | Kind::Import(_) => {
+        Kind::Notes | Kind::Export(..) | Kind::Pick | Kind::Import(_) | Kind::Work => {
             unreachable!("answered in execute")
         }
     }
@@ -759,6 +793,7 @@ fn apply_state(s: &mut State, u: Update) {
         Kind::Nodes => s.nodes_read == serial,
         Kind::Session(_) => s.session_read.as_ref().map(|(n, _)| *n) == serial,
         Kind::Notes => s.notes_read == serial,
+        Kind::Work => s.work_read == serial,
         Kind::Remember(_) | Kind::Activate(_) | Kind::Export(..) | Kind::Pick | Kind::Import(_) => {
             s.mutation == serial
         }
@@ -767,6 +802,7 @@ fn apply_state(s: &mut State, u: Update) {
         return;
     }
     s.redraw = true;
+    s.space.stale = true;
     match (u.command.kind, u.result) {
         (Kind::Profiles, result) => {
             s.profiles_read = None;
@@ -849,6 +885,14 @@ fn apply_state(s: &mut State, u: Update) {
                 Err(e) => s.error = Some(e),
                 _ => {}
             }
+        }
+        (Kind::Work, result) => {
+            s.work_read = None;
+            // Without Forge the map has no projects; nothing else changes.
+            s.work = Some(match result {
+                Ok(Response::Work(Value::Array(items))) => items,
+                _ => vec![],
+            });
         }
         (Kind::Export(..), result) => {
             s.mutation = None;
