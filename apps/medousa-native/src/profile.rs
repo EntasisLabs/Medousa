@@ -433,6 +433,10 @@ pub fn sync(w: &mut World) {
         }
         if active && s.mode == Mode::Space {
             space::update(w, s);
+            if let Some(text) = s.space.prefill.take() {
+                prefill(w, s, text);
+                s.redraw = true;
+            }
         }
         if s.redraw && can_render && active {
             view::render(w, s);
@@ -469,6 +473,21 @@ pub fn action(w: &mut World, host: &HostIntent) -> bool {
     true
 }
 
+/// Start Tell with `text`, ready to finish: in the field if it's there, or
+/// once the bar switches back from asking.
+fn prefill(w: &mut World, s: &mut State, text: String) {
+    if s.asking {
+        s.asking = false;
+        s.focus_bar = true;
+    } else if let Some(field) = s.teach {
+        if let Some(label) = w.get_mut::<Label>(field) {
+            label.text = text.clone();
+        }
+        request_focus(w, field);
+    }
+    s.teach_text = text;
+}
+
 fn run(w: &mut World, a: Action) {
     with(w, |w, s| {
         match a {
@@ -492,18 +511,7 @@ fn run(w: &mut World, a: Action) {
                 s.notice = Some("Remembering…".into());
                 s.mutation = Some(s.enqueue(Kind::Remember(request)));
             }
-            Action::Correct(text) => {
-                if s.asking {
-                    s.asking = false;
-                    s.focus_bar = true;
-                } else if let Some(field) = s.teach {
-                    if let Some(label) = w.get_mut::<Label>(field) {
-                        label.text = text.clone();
-                    }
-                    request_focus(w, field);
-                }
-                s.teach_text = text;
-            }
+            Action::Correct(text) => prefill(w, s, text),
             Action::Switch => {
                 if let Some(anchor) = s.switch {
                     let menu = view::switch_menu(s);
@@ -1169,6 +1177,13 @@ pub(crate) fn entries(context: &Value) -> Vec<Entry> {
 static PERSON: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^([A-Za-z][\w\s'.-]{0,40}?)\s+is\s+my\s+(.+)$").unwrap()
 });
+/// "My manager is Sam": a person, by the relationship named first.
+static RELATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^my\s+((?:\w+\s+)?(?:manager|boss|lead|mentor|colleague|coworker|co-worker|teammate|report|partner|wife|husband|sister|brother|mother|father|mom|dad|son|daughter|friend|doctor|assistant))\s+is\s+([A-Za-z][\w\s'.-]{0,40})$",
+    )
+    .unwrap()
+});
 static TIMEZONE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)(?:my\s+)?(?:timezone|time zone)\s*(?:is|:)\s*([A-Za-z0-9_/+-]+)")
         .unwrap()
@@ -1179,7 +1194,7 @@ static CALL_ME: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)^call\s+me\s+(.+)$").unwrap());
 
 /// What someone typed into "Tell Medousa", as something to remember: "Sam
-/// is my manager" is a person, "My timezone is …", "I prefer …" and "Call
+/// is my manager" and "My manager is Sam" are a person, "My timezone is …", "I prefer …" and "Call
 /// me …" are preferences, and anything else is a note. Empty is nothing.
 pub(crate) fn teach(text: &str) -> Option<IdentityRememberRequest> {
     let text = text.trim();
@@ -1196,6 +1211,8 @@ pub(crate) fn teach(text: &str) -> Option<IdentityRememberRequest> {
     };
     Some(if let Some(c) = PERSON.captures(text) {
         make("person", &c[1], &c[2])
+    } else if let Some(c) = RELATION.captures(text) {
+        make("person", &c[2], &c[1])
     } else if let Some(c) = TIMEZONE.captures(text) {
         make("preference", "timezone", &c[1])
     } else if let Some(c) = PREFER.captures(text) {

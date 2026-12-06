@@ -109,6 +109,23 @@ fn telling_medousa_reads_people_preferences_and_notes() {
         own("preference", "preference", "short answers")
     );
     assert_eq!(t("call me Dee"), own("preference", "display_name", "Dee"));
+    assert_eq!(t("My manager is Sam"), own("person", "Sam", "manager"));
+    assert_eq!(
+        t("my team lead is Ana Ruiz"),
+        own("person", "Ana Ruiz", "team lead")
+    );
+    assert_eq!(t("My favourite colour is blue").0, "note");
+    // What each suggestion starts the bar with reads as what it suggests,
+    // once finished.
+    let finish = ["Europe/Lisbon", "Sam", "short"];
+    let kinds = [
+        own("preference", "timezone", "Europe/Lisbon"),
+        own("person", "Sam", "manager"),
+        own("preference", "preference", "answers that are short"),
+    ];
+    for ((_, start), (end, want)) in space::EXAMPLES.iter().zip(finish.iter().zip(kinds)) {
+        assert_eq!(t(&format!("{start}{end}")), want);
+    }
     let long = "é".repeat(60);
     let (kind, subject, statement) = t(&long);
     assert_eq!((kind.as_str(), subject.chars().count()), ("note", 48));
@@ -255,6 +272,16 @@ fn open_space() -> (App, tempfile::TempDir) {
 
 /// The profile open on its space, with this work and these notes.
 fn open_space_with(work: Value, notes: Vec<VaultNoteSummary>) -> (App, tempfile::TempDir) {
+    open_space_from(context(), sessions(), work, notes)
+}
+
+/// The profile open on its space, with everything answered as given.
+fn open_space_from(
+    context: Value,
+    sessions: Vec<LocusNodeSummary>,
+    work: Value,
+    notes: Vec<VaultNoteSummary>,
+) -> (App, tempfile::TempDir) {
     let (mut app, dir) = app();
     answer(app.world_mut());
     answer(app.world_mut());
@@ -263,10 +290,10 @@ fn open_space_with(work: Value, notes: Vec<VaultNoteSummary>) -> (App, tempfile:
         for command in take_commands(app.world_mut()) {
             let result = Ok(match &command.kind {
                 Kind::Profiles => Response::Profiles(profiles()),
-                Kind::Context(_) => Response::Context(context()),
+                Kind::Context(_) => Response::Context(context.clone()),
                 Kind::Nodes => Response::Nodes(LocusNodesListResponse {
-                    retrieved: 4,
-                    nodes: sessions(),
+                    retrieved: sessions.len(),
+                    nodes: sessions.clone(),
                 }),
                 Kind::Notes => Response::Notes(VaultNotesListResponse {
                     notes: notes.clone(),
@@ -892,6 +919,55 @@ fn going_into_an_area_fades_the_others_gradually_and_back() {
     assert_eq!(others(&app), 1.);
 }
 
+fn blank() -> (App, tempfile::TempDir) {
+    open_space_from(
+        json!({"graph_depth_used": 1, "user": {"user_id": "user:default"}}),
+        vec![],
+        json!([]),
+        vec![],
+    )
+}
+
+#[test]
+fn a_new_profile_suggests_what_to_tell_and_choosing_one_starts_the_bar() {
+    let (mut app, _dir) = blank();
+    land(&mut app);
+    let s = state(app.world());
+    assert!(s.space.fresh, "nothing known yet");
+    let shown = |app: &App, words: &str| {
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == words)
+    };
+    assert!(shown(
+        &app,
+        "Nothing here yet. Choose a suggestion, or tell Medousa something below."
+    ));
+    // The areas wait: where People would be, nothing answers.
+    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
+    click(&mut app, people);
+    assert_eq!(state(app.world()).space.level, space::Level::All);
+
+    // Ask first, then choose a suggestion: the bar turns to Tell and starts
+    // the sentence.
+    run(app.world_mut(), Action::Asking(true));
+    app.update();
+    let manager = on_screen(&app, &space::Target::Example(1));
+    click(&mut app, manager);
+    app.update();
+    let s = state(app.world());
+    assert!(!s.asking);
+    assert_eq!(s.teach_text, "My manager is ");
+    let field = s.teach.expect("the tell field");
+    assert_eq!(app.world().get::<Label>(field).unwrap().text, "My manager is ");
+
+    // Once Medousa knows something, the areas come back.
+    let (mut app, _dir) = open_space();
+    land(&mut app);
+    assert!(!state(app.world()).space.fresh);
+}
+
 #[test]
 fn an_area_glows_only_while_you_point_at_it() {
     let (mut app, _dir) = open_space();
@@ -1090,6 +1166,17 @@ fn profile_space_visual_acceptance() {
         "profile-space-felt",
         Some(space::Level::Region(space::Region::Lately)),
     );
+
+    // A profile with nothing in it yet: you, and three suggestions.
+    let (mut app, _dir) = blank();
+    capture(&mut app, "profile-space-new", None);
+    capture(&mut app, "profile-space-new", None);
+    let manager = on_screen(&app, &space::Target::Example(1));
+    pointer(&mut app, manager, false, false, false);
+    capture(&mut app, "profile-space-new-hover", None);
+    pointer(&mut app, [2., 2.], false, false, false);
+    space::install(app.world_mut());
+    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-new-light", 1280, 860, false);
 
     // A full area takes more of the circle and shows twelve from above;
     // an empty one sleeps.

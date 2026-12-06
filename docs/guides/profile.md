@@ -53,6 +53,13 @@ a small card that says what Medousa knows there:
 - **Notes**: the notes you wrote that aren't from a recent chat.
 - **Preferences**: the preferences you've saved, such as your timezone.
 
+While Medousa doesn't know anything about you yet, the space shows only
+you, with three suggestions around you: **Your timezone**, **Someone you
+work with** and **How you like answers**. Choose one and the bar along the
+foot starts the sentence for you, such as *My manager is*, ready for you to
+finish and press **Enter**. Once Medousa knows something, the six areas
+appear.
+
 Areas that hold more get more room around you. An area with nothing in it
 yet is small and faint, with a dashed edge, and says so, such as **Notes ·
 none yet**. Seen from **Everything**, an area shows at most twelve of its
@@ -147,7 +154,7 @@ the field at the top. Type and press **Enter** or **Remember**:
 
 | You type | Medousa saves |
 |----------|---------------|
-| *Sam is my manager* | A person, Sam, and how they relate to you |
+| *Sam is my manager* or *My manager is Sam* | A person, Sam, and how they relate to you |
 | *My timezone is Europe/Lisbon* | Your timezone |
 | *I prefer short answers* | A preference |
 | *Call me Dee* | The name Medousa uses for you, and your avatar's initials |

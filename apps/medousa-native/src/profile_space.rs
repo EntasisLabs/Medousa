@@ -156,6 +156,24 @@ pub(super) enum Target {
     Me,
     Zone(Region),
     Chip(Thing),
+    /// One of the suggestions round a profile with nothing in it yet.
+    Example(usize),
+}
+
+/// What a brand-new profile suggests telling Medousa: a name, and how the
+/// bar starts when you choose it.
+pub(super) const EXAMPLES: [(&str, &str); 3] = [
+    ("Your timezone", "My timezone is "),
+    ("Someone you work with", "My manager is "),
+    ("How you like answers", "I prefer answers that are "),
+];
+/// How far the suggestions sit from you, and which way each.
+const EXAMPLE_RING: f64 = 150.;
+const EXAMPLE_ANGLES: [f64; 3] = [-150., -30., 90.];
+
+fn example_at(k: usize) -> [f64; 2] {
+    let a = EXAMPLE_ANGLES[k].to_radians();
+    [a.cos() * EXAMPLE_RING, a.sin() * EXAMPLE_RING]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -283,6 +301,12 @@ pub(super) struct Space {
     pub(super) touched: bool,
     /// The glass's words were measured by the app's own text engine.
     measured: bool,
+    /// Medousa knows nothing yet: you, and suggestions round you, instead
+    /// of six empty areas.
+    pub(super) fresh: bool,
+    /// What a chosen suggestion starts the bar with, for the profile to
+    /// put there.
+    pub(super) prefill: Option<String>,
     /// What last lifted under the pointer, and how far it has, 0 to 1.
     lifted: Option<Target>,
     lift: f64,
@@ -312,6 +336,8 @@ impl Default for Space {
             said: None,
             touched: false,
             measured: false,
+            fresh: false,
+            prefill: None,
             lifted: None,
             lift: 0.,
             focused: None,
@@ -1103,6 +1129,7 @@ impl Space {
             (c, z)
         };
         let (c, zoom) = match level {
+            Level::All if self.fresh => fit([0., 0.], [EXAMPLE_RING + 120., EXAMPLE_RING + 60.], 1.),
             Level::All => {
                 let (mut lo, mut hi) = ([-ME, -ME], [ME, ME]);
                 for z in &self.scene.zones {
@@ -1140,6 +1167,7 @@ impl Space {
     /// What can be chosen at this level, in reading order.
     fn reachable(&self) -> Vec<Target> {
         match self.region_of(&self.level) {
+            None if self.fresh => (0..EXAMPLES.len()).map(Target::Example).collect(),
             None => REGIONS.iter().map(|r| Target::Zone(*r)).collect(),
             Some(r) => self
                 .scene
@@ -1154,6 +1182,7 @@ impl Space {
     fn place(&self, t: &Target) -> Option<([f64; 2], f64)> {
         match t {
             Target::Me => Some(([0., 0.], ME)),
+            Target::Example(k) => Some((example_at(*k), ORB + 2.)),
             Target::Zone(r) => self.scene.zone(*r).map(|z| (z.at, z.r)),
             Target::Chip(thing) => self
                 .scene
@@ -1189,8 +1218,17 @@ impl Space {
         if let Some((i, _)) = chip {
             return Some(Target::Chip(self.scene.chips[i].thing.clone()));
         }
+        if self.fresh && self.level == Level::All {
+            let r = drawn(ORB + 2., z, MOST_ITEM) + 8. / z;
+            if let Some(k) = (0..EXAMPLES.len()).find(|&k| d(example_at(k)) <= r) {
+                return Some(Target::Example(k));
+            }
+        }
         if d([0., 0.]) <= drawn(ME, z, MOST_ME) + 6. / z {
             return Some(Target::Me);
+        }
+        if self.fresh {
+            return None;
         }
         self.scene
             .zones
@@ -1328,6 +1366,10 @@ fn choose(s: &mut State, t: Target) {
     s.space.cursor = Some(t.clone());
     match t {
         Target::Me => go(s, Level::All),
+        Target::Example(k) => {
+            s.space.touched = true;
+            s.space.prefill = Some(EXAMPLES[k].1.into());
+        }
         Target::Zone(r) => {
             if s.space.region_of(&s.space.level) != Some(r) {
                 go(s, Level::Region(r));
@@ -1563,6 +1605,9 @@ fn caption(s: &State) -> String {
             .zone(*r)
             .map(|z| z.sentence.clone())
             .unwrap_or_default(),
+        Level::All if s.space.fresh => {
+            "Nothing here yet. Choose a suggestion, or tell Medousa something below.".into()
+        }
         Level::All if !s.space.touched => {
             "Drag to move · Scroll to zoom · Click an area to go in".into()
         }
@@ -1773,7 +1818,9 @@ pub(super) fn update(w: &mut World, s: &mut State) {
             read: &s.space.read,
         };
         let scene = build(name.as_deref(), &known);
+        let loaded = s.context.is_some();
         let sp = &mut s.space;
+        sp.fresh = loaded && scene.zones.iter().all(|z| z.count == 0);
         sp.scene = scene;
         if let Level::Item(t) = &sp.level
             && sp.scene.chip(t).is_none()
@@ -2055,6 +2102,7 @@ fn publish(w: &mut World, s: &mut State) {
             let r = (r * sp.camera.zoom).max(4.);
             let name = match t {
                 Target::Me => "You".into(),
+                Target::Example(k) => format!("Suggestion: {}", EXAMPLES[*k].0),
                 Target::Zone(region) => {
                     let said = sp
                         .scene
@@ -2583,8 +2631,11 @@ impl CanvasPainter for Painter {
             }
         };
 
+        // While Medousa knows nothing yet, the areas wait: you, and the
+        // suggestions round you, instead.
+        let zones = scene.zones.iter().filter(|_| !sp.fresh);
         // A curved thread from you to each area, heavier the more it holds.
-        for zone in &scene.zones {
+        for zone in zones.clone() {
             let [x, y] = zone.at;
             let len = x.hypot(y).max(1.);
             let bend = len * 0.12;
@@ -2757,11 +2808,39 @@ impl CanvasPainter for Painter {
         if sp.hovered == Some(Target::Me) {
             canvas.stroke(circle([0., 0.], me_r + px(4.)), alpha(me, 0.9), line(2.));
         }
+        // Round a profile with nothing in it, three suggestions of what to
+        // tell Medousa: faint and broken-edged until you point at one.
+        if sp.fresh && open.is_none() {
+            for k in 0..EXAMPLES.len() {
+                let at = example_at(k);
+                let target = Target::Example(k);
+                let on = sp.hovered.as_ref() == Some(&target);
+                let r = drawn(ORB + 2., z, MOST_ITEM) * sp.lifted(&target);
+                let mut path = Path::builder();
+                path.move_to([0., 0.]).line_to([at[0] as f32, at[1] as f32]);
+                canvas.stroke(
+                    path.build(),
+                    alpha(text, if on { 0.35 } else { 0.14 }),
+                    line(1.).dashed(vec![px(3.) as f32, px(5.) as f32]),
+                );
+                let hub = color(ui, Tint::Plain);
+                canvas.fill_stroke(
+                    circle(at, r),
+                    alpha(mix(hub, raised, 0.85), if on { 0.9 } else { 0.6 }),
+                    FillRule::NonZero,
+                    alpha(hub, if on { 0.95 } else { 0.55 }),
+                    line(1.).dashed(vec![px(3.) as f32, px(3.) as f32]),
+                );
+                if keyboard && sp.cursor.as_ref() == Some(&target) {
+                    canvas.stroke(circle(at, r + px(7.)), focus_ring, line(2.));
+                }
+            }
+        }
         // Each area's hub, and each group's node off it.
         // Hubs are neutral; an area shows its own colour only as a thin
         // ring while you point at it or are in it.
         let hub = color(ui, Tint::Plain);
-        for zone in &scene.zones {
+        for zone in zones.clone() {
             // An area with nothing in it yet is dormant: smaller, fainter,
             // and only outlined.
             let dormant = zone.count == 0;
@@ -2893,6 +2972,25 @@ impl CanvasPainter for Painter {
                 fade: 1.,
             });
         }
+        if sp.fresh && open.is_none() {
+            for (k, (name, _)) in EXAMPLES.iter().enumerate() {
+                let on = sp.hovered == Some(Target::Example(k));
+                tags.push(Tag {
+                    lines: vec![vec![Run::new(
+                        *name,
+                        12.,
+                        if on { 600 } else { 500 },
+                        if on { text } else { quiet },
+                    )]],
+                    at: example_at(k),
+                    r: drawn(ORB + 2., z, MOST_ITEM) * z,
+                    first: example_at(k),
+                    must: true,
+                    card: false,
+                    fade: 1.,
+                });
+            }
+        }
         if let Some(i) = reading {
             // Named under its posture.
             let c = &scene.chips[i];
@@ -2911,7 +3009,7 @@ impl CanvasPainter for Painter {
         // Each area's name and how much it holds, on the side away from
         // you; from above, how much more waits inside, and for the one the
         // pointer is on, what Medousa knows there, as a card.
-        for zone in &scene.zones {
+        for zone in zones.clone() {
             if reading.is_some() || !seen(zone.at, zone.r) {
                 continue;
             }
@@ -3018,8 +3116,13 @@ impl CanvasPainter for Painter {
 
         // What labels keep clear of: every node that shows, in view points.
         let mut nodes: Vec<([f64; 2], f64)> = vec![(view([0., 0.]), me_r * z)];
-        for zone in &scene.zones {
+        for zone in zones.clone() {
             nodes.push((view(zone.at), hub_r(zone) * z + 2.));
+        }
+        if sp.fresh && open.is_none() {
+            for k in 0..EXAMPLES.len() {
+                nodes.push((view(example_at(k)), drawn(ORB + 2., z, MOST_ITEM) * z + 2.));
+            }
         }
         for c in scene.clusters.iter().filter(|c| c.node) {
             nodes.push((view(c.at), sub_r * z + 2.));
