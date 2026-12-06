@@ -10,7 +10,10 @@ use medousa_types::{
     SetActiveUserProfileRequest, SetActiveUserProfileResponse,
 };
 use rndr_core::*;
-use rndr_ui::controls::HostIntent;
+use rndr_ui::{
+    controls::HostIntent,
+    selection::{SelectionChange, SelectionValue},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -19,6 +22,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+#[path = "profile_space.rs"]
+mod space;
 #[path = "profile_view.rs"]
 mod view;
 
@@ -41,6 +46,8 @@ enum Kind {
     Profiles,
     Context(Option<String>),
     Nodes,
+    /// One session's own memories, past the newest the profile read.
+    Session(String),
     Remember(IdentityRememberRequest),
     Activate(String),
 }
@@ -96,6 +103,13 @@ pub(crate) struct Entry {
     pub correction: String,
 }
 
+/// How the profile shows what Medousa knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Space,
+    List,
+}
+
 /// What the side card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Selected {
@@ -130,6 +144,8 @@ struct State {
     profiles_read: Option<u64>,
     context_read: Option<u64>,
     nodes_read: Option<u64>,
+    /// The session whose own memories are being read.
+    session_read: Option<(u64, String)>,
     mutation: Option<u64>,
     profiles: Option<ListUserProfilesResponse>,
     /// Set once the identity context has loaded for this workshop.
@@ -148,6 +164,11 @@ struct State {
     actions: HashMap<u64, Action>,
     started: bool,
     redraw: bool,
+    mode: Mode,
+    space: space::Space,
+    /// The Space/List and level controls, for their selection changes.
+    modes: Option<Entity>,
+    levels: Option<Entity>,
 }
 impl State {
     fn new(root: Entity, avatar: Entity, face: Entity, glyph: Entity) -> Self {
@@ -163,6 +184,7 @@ impl State {
             profiles_read: None,
             context_read: None,
             nodes_read: None,
+            session_read: None,
             mutation: None,
             profiles: None,
             context: None,
@@ -179,6 +201,10 @@ impl State {
             actions: HashMap::new(),
             started: false,
             redraw: true,
+            mode: Mode::Space,
+            space: space::Space::default(),
+            modes: None,
+            levels: None,
         }
     }
     fn enqueue(&mut self, kind: Kind) -> u64 {
@@ -249,6 +275,7 @@ pub fn mount(w: &mut World) {
     let (avatar, face, glyph) = view::avatar(w, rail);
     crate::surfaces::settings_to_foot(w);
     let root = view::mount(w, parent);
+    space::install(w);
     w.insert_resource(Slot(Some(State::new(root, avatar, face, glyph))));
 }
 
@@ -281,15 +308,37 @@ pub fn sync(w: &mut World) {
     if submitted {
         run(w, Action::Remember);
     }
+    let changes: Vec<SelectionChange> = events::<SelectionChange>(w).to_vec();
+    with(w, |_, s| {
+        for c in changes {
+            let SelectionValue::Selected(ids) = c.value else {
+                continue;
+            };
+            let Some(id) = ids.first().map(|i| i.0) else {
+                continue;
+            };
+            if Some(c.control) == s.modes {
+                s.mode = if id == 0 { Mode::Space } else { Mode::List };
+                s.redraw = true;
+            } else if Some(c.control) == s.levels {
+                match space::level_for(s, id) {
+                    Some(level) => space::go(s, level),
+                    // Snap the control back.
+                    None => s.redraw = true,
+                }
+            }
+        }
+    });
     let can_render = can_deactivate(w) && !crate::menus::is_open(w);
     with(w, |w, s| {
         if s.binding != binding {
             // Another workshop: what came from the last one goes, and its
             // answers still on their way won't be delivered.
-            let started = s.started;
+            let (started, mode) = (s.started, s.mode);
             *s = State {
                 binding,
                 started,
+                mode,
                 teach_text: std::mem::take(&mut s.teach_text),
                 ..State::new(s.root, s.avatar, s.face, s.glyph)
             };
@@ -308,11 +357,26 @@ pub fn sync(w: &mut World) {
             s.width = width;
             s.redraw = true;
         }
+        if active && s.mode == Mode::Space {
+            space::update(w, s);
+        }
         if s.redraw && can_render && active {
             view::render(w, s);
             s.redraw = false;
         }
         view::avatar_sync(w, s, active);
+    });
+}
+
+/// Claims the wheel over the space before layout's scroll pass takes it.
+pub fn take_wheel(w: &mut World) {
+    if crate::surfaces::effective(w) != crate::surfaces::SurfaceId::Profile {
+        return;
+    }
+    with(w, |w, s| {
+        if s.mode == Mode::Space {
+            space::take_wheel(w, s);
+        }
     });
 }
 
@@ -412,6 +476,13 @@ pub async fn execute(client: &MedousaClient, command: Command) -> Update {
             )
             .await
             .map(Response::Nodes),
+        Kind::Session(id) => http
+            .get_query::<LocusNodesListResponse>(
+                "/v1/locus/nodes",
+                &[("session_id", id.clone()), ("limit", RECENT.to_string())],
+            )
+            .await
+            .map(Response::Nodes),
         Kind::Remember(r) => http
             .post::<IdentityRememberResponse, _>("/v1/identity/remember", r)
             .await
@@ -440,6 +511,7 @@ fn apply_state(s: &mut State, u: Update) {
         Kind::Profiles => s.profiles_read == serial,
         Kind::Context(_) => s.context_read == serial,
         Kind::Nodes => s.nodes_read == serial,
+        Kind::Session(_) => s.session_read.as_ref().map(|(n, _)| *n) == serial,
         Kind::Remember(_) | Kind::Activate(_) => s.mutation == serial,
     };
     if !current {
@@ -463,6 +535,7 @@ fn apply_state(s: &mut State, u: Update) {
             match result {
                 Ok(Response::Context(c)) => {
                     s.entries = entries(&c);
+                    s.space.stale = true;
                     s.context = Some(c);
                     s.error = None;
                 }
@@ -477,7 +550,17 @@ fn apply_state(s: &mut State, u: Update) {
                 Ok(Response::Nodes(mut n)) => {
                     n.nodes.sort_by_key(|n| std::cmp::Reverse(n.timestamp));
                     s.nodes = Some(n.nodes);
+                    s.space.read.clear();
+                    s.space.stale = true;
                 }
+                Err(e) => s.error = Some(e),
+                _ => {}
+            }
+        }
+        (Kind::Session(id), result) => {
+            s.session_read = None;
+            match result {
+                Ok(Response::Nodes(n)) => space::merge(s, id, n.nodes),
                 Err(e) => s.error = Some(e),
                 _ => {}
             }

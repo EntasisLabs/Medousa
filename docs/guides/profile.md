@@ -13,11 +13,65 @@ offline, the profile keeps what it last showed.
 
 ## What you see
 
-- **Header**: your avatar, your name, and how many people, preferences and
-  facts Medousa knows. **Refresh** reads them again. With more than one
-  profile, **Switch profile** lists them with the active one checked; pick
-  another to switch. See [Memory & identity](memory-and-identity.md#your-profile-and-saved-context)
-  for what profiles are.
+The **header** shows your avatar, your name, and how many people,
+preferences and facts Medousa knows. **Refresh** reads them again. With more
+than one profile, **Switch profile** lists them with the active one checked;
+pick another to switch. See [Memory & identity](memory-and-identity.md#your-profile-and-saved-context)
+for what profiles are.
+
+**Space** and **List**, beside the header, choose how the rest is shown. The
+profile opens as a space.
+
+## Your profile as a space
+
+You sit in the middle, as your own orb. Around you:
+
+- **People** are pink, and connections to no one listed are purple. The more
+  Medousa trusts someone, the closer they sit and the brighter the line to
+  them.
+- **Facts** are small yellow orbs close in.
+- **Preferences** are green, on the outer ring.
+
+Further out are your **sessions**, newest nearest you. A session's size
+shows how much it holds. Its memories circle it, each coloured by how it
+felt: blue for stability, red for friction, yellow for logic, green for
+autonomy, purple for ψ. A session takes the colours of its memories.
+
+Choose where to look with **You**, **All sessions**, **Session** and
+**Memory** above the space. The camera glides there:
+
+| Level | What it shows |
+|-------|---------------|
+| **You** | You, and what Medousa knows about you |
+| **All sessions** | Every session at once |
+| **Session** | One session and its memories, named. Opening a session reads all of its memories, not just the newest ones |
+| **Memory** | One memory up close. Its posture opens as five petals, longer where the feeling was stronger, and its card opens beside the space |
+
+**Session** and **Memory** return to the last ones you looked at, or start
+at the newest.
+
+- **Click** a session or memory to go to it. Click a person, preference or
+  fact to open its card. Click your own orb to come back to **You**.
+- **Drag** or **scroll** to move around. **Pinch**, or scroll while holding
+  **⌘** (**Ctrl** on Windows and Linux), to zoom.
+- **Timeline**, along the foot of the space, places each session by when it
+  last happened. Click a dot to go to that session.
+
+With the keyboard, **Tab** to the space. Then:
+
+- The **arrow keys** move between what's at this level.
+- **Home** and **End** go to the first and last.
+- **Enter** or **Space** chooses.
+- **Escape** goes out a level.
+
+Screen readers hear each item by name.
+
+Sessions and memories drift slowly, except while you read a memory. With
+**Reduce motion** on in your system settings, they hold still and the camera
+moves without gliding.
+
+## Your profile as a list
+
 - **People**: the people in your profile with their role, such as
   "Manager · at Acme", and connections to no one listed.
 - **Preferences**: your timezone and the other preferences you've saved.
@@ -25,8 +79,8 @@ offline, the profile keeps what it last showed.
 - **Recent memories**: your newest saved session memories, with when each
   happened. **Show more** lists older ones.
 
-Click anything to see it in a card beside the list. Click it again, or **×**,
-to close the card. For a person you see how much Medousa trusts the
+In either view, what you click opens in a card beside it. **×** closes the
+card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
 relationship and how sure it is. For a memory you see its full summary, its
 tags, and how it felt then: stability, friction, logic, autonomy and ψ.
 

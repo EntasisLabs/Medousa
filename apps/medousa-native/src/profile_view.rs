@@ -28,7 +28,7 @@ fn text(w: &mut World, p: Entity, s: &str, k: Typography) -> Entity {
     w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Wrap;
     e
 }
-fn quiet(w: &mut World, e: Entity) {
+pub(super) fn quiet(w: &mut World, e: Entity) {
     w.insert(
         e,
         UiStyle {
@@ -156,13 +156,38 @@ fn clear(w: &mut World, e: Entity) {
 }
 
 pub(super) fn render(w: &mut World, s: &mut State) {
-    let refocus = s
-        .teach
-        .is_some_and(|f| w.resource::<Focus>().and_then(|x| x.entity) == Some(f));
+    let focused = w.resource::<Focus>().and_then(|x| x.entity);
+    let refocus = s.teach.is_some_and(|f| focused == Some(f));
+    let space = focused.is_some() && focused == rndr_paint::pan_zoom::slot_entity(w, space::SLOT);
     clear(w, s.root);
     s.actions.clear();
     s.teach = None;
     s.switch = None;
+    s.modes = None;
+    s.levels = None;
+    if s.mode == Mode::Space && s.binding.is_some() {
+        // The space takes the whole width below the header.
+        let main = node(
+            w,
+            s.root,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                min_width: 0.,
+                min_height: 0.,
+                padding: 24.,
+                gap: 16.,
+                ..Layout::column()
+            },
+        );
+        top(w, s, main, refocus);
+        space::view(w, s, main);
+        if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
+            request_focus(w, slot);
+        }
+        side(w, s);
+        return;
+    }
     let scroller = node(
         w,
         s.root,
@@ -196,40 +221,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         empty(w, page, "Connect to a workshop to see your profile.");
         return;
     }
-    header(w, s, page);
-    teach_field(w, s, page, refocus);
+    top(w, s, page, refocus);
     let loaded = s.context.is_some();
-    if let Some(e) = s.error.clone() {
-        let row = node(
-            w,
-            page,
-            Layout {
-                width: Size::Fill,
-                gap: 8.,
-                ..Layout::row()
-            },
-        );
-        w.insert(
-            row,
-            Align {
-                items: Items::Center,
-                ..Default::default()
-            },
-        );
-        let t = text(
-            w,
-            row,
-            &format!("Couldn't load your profile: {e}"),
-            Typography::Secondary,
-        );
-        w.insert(
-            t,
-            UiStyle {
-                foreground: Some(rndr_ui::Token::DangerText.into()),
-                ..Default::default()
-            },
-        );
-    }
     if !loaded && s.loading() {
         empty(w, page, "Loading your profile…");
     } else if loaded {
@@ -237,6 +230,45 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     }
     memories(w, s, page);
     side(w, s);
+}
+
+/// Who the person is, the field to tell Medousa something, and what went
+/// wrong loading.
+fn top(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
+    header(w, s, page);
+    teach_field(w, s, page, refocus);
+    let Some(e) = s.error.clone() else {
+        return;
+    };
+    let row = node(
+        w,
+        page,
+        Layout {
+            width: Size::Fill,
+            gap: 8.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        row,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let t = text(
+        w,
+        row,
+        &format!("Couldn't load your profile: {e}"),
+        Typography::Secondary,
+    );
+    w.insert(
+        t,
+        UiStyle {
+            foreground: Some(rndr_ui::Token::DangerText.into()),
+            ..Default::default()
+        },
+    );
 }
 
 /// The page keeps a reading width, narrower when the window is.
@@ -337,6 +369,23 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
         .as_ref()
         .map(|p| p.profiles.iter().filter(|r| !r.archived).count())
         .unwrap_or(0);
+    let modes = [
+        rndr_ui::selection::SelectOption::new(0, "Space"),
+        rndr_ui::selection::SelectOption::new(1, "List"),
+    ];
+    s.modes = rndr_ui::SegmentedControl::mount(
+        w,
+        row,
+        UiId(next()),
+        rndr_ui::selection::SelectionProps::new("Show your profile as"),
+        &modes,
+        Some(rndr_ui::selection::OptionId(match s.mode {
+            Mode::Space => 0,
+            Mode::List => 1,
+        })),
+    )
+    .ok()
+    .map(|h| h.root);
     if profiles > 1 {
         let id = act(s, Action::Switch);
         let h = style::document_action(w, row, id, "Switch profile", s.mutation.is_none());
