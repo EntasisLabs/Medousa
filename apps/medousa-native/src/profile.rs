@@ -22,6 +22,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+#[path = "profile_atmosphere.rs"]
+mod atmosphere;
 #[path = "profile_space.rs"]
 mod space;
 #[path = "profile_view.rs"]

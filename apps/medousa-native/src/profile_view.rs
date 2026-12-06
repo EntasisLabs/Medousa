@@ -181,11 +181,12 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             },
         );
         top(w, s, main, refocus);
-        space::view(w, s, main);
+        let well = space::view(w, s, main, SIDE);
         if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
             request_focus(w, slot);
         }
-        side(w, s);
+        // The card floats over the space as glass.
+        side(w, s, well, true);
         return;
     }
     let scroller = node(
@@ -229,7 +230,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         shelves(w, s, page);
     }
     memories(w, s, page);
-    side(w, s);
+    let root = s.root;
+    side(w, s, root, false);
 }
 
 /// Who the person is, the field to tell Medousa something, and what went
@@ -631,7 +633,9 @@ fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool) {
     .ok();
 }
 
-fn side(w: &mut World, s: &mut State) {
+/// The card for what's selected: beside the list, or `floating` as glass
+/// over the right of the space.
+fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
     let Some(sel) = s.selected.clone() else {
         return;
     };
@@ -651,16 +655,29 @@ fn side(w: &mut World, s: &mut State) {
     };
     let card = node(
         w,
-        s.root,
+        parent,
         Layout {
             width: Size::Px(SIDE),
-            height: Size::Fill,
+            height: if floating { Size::Hug } else { Size::Fill },
             gap: 12.,
             padding: 18.,
             ..Layout::column()
         },
     );
-    style::navigation_frame(w, card);
+    if floating {
+        w.insert(
+            card,
+            Absolute {
+                top: Some(12.),
+                right: Some(12.),
+                ..Default::default()
+            },
+        );
+        style::plane(w, card, rndr_ui::Token::Glass);
+        style::frosted_sheet(w, card);
+    } else {
+        style::navigation_frame(w, card);
+    }
     let head = node(
         w,
         card,

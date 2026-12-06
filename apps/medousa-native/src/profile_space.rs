@@ -8,12 +8,13 @@
 //! golden-angle spiral and memories fan out on a squashed orbit. A session's
 //! size comes from how much it holds and a memory's from its ψ. Colours come
 //! from the theme's hues, mixed by how each memory felt.
+use super::atmosphere::{self, Blob, Orb, Sky};
 use super::*;
 use crate::native_style as style;
 use chrono::{DateTime, Utc};
 use rndr_paint::pan_zoom::{self, Camera, PanZoom};
 use rndr_paint::{
-    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, SceneLayer, Stroke, TextSource,
+    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, Stroke, TextSource,
 };
 use rndr_ui::{
     SegmentedControl, Token, Typography, UiId, UiTheme,
@@ -351,6 +352,10 @@ pub(super) struct Space {
     pub(super) read: HashSet<String>,
     last_session: Option<String>,
     last_memory: Option<String>,
+    /// View points on the right that the floating card covers.
+    inset: f32,
+    /// The size and inset the camera last framed the level for.
+    framed_for: [f32; 3],
 }
 impl Default for Space {
     fn default() -> Self {
@@ -370,6 +375,8 @@ impl Default for Space {
             read: HashSet::new(),
             last_session: None,
             last_memory: None,
+            inset: 0.,
+            framed_for: [0.; 3],
         }
     }
 }
@@ -386,7 +393,8 @@ impl Space {
     }
     /// The camera that frames `level` in the current view.
     fn frame(&self, level: &Level) -> Camera {
-        let [w, h] = [f64::from(self.size[0]), self.stage()];
+        // Centred in what the card leaves uncovered.
+        let [w, h] = [f64::from(self.size[0] - self.inset), self.stage()];
         let scene = &self.scene;
         let t = self.time;
         let (center, zoom) = match level {
@@ -512,10 +520,18 @@ pub(super) fn install(w: &mut World) {
         r.insert(SLOT, Painter);
     }
     w.insert_resource(MotionWatch { active: true });
+    let sky = atmosphere::install(w);
+    w.insert_resource(Heavens(sky));
 }
 
+/// The sky the atmosphere effect reads.
+struct Heavens(atmosphere::Shared);
+
 /// The levels above the space, and the space in a well below them.
-pub(super) fn view(w: &mut World, s: &mut State, parent: Entity) {
+/// `card` is the floating card's width while one is open. Returns the well,
+/// which the card floats in.
+pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
+    s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
     let bar = w.spawn((Layout {
         width: Size::Fill,
         gap: 8.,
@@ -588,6 +604,18 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity) {
         },
         12.,
     );
+    // The atmosphere draws first; the painted space is its child, on top.
+    let sky = w.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_width: 0.,
+            min_height: 0.,
+            ..Layout::column()
+        },
+        EffectSlot::new(atmosphere::EFFECT),
+    ));
+    set_parent(w, sky, well);
     let slot = w.spawn((
         Layout {
             width: Size::Fill,
@@ -602,10 +630,11 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity) {
             ..Default::default()
         },
     ));
-    set_parent(w, slot, well);
+    set_parent(w, slot, sky);
     w.insert(slot, Focusable);
     w.insert(slot, KeyNavigation(keys));
     w.insert(slot, AccessOverlayActivate(assist));
+    well
 }
 
 /// The level a segmented option asks for: Session and Memory return to the
@@ -786,10 +815,11 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     if frame.moved {
         sp.framed = false;
     }
-    let size = [frame.rect.w, frame.rect.h];
-    if size != sp.size {
-        let first = sp.size[0] <= 0.;
-        sp.size = size;
+    sp.size = [frame.rect.w, frame.rect.h];
+    let fit = [frame.rect.w, frame.rect.h, sp.inset];
+    if fit != sp.framed_for {
+        let first = sp.framed_for[0] <= 0.;
+        sp.framed_for = fit;
         if first || (sp.framed && !sp.surface.gliding()) {
             sp.camera = sp.frame(&sp.level);
         } else if sp.framed {
@@ -800,7 +830,11 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         }
     }
     // Memories hold still while one is read, and under reduced motion.
-    let drifting = !reduced && !matches!(sp.level, Level::Memory(_));
+    // Nor while the window is in the background.
+    let away = w
+        .resource::<rndr_core::WindowPhase>()
+        .is_some_and(|p| p.armed && (!p.focused || !p.visible));
+    let drifting = !reduced && !away && !matches!(sp.level, Level::Memory(_));
     if drifting {
         sp.time += delta.clamp(0., 0.1);
     }
@@ -857,6 +891,7 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     };
     let held = sp.press.is_some();
     sp.surface.keep_awake(w, drifting || held);
+    sky(w, sp, drifting);
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
     }
@@ -1053,6 +1088,105 @@ pub(super) fn place(s: &State, item: &Item) -> Option<([f64; 2], f64)> {
     ))
 }
 
+/// Hand the atmosphere this frame's clouds, in view points: the person,
+/// what Medousa knows, each session and memory, and the memory being read
+/// as its orb. The largest clouds win when there are too many.
+fn sky(w: &mut World, sp: &Space, drifting: bool) {
+    let Some(ui) = w.resource::<UiTheme>() else {
+        return;
+    };
+    let cam = sp.camera;
+    let z = cam.zoom;
+    let scene = &sp.scene;
+    let reading = match &sp.level {
+        Level::Memory(k) => scene.find(&Item::Moment(k.clone())),
+        _ => None,
+    };
+    let rgb = |c: Color| [c.r, c.g, c.b];
+    let [width, height] = sp.size.map(f64::from);
+    let mut blobs: Vec<Blob> = scene
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (reach, weight) = match &b.item {
+                Item::Me => (b.r * 2.6, 1.),
+                Item::Entry(_) => (b.r * 2.2, 0.5),
+                Item::Session(_) => {
+                    let orbit = scene
+                        .groups
+                        .iter()
+                        .find(|g| g.body == i)
+                        .map_or(b.r * 3., |g| g.orbit);
+                    (orbit * 0.75, 0.8)
+                }
+                Item::Moment(_) => (b.r * 3., 0.6),
+            };
+            let r = reach * z;
+            let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
+            let seen = x > -r * 3. && y > -r * 3. && x < width + r * 3. && y < height + r * 3.;
+            if !seen || r < 1.5 {
+                return None;
+            }
+            let quiet = match reading {
+                Some(at) if at != i => 0.35,
+                _ => 1.,
+            };
+            Some(Blob {
+                at: [x as f32, y as f32],
+                r: r as f32,
+                weight: (weight * quiet) as f32,
+                color: rgb(color(ui, b.tint)),
+            })
+        })
+        .collect();
+    blobs.sort_by(|a, b| b.r.total_cmp(&a.r));
+    blobs.truncate(atmosphere::MAX);
+    let orb = reading.and_then(|i| {
+        let Tint::Posture(p) = scene.bodies[i].tint else {
+            return None;
+        };
+        let weights = weights(p);
+        let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
+        Some(Orb {
+            at: [x as f32, y as f32],
+            r: (scene.bodies[i].r * z) as f32,
+            hues: std::array::from_fn(|k| {
+                let c = ui.color(HUES[k]);
+                [c.r, c.g, c.b, weights[k] as f32]
+            }),
+        })
+    });
+    let next = Sky {
+        blobs,
+        pan: [cam.pan_x as f32, cam.pan_y as f32],
+        time: sp.time as f32,
+        light: ui.appearance == rndr_ui::Appearance::Light,
+        orb,
+    };
+    if let Some(h) = w.resource::<Heavens>() {
+        h.0.set(next);
+    }
+    // Frames keep coming for the twinkle only while the space drifts.
+    let slot = w.entities_with::<EffectSlot>().into_iter().find(|e| {
+        w.get::<EffectSlot>(*e)
+            .is_some_and(|s| s.id == atmosphere::EFFECT)
+    });
+    if let Some(e) = slot
+        && let Some(effect) = w.get_mut::<EffectSlot>(e)
+        && effect.animated != drifting
+    {
+        effect.animated = drifting;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn sky_now(w: &World) -> Sky {
+    w.resource::<Heavens>()
+        .map(|h| h.0.get())
+        .unwrap_or_default()
+}
+
 const HUES: [Token; 5] = [
     Token::HueBlue,
     Token::HueRed,
@@ -1203,30 +1337,6 @@ impl CanvasPainter for Painter {
             Some(r) if r != i => 0.35,
             _ => 1.,
         };
-        // Soft glows, blurred together.
-        canvas.push_layer(SceneLayer::opacity(0.55).with_blur((10. / z) as f32));
-        for (i, b) in scene.bodies.iter().enumerate() {
-            let at = scene.pos(i, t);
-            if b.r * z < 1.5 || !seen(at, b.r * 2.) {
-                continue;
-            }
-            let grow = if lit(&b.item) { 2.1 } else { 1.6 };
-            canvas.fill(
-                circle(at, b.r * grow),
-                alpha(color(ui, b.tint), 0.6 * dim(i)),
-                FillRule::NonZero,
-            );
-        }
-        if let Some((i, _)) = petals {
-            let b = &scene.bodies[i];
-            canvas.fill(
-                circle(scene.pos(i, t), b.r * 4.),
-                alpha(color(ui, b.tint), 0.5),
-                FillRule::NonZero,
-            );
-        }
-        canvas.pop_layer();
-
         if let Some((i, w)) = petals {
             let at = scene.pos(i, t);
             let r = scene.bodies[i].r;
@@ -1242,10 +1352,12 @@ impl CanvasPainter for Painter {
                         (at[1] + dy * length * 0.55 + py * length * 0.3 * side) as f32,
                     ]
                 };
+                // Each petal grows from the orb's edge.
+                let base = [(at[0] + dx * r) as f32, (at[1] + dy * r) as f32];
                 let mut path = Path::builder();
-                path.move_to([at[0] as f32, at[1] as f32])
+                path.move_to(base)
                     .quad_to(bend(1.), [tip[0] as f32, tip[1] as f32])
-                    .quad_to(bend(-1.), [at[0] as f32, at[1] as f32])
+                    .quad_to(bend(-1.), base)
                     .close();
                 let hue = ui.color(HUES[k]);
                 canvas.fill_stroke(
@@ -1291,18 +1403,22 @@ impl CanvasPainter for Painter {
                 continue;
             }
             let tint = color(ui, b.tint);
+            // The atmosphere draws the memory being read as its orb.
+            let orb = reading == Some(i);
             let fill = if b.item == Item::Me {
                 tint
             } else {
                 mix(tint, ui.color(Token::Raised), 0.15)
             };
-            canvas.fill_stroke(
-                circle(at, b.r),
-                alpha(fill, dim(i)),
-                FillRule::NonZero,
-                alpha(tint, 0.9 * dim(i)),
-                line(1.),
-            );
+            if !orb {
+                canvas.fill_stroke(
+                    circle(at, b.r),
+                    alpha(fill, dim(i)),
+                    FillRule::NonZero,
+                    alpha(tint, 0.9 * dim(i)),
+                    line(1.),
+                );
+            }
             if sp.hovered.as_ref() == Some(&b.item) || selected.as_ref() == Some(&b.item) {
                 canvas.stroke(circle(at, b.r + 4. / z), alpha(tint, 0.9), line(2.));
             }

@@ -1832,6 +1832,11 @@ pub(crate) fn render_dark(app: &mut App, name: &str) {
     render_sized(app, name, 1200, 800);
 }
 pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
+    render_sized_as(app, name, width, height, true);
+}
+
+/// [`render_sized`] in a dark or light system appearance.
+pub(crate) fn render_sized_as(app: &mut App, name: &str, width: u32, height: u32, dark: bool) {
     app.world_mut()
         .insert_resource(Viewport::new(width as f32, height as f32));
     app.world_mut()
@@ -1841,7 +1846,7 @@ pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
     publish_system_appearance(
         app.world_mut(),
         SystemAppearance {
-            dark: Some(true),
+            dark: Some(dark),
             ..Default::default()
         },
     );

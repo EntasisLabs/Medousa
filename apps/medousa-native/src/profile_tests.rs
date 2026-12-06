@@ -470,19 +470,26 @@ fn the_keyboard_walks_from_you_into_a_memory_and_back() {
         Some(Selected::Memory(k.clone())),
         "its card opens"
     );
-    // The card narrows the space; the camera follows.
+    // The card floats over the space; the camera moves clear of it.
     app.update();
     let s = state_mut(app.world_mut());
     space::settle(s);
+    app.update();
+    let s = state(app.world());
     let camera = space::camera(s);
     assert_eq!(camera.zoom, 6.);
     let (at, _) = space::place(s, &space::Item::Moment(k)).unwrap();
     let view = camera.content_to_view(at);
     let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
+    // The card floats over the right: 320 wide, with 24 to spare.
     assert!(
-        (view[0] - f64::from(rect.w) / 2.).abs() < 1.,
-        "the memory is centred"
+        (view[0] - f64::from(rect.w - 344.) / 2.).abs() < 1.,
+        "the memory is centred in what the card leaves"
     );
+    let sky = space::sky_now(app.world());
+    let orb = sky.orb.expect("the memory becomes an orb");
+    assert!((f64::from(orb.at[0]) - view[0]).abs() < 1.);
+    assert_eq!(orb.hues[0][3], 0.8, "stability, as strong as it felt");
 
     assert!(key(&mut app, NamedKey::Escape));
     assert_eq!(
@@ -515,6 +522,46 @@ fn on_screen(app: &App, item: space::Item) -> [f32; 2] {
     let (at, _) = space::place(s, &item).unwrap();
     let [x, y] = space::camera(s).content_to_view(at);
     [rect.x + x as f32, rect.y + y as f32]
+}
+
+#[test]
+fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
+    let (app, _dir) = open_space();
+    let sky = space::sky_now(app.world());
+    assert!(sky.orb.is_none(), "no orb until a memory is read");
+    let ui = app.world().resource::<rndr_ui::UiTheme>().unwrap();
+    assert_eq!(sky.light, ui.appearance == rndr_ui::Appearance::Light);
+    let me = sky.blobs.first().expect("clouds");
+    assert!(
+        sky.blobs.windows(2).all(|w| w[0].r >= w[1].r),
+        "largest first, so the cap keeps them"
+    );
+    assert!(me.r > 0. && me.weight > 0.);
+
+    let many = atmosphere::Sky {
+        blobs: vec![
+            atmosphere::Blob {
+                at: [1., 2.],
+                r: 3.,
+                weight: 0.5,
+                color: [0.1, 0.2, 0.3],
+            };
+            atmosphere::MAX + 10
+        ],
+        time: 4.,
+        ..Default::default()
+    };
+    let v = atmosphere::pack(&many, [10., 20., 30., 40.], [800, 600], 2.);
+    assert_eq!(
+        v.len(),
+        (10 + atmosphere::MAX * 2) * 4,
+        "fits the shader's block"
+    );
+    assert_eq!(&v[0..4], &[10., 20., 30., 40.]);
+    assert_eq!(&v[4..8], &[800., 600., 2., 4.]);
+    assert_eq!(v[12], atmosphere::MAX as f32, "at most MAX clouds");
+    assert_eq!(&v[40..44], &[1., 2., 3., 0.5]);
+    assert_eq!(&v[44..47], &[0.1, 0.2, 0.3]);
 }
 
 #[test]
@@ -557,9 +604,14 @@ fn profile_space_visual_acceptance() {
         app.update();
         space::settle(state_mut(app.world_mut()));
         app.update();
+        space::install(app.world_mut());
         crate::ui::visual_tests::render_sized(app, name, 1280, 860);
     };
     capture(&mut app, "profile-space-you", None);
+    // The same view in a light appearance: paler clouds, no stars.
+    // Each capture is a new GPU device; register the effect afresh for it.
+    space::install(app.world_mut());
+    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-light", 1280, 860, false);
     capture(
         &mut app,
         "profile-space-sessions",

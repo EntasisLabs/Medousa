@@ -35,7 +35,9 @@ You sit in the middle, as your own orb. Around you:
 Further out are your **sessions**, newest nearest you. A session's size
 shows how much it holds. Its memories circle it, each coloured by how it
 felt: blue for stability, red for friction, yellow for logic, green for
-autonomy, purple for ψ. A session takes the colours of its memories.
+autonomy, purple for ψ. A session takes the colours of its memories. Each
+glows as a soft cloud, and clouds that come close run together. In a dark
+appearance, stars sit behind them and shift as you move.
 
 Choose where to look with **You**, **All sessions**, **Session** and
 **Memory** above the space. The camera glides there:
@@ -45,7 +47,7 @@ Choose where to look with **You**, **All sessions**, **Session** and
 | **You** | You, and what Medousa knows about you |
 | **All sessions** | Every session at once |
 | **Session** | One session and its memories, named. Opening a session reads all of its memories, not just the newest ones |
-| **Memory** | One memory up close. Its posture opens as five petals, longer where the feeling was stronger, and its card opens beside the space |
+| **Memory** | One memory up close, as a lit orb in the colours of how it felt. Its posture opens as five petals, longer where the feeling was stronger, and its card floats over the right of the space |
 
 **Session** and **Memory** return to the last ones you looked at, or start
 at the newest.
@@ -66,7 +68,8 @@ With the keyboard, **Tab** to the space. Then:
 
 Screen readers hear each item by name.
 
-Sessions and memories drift slowly, except while you read a memory. With
+Sessions and memories drift slowly, except while you read a memory or the
+window is in the background. With
 **Reduce motion** on in your system settings, they hold still and the camera
 moves without gliding.
 
@@ -79,7 +82,8 @@ moves without gliding.
 - **Recent memories**: your newest saved session memories, with when each
   happened. **Show more** lists older ones.
 
-In either view, what you click opens in a card beside it. **×** closes the
+In either view, what you click opens in a card: beside the list, or as
+frosted glass over the space. **×** closes the
 card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
 relationship and how sure it is. For a memory you see its full summary, its
 tags, and how it felt then: stability, friction, logic, autonomy and ψ.
