@@ -152,7 +152,9 @@ pub(super) enum Target {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tint {
-    Hue(Token),
+    /// Anything that isn't a memory: neutral, so colour only ever means
+    /// how something felt.
+    Plain,
     Posture([f64; 5]),
 }
 
@@ -334,7 +336,7 @@ struct Item {
     words: String,
 }
 
-fn entry_item(e: &Entry, tint: Token) -> Item {
+fn entry_item(e: &Entry) -> Item {
     Item {
         thing: Thing::Entry(e.id.clone()),
         title: e.title.clone(),
@@ -347,7 +349,7 @@ fn entry_item(e: &Entry, tint: Token) -> Item {
         sure: e.confidence.unwrap_or(1.),
         // Trust makes a person larger.
         r: ORB + e.trust.unwrap_or(0.) * 5.,
-        tint: Tint::Hue(tint),
+        tint: Tint::Plain,
         words: format!("{} {}", e.title, e.detail).to_lowercase(),
     }
 }
@@ -366,7 +368,7 @@ fn note_item(n: &VaultNoteSummary) -> Item {
         when: Some(n.modified_at_utc),
         sure: 1.,
         r: ORB - 2.,
-        tint: Tint::Hue(Token::HueOrange),
+        tint: Tint::Plain,
     }
 }
 
@@ -419,7 +421,7 @@ fn repo(item: &Value) -> String {
 }
 
 /// A piece of work's colour, by the stage it's at.
-fn stage(phase: &str) -> Token {
+pub(super) fn stage(phase: &str) -> Token {
     let p = phase.to_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| p.contains(w));
     if has(&["fail", "block", "conflict", "error"]) {
@@ -503,11 +505,11 @@ struct Known<'a> {
 }
 
 fn drafts(region: Region, k: &Known) -> Vec<Draft> {
-    let shelf = |s: Shelf, tint: Token| -> Vec<Item> {
+    let shelf = |s: Shelf| -> Vec<Item> {
         k.entries
             .iter()
             .filter(|e| e.shelf == s)
-            .map(|e| entry_item(e, tint))
+            .map(entry_item)
             .collect()
     };
     let draft = |title: &str, items: Vec<Item>| Draft {
@@ -519,11 +521,8 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
     let ids: Vec<&str> = shown.iter().map(|(id, _)| *id).collect();
     let mut out = vec![];
     match region {
-        Region::You => out.push(draft("Facts", shelf(Shelf::Fact, Token::HuePurple))),
-        Region::Preferences => out.push(draft(
-            "Preferences",
-            shelf(Shelf::Preference, Token::HueGreen),
-        )),
+        Region::You => out.push(draft("Facts", shelf(Shelf::Fact))),
+        Region::Preferences => out.push(draft("Preferences", shelf(Shelf::Preference))),
         Region::Notes => {
             // Notes from no chat shown lately; the others sit with theirs.
             let mut loose: Vec<&VaultNoteSummary> = k
@@ -540,7 +539,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
                 circles
                     .entry(circle_of(&e.detail))
                     .or_default()
-                    .push(entry_item(e, Token::HuePink));
+                    .push(entry_item(e));
             }
             for name in ["Work", "Family", "Friends", "Others"] {
                 if let Some(mut items) = circles.remove(name) {
@@ -548,10 +547,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
                     out.push(draft(name, items));
                 }
             }
-            out.push(draft(
-                "Connections",
-                shelf(Shelf::Connection, Token::HuePurple),
-            ));
+            out.push(draft("Connections", shelf(Shelf::Connection)));
         }
         Region::Projects => {
             let updated = |w: &Value| {
@@ -585,7 +581,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
                             words: format!("{title} {}", w["brief"].as_str().unwrap_or_default())
                                 .to_lowercase(),
                             title: title.into(),
-                            tint: Tint::Hue(stage(&phase)),
+                            tint: Tint::Plain,
                             detail: phase,
                             when: updated(w),
                             sure: 1.,
@@ -617,7 +613,7 @@ fn drafts(region: Region, k: &Known) -> Vec<Draft> {
                         when: Some(n.timestamp),
                         sure: 1.,
                         r: ORB - 1. + (n.psi / 2.).clamp(0., 3.),
-                        tint: feel(n).map_or(Tint::Hue(Token::HueBlue), Tint::Posture),
+                        tint: feel(n).map_or(Tint::Plain, Tint::Posture),
                         words: format!("{} {}", view::headline(n), n.context_summary)
                             .to_lowercase(),
                     })
@@ -753,17 +749,13 @@ fn fresh(when: Option<DateTime<Utc>>) -> f64 {
     })
 }
 
-/// A cluster's tint: its memories' feeling, or the colour its items share.
-fn cluster_tint(region: Region, items: &[Item]) -> Tint {
-    let felt = average(items.iter().filter_map(|i| match i.tint {
+/// A cluster's tint: how its memories felt on average, if it has any.
+fn cluster_tint(items: &[Item]) -> Tint {
+    average(items.iter().filter_map(|i| match i.tint {
         Tint::Posture(p) => Some(p),
-        _ => None,
-    }));
-    match (felt, items.first().map(|i| i.tint)) {
-        (Some(p), _) => Tint::Posture(p),
-        (None, Some(t)) => t,
-        (None, None) => Tint::Hue(region.hue()),
-    }
+        Tint::Plain => None,
+    }))
+    .map_or(Tint::Plain, Tint::Posture)
 }
 
 fn build(name: Option<&str>, k: &Known) -> Scene {
@@ -825,7 +817,7 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
             let free = open_arc(&[(toward, 0.3), (PI / 2., 0.55)]);
             scene.clusters.push(Cluster {
                 region,
-                tint: cluster_tint(region, &draft.items),
+                tint: cluster_tint(&draft.items),
                 title: draft.title,
                 when: draft.when,
                 at: c,
@@ -1776,14 +1768,24 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         add(
             zone.at,
             zone.r * 0.85,
-            0.22 * quiet(zone.region),
-            ui.color(zone.region.hue()),
+            0.12 * quiet(zone.region),
+            color(ui, Tint::Plain),
         );
     }
-    for c in scene.clusters.iter().filter(|c| lit == Some(c.region)) {
+    // Only what has a feeling glows in colour; everything else stays
+    // neutral.
+    let felt_at = |t: Tint| matches!(t, Tint::Posture(_));
+    for c in scene
+        .clusters
+        .iter()
+        .filter(|c| lit == Some(c.region) && felt_at(c.tint))
+    {
         add(c.at, c.r * 0.8, 0.45 * quiet(c.region), color(ui, c.tint));
     }
     for (i, c) in scene.chips.iter().enumerate() {
+        if !felt_at(c.tint) {
+            continue;
+        }
         let shows = if felt_shows(scene, i, felt) { 1. } else { 0.15 };
         let lit = if reading == Some(i) {
             1. / quiet(c.region)
@@ -2089,7 +2091,7 @@ fn weights(p: [f64; 5]) -> [f64; 5] {
 /// strong each is.
 fn color(ui: &UiTheme, t: Tint) -> Color {
     match t {
-        Tint::Hue(k) => ui.color(k),
+        Tint::Plain => mix(ui.color(Token::Secondary), ui.color(Token::Text), 0.35),
         Tint::Posture(p) => {
             let w = weights(p);
             let mut order = [0, 1, 2, 3, 4];
@@ -2174,7 +2176,6 @@ impl CanvasPainter for Painter {
         let line = |v: f64| Stroke::solid(px(v) as f32);
         let text = ui.color(Token::Text);
         let quiet = ui.color(Token::Secondary);
-        let accent = ui.color(Token::Accent);
         let raised = ui.color(Token::Raised);
         let focus_ring = ui.color(Token::Focus);
         let keyboard =
@@ -2227,14 +2228,7 @@ impl CanvasPainter for Painter {
             let on = near == Some(zone.region) || open == Some(zone.region);
             canvas.stroke(
                 path.build(),
-                alpha(
-                    if on {
-                        ui.color(zone.region.hue())
-                    } else {
-                        text
-                    },
-                    (if on { 0.55 } else { 0.22 }) * fade(zone.region) as f32,
-                ),
+                alpha(text, (if on { 0.55 } else { 0.22 }) * fade(zone.region) as f32),
                 line(1.),
             );
         }
@@ -2248,7 +2242,7 @@ impl CanvasPainter for Painter {
                     .line_to([c.at[0] as f32, c.at[1] as f32]);
                 canvas.stroke(
                     path.build(),
-                    alpha(ui.color(c.region.hue()), 0.4 * fade(c.region) as f32),
+                    alpha(text, 0.2 * fade(c.region) as f32),
                     line(1.),
                 );
             }
@@ -2283,7 +2277,7 @@ impl CanvasPainter for Painter {
                 let mut path = Path::builder();
                 path.move_to([a[0] as f32, a[1] as f32])
                     .quad_to([mid[0] as f32, mid[1] as f32], [b[0] as f32, b[1] as f32]);
-                canvas.stroke(path.build(), alpha(accent, 0.6), line(1.5));
+                canvas.stroke(path.build(), alpha(text, 0.45), line(1.5));
             }
         }
 
@@ -2384,19 +2378,21 @@ impl CanvasPainter for Painter {
             canvas.stroke(circle([0., 0.], ME + px(4.)), alpha(me, 0.9), line(2.));
         }
         // Each area's hub, and each group's node off it.
+        // Hubs are neutral; an area shows its own colour only as a thin
+        // ring while you point at it or are in it.
+        let hub = color(ui, Tint::Plain);
         for zone in &scene.zones {
-            let hue = ui.color(zone.region.hue());
             let f = fade(zone.region) as f32;
             canvas.fill_stroke(
                 circle(zone.at, HUB),
-                alpha(mix(hue, text, 0.12), f),
+                alpha(mix(hub, raised, 0.6), f),
                 FillRule::NonZero,
-                alpha(mix(hue, text, 0.5), f),
+                alpha(hub, 0.9 * f),
                 line(1.),
             );
-            let on = near == Some(zone.region);
-            if on {
-                canvas.stroke(circle(zone.at, HUB + px(4.)), alpha(hue, 0.9), line(2.));
+            if near == Some(zone.region) || open == Some(zone.region) {
+                let hue = ui.color(zone.region.hue());
+                canvas.stroke(circle(zone.at, HUB + px(4.)), alpha(hue, 0.9), line(1.5));
             }
             if keyboard && sp.cursor == Some(Target::Zone(zone.region)) {
                 canvas.stroke(circle(zone.at, HUB + px(7.)), focus_ring, line(2.));
@@ -2410,7 +2406,14 @@ impl CanvasPainter for Painter {
             let f = fade(c.region) as f32;
             canvas.fill_stroke(
                 circle(c.at, SUB),
-                alpha(mix(tint, raised, 0.2), f),
+                alpha(
+                    mix(
+                        tint,
+                        raised,
+                        if matches!(c.tint, Tint::Plain) { 0.6 } else { 0.2 },
+                    ),
+                    f,
+                ),
                 FillRule::NonZero,
                 alpha(tint, 0.9 * f),
                 line(1.),
@@ -2454,16 +2457,22 @@ impl CanvasPainter for Painter {
                 if c.sure < 0.6 {
                     edge = edge.dashed(vec![px(3.) as f32, px(2.) as f32]);
                 }
+                // A memory is filled with how it felt; anything else is
+                // mostly its edge.
+                let body = match c.tint {
+                    Tint::Posture(_) => 0.15,
+                    Tint::Plain => 0.6,
+                };
                 canvas.fill_stroke(
                     shape,
-                    alpha(mix(tint, raised, 0.15), dim),
+                    alpha(mix(tint, raised, body), dim),
                     FillRule::NonZero,
                     alpha(tint, 0.9 * dim),
                     edge,
                 );
             }
             if picked == Some(i) || hover_chip == Some(i) || lit.contains(&i) {
-                let ring = if lit.contains(&i) { accent } else { tint };
+                let ring = if lit.contains(&i) { text } else { tint };
                 canvas.stroke(circle(at, c.r + px(4.)), alpha(ring, 0.9), line(2.));
             }
             if keyboard && sp.cursor == Some(Target::Chip(c.thing.clone())) {
@@ -2496,20 +2505,19 @@ impl CanvasPainter for Painter {
             let name = s.person().unwrap_or_else(|| "You".into());
             centred(canvas, &name, [0., ME + px(10.)], 14., text, 600);
         }
-        // Each area's name, in its colour, under its hub; from above, the
-        // one the pointer is on says what Medousa knows there.
+        // Each area's name under its hub; from above, the one the pointer
+        // is on says what Medousa knows there.
         for zone in &scene.zones {
             if reading.is_some() || !seen(zone.at, zone.r) {
                 continue;
             }
-            let hue = mix(ui.color(zone.region.hue()), text, 0.25);
             let below = zone.at[1] + HUB + px(8.);
             centred(
                 canvas,
                 zone.region.title(),
                 [zone.at[0], below],
                 13.,
-                alpha(hue, fade(zone.region) as f32),
+                alpha(text, fade(zone.region) as f32),
                 600,
             );
             if near == Some(zone.region) {

@@ -29,6 +29,53 @@ fn node(w: &mut World, p: Entity, l: Layout) -> Entity {
     set_parent(w, e, p);
     e
 }
+/// A piece of work's stage: a dot in its colour and its name, on a pill.
+fn stage_pill(w: &mut World, card: Entity, phase: &str) {
+    let pill = node(
+        w,
+        card,
+        Layout {
+            height: Size::Px(22.),
+            gap: 6.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        pill,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    w.insert(
+        pill,
+        Padding {
+            left: 8.,
+            right: 10.,
+            ..Default::default()
+        },
+    );
+    style::plane(w, pill, style::raised());
+    w.insert(pill, Radius(11.));
+    let dot = node(
+        w,
+        pill,
+        Layout {
+            width: Size::Px(8.),
+            height: Size::Px(8.),
+            ..Layout::column()
+        },
+    );
+    style::plane(w, dot, space::stage(phase));
+    w.insert(dot, Radius(4.));
+    let mut name = phase.to_string();
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let t = rndr_ui::text(w, pill, &name, Typography::Caption).unwrap();
+    w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+}
+
 fn text(w: &mut World, p: Entity, s: &str, k: Typography) -> Entity {
     let e = rndr_ui::text(w, p, s, k).unwrap();
     w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
@@ -1040,8 +1087,12 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                 .as_str()
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| style::relative_day(t.with_timezone(&chrono::Utc)).to_lowercase());
+            // Its stage, in the colour the stage means: the space keeps
+            // colour for how things felt.
+            if !phase.is_empty() {
+                stage_pill(w, card, &phase);
+            }
             let line = [
-                (!phase.is_empty()).then(|| phase.clone()),
                 (!place.is_empty()).then(|| format!("in {place}")),
                 when.map(|d| format!("changed {d}")),
             ]

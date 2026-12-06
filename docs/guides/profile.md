@@ -30,18 +30,19 @@ everything again, and export and import.
 The space answers one question: what does Medousa know? You sit in the
 middle, as your own orb, with a thread out to each of six areas around you.
 Each area is a hub with what's in it branching off. Point at an area and it
-glows in its own colour, with what Medousa knows there in a sentence:
+lights up, with a thin ring in its own colour and what Medousa knows there
+in a sentence:
 
 - **About you**: the name you go by, your timezone, and the facts Medousa
   knows about you.
 - **People**: who Medousa knows, and who it trusts most. People branch off
   in groups by how they relate to you: work, family, friends and others.
-  The more Medousa trusts someone, the larger their orb. **Connections** to
-  no one listed are purple.
+  The more Medousa trusts someone, the larger their orb. **Connections**
+  are the people linked to no one listed.
 - **Projects**: your work in Code, grouped by the project it's in, busiest
-  first. Each piece of work is coloured by its stage: red when something
-  failed or is blocked, yellow in review, green when it's done, purple as a
-  draft, blue while it runs.
+  first. A piece of work's card shows its stage, with a dot that's red
+  when something failed or is blocked, yellow in review, green when it's
+  done, purple as a draft, and blue while it runs.
 - **Lately**: your recent sessions, newest first going clockwise, each named
   with when it happened. A session's memories branch off it, coloured by how
   they felt: blue for stability, red for friction, yellow for logic, green
@@ -50,9 +51,12 @@ glows in its own colour, with what Medousa knows there in a sentence:
 - **Notes**: the notes you wrote that aren't from a recent chat.
 - **Preferences**: the preferences you've saved, such as your timezone.
 
-Notes are small orange pages. Older things look faded, and things Medousa
-isn't sure of yet have a dashed edge. Each orb glows as a soft cloud, and
-clouds that come close run together. The area you're in glows too. The
+Only memories have colour. Everything else is grey, so colour in the space
+always means how something felt. Notes are small pages. Older things look
+faded, and things Medousa isn't sure of yet have a dashed edge. Each memory
+glows as a soft cloud in its colours, and clouds that come close run
+together. The area you're in glows softly too, and keeps its coloured
+ring. The
 space has its own sky, brightest in the middle and darker toward its edges,
 so your wallpaper doesn't show through it. In a dark appearance, a few faint
 stars sit behind everything and shift as you move.

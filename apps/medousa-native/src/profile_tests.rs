@@ -418,6 +418,14 @@ fn the_space_answers_what_medousa_knows_a_level_at_a_time() {
         a,
         Action::Visit(space::Level::Region(space::Region::Projects))
     )));
+    // Its stage is on the card, in words; the space leaves it uncoloured.
+    assert!(
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "In review"),
+        "the card names the work's stage"
+    );
 
     // Escape steps back out, a level at a time.
     assert!(key(&mut app, NamedKey::Escape));
@@ -897,6 +905,11 @@ fn profile_space_visual_acceptance() {
         &mut app,
         "profile-space-projects",
         Some(space::Level::Region(space::Region::Projects)),
+    );
+    capture(
+        &mut app,
+        "profile-space-work",
+        Some(space::Level::Item(space::Thing::Work("w1".into()))),
     );
     capture(
         &mut app,
