@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use rndr_paint::pan_zoom::{self, Camera, PanZoom};
 use rndr_core::GradientStop;
 use rndr_core::motion::{self, Anim, Curve, Easing};
+use rndr_paint::items::{self, Nav, Shape};
 use rndr_paint::labels::{self, Clear};
 use rndr_paint::{
     Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, PathGradient, Stroke, TextSource,
@@ -304,7 +305,6 @@ pub(super) struct Space {
     hovered: Option<Target>,
     pub(super) cursor: Option<Target>,
     press: Option<Press>,
-    access: Vec<(Target, u64)>,
     /// Sessions whose own memories were read.
     pub(super) read: HashSet<String>,
     /// What the ask field found nothing for.
@@ -343,7 +343,6 @@ impl Default for Space {
             hovered: None,
             cursor: None,
             press: None,
-            access: vec![],
             read: HashSet::new(),
             said: None,
             touched: false,
@@ -1176,21 +1175,8 @@ impl Space {
             pan_y: top + h / 2. - c[1] * zoom,
         }
     }
-    /// What can be chosen at this level, in reading order.
-    fn reachable(&self) -> Vec<Target> {
-        match self.region_of(&self.level) {
-            None if self.fresh => (0..EXAMPLES.len()).map(Target::Example).collect(),
-            None => REGIONS.iter().map(|r| Target::Zone(*r)).collect(),
-            Some(r) => self
-                .scene
-                .chips
-                .iter()
-                .filter(|c| c.region == r)
-                .map(|c| Target::Chip(c.thing.clone()))
-                .collect(),
-        }
-    }
     /// Where `t` is and how big, in space units.
+    #[cfg(test)]
     fn place(&self, t: &Target) -> Option<([f64; 2], f64)> {
         match t {
             Target::Me => Some(([0., 0.], ME)),
@@ -1202,51 +1188,105 @@ impl Space {
                 .map(|i| (self.scene.pos(i, self.time), self.scene.chips[i].r)),
         }
     }
-    /// What's under view point `at`: an item big enough to aim at, the
-    /// person, or the area around them.
-    fn hit(&self, at: [f32; 2]) -> Option<Target> {
+    /// What can be chosen, where it's drawn in view points. The pointer
+    /// finds an item big enough to aim at, then a suggestion, then the
+    /// person, then the area around them. What's at this level is named,
+    /// in reading order, for the keyboard and screen readers.
+    fn items(&self) -> Vec<items::Item<Target>> {
         let z = self.camera.zoom;
         let open = self.region_of(&self.level);
-        let p = self
-            .camera
-            .view_to_content([f64::from(at[0]), f64::from(at[1])]);
-        let d = |c: [f64; 2]| (c[0] - p[0]).hypot(c[1] - p[1]);
-        let chip = self
-            .scene
-            .chips
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| c.r * z >= 3. && self.scene.shows(*i, open))
-            .map(|(i, c)| {
-                let r = if self.reading() == Some(i) {
-                    c.r
+        let view = |c: [f64; 2]| self.camera.content_to_view(c);
+        let mut out = Vec::new();
+        for (i, c) in self.scene.chips.iter().enumerate() {
+            let aimed = c.r * z >= 3. && self.scene.shows(i, open);
+            let listed = open == Some(c.region);
+            if !aimed && !listed {
+                continue;
+            }
+            let r = if self.reading() == Some(i) {
+                c.r
+            } else {
+                drawn(c.r, z, MOST_ITEM)
+            };
+            let t = Target::Chip(c.thing.clone());
+            let item =
+                items::Item::new(t, Shape::circle(view(self.scene.pos(i, self.time)), r * z));
+            let item = if aimed {
+                item.reach(6.)
+            } else {
+                item.unpointed()
+            };
+            out.push(if listed {
+                item.named(if c.detail.is_empty() {
+                    c.title.clone()
                 } else {
-                    drawn(c.r, z, MOST_ITEM)
-                };
-                (i, d(self.scene.pos(i, self.time)) - r)
-            })
-            .filter(|(_, gap)| *gap * z <= 6.)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = chip {
-            return Some(Target::Chip(self.scene.chips[i].thing.clone()));
+                    format!("{}, {}", c.title, c.detail)
+                })
+            } else {
+                item
+            });
         }
-        if self.fresh && self.level == Level::All {
-            let r = drawn(ORB + 2., z, MOST_ITEM) + 8. / z;
-            if let Some(k) = (0..EXAMPLES.len()).find(|&k| d(example_at(k)) <= r) {
-                return Some(Target::Example(k));
+        if self.fresh && open.is_none() {
+            let r = drawn(ORB + 2., z, MOST_ITEM) * z;
+            for (k, (title, _)) in EXAMPLES.iter().enumerate() {
+                let item =
+                    items::Item::new(Target::Example(k), Shape::circle(view(example_at(k)), r))
+                        .named(format!("Suggestion: {title}"))
+                        .rank(1);
+                out.push(if self.level == Level::All {
+                    item.reach(8.)
+                } else {
+                    item.unpointed()
+                });
             }
         }
-        if d([0., 0.]) <= drawn(ME, z, MOST_ME) + 6. / z {
-            return Some(Target::Me);
+        let me = drawn(ME, z, MOST_ME) * z;
+        out.push(
+            items::Item::new(Target::Me, Shape::circle(view([0., 0.]), me))
+                .reach(6.)
+                .rank(2),
+        );
+        if !self.fresh {
+            for region in REGIONS {
+                let Some(zone) = self.scene.zone(region) else {
+                    continue;
+                };
+                let item = items::Item::new(
+                    Target::Zone(region),
+                    Shape::circle(view(zone.at), zone.r * z),
+                )
+                .rank(3);
+                out.push(if open.is_none() {
+                    item.named(format!("{}. {}", region.title(), zone.sentence))
+                } else {
+                    item
+                });
+            }
         }
-        if self.fresh {
-            return None;
-        }
-        self.scene
-            .zones
-            .iter()
-            .find(|zone| d(zone.at) <= zone.r)
-            .map(|zone| Target::Zone(zone.region))
+        out
+    }
+    /// What's under view point `at`.
+    fn hit(&self, at: [f32; 2]) -> Option<Target> {
+        items::hit(&self.items(), [f64::from(at[0]), f64::from(at[1])])
+    }
+    /// The glass over a space of `size`, as `[x, y, w, h]` in view points:
+    /// where you are and the feelings along the top, the bar along the
+    /// foot, and an open card at the right.
+    fn glass(&self, [fw, fh]: [f64; 2]) -> [[f64; 4]; 3] {
+        let top = f64::from(BAR + 2. * GLASS);
+        let card = f64::from(self.inset);
+        let room = fw - card - 2. * f64::from(GLASS);
+        let dock = if room > 0. {
+            room.min(f64::from(DOCK_WIDTH))
+        } else {
+            f64::from(DOCK_WIDTH)
+        };
+        let foot = f64::from(DOCK + 2. * GLASS);
+        [
+            [0., 0., fw, top],
+            [(fw - card - dock) / 2., fh - foot, dock, foot],
+            [fw - card, 0., card, fh],
+        ]
     }
 }
 
@@ -2073,153 +2113,47 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     }
 }
 
-/// What can be chosen as list items on the slot, the keyboard's one
+/// What can be chosen, as list items on the slot, the keyboard's one
 /// focused.
-fn publish(w: &mut World, s: &mut State) {
-    let Some(owner) = pan_zoom::slot_entity(w, SLOT) else {
-        return;
-    };
-    let Some(rect) = w.get::<Rect>(owner).copied() else {
-        return;
-    };
-    let reach = s.space.reachable();
-    for t in &reach {
-        if s.space.access.iter().all(|(k, _)| k != t) {
-            let id = allocate_access_overlay_id(w);
-            s.space.access.push((t.clone(), id));
-        }
-    }
-    let sp = &s.space;
-    let nodes = reach
-        .iter()
-        .filter_map(|t| {
-            let id = sp.access.iter().find(|(k, _)| k == t)?.1;
-            let (c, r) = sp.place(t)?;
-            let [x, y] = sp.camera.content_to_view(c);
-            let r = (r * sp.camera.zoom).max(4.);
-            let name = match t {
-                Target::Me => "You".into(),
-                Target::Example(k) => format!("Suggestion: {}", EXAMPLES[*k].0),
-                Target::Zone(region) => {
-                    let said = sp
-                        .scene
-                        .zone(*region)
-                        .map(|z| z.sentence.as_str())
-                        .unwrap_or("");
-                    format!("{}. {said}", region.title())
-                }
-                Target::Chip(thing) => {
-                    let c = &sp.scene.chips[sp.scene.chip(thing)?];
-                    if c.detail.is_empty() {
-                        c.title.clone()
-                    } else {
-                        format!("{}, {}", c.title, c.detail)
-                    }
-                }
-            };
-            let focused = sp.cursor.as_ref() == Some(t);
-            Some(AccessNode {
-                id,
-                role: AccessRole::ListItem,
-                name,
-                value: String::new(),
-                bounds: Rect {
-                    x: rect.x + (x - r) as f32,
-                    y: rect.y + (y - r) as f32,
-                    w: (r * 2.) as f32,
-                    h: (r * 2.) as f32,
-                },
-                children: vec![],
-                focusable: true,
-                focused,
-                selected: focused,
-                enabled: true,
-                expanded: None,
-                level: None,
-            })
-        })
-        .collect();
-    w.insert(owner, AccessOverlay { nodes });
+fn publish(w: &mut World, s: &State) {
+    items::publish(w, SLOT, &s.space.items(), s.space.cursor.as_ref());
 }
 
 /// An assistive Click on a published item.
-fn assist(w: &mut World, _owner: Entity, id: u64) -> AccessCommandResult {
-    with(w, |_, s| {
-        let t = s.space.access.iter().find(|(_, v)| *v == id)?.0.clone();
-        choose(s, t);
-        Some(())
-    })
-    .flatten()
-    .map_or(AccessCommandResult::Rejected, |_| {
+fn assist(w: &mut World, owner: Entity, id: u64) -> AccessCommandResult {
+    let Some(t) = items::key_of::<Target>(w, owner, id) else {
+        return AccessCommandResult::Rejected;
+    };
+    with(w, |_, s| choose(s, t)).map_or(AccessCommandResult::Rejected, |_| {
         AccessCommandResult::Applied
     })
 }
 
 fn keys(w: &mut World, _owner: Entity, e: &KeyEvent) -> bool {
-    if e.released {
-        return false;
-    }
     with(w, |_, s| key(s, e)).unwrap_or(false)
 }
 
 /// Arrows move between what's at this level, Home and End to the first and
 /// last, Enter or Space choose, and Escape goes out a level.
 pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
-    let reach = s.space.reachable();
-    let sp = &s.space;
-    let current = sp.cursor.clone().filter(|c| reach.contains(c));
-    let direction = match &e.logical {
-        LogicalKey::Named(NamedKey::ArrowLeft) => Some([-1., 0.]),
-        LogicalKey::Named(NamedKey::ArrowRight) => Some([1., 0.]),
-        LogicalKey::Named(NamedKey::ArrowUp) => Some([0., -1.]),
-        LogicalKey::Named(NamedKey::ArrowDown) => Some([0., 1.]),
-        _ => None,
-    };
-    let to = match (&e.logical, direction) {
-        (_, Some(d)) => match &current {
-            Some(from) => toward(sp, &reach, from, d).or(current.clone()),
-            None => reach.first().cloned(),
-        },
-        (LogicalKey::Named(NamedKey::Home), _) => reach.first().cloned(),
-        (LogicalKey::Named(NamedKey::End), _) => reach.last().cloned(),
-        (LogicalKey::Named(NamedKey::Enter | NamedKey::Space), _) => {
-            let Some(t) = current else {
-                return false;
-            };
-            if !e.repeat {
-                choose(s, t);
+    let list = s.space.items();
+    match items::navigate(&list, s.space.cursor.as_ref(), e) {
+        None => false,
+        Some(Nav::Stay) => true,
+        Some(Nav::Leave) => up(s),
+        Some(Nav::Activate(t)) => {
+            choose(s, t);
+            true
+        }
+        Some(Nav::Focus(t)) => {
+            // Moving between things while one is open opens the next.
+            if let (Level::Item(_), Target::Chip(thing)) = (&s.space.level, &t) {
+                go(s, Level::Item(thing.clone()));
             }
-            return true;
+            s.space.cursor = Some(t);
+            true
         }
-        (LogicalKey::Named(NamedKey::Escape), _) => return up(s),
-        _ => return false,
-    };
-    if let Some(t) = to {
-        // Moving between things while one is open opens the next.
-        if let (Level::Item(_), Target::Chip(thing)) = (&s.space.level, &t) {
-            go(s, Level::Item(thing.clone()));
-        }
-        s.space.cursor = Some(t);
     }
-    true
-}
-
-/// The nearest target from `from` in direction `d`, favouring what lies
-/// straight ahead.
-fn toward(sp: &Space, reach: &[Target], from: &Target, d: [f64; 2]) -> Option<Target> {
-    let a = sp.place(from)?.0;
-    reach
-        .iter()
-        .filter(|t| *t != from)
-        .filter_map(|t| {
-            let b = sp.place(t)?.0;
-            let v = [b[0] - a[0], b[1] - a[1]];
-            let ahead = v[0] * d[0] + v[1] * d[1];
-            let side = (v[0] * d[1] - v[1] * d[0]).abs();
-            (ahead > 1.).then_some((t.clone(), ahead + side * 2.))
-        })
-        .min_by(|x, y| x.1.total_cmp(&y.1))
-        .map(|(t, _)| t)
 }
 
 // ---------------------------------------------------------------- tests
@@ -2246,6 +2180,18 @@ pub(super) fn lift_of(w: &World, t: &Target) -> f64 {
 #[cfg(test)]
 pub(super) fn camera(s: &State) -> Camera {
     s.space.camera
+}
+
+/// The glass over the space at `size`, in view points.
+#[cfg(test)]
+pub(super) fn glass(s: &State, size: [f64; 2]) -> [[f64; 4]; 3] {
+    s.space.glass(size)
+}
+
+/// What can be chosen, in view points.
+#[cfg(test)]
+pub(super) fn items_of(s: &State) -> Vec<items::Item<Target>> {
+    s.space.items()
 }
 
 /// Where `t` is and how big, in space units.
@@ -2316,29 +2262,6 @@ pub(super) fn showing(s: &State) -> Vec<String> {
         .filter(|&i| felt_shows(sc, i, s.felt))
         .map(|i| sc.chips[i].title.clone())
         .collect()
-}
-
-/// What the painter last laid out: each label it placed, with its words,
-/// its own node and its box, and what labels keep clear of, all in view
-/// points.
-#[cfg(test)]
-#[derive(Clone, Default)]
-pub(super) struct Laid {
-    pub labels: Vec<(String, [f64; 2], [f64; 4])>,
-    pub nodes: Vec<([f64; 2], f64)>,
-    pub frame: [f64; 2],
-    pub taken: Vec<[f64; 4]>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static LAID: std::cell::RefCell<Laid> = std::cell::RefCell::default();
-}
-
-/// The labels of the last frame painted on this thread.
-#[cfg(test)]
-pub(super) fn laid() -> Laid {
-    LAID.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -3247,23 +3170,8 @@ impl CanvasPainter for Painter {
                 must: tag.must,
             })
             .collect();
-        // The glass over the space: where you are and the feelings along
-        // the top, the bar along the foot, and an open card at the right.
         let (fw, fh) = (f64::from(rect.w), f64::from(rect.h));
-        let top = f64::from(BAR + 2. * GLASS);
-        let card = f64::from(sp.inset);
-        let room = fw - card - 2. * f64::from(GLASS);
-        let dock = if room > 0. {
-            room.min(f64::from(DOCK_WIDTH))
-        } else {
-            f64::from(DOCK_WIDTH)
-        };
-        let foot = f64::from(DOCK + 2. * GLASS);
-        let taken = [
-            [0., 0., fw, top],
-            [(fw - card - dock) / 2., fh - foot, dock, foot],
-            [fw - card, 0., card, fh],
-        ];
+        let taken = sp.glass([fw, fh]);
         let clear = Clear {
             frame: [fw as f32, fh as f32],
             boxes: taken
@@ -3282,22 +3190,6 @@ impl CanvasPainter for Painter {
             .into_iter()
             .map(|b| b.map(|b| [b.x, b.y, b.w, b.h].map(f64::from)))
             .collect();
-        #[cfg(test)]
-        LAID.with(|l| {
-            *l.borrow_mut() = Laid {
-                labels: tags
-                    .iter()
-                    .zip(&spots)
-                    .filter_map(|(tag, b)| {
-                        let said = tag.lines.iter().flatten().map(|r| r.words.as_str());
-                        b.map(|b| (said.collect::<String>(), view(tag.at), b))
-                    })
-                    .collect(),
-                nodes: nodes.clone(),
-                frame: [fw, fh],
-                taken: taken.to_vec(),
-            }
-        });
         for ((tag, (runs, _)), b) in tags.iter().zip(&sized).zip(spots) {
             let Some([bx, by, bw, bh]) = b else {
                 continue;

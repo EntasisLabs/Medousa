@@ -797,43 +797,71 @@ fn areas_share_the_circle_by_how_much_they_hold() {
     assert_eq!(space::slots(3, 5), [0, 1, 2]);
 }
 
-/// Paint `app` at `size` on `level` and check every label it placed: inside
-/// the window, clear of the glass, of every other label, and of every node
-/// but its own.
+/// Paint `app` at `size` on `level` and check the text the space drew:
+/// inside it, clear of the glass, of every other label, and of everything
+/// that can be pointed at.
 fn labels_hold(app: &mut App, size: [f32; 2], level: Option<space::Level>, scene: &str) {
-    app.world_mut().insert_resource(Viewport::new(size[0], size[1]));
+    use rndr_paint::items::Shape;
+    app.world_mut()
+        .insert_resource(Viewport::new(size[0], size[1]));
     if let Some(level) = level.clone() {
         space::go(state_mut(app.world_mut()), level);
     }
     land(app);
-    rndr_paint::frame(app);
-    let laid = space::laid();
+    let frame = rndr_paint::frame(app);
+    let w = app.world();
+    let slot = rndr_paint::pan_zoom::slot_entity(w, space::SLOT).unwrap();
+    let r = *w.get::<Rect>(slot).unwrap();
+    let [x0, y0, x1, y1] = [r.x, r.y, r.x + r.w, r.y + r.h].map(f64::from);
+    let s = state(w);
+    let glass = space::glass(s, [x1 - x0, y1 - y0]).map(|g| [g[0] + x0, g[1] + y0, g[2], g[3]]);
+    let dots: Vec<([f64; 2], f64)> = space::items_of(s)
+        .into_iter()
+        .filter(|i| i.reach.is_some() && !matches!(i.key, space::Target::Zone(_)))
+        .filter_map(|i| match i.shape {
+            Shape::Circle { center, radius } => Some(([center[0] + x0, center[1] + y0], radius)),
+            Shape::Rect { .. } => None,
+        })
+        .collect();
+    // The space's text: what's drawn with its middle in the space.
+    let texts: Vec<(String, [f64; 4])> = frame
+        .texts()
+        .into_iter()
+        .map(|t| {
+            let b = t.bounds;
+            (t.text, [b.x, b.y, b.w, b.h].map(f64::from))
+        })
+        .filter(|(_, b)| {
+            let [cx, cy] = [b[0] + b[2] / 2., b[1] + b[3] / 2.];
+            cx > x0 && cx < x1 && cy > y0 && cy < y1
+        })
+        .collect();
     let at = format!("{scene} at {size:?} on {level:?}");
-    assert!(!laid.labels.is_empty(), "nothing named, {at}");
+    assert!(!texts.is_empty(), "nothing named, {at}");
+    // Glyph boxes can run a hair past their advance into the next run.
     let hits = |a: &[f64; 4], b: &[f64; 4]| {
-        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+        a[0] + 1. < b[0] + b[2]
+            && b[0] + 1. < a[0] + a[2]
+            && a[1] + 1. < b[1] + b[3]
+            && b[1] + 1. < a[1] + a[3]
     };
-    let [fw, fh] = laid.frame;
-    for (k, (said, own, b)) in laid.labels.iter().enumerate() {
+    for (k, (said, b)) in texts.iter().enumerate() {
         assert!(
-            b[0] >= 0. && b[1] >= 0. && b[0] + b[2] <= fw && b[1] + b[3] <= fh,
+            b[0] >= x0 && b[1] >= y0 && b[0] + b[2] <= x1 && b[1] + b[3] <= y1,
             "{said:?} past the edge, {at}: {b:?}"
         );
-        for glass in &laid.taken {
-            assert!(!hits(b, glass), "{said:?} under the glass {glass:?}, {at}");
+        for g in &glass {
+            assert!(!hits(b, g), "{said:?} under the glass {g:?}, {at}");
         }
-        for (other, _, c) in &laid.labels[k + 1..] {
+        for (other, c) in &texts[k + 1..] {
             assert!(!hits(b, c), "{said:?} over {other:?}, {at}: {b:?} {c:?}");
         }
-        for (c, r) in &laid.nodes {
-            if (c[0] - own[0]).hypot(c[1] - own[1]) <= 0.5 {
-                continue;
-            }
+        for (c, r) in &dots {
             let x = c[0].clamp(b[0], b[0] + b[2]);
             let y = c[1].clamp(b[1], b[1] + b[3]);
             assert!(
                 (x - c[0]).hypot(y - c[1]) >= *r,
-                "{said:?} over a node at {c:?}, {at}"
+                "{said:?} over a node at {c:?}, {at}: {b:?}"
             );
         }
     }

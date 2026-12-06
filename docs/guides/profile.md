@@ -117,7 +117,7 @@ where you are says how many match. Click the same dot again to show them all.
 
 With the keyboard, **Tab** to the space. Then:
 
-- The **arrow keys** move between what's at this level.
+- The **arrow keys** move to the nearest thing that way at this level.
 - **Home** and **End** go to the first and last.
 - **Enter** or **Space** chooses.
 - **Escape** goes out a level.
