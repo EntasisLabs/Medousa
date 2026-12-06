@@ -29,7 +29,9 @@ everything again, and export and import.
 
 The space answers one question: what does Medousa know? You sit in the
 middle, as your own orb, with a thread out to each of six areas around you:
-the more an area holds, the heavier its thread.
+the more an area holds, the heavier its thread. Threads are brightest by
+you and narrow as they go out, and faint glints travel along them in toward
+you, quicker on the heavier ones.
 Each area is a hub with what's in it branching off, named on its outer side
 with how many things it holds, such as **Projects · 18**. Point at an area
 and it lights up with a thin ring in its own colour, and its name opens into
@@ -73,7 +75,11 @@ else. A name never sits under the glass or runs off the edge of the
 window: if there's no room for it, it waits until there is.
 
 Only memories have colour. Everything else is grey, so colour in the space
-always means how something felt. Notes are small pages. Older things look
+always means how something felt. Everything is lit by one light from the
+upper left: people, sessions and other things are small lit pearls, each
+area's hub is a piece of glass, and each memory is a small turning crystal
+in the colours of how it felt. Notes are small pages. When you zoom out far
+enough that they'd be specks, they become plain dots. Older things look
 faded, and things Medousa isn't sure of yet have a dashed edge. Each memory
 glows as a soft cloud in its colours, and clouds that come close run
 together. The area you're in glows softly too, and keeps its coloured
@@ -128,9 +134,9 @@ What you point at lifts a little and settles back once you move on, and
 while you're in an area the others fade back, easing in and out. Zooming in spreads things apart rather than
 making them larger, so nothing swells to fill the space.
 
-Orbs drift slowly, except while you read a memory or the window is in the
-background. With **Reduce motion** on in your system settings, they and an
-open memory's crystal hold still, and the camera moves and things lift and
+Orbs and the glints on threads drift slowly, except while you read a memory
+or the window is in the background. With **Reduce motion** on in your system
+settings, they and an open memory's crystal hold still, and the camera moves and things lift and
 fade without easing.
 
 ## Your profile as a list

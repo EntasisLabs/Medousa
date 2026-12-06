@@ -2317,6 +2317,46 @@ fn alpha(c: Color, a: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a * a)
 }
 
+/// The icosahedron a memory is drawn as: twelve corners round the origin,
+/// and its twenty faces, wound the same way.
+const PHI: f64 = std::f64::consts::GOLDEN_RATIO;
+const ICOSA_VERTS: [[f64; 3]; 12] = [
+    [-1., PHI, 0.],
+    [1., PHI, 0.],
+    [-1., -PHI, 0.],
+    [1., -PHI, 0.],
+    [0., -1., PHI],
+    [0., 1., PHI],
+    [0., -1., -PHI],
+    [0., 1., -PHI],
+    [PHI, 0., -1.],
+    [PHI, 0., 1.],
+    [-PHI, 0., -1.],
+    [-PHI, 0., 1.],
+];
+const ICOSA_FACES: [[usize; 3]; 20] = [
+    [0, 11, 5],
+    [0, 5, 1],
+    [0, 1, 7],
+    [0, 7, 10],
+    [0, 10, 11],
+    [1, 5, 9],
+    [5, 11, 4],
+    [11, 10, 2],
+    [10, 7, 6],
+    [7, 1, 8],
+    [3, 9, 4],
+    [3, 4, 2],
+    [3, 2, 6],
+    [3, 6, 8],
+    [3, 8, 9],
+    [4, 9, 5],
+    [2, 4, 11],
+    [6, 2, 10],
+    [8, 6, 7],
+    [9, 8, 1],
+];
+
 /// An opened memory as an icosahedron of `scale` space units about `at`:
 /// its faces tinted by stability, friction, logic and autonomy as strongly
 /// as each was felt, streams of each running in from either side, and a
@@ -2330,43 +2370,6 @@ fn crystal(
     spin: f64,
     z: f64,
 ) {
-    const PHI: f64 = std::f64::consts::GOLDEN_RATIO;
-    const VERTS: [[f64; 3]; 12] = [
-        [-1., PHI, 0.],
-        [1., PHI, 0.],
-        [-1., -PHI, 0.],
-        [1., -PHI, 0.],
-        [0., -1., PHI],
-        [0., 1., PHI],
-        [0., -1., -PHI],
-        [0., 1., -PHI],
-        [PHI, 0., -1.],
-        [PHI, 0., 1.],
-        [-PHI, 0., -1.],
-        [-PHI, 0., 1.],
-    ];
-    const FACES: [[usize; 3]; 20] = [
-        [0, 11, 5],
-        [0, 5, 1],
-        [0, 1, 7],
-        [0, 7, 10],
-        [0, 10, 11],
-        [1, 5, 9],
-        [5, 11, 4],
-        [11, 10, 2],
-        [10, 7, 6],
-        [7, 1, 8],
-        [3, 9, 4],
-        [3, 4, 2],
-        [3, 2, 6],
-        [3, 6, 8],
-        [3, 8, 9],
-        [4, 9, 5],
-        [2, 4, 11],
-        [6, 2, 10],
-        [8, 6, 7],
-        [9, 8, 1],
-    ];
     let hue = |k: usize| ui.color(HUES[k]);
     let w = |k: usize| weights[k];
     // What it felt like overall: the four parts, mixed by strength.
@@ -2444,20 +2447,8 @@ fn crystal(
     );
 
     // Its faces, the far ones first.
-    let (rx, ry, rz) = (t * 0.17, t * 0.23, t * 0.07);
-    let seen: Vec<([f64; 2], f64)> = VERTS
-        .iter()
-        .map(|v| {
-            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            let [x, y, z] = [v[0] / n, v[1] / n, v[2] / n];
-            let (y1, z1) = (y * rx.cos() - z * rx.sin(), y * rx.sin() + z * rx.cos());
-            let (x2, z2) = (x * ry.cos() + z1 * ry.sin(), -x * ry.sin() + z1 * ry.cos());
-            let (x3, y3) = (x2 * rz.cos() - y1 * rz.sin(), x2 * rz.sin() + y1 * rz.cos());
-            let fov = 3. / (3. + z2);
-            ([at[0] + x3 * scale * fov, at[1] + y3 * scale * fov], z2)
-        })
-        .collect();
-    let mut faces: Vec<(usize, f64)> = FACES
+    let seen = turned(&ICOSA_VERTS, at, scale, [t * 0.17, t * 0.23, t * 0.07]);
+    let mut faces: Vec<(usize, f64)> = ICOSA_FACES
         .iter()
         .enumerate()
         .map(|(i, f)| (i, f.iter().map(|&v| seen[v].1).sum::<f64>() / 3.))
@@ -2484,8 +2475,8 @@ fn crystal(
     for (i, depth) in faces {
         let near = (depth + 1.) / 2.;
         let k = i % 4;
-        let points = FACES[i].map(|v| [seen[v].0[0] as f32, seen[v].0[1] as f32]);
-        canvas.triangles(&points, &FACES[i].map(|v| corner(v, k)), &[0, 1, 2]);
+        let points = ICOSA_FACES[i].map(|v| [seen[v].0[0] as f32, seen[v].0[1] as f32]);
+        canvas.triangles(&points, &ICOSA_FACES[i].map(|v| corner(v, k)), &[0, 1, 2]);
         let [a, b, c] = points;
         let mut path = Path::builder();
         path.move_to(a).line_to(b).line_to(c).close();
@@ -2514,19 +2505,378 @@ fn crystal(
     );
 }
 
+/// `verts`, turned by `[rx, ry, rz]` and seen from in front: where each
+/// lands about `at` at `scale`, and how near it is, -1 to 1.
+fn turned(
+    verts: &[[f64; 3]],
+    at: [f64; 2],
+    scale: f64,
+    [rx, ry, rz]: [f64; 3],
+) -> Vec<([f64; 2], f64)> {
+    verts
+        .iter()
+        .map(|v| {
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let [x, y, z] = [v[0] / n, v[1] / n, v[2] / n];
+            let (y1, z1) = (y * rx.cos() - z * rx.sin(), y * rx.sin() + z * rx.cos());
+            let (x2, z2) = (x * ry.cos() + z1 * ry.sin(), -x * ry.sin() + z1 * ry.cos());
+            let (x3, y3) = (x2 * rz.cos() - y1 * rz.sin(), x2 * rz.sin() + y1 * rz.cos());
+            let fov = 3. / (3. + z2);
+            ([at[0] + x3 * scale * fov, at[1] + y3 * scale * fov], z2)
+        })
+        .collect()
+}
+
+/// Where the space's light comes from: the upper left, as on the crystal
+/// and its pearl.
+const LIGHT: [f64; 2] = [
+    -std::f64::consts::FRAC_1_SQRT_2,
+    -std::f64::consts::FRAC_1_SQRT_2,
+];
+
+/// How much `p` faces the light, from `at` on a form `r` across: 1 on its
+/// lit side, 0 through its middle, and below on its far side.
+fn facing(at: [f64; 2], p: [f64; 2], r: f64) -> f64 {
+    ((p[0] - at[0]) * LIGHT[0] + (p[1] - at[1]) * LIGHT[1]) / r.max(1e-9)
+}
+
+/// Below this many view points across, a form is a plain dot; below
+/// `DETAIL` it keeps its shading but not its shadow and glint.
+const DOT: f64 = 5.;
+const DETAIL: f64 = 12.;
+
+fn at32(p: [f64; 2]) -> [f32; 2] {
+    [p[0] as f32, p[1] as f32]
+}
+
+/// A soft shadow under a form `r` across at `at`, falling away from the
+/// light.
+fn shadow(canvas: &mut Canvas, at: [f64; 2], r: f64, strength: f32) {
+    let below = [at[0] - LIGHT[0] * r * 0.22, at[1] - LIGHT[1] * r * 0.3];
+    let black = Color::rgba(0., 0., 0., 1.);
+    canvas.fill_gradient(
+        circle(below, r * 1.3),
+        PathGradient::radial(
+            at32(below),
+            (r * 1.3) as f32,
+            vec![
+                GradientStop::new(0., alpha(black, strength)),
+                GradientStop::new(0.55, alpha(black, strength * 0.45)),
+                GradientStop::new(1., alpha(black, 0.)),
+            ],
+        ),
+        FillRule::NonZero,
+    );
+}
+
+/// A small lit sphere of `body`, `r` across at `at`, at opacity `f`:
+/// brighter toward the light, darker away from it, with a glint and a
+/// soft shadow once it's large enough to see them. `z` is the zoom.
+fn pearl(canvas: &mut Canvas, ui: &UiTheme, at: [f64; 2], r: f64, body: Color, f: f32, z: f64) {
+    let seen = r * z * 2.;
+    if seen < DOT {
+        canvas.fill(circle(at, r), alpha(body, f), FillRule::NonZero);
+        return;
+    }
+    let light = ui.appearance == rndr_ui::Appearance::Light;
+    let white = Color::rgba(1., 1., 1., 1.);
+    let black = Color::rgba(0., 0., 0., 1.);
+    // By day the grey is a lighter pearl rather than a ball of lead.
+    let body = if light { mix(body, white, 0.3) } else { body };
+    if seen >= DETAIL {
+        shadow(canvas, at, r, if light { 0.12 } else { 0.4 } * f);
+    }
+    let lit = [at[0] + LIGHT[0] * r * 0.45, at[1] + LIGHT[1] * r * 0.45];
+    canvas.fill_gradient(
+        circle(at, r),
+        PathGradient::radial(
+            at32(lit),
+            (r * 1.45) as f32,
+            vec![
+                GradientStop::new(0., alpha(mix(body, white, 0.45), f)),
+                GradientStop::new(0.45, alpha(body, f)),
+                GradientStop::new(
+                    1.,
+                    alpha(mix(body, black, if light { 0.2 } else { 0.55 }), f),
+                ),
+            ],
+        ),
+        FillRule::NonZero,
+    );
+    if seen >= DETAIL {
+        let glint = [at[0] + LIGHT[0] * r * 0.45, at[1] + LIGHT[1] * r * 0.45];
+        canvas.fill_gradient(
+            circle(glint, r * 0.38),
+            PathGradient::radial(
+                at32(glint),
+                (r * 0.38) as f32,
+                vec![
+                    GradientStop::new(0., alpha(white, 0.55 * f)),
+                    GradientStop::new(1., alpha(white, 0.)),
+                ],
+            ),
+            FillRule::NonZero,
+        );
+    }
+}
+
+/// Faces of a solid, lit: each corner darker the farther it is and
+/// brighter where it faces the light, from the colour and opacity `paint`
+/// gives its face, blended across each face, far faces first. The near
+/// faces' edges are drawn in `edge`.
+#[allow(clippy::too_many_arguments)]
+fn facets(
+    canvas: &mut Canvas,
+    seen: &[([f64; 2], f64)],
+    faces: &[[usize; 3]],
+    at: [f64; 2],
+    r: f64,
+    paint: impl Fn(usize) -> (Color, f64),
+    edge: Color,
+    width: f64,
+) {
+    let mut order: Vec<usize> = (0..faces.len()).collect();
+    let depth = |k: usize| faces[k].iter().map(|&v| seen[v].1).sum::<f64>();
+    order.sort_by(|a, b| depth(*a).total_cmp(&depth(*b)));
+    let white = Color::rgba(1., 1., 1., 1.);
+    let black = Color::rgba(0., 0., 0., 1.);
+    let mut points = Vec::with_capacity(faces.len() * 3);
+    let mut colors = Vec::with_capacity(faces.len() * 3);
+    let mut rims = Path::builder();
+    for &k in &order {
+        let (hue, strength) = paint(k);
+        for &v in &faces[k] {
+            let (p, depth) = seen[v];
+            let near = (depth + 1.) / 2.;
+            // Far corners fall into shade; near ones facing the light shine.
+            let dark = ((1. - near) * 0.6) as f32;
+            let shine = (facing(at, p, r).max(0.) * near * 0.45) as f32;
+            points.push(at32(p));
+            colors.push(alpha(
+                mix(mix(hue, black, dark), white, shine),
+                strength as f32,
+            ));
+        }
+        let [a, b, c] = faces[k].map(|v| seen[v].0);
+        // A face turned toward us winds the other way once projected.
+        let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if turn < 0. {
+            rims.move_to(at32(a))
+                .line_to(at32(b))
+                .line_to(at32(c))
+                .close();
+        }
+    }
+    let indices: Vec<u32> = (0..points.len() as u32).collect();
+    canvas.triangles(&points, &colors, &indices);
+    canvas.stroke(rims.build(), edge, Stroke::solid(width as f32));
+}
+
+/// A memory not being read: a small crystal, its faces in the colours of
+/// how it felt, turned its own way and turning slowly with `t`. Small, it
+/// is a dot in its mixed colour.
+#[allow(clippy::too_many_arguments)]
+fn gem(
+    canvas: &mut Canvas,
+    ui: &UiTheme,
+    at: [f64; 2],
+    r: f64,
+    posture: [f64; 5],
+    seed: usize,
+    t: f64,
+    f: f32,
+    z: f64,
+) {
+    let mixed = color(ui, Tint::Posture(posture));
+    let weights = weights(posture);
+    if r * z * 2. < DOT {
+        canvas.fill(circle(at, r), alpha(mixed, f), FillRule::NonZero);
+        return;
+    }
+    if r * z * 2. >= DETAIL {
+        let light = ui.appearance == rndr_ui::Appearance::Light;
+        shadow(canvas, at, r * 0.9, if light { 0.1 } else { 0.35 } * f);
+    }
+    let spin = seed as f64 * 2.399 + t * 0.06;
+    let seen = turned(
+        &ICOSA_VERTS,
+        at,
+        r * 1.08,
+        [spin * 0.7 + 0.4, spin, seed as f64 * 0.9],
+    );
+    let white = Color::rgba(1., 1., 1., 1.);
+    facets(
+        canvas,
+        &seen,
+        &ICOSA_FACES,
+        at,
+        r,
+        |k| {
+            let part = k % 4;
+            (
+                ui.color(HUES[part]),
+                (0.35 + weights[part] * 0.65) * f64::from(f),
+            )
+        },
+        alpha(white, 0.14 * f),
+        0.5 / z,
+    );
+}
+
+/// The octahedron an area's hub is drawn as.
+const OCTA_VERTS: [[f64; 3]; 6] = [
+    [1., 0., 0.],
+    [-1., 0., 0.],
+    [0., 1., 0.],
+    [0., -1., 0.],
+    [0., 0., 1.],
+    [0., 0., -1.],
+];
+const OCTA_FACES: [[usize; 3]; 8] = [
+    [0, 2, 4],
+    [2, 1, 4],
+    [1, 3, 4],
+    [3, 0, 4],
+    [2, 0, 5],
+    [1, 2, 5],
+    [3, 1, 5],
+    [0, 3, 5],
+];
+
+/// An area's hub: a grey glass octahedron `r` across, lit like the rest,
+/// turning very slowly.
+#[allow(clippy::too_many_arguments)]
+fn hub_glass(
+    canvas: &mut Canvas,
+    ui: &UiTheme,
+    at: [f64; 2],
+    r: f64,
+    body: Color,
+    seed: usize,
+    t: f64,
+    f: f32,
+    z: f64,
+) {
+    if r * z * 2. < DOT {
+        canvas.fill(circle(at, r), alpha(body, f), FillRule::NonZero);
+        return;
+    }
+    let light = ui.appearance == rndr_ui::Appearance::Light;
+    shadow(canvas, at, r, if light { 0.12 } else { 0.4 } * f);
+    let spin = seed as f64 * 1.1 + t * 0.03;
+    let seen = turned(&OCTA_VERTS, at, r * 1.2, [0.5, spin, 0.18]);
+    let white = Color::rgba(1., 1., 1., 1.);
+    let body = if light { mix(body, white, 0.3) } else { body };
+    facets(
+        canvas,
+        &seen,
+        &OCTA_FACES,
+        at,
+        r,
+        |_| (body, f64::from(f)),
+        alpha(mix(body, white, 0.6), 0.6 * f),
+        0.8 / z,
+    );
+}
+
 /// A quadratic curve from `a` round `mid` to `b`, as eight straight
 /// pieces.
 fn bent(a: [f64; 2], mid: [f64; 2], b: [f64; 2]) -> Vec<([f64; 2], [f64; 2])> {
-    let at = |t: f64| {
-        let u = 1. - t;
-        [
-            u * u * a[0] + 2. * u * t * mid[0] + t * t * b[0],
-            u * u * a[1] + 2. * u * t * mid[1] + t * t * b[1],
-        ]
-    };
+    let at = |t: f64| along(a, mid, b, t);
     (0..8)
         .map(|k| (at(f64::from(k) / 8.), at(f64::from(k + 1) / 8.)))
         .collect()
+}
+
+/// The point `t` of the way along the quadratic curve from `a` round
+/// `mid` to `b`.
+fn along(a: [f64; 2], mid: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    let u = 1. - t;
+    [
+        u * u * a[0] + 2. * u * t * mid[0] + t * t * b[0],
+        u * u * a[1] + 2. * u * t * mid[1] + t * t * b[1],
+    ]
+}
+
+/// A thread from `a` round `mid` to `b` that narrows as it goes: `wide`
+/// view points across at each end, and `color` at opacity `f` at each
+/// end, so it's heavier and brighter where it starts. `z` is the zoom.
+fn strand(
+    canvas: &mut Canvas,
+    [a, mid, b]: [[f64; 2]; 3],
+    wide: [f64; 2],
+    color: Color,
+    f: [f32; 2],
+    z: f64,
+) {
+    const STEPS: usize = 16;
+    let (mut left, mut right) = (vec![], vec![]);
+    for k in 0..=STEPS {
+        let t = k as f64 / STEPS as f64;
+        let p = along(a, mid, b, t);
+        // Which way the curve runs here, for the thread's two sides.
+        let d = [
+            2. * (1. - t) * (mid[0] - a[0]) + 2. * t * (b[0] - mid[0]),
+            2. * (1. - t) * (mid[1] - a[1]) + 2. * t * (b[1] - mid[1]),
+        ];
+        let len = d[0].hypot(d[1]).max(1e-9);
+        let half = (wide[0] + (wide[1] - wide[0]) * t) / z / 2.;
+        let n = [-d[1] / len * half, d[0] / len * half];
+        left.push(at32([p[0] + n[0], p[1] + n[1]]));
+        right.push(at32([p[0] - n[0], p[1] - n[1]]));
+    }
+    right.reverse();
+    left.extend(right);
+    canvas.fill_gradient(
+        Path::polygon(&left),
+        PathGradient::linear(
+            at32(a),
+            at32(b),
+            vec![
+                GradientStop::new(0., alpha(color, f[0])),
+                GradientStop::new(1., alpha(color, f[1])),
+            ],
+        ),
+        FillRule::NonZero,
+    );
+}
+
+/// `count` soft glints carried along the thread from `b` in to `a`, a
+/// pass every `1 / speed` seconds of `t`, fading in and out at the ends.
+/// `size` is in view points at zoom `z`; `seed` keeps threads out of step.
+#[allow(clippy::too_many_arguments)]
+fn pulses(
+    canvas: &mut Canvas,
+    [a, mid, b]: [[f64; 2]; 3],
+    count: usize,
+    speed: f64,
+    t: f64,
+    seed: f64,
+    color: Color,
+    f: f32,
+    size: f64,
+    z: f64,
+) {
+    let r = size / z;
+    for k in 0..count {
+        let gone = (k as f64 / count as f64 + seed + t * speed).fract();
+        let at = along(a, mid, b, 1. - gone);
+        let f = f * (gone * std::f64::consts::PI).sin().powf(0.7) as f32;
+        canvas.fill_gradient(
+            circle(at, r),
+            PathGradient::radial(
+                at32(at),
+                r as f32,
+                vec![
+                    GradientStop::new(0., alpha(color, f)),
+                    GradientStop::new(0.12, alpha(color, f * 0.6)),
+                    GradientStop::new(0.4, alpha(color, f * 0.15)),
+                    GradientStop::new(1., alpha(color, 0.)),
+                ],
+            ),
+            FillRule::NonZero,
+        );
+    }
 }
 
 fn circle(at: [f64; 2], r: f64) -> Path {
@@ -2694,36 +3044,71 @@ impl CanvasPainter for Painter {
             let bend = len * 0.12;
             let mid = [x / 2. - y / len * bend, y / 2. + x / len * bend];
             lines.extend(bent([0., 0.], mid, [x, y]));
-            let mut path = Path::builder();
-            path.move_to([0., 0.])
-                .quad_to([mid[0] as f32, mid[1] as f32], [x as f32, y as f32]);
             let on = near == Some(zone.region) || open == Some(zone.region);
+            let f = fade(zone.region) as f32;
             // To an area with nothing in it yet, a faint broken thread.
-            let (strength, stroke) = if zone.count == 0 {
-                (0.12, line(1.).dashed(vec![px(3.) as f32, px(4.) as f32]))
-            } else {
-                (0.22, line(1. + ((zone.count as f64).sqrt() * 0.3).min(2.)))
-            };
-            canvas.stroke(
-                path.build(),
-                alpha(text, (if on { 0.55 } else { strength }) * fade(zone.region) as f32),
-                stroke,
-            );
-        }
-        // Spokes: from each hub to its groups, and from each group to its
-        // items.
-        for c in &scene.clusters {
-            if c.node && seen(c.at, c.r) {
-                let [hx, hy] = hub_of(c.region);
-                lines.push(([hx, hy], c.at));
+            if zone.count == 0 {
                 let mut path = Path::builder();
-                path.move_to([hx as f32, hy as f32])
-                    .line_to([c.at[0] as f32, c.at[1] as f32]);
+                path.move_to([0., 0.])
+                    .quad_to([mid[0] as f32, mid[1] as f32], [x as f32, y as f32]);
                 canvas.stroke(
                     path.build(),
-                    alpha(text, 0.2 * fade(c.region) as f32),
-                    line(1.),
+                    alpha(text, (if on { 0.55 } else { 0.12 }) * f),
+                    line(1.).dashed(vec![px(3.) as f32, px(4.) as f32]),
                 );
+                continue;
+            }
+            // Heavier and brighter by you, narrowing out to the area, and
+            // carrying glints in toward you, quicker the more it holds.
+            let heavy = (zone.count as f64).sqrt();
+            let wide = 1. + (heavy * 0.3).min(2.);
+            let strength: f32 = if on { 0.55 } else { 0.22 };
+            let curve = [[0., 0.], mid, [x, y]];
+            strand(
+                canvas,
+                curve,
+                [wide * 1.8, wide * 0.6],
+                text,
+                [(strength * 1.6).min(0.65) * f, strength * 0.6 * f],
+                z,
+            );
+            pulses(
+                canvas,
+                curve,
+                if heavy > 3. { 3 } else { 2 },
+                (0.06 + heavy * 0.012).min(0.16),
+                t,
+                zone.region as usize as f64 * 0.37,
+                text,
+                (if on { 0.7 } else { 0.45 }) * f,
+                7. + wide * 2.,
+                z,
+            );
+        }
+        // Spokes: from each hub to its groups, narrowing outward, and in
+        // the area you're at or pointing to, carrying glints in to the hub.
+        for (k, c) in scene.clusters.iter().enumerate() {
+            if c.node && seen(c.at, c.r) {
+                let hub = hub_of(c.region);
+                lines.push((hub, c.at));
+                let f = fade(c.region) as f32;
+                let mid = [(hub[0] + c.at[0]) / 2., (hub[1] + c.at[1]) / 2.];
+                let curve = [hub, mid, c.at];
+                strand(canvas, curve, [1.8, 0.7], text, [0.3 * f, 0.12 * f], z);
+                if open == Some(c.region) || near == Some(c.region) {
+                    pulses(
+                        canvas,
+                        curve,
+                        1,
+                        0.11,
+                        t,
+                        k as f64 * 0.29,
+                        text,
+                        0.4 * f,
+                        7.,
+                        z,
+                    );
+                }
             }
         }
         // Items hang off their group by a faint spoke, only seen close up
@@ -2798,17 +3183,19 @@ impl CanvasPainter for Painter {
             }
             canvas.stroke(path.build(), alpha(me, 0.35 * dim), line(1.));
         }
-        canvas.fill_stroke(
-            circle([0., 0.], me_r),
-            alpha(mix(me, text, 0.15), 0.9 * dim),
-            FillRule::NonZero,
-            alpha(mix(me, text, 0.5), 0.9 * dim),
-            line(1.5),
+        pearl(
+            canvas,
+            ui,
+            [0., 0.],
+            me_r,
+            mix(me, text, 0.15),
+            0.95 * dim,
+            z,
         );
-        canvas.fill(
-            circle([0., 0.], me_r * 0.72),
-            alpha(mix(me, text, 0.35), 0.5 * dim),
-            FillRule::NonZero,
+        canvas.stroke(
+            circle([0., 0.], me_r),
+            alpha(mix(me, text, 0.5), 0.6 * dim),
+            line(1.),
         );
         if sp.hovered == Some(Target::Me) {
             canvas.stroke(circle([0., 0.], me_r + px(4.)), alpha(me, 0.9), line(2.));
@@ -2829,10 +3216,17 @@ impl CanvasPainter for Painter {
                     line(1.).dashed(vec![px(3.) as f32, px(5.) as f32]),
                 );
                 let hub = color(ui, Tint::Plain);
-                canvas.fill_stroke(
+                pearl(
+                    canvas,
+                    ui,
+                    at,
+                    r,
+                    mix(hub, raised, 0.7),
+                    if on { 0.9 } else { 0.55 },
+                    z,
+                );
+                canvas.stroke(
                     circle(at, r),
-                    alpha(mix(hub, raised, 0.85), if on { 0.9 } else { 0.6 }),
-                    FillRule::NonZero,
                     alpha(hub, if on { 0.95 } else { 0.55 }),
                     line(1.).dashed(vec![px(3.) as f32, px(3.) as f32]),
                 );
@@ -2856,13 +3250,28 @@ impl CanvasPainter for Painter {
             } else {
                 line(1.)
             };
-            canvas.fill_stroke(
-                circle(zone.at, size),
-                alpha(mix(hub, raised, if dormant { 0.85 } else { 0.6 }), f),
-                FillRule::NonZero,
-                alpha(hub, 0.9 * f),
-                edge,
-            );
+            if dormant {
+                canvas.fill_stroke(
+                    circle(zone.at, size),
+                    alpha(mix(hub, raised, 0.85), f),
+                    FillRule::NonZero,
+                    alpha(hub, 0.9 * f),
+                    edge,
+                );
+            } else {
+                let seed = REGIONS.iter().position(|r| *r == zone.region).unwrap_or(0);
+                hub_glass(
+                    canvas,
+                    ui,
+                    zone.at,
+                    size,
+                    mix(hub, raised, 0.45),
+                    seed,
+                    t,
+                    f,
+                    z,
+                );
+            }
             if near == Some(zone.region) || open == Some(zone.region) {
                 let hue = ui.color(zone.region.hue());
                 canvas.stroke(circle(zone.at, size + px(4.)), alpha(hue, 0.9), line(1.5));
@@ -2877,20 +3286,17 @@ impl CanvasPainter for Painter {
             }
             let tint = color(ui, c.tint);
             let f = fade(c.region) as f32;
-            canvas.fill_stroke(
-                circle(c.at, sub_r),
-                alpha(
-                    mix(
-                        tint,
-                        raised,
-                        if matches!(c.tint, Tint::Plain) { 0.6 } else { 0.2 },
-                    ),
-                    f,
-                ),
-                FillRule::NonZero,
-                alpha(tint, 0.9 * f),
-                line(1.),
+            let body = mix(
+                tint,
+                raised,
+                if matches!(c.tint, Tint::Plain) {
+                    0.5
+                } else {
+                    0.2
+                },
             );
+            pearl(canvas, ui, c.at, sub_r, body, f, z);
+            canvas.stroke(circle(c.at, sub_r), alpha(tint, 0.45 * f), line(1.));
         }
         // The items, with rings for what's hovered, open, linked, or the
         // keyboard's.
@@ -2931,19 +3337,43 @@ impl CanvasPainter for Painter {
                 if c.sure < 0.6 {
                     edge = edge.dashed(vec![px(3.) as f32, px(2.) as f32]);
                 }
-                // A memory is filled with how it felt; anything else is
-                // mostly its edge.
-                let body = match c.tint {
-                    Tint::Posture(_) => 0.15,
-                    Tint::Plain => 0.6,
-                };
-                canvas.fill_stroke(
-                    shape,
-                    alpha(mix(tint, raised, body), dim),
-                    FillRule::NonZero,
-                    alpha(tint, 0.9 * dim),
-                    edge,
-                );
+                // A memory is a small crystal in how it felt, a note a lit
+                // page, anything else a pearl.
+                match (&c.thing, c.tint) {
+                    (_, Tint::Posture(p)) => {
+                        gem(canvas, ui, at, cr, p, i, t, dim, z);
+                        if c.sure < 0.6 {
+                            canvas.stroke(circle(at, cr), alpha(tint, 0.6 * dim), edge);
+                        }
+                    }
+                    (Thing::Note(_), _) => {
+                        let white = Color::rgba(1., 1., 1., 1.);
+                        let black = Color::rgba(0., 0., 0., 1.);
+                        let body = mix(tint, raised, 0.5);
+                        let corner =
+                            |k: f64| at32([at[0] + LIGHT[0] * cr * k, at[1] + LIGHT[1] * cr * k]);
+                        if cr * z * 2. >= DETAIL {
+                            shadow(canvas, at, cr, 0.3 * dim);
+                        }
+                        canvas.fill_gradient(
+                            shape.clone(),
+                            PathGradient::linear(
+                                corner(1.),
+                                corner(-1.),
+                                vec![
+                                    GradientStop::new(0., alpha(mix(body, white, 0.35), dim)),
+                                    GradientStop::new(1., alpha(mix(body, black, 0.35), dim)),
+                                ],
+                            ),
+                            FillRule::NonZero,
+                        );
+                        canvas.stroke(shape, alpha(tint, 0.6 * dim), edge);
+                    }
+                    _ => {
+                        pearl(canvas, ui, at, cr, mix(tint, raised, 0.5), dim, z);
+                        canvas.stroke(shape, alpha(tint, 0.5 * dim), edge);
+                    }
+                }
             }
             let open = reading == Some(i);
             if !open && (picked == Some(i) || hover_chip == Some(i) || lit.contains(&i)) {
