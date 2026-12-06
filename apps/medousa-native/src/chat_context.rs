@@ -121,7 +121,8 @@ struct Context {
     /// This device's workshop choice per chat, per connected workshop.
     picks: BTreeMap<String, BTreeMap<String, ExecutionTargetSelection>>,
     store: Option<Arc<Store>>,
-    chips: Option<Chips>,
+    /// Each chat tab has its own line under its composer, by that line.
+    chips: HashMap<Entity, Chips>,
     shown: String,
 }
 
@@ -205,12 +206,20 @@ pub(super) fn mount(world: &mut World, parent: Entity) -> Entity {
     for e in [project.root, dot, workshop.root] {
         world.insert(e, Hidden);
     }
-    state(world).chips = Some(Chips {
-        project,
-        dot,
-        workshop,
-    });
+    state(world).chips.insert(
+        row,
+        Chips {
+            project,
+            dot,
+            workshop,
+        },
+    );
     row
+}
+/// The line under the composer of the chat tab in front.
+fn chips(world: &World) -> Option<Chips> {
+    let row = world.resource::<Ui>()?.context_line;
+    world.resource::<Context>()?.chips.get(&row).copied()
 }
 /// Caption-sized and secondary, so the line reads as context under the card
 /// rather than a second toolbar.
@@ -363,7 +372,21 @@ pub(crate) fn drain_commands(world: &mut World) -> Vec<Command> {
 
 /// Keep the pickers on the composer's chat, and read it once it changes.
 pub(super) fn sync(world: &mut World) {
-    let Some(chips) = world.resource::<Context>().and_then(|c| c.chips) else {
+    // A closed chat tab took its line with it.
+    let gone: Vec<Entity> = world
+        .resource::<Context>()
+        .map(|c| {
+            c.chips
+                .keys()
+                .copied()
+                .filter(|r| !world.is_alive(*r))
+                .collect()
+        })
+        .unwrap_or_default();
+    for row in gone {
+        state(world).chips.remove(&row);
+    }
+    let Some(chips) = chips(world) else {
         return;
     };
     let session = current(world);
@@ -394,7 +417,11 @@ pub(super) fn sync(world: &mut World) {
     let shows_workshop = session.is_some() && worth_showing(c, pick.as_ref());
     let workshop = workshop_label(c, pick.as_ref());
     let lost = unavailable(c, pick.as_ref());
-    let shown = format!("{project:?}|{saving}|{coder}|{bound}|{shows_workshop}|{workshop}|{lost}");
+    // Another tab's line was drawn for another chat.
+    let shown = format!(
+        "{:?}|{project:?}|{saving}|{coder}|{bound}|{shows_workshop}|{workshop}|{lost}",
+        chips.project.root
+    );
     if c.shown == shown {
         return;
     }
@@ -457,10 +484,7 @@ pub(super) fn action(world: &mut World, intent: &HostIntent) -> bool {
 }
 
 fn open_projects(world: &mut World) {
-    let (Some(session), Some(chips)) = (
-        current(world),
-        world.resource::<Context>().and_then(|c| c.chips),
-    ) else {
+    let (Some(session), Some(chips)) = (current(world), chips(world)) else {
         return;
     };
     // Read again, so a project made elsewhere shows up.
@@ -509,10 +533,7 @@ fn open_projects(world: &mut World) {
     crate::menus::open_below(world, chips.project.root, menu);
 }
 fn open_workshops(world: &mut World) {
-    let (Some(session), Some(chips)) = (
-        current(world),
-        world.resource::<Context>().and_then(|c| c.chips),
-    ) else {
+    let (Some(session), Some(chips)) = (current(world), chips(world)) else {
         return;
     };
     let owner = workshop(world);
@@ -692,6 +713,28 @@ fn projects(value: &serde_json::Value) -> Vec<Project> {
         .collect()
 }
 
+/// What the workshop says `session` is bound to, as a test sees it arrive.
+#[cfg(test)]
+pub(super) fn loaded_for_test(world: &mut World, session: &str, work: Option<&str>) {
+    apply(
+        world,
+        Update {
+            command: Command {
+                session: session.into(),
+                operation: Operation::Load,
+            },
+            result: Ok(Payload::Loaded {
+                work: Ok(work.map(Into::into)),
+                inventory: None,
+                projects: Ok(vec![Project {
+                    id: "w1".into(),
+                    title: "medousa".into(),
+                    updated: String::new(),
+                }]),
+            }),
+        },
+    );
+}
 pub(crate) fn apply(world: &mut World, update: Update) {
     let c = state(world);
     let session = update.command.session;

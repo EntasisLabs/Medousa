@@ -90,7 +90,7 @@ fn app() -> App {
     app
 }
 fn chips(app: &App) -> Chips {
-    app.world().resource::<Context>().unwrap().chips.unwrap()
+    super::chips(app.world()).unwrap()
 }
 fn label(app: &App, h: ControlHandle) -> String {
     app.world().get::<Label>(h.label).unwrap().text.clone()

@@ -174,6 +174,8 @@ impl Model {
 #[derive(Clone, Copy)]
 struct Ui {
     content: Entity,
+    /// The line under this view's composer: its project and workshop.
+    context_line: Entity,
     sidebar: Entity,
     details: Entity,
     filter_row: Entity,
@@ -929,6 +931,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     world.insert(presence_tail, Hidden);
     Ui {
         content: parent,
+        context_line,
         presence_tail,
         sidebar,
         details,
