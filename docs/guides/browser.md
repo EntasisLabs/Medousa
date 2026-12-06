@@ -55,9 +55,10 @@ existing navigation editor.
 
   Closing the tab in front brings forward the one that took its place.
 - Hovering or clicking the toolbar leaves the page in place: button hints
-  appear beside their buttons, and clicking the address keeps the page until
-  you start typing. Menus and hints that reach over the page, such as a tab's
+  appear beside their buttons, and clicking the address keeps the page.
+  Menus, hints and suggestions that reach over the page, such as a tab's
   menu, are drawn on top of it, so the page stays up while you use them.
+  Clicking into the page closes an open menu.
 - Tabs keep their page state when switching destinations.
 - <a id="browse-beside-a-chat-or-review"></a>**Browse beside a chat or
   review.** In **Workspace**, split a pane and choose **Browser** from **Open
@@ -85,12 +86,16 @@ existing navigation editor.
   Medousa's reading text.
 - Your tabs come back after quitting. Each one loads when you first show it,
   so reopening Medousa doesn't load them all at once.
-- As you type in the address, suggestions appear in place of the page: going
-  to the address or searching for what you typed first, then tabs already
-  open (**Switch to tab**), then pages from your history. Use **↑** / **↓** to
-  choose and **Enter** to open; **Esc** returns to the page.
-- A new tab, or the address with nothing typed yet, shows the sites you visit
-  most and up to five recently closed tabs. **Clear history** forgets both.
+- As you type in the address, suggestions drop down from it over the page,
+  which stays in place behind them: going to the address or searching for
+  what you typed first, then tabs already open (**Switch to tab**), then pages
+  from your history. Use **↑** / **↓** to choose and **Enter** to open, or
+  click one; **Esc** puts the address back, and clicking into the page closes
+  them. They follow your look in **Settings → Preferences**, like Medousa's
+  menus: frosted over the page when menus are frosted, solid when they are
+  solid or when the system asks for reduced transparency.
+- A new tab shows the sites you visit most and up to five recently closed
+  tabs. **Clear history** forgets both.
 - History, open tabs and closed tabs are kept only on this device, in
   Medousa's config folder (`native-browser.json`). They are never sent to a
   workshop. Up to 1,000 pages are kept, oldest let go first.

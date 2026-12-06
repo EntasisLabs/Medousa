@@ -126,6 +126,11 @@ struct State {
     start_key: String,
     /// The start view covers the page.
     shown: bool,
+    /// The address's box, and the suggestions that drop down from it over
+    /// the page while you type.
+    field: Entity,
+    drop: Entity,
+    dropped: bool,
     /// What was typed in the address, kept while a suggestion has the keys.
     typed: String,
     /// The suggestions offered, and the one Enter takes.
@@ -291,7 +296,7 @@ pub fn mount(w: &mut World, parent: Entity) {
     set_parent(w, spacer, bar);
     let address_frame = w.spawn((Layout {
         width: Size::Fill,
-        height: Size::Px(32.),
+        height: Size::Px(FIELD_HEIGHT),
         gap: 2.,
         ..Layout::row()
     },));
@@ -311,28 +316,35 @@ pub fn mount(w: &mut World, parent: Entity) {
     );
     let color = crate::native_style::color(w, crate::native_style::stroke());
     w.insert(address_frame, Border { color, width: 1. });
-    let site = w.spawn((
-        Layout {
-            width: Size::Px(28.),
-            height: Size::Fill,
-            ..Layout::column()
-        },
-        Label::new(Icon::Search.scalar().to_string()),
-        LabelBox::CONTENT,
-        rndr_ui::UiStyle {
-            foreground: Some(crate::native_style::secondary().into()),
-            typography: Some(Typography::Caption),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, site, address_frame);
+    // The mark sits centred in its own slot inside the box.
+    let slot = w.spawn((Layout {
+        width: Size::Px(32.),
+        height: Size::Fill,
+        ..Layout::column()
+    },));
+    set_parent(w, slot, address_frame);
     w.insert(
-        site,
+        slot,
         Align {
             items: Items::Center,
             justify: Justify::Center,
         },
     );
+    let site = w.spawn((
+        Layout {
+            width: Size::Px(SITE_MARK),
+            height: Size::Px(SITE_MARK),
+            ..Layout::column()
+        },
+        Label::new(Icon::Search.scalar().to_string()),
+        LabelBox::CONTENT,
+        crate::native_style::IconSize(SITE_MARK),
+        rndr_ui::UiStyle {
+            foreground: Some(crate::native_style::secondary().into()),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, site, slot);
     let address = w.spawn((
         Layout {
             width: Size::Fill,
@@ -355,6 +367,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         .cloned()
         .unwrap_or_default();
     w.insert(address, theme.typography(Typography::Label));
+    let drop = suggestions_popup(w, address_frame);
     let zoom = button(w, address_frame, "100%", Action::Zoom(0), 0x42520009, 52.);
     w.insert(zoom, Hidden);
     w.insert(
@@ -425,6 +438,9 @@ pub fn mount(w: &mut World, parent: Entity) {
         start,
         start_key: String::new(),
         shown: true,
+        field: address_frame,
+        drop,
+        dropped: false,
         typed: String::new(),
         picks: Vec::new(),
         pick: 0,
@@ -443,6 +459,11 @@ pub fn mount(w: &mut World, parent: Entity) {
     });
     sync(w);
 }
+/// Text fields keep RNDR's own insets and need this height to show a
+/// line whole, descenders included.
+const FIELD_HEIGHT: f32 = 36.;
+/// The padlock, warning or search mark in the address.
+const SITE_MARK: f32 = 14.;
 /// Find in page: a field, what the search found, and the way through it.
 /// Hidden until ⌘F.
 fn find_bar(w: &mut World, root: Entity) -> (Entity, Entity, Entity) {
@@ -459,7 +480,7 @@ fn find_bar(w: &mut World, root: Entity) -> (Entity, Entity, Entity) {
     w.insert(bar, Hidden);
     let frame = w.spawn((Layout {
         width: Size::Px(260.),
-        height: Size::Px(32.),
+        height: Size::Px(FIELD_HEIGHT),
         ..Layout::row()
     },));
     set_parent(w, frame, bar);
@@ -1107,14 +1128,50 @@ fn suggestions(
     }
     out
 }
-/// Shows or hides the start view, and rebuilds it when what it shows changed.
+/// The suggestions under the address: a popup that leaves the keys with
+/// the field, as a combo box's list does, and paints over the page.
+fn suggestions_popup(w: &mut World, field: Entity) -> Entity {
+    let drop = w.spawn((
+        Layout {
+            width: Size::Px(480.),
+            padding: 4.,
+            gap: 2.,
+            ..Layout::column()
+        },
+        Hidden,
+        PassivePopup,
+        Layer(10),
+        rndr_ui::UiStyle {
+            background: Some(rndr_ui::Token::Overlay.into()),
+            corner: Some(rndr_ui::Corner::Overlay),
+            ..Default::default()
+        },
+        Semantics {
+            name: Some("Address suggestions".into()),
+            ..Default::default()
+        },
+    ));
+    w.insert(
+        drop,
+        AnchoredPopup {
+            anchor: field,
+            max_height: 420.,
+            closed: |_, _| {},
+        },
+    );
+    drop
+}
+/// Shows or hides the start view and the suggestions, and rebuilds them
+/// when what they show changed.
 fn start_view(w: &mut World, s: &mut State) {
     let focus = w.resource::<Focus>().and_then(|f| f.entity);
     let in_address = focus == Some(s.address);
-    let within = in_address || focus.is_some_and(|f| crate::surfaces::descendant(w, f, s.start));
+    let within = in_address
+        || focus.is_some_and(|f| {
+            crate::surfaces::descendant(w, f, s.start) || crate::surfaces::descendant(w, f, s.drop)
+        });
     let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
     let empty = t.url.is_empty();
-    let page = (!empty).then(|| site_name(&t.url));
     if in_address {
         let typed = w
             .get::<Label>(s.address)
@@ -1129,25 +1186,35 @@ fn start_view(w: &mut World, s: &mut State) {
         s.typed.clear();
         s.pick = 0;
     }
-    // On a page, the page stays until you type: clicking the address alone
-    // doesn't swap it away.
-    let edited = s.typed != t.url;
-    s.shown = empty || (within && edited);
-    if s.shown {
-        w.remove::<Hidden>(s.start);
-    } else {
-        w.insert(s.start, Hidden);
-        s.start_key.clear();
-        s.picks.clear();
-        return;
-    }
     // What was typed only counts while it is the address's own: a page's
     // own address in the field is not a search.
-    let typed = if within && Some(s.typed.as_str()) != Some(t.url.as_str()) {
+    let typed = if within && s.typed != t.url {
         s.typed.trim().to_owned()
     } else {
         String::new()
     };
+    // The start view stands in for an empty tab. Suggestions drop down from
+    // the address over whatever is in front, so the page stays up.
+    s.shown = empty;
+    s.dropped = !typed.is_empty();
+    if s.shown {
+        w.remove::<Hidden>(s.start);
+    } else {
+        w.insert(s.start, Hidden);
+    }
+    if s.dropped {
+        let width = w.get::<Rect>(s.field).map_or(480., |r| r.w.max(240.));
+        let layout = w.get_mut::<Layout>(s.drop).unwrap();
+        if layout.width != Size::Px(width) {
+            layout.width = Size::Px(width);
+        }
+        w.remove::<Hidden>(s.drop);
+        // Menus' own look: the theme's overlay fill and frost, its edge and
+        // shadow. Kept up every frame so a change of look reaches it.
+        rndr_ui::paint_overlay(w, s.drop, rndr_ui::OverlayChrome::default());
+    } else if !w.has::<Hidden>(s.drop) {
+        w.insert(s.drop, Hidden);
+    }
     let remembered = w.resource::<Remembered>();
     let (history_len, last) = remembered.map_or((0, 0), |r| {
         (
@@ -1157,46 +1224,28 @@ fn start_view(w: &mut World, s: &mut State) {
     });
     let titles: String = s.tabs.iter().map(|t| t.title.as_str()).collect();
     let key = format!(
-        "{typed}|{}|{history_len}|{last}|{}|{titles}|{page:?}",
+        "{typed}|{}|{history_len}|{last}|{}|{titles}|{}",
         s.pick,
-        s.closed.len()
+        s.closed.len(),
+        s.shown
     );
     if key == s.start_key {
         return;
     }
     s.start_key = key;
     clear(w, s.start);
+    clear(w, s.drop);
     s.picks.clear();
     let history = w
         .resource::<Remembered>()
         .map(|r| r.memory.clone())
         .unwrap_or_default();
-    if !typed.is_empty() {
+    if s.dropped {
         let found = suggestions(s, &history, &typed);
-        let outer = w.spawn((Layout {
-            width: Size::Fill,
-            height: Size::Fill,
-            padding: 16.,
-            ..Layout::column()
-        },));
-        set_parent(w, outer, s.start);
-        w.insert(
-            outer,
-            Align {
-                items: Items::Center,
-                ..Default::default()
-            },
-        );
-        let list = w.spawn((Layout {
-            width: Size::Px(680.),
-            gap: 2.,
-            ..Layout::column()
-        },));
-        set_parent(w, list, outer);
         if found.is_empty() {
             let note = rndr_ui::text(
                 w,
-                list,
+                s.drop,
                 "Only web addresses open here.",
                 Typography::Secondary,
             )
@@ -1207,7 +1256,7 @@ fn start_view(w: &mut World, s: &mut State) {
             let id = 0x4254_0000 + i as u64;
             let h = rndr_ui::controls::NavigationRow::mount(
                 w,
-                list,
+                s.drop,
                 UiId(id),
                 ButtonProps::new(
                     format!("{}  {title}", icon.scalar()),
@@ -1232,6 +1281,8 @@ fn start_view(w: &mut World, s: &mut State) {
             hook(w, h.root, Action::Pick(i));
             s.picks.push(pick);
         }
+    }
+    if !s.shown {
         return;
     }
     let l = crate::native_style::landing(
@@ -1239,10 +1290,7 @@ fn start_view(w: &mut World, s: &mut State) {
         s.start,
         Icon::Globe,
         "Where to?",
-        &match &page {
-            Some(site) => format!("Type an address or a search. Esc goes back to {site}."),
-            None => "Type an address, or anything to search the web.".into(),
-        },
+        "Type an address, or anything to search the web.",
     );
     for (i, v) in history.most_visited(8).into_iter().enumerate() {
         let id = 0x4255_0000 + i as u64;
@@ -1452,7 +1500,7 @@ fn in_find(w: &World) -> bool {
 /// Suggestions are up and the address has the keys.
 fn choosing(w: &World) -> bool {
     w.resource::<State>().is_some_and(|s| {
-        s.shown
+        s.dropped
             && !s.picks.is_empty()
             && w.resource::<Focus>().and_then(|f| f.entity) == Some(s.address)
     })
@@ -1854,7 +1902,6 @@ fn sync(w: &mut World) {
             s.site,
             rndr_ui::UiStyle {
                 foreground: Some(tone.into()),
-                typography: Some(Typography::Caption),
                 ..Default::default()
             },
         );
@@ -2084,6 +2131,7 @@ impl Host {
         let rect = w.get::<Rect>(s.viewport).copied().unwrap_or_default();
         let mut prompted = false;
         let mut opened = Vec::new();
+        let mut page_took_keys = false;
         // Popups that reach over the page are painted above it, so it stays
         // up while you use a menu or read a hint. If they can't be painted,
         // the page steps away for them as before.
@@ -2180,6 +2228,9 @@ impl Host {
                             s.dirty = true;
                         }
                     }
+                    BrowserEvent::Focused(true) if visible && *id == s.active => {
+                        page_took_keys = true;
+                    }
                     BrowserEvent::NewWindow { url } => {
                         // Only the page you're looking at opens tabs.
                         if visible && *id == s.active {
@@ -2242,6 +2293,9 @@ impl Host {
                 }
             }
         }
+        if page_took_keys {
+            page_clicked(w, &mut s);
+        }
         for (from, url) in opened {
             if open_beside(&mut s, from, &url).is_some() {
                 let address = s.address;
@@ -2259,6 +2313,24 @@ impl Host {
         } else {
             500
         }))
+    }
+}
+#[cfg(all(target_os = "macos", feature = "native-browser"))]
+/// You clicked into the page: the address or find field lets go of the
+/// keys, which closes the suggestions, and an open menu closes as a click
+/// anywhere else outside it would.
+fn page_clicked(w: &mut World, s: &mut State) {
+    let focus = w.resource::<Focus>().and_then(|f| f.entity);
+    if focus.is_some_and(|f| {
+        crate::surfaces::descendant(w, f, s.root) || crate::surfaces::descendant(w, f, s.drop)
+    }) {
+        w.resource_mut::<Focus>().unwrap().entity = None;
+        s.dirty = true;
+    }
+    for e in w.entities_with::<AnchoredPopup>() {
+        if !w.has::<Hidden>(e) && !w.has::<PassivePopup>(e) {
+            close_popup(w, e, false);
+        }
     }
 }
 #[cfg(not(all(target_os = "macos", feature = "native-browser")))]
@@ -3080,6 +3152,40 @@ mod tests {
         assert_eq!((s.tabs.len(), s.active), (1, 2));
     }
     #[test]
+    #[ignore = "GPU capture of the suggestions"]
+    fn suggestions_visual_acceptance() {
+        let mut app = paged(&["https://www.rust-lang.org/", "https://docs.rs/"]);
+        if let Some(r) = app.world_mut().resource_mut::<Remembered>() {
+            r.memory
+                .visit("https://www.rust-lang.org/learn", "Learn Rust", 1);
+            r.memory.visit("https://rustup.rs/", "rustup", 2);
+        }
+        let address = app.world().resource::<State>().unwrap().address;
+        let _ = request_focus(app.world_mut(), address);
+        app.update();
+        replace_field_text(app.world_mut(), address, "rust");
+        app.update();
+        crate::ui::visual_tests::render_dark(&mut app, "browser-suggestions");
+    }
+    #[test]
+    #[ignore = "GPU capture of the address"]
+    fn address_visual_acceptance() {
+        let mut app = paged(&["https://www.google.com/search?q=google"]);
+        crate::ui::visual_tests::render_dark(&mut app, "browser-address-rest");
+        let address = app.world().resource::<State>().unwrap().address;
+        let _ = request_focus(app.world_mut(), address);
+        app.update();
+        crate::ui::visual_tests::render_dark(&mut app, "browser-address");
+        for name in ["browser-address-rest", "browser-address"] {
+            let path = format!("verification/{name}.png");
+            let image = image::open(&path).unwrap();
+            let bar = image.crop_imm(60, 40, 1140, 60);
+            bar.resize(1140 * 3, 60 * 3, image::imageops::FilterType::Nearest)
+                .save(&path)
+                .unwrap();
+        }
+    }
+    #[test]
     #[ignore = "GPU capture of the tab menu"]
     fn tab_menu_visual_acceptance() {
         let mut app = paged(&["https://one.test/", "https://two.test/"]);
@@ -3250,18 +3356,53 @@ mod tests {
         assert!(titled(w, w.resource::<State>().unwrap()));
     }
     #[test]
-    fn clicking_the_address_keeps_the_page_until_you_type() {
+    fn typing_drops_suggestions_over_the_page() {
         let mut app = paged(&["https://one.test/"]);
         let w = app.world_mut();
         w.resource_mut::<Focus>().unwrap().entity = None;
         sync(w);
-        assert!(!w.resource::<State>().unwrap().shown);
-        let address = w.resource::<State>().unwrap().address;
-        request_focus(w, address);
+        let s = w.resource::<State>().unwrap().clone();
+        assert!(!s.shown && !s.dropped);
+        assert!(w.has::<Hidden>(s.drop));
+        request_focus(w, s.address);
         sync(w);
-        assert!(!w.resource::<State>().unwrap().shown);
-        replace_field_text(w, address, "rust");
+        let now = w.resource::<State>().unwrap();
+        assert!(!now.shown && !now.dropped, "clicking the address alone");
+        replace_field_text(w, s.address, "rust");
+        sync(w);
+        let now = w.resource::<State>().unwrap();
+        // The page stays; the suggestions hang from the address over it,
+        // keeping the keys with the field.
+        assert!(!now.shown && now.dropped);
+        assert!(!now.picks.is_empty());
+        assert!(!w.has::<Hidden>(s.drop));
+        assert!(w.has::<PassivePopup>(s.drop));
+        assert_eq!(w.get::<AnchoredPopup>(s.drop).unwrap().anchor, s.field);
+        assert!(choosing(w));
+        assert!(!occluded(w));
+        // An empty tab keeps its start view behind them.
+        perform(w, Action::New);
         sync(w);
         assert!(w.resource::<State>().unwrap().shown);
+    }
+    #[cfg(all(target_os = "macos", feature = "native-browser"))]
+    #[test]
+    fn clicking_into_the_page_closes_the_suggestions() {
+        let mut app = paged(&["https://one.test/"]);
+        let w = app.world_mut();
+        let address = w.resource::<State>().unwrap().address;
+        // Focusing the address shows the whole of it first.
+        request_focus(w, address);
+        sync(w);
+        replace_field_text(w, address, "rust");
+        sync(w);
+        assert!(w.resource::<State>().unwrap().dropped);
+        let mut s = w.resource::<State>().unwrap().clone();
+        page_clicked(w, &mut s);
+        w.insert_resource(s);
+        sync(w);
+        let s = w.resource::<State>().unwrap();
+        assert!(!s.dropped && s.picks.is_empty());
+        assert!(w.has::<Hidden>(s.drop));
     }
 }
