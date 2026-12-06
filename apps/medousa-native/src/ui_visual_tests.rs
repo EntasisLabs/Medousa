@@ -1326,7 +1326,7 @@ fn icon_buttons_are_one_square_shape_with_a_centred_glyph() {
             assert_eq!((l.w, l.h), (visual::ACTION_ICON, visual::ACTION_ICON));
             let name = w.get::<Semantics>(root).and_then(|s| s.name.as_deref());
             if r.w >= 24. && name != Some("Send message") {
-                let size = if name == Some("Customize navigation") {
+                let size = if matches!(name, Some("Customize navigation" | "Your profile")) {
                     crate::surfaces::NAV_TARGET
                 } else {
                     visual::ACTION_SIZE

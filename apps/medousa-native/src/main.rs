@@ -25,6 +25,7 @@ mod navigation;
 mod notes;
 mod peer_management;
 mod peers;
+mod profile;
 mod provider_timeline;
 mod reviews;
 mod routing;

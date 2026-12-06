@@ -26,6 +26,7 @@ pub enum Command {
     PeerManagement(crate::peer_management::Command),
     Workshop(crate::ui::workshop_status::Command),
     ChatContext(crate::ui::chat_context::Command),
+    Profile(crate::profile::Command),
 }
 #[derive(Clone)]
 struct Stamp {
@@ -45,6 +46,7 @@ enum Update {
     PeerManagement(crate::peer_management::Update),
     Workshop(crate::ui::workshop_status::Update),
     ChatContext(crate::ui::chat_context::Update),
+    Profile(crate::profile::Update),
     Preview(media_preview::PreviewUpdate),
     Artifact(crate::artifact_preview::Update),
     Library(crate::artifacts::Update),
@@ -124,6 +126,7 @@ impl Auxiliary {
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
                     Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
                     Command::Calendar(c)=>Ok(Update::Calendar(crate::calendar::execute(&client,c).await)),
+                    Command::Profile(c)=>Ok(Update::Profile(crate::profile::execute(&client,c).await)),
                     Command::Create(c)=>Ok(Update::Create(crate::create::execute(&client,c).await)),
                     Command::Settings(c)=>Ok(Update::Settings(crate::settings::execute(&client,c).await)),
                     Command::Note(c)=>Ok(Update::Note(crate::notes::execute(&client,c).await)),
@@ -175,6 +178,7 @@ pub fn tick(world: &mut World) {
             Update::Workshop(u) => crate::ui::workshop_status::apply(world, u),
             Update::ChatContext(u) => crate::ui::chat_context::apply(world, u),
             Update::Calendar(u) => crate::calendar::apply(world, u),
+            Update::Profile(u) => crate::profile::apply(world, u),
             Update::Create(u) => crate::create::apply(world, u),
             Update::Settings(u) => crate::settings::apply(world, u),
             Update::Note(u) => crate::notes::apply(world, u),
@@ -324,6 +328,15 @@ pub fn dispatch(world: &mut World) {
         .map(Command::Workshop),
     )
     .chain(
+        (if available(world, crate::surfaces::SurfaceId::Settings) {
+            crate::profile::take_commands(world)
+        } else {
+            vec![]
+        })
+        .into_iter()
+        .map(Command::Profile),
+    )
+    .chain(
         (if available(world, crate::surfaces::SurfaceId::Peers) {
             crate::peer_management::take_commands(world)
         } else {
@@ -426,7 +439,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             Command::Code(_) => Some(V::Code),
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),
-            Command::Settings(_) | Command::Workshop(_) => Some(V::Settings),
+            Command::Settings(_) | Command::Workshop(_) | Command::Profile(_) => Some(V::Settings),
             Command::Peers(_) | Command::PeerManagement(_) => Some(V::Peers),
             _ => None,
         };

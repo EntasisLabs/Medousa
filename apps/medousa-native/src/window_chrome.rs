@@ -672,10 +672,13 @@ pub fn polish(world: &mut World) {
         frame_wake(world).wake();
     }
     let active = crate::surfaces::active(world);
-    let destination_name = crate::surfaces::DESTINATIONS
-        .iter()
-        .find(|(id, _, _)| *id == active)
-        .map_or("Bot chat", |(_, _, name)| *name);
+    let destination_name = match active {
+        crate::surfaces::SurfaceId::Profile => "You",
+        _ => crate::surfaces::DESTINATIONS
+            .iter()
+            .find(|(id, _, _)| *id == active)
+            .map_or("Bot chat", |(_, _, name)| *name),
+    };
     let nav_name = match active {
         crate::surfaces::SurfaceId::Chat => "Chats",
         crate::surfaces::SurfaceId::Code => "Explorer",

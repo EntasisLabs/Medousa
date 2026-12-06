@@ -1,0 +1,699 @@
+//! The profile's retained view: a header with who the person is, a field to
+//! tell Medousa something, the shelves of what it knows, recent memories, and
+//! a card beside them for whatever is selected.
+use super::*;
+use crate::{
+    menus::Menu,
+    native_style::{self as style, ROW_HEIGHT},
+    surfaces::{NAV_RADIUS, NAV_TARGET},
+};
+use rndr_ui::{
+    Avatar, AvatarProps, ProgressBar, Typography, UiId, UiStyle,
+    controls::{ButtonProps, NavigationMeta, NavigationRow},
+};
+
+const RAIL_AVATAR: f32 = 28.;
+const HEADER_AVATAR: f32 = 56.;
+const SIDE: f32 = 320.;
+const PAGE: f32 = 640.;
+
+fn node(w: &mut World, p: Entity, l: Layout) -> Entity {
+    let e = w.spawn((l,));
+    set_parent(w, e, p);
+    e
+}
+fn text(w: &mut World, p: Entity, s: &str, k: Typography) -> Entity {
+    let e = rndr_ui::text(w, p, s, k).unwrap();
+    w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Wrap;
+    e
+}
+fn quiet(w: &mut World, e: Entity) {
+    w.insert(
+        e,
+        UiStyle {
+            foreground: Some(style::secondary().into()),
+            ..Default::default()
+        },
+    );
+}
+fn act(s: &mut State, a: Action) -> u64 {
+    let id = next();
+    s.actions.insert(id, a);
+    id
+}
+
+/// The avatar button at the rail's foot, and the face it draws in.
+pub(super) fn avatar(w: &mut World, rail: Entity) -> (Entity, Entity, Entity) {
+    let h = crate::bots::rail_button(w, rail, OPEN, "Your profile", Icon::User, true);
+    w.insert(
+        h.root,
+        Semantics {
+            name: Some("Your profile".into()),
+            ..Default::default()
+        },
+    );
+    let wash = node(w, h.root, Layout::column());
+    w.insert(wash, Absolute::fill(0.));
+    style::plane(w, wash, rndr_ui::Token::Accent);
+    w.insert(wash, Opacity(crate::theme::NAV_SELECTION_TINT));
+    w.insert(wash, Radius(NAV_RADIUS));
+    w.insert(wash, IgnorePointer);
+    w.insert(wash, Hidden);
+    // The wash sits under everything else in the button.
+    if let Some(children) = w.get_mut::<Children>(h.root) {
+        children.list.retain(|c| *c != wash);
+        children.list.insert(0, wash);
+    }
+    let face = node(
+        w,
+        h.root,
+        Layout {
+            width: Size::Px(RAIL_AVATAR),
+            height: Size::Px(RAIL_AVATAR),
+            ..Layout::column()
+        },
+    );
+    w.insert(
+        face,
+        Absolute {
+            left: Some((NAV_TARGET - RAIL_AVATAR) / 2.),
+            top: Some((NAV_TARGET - RAIL_AVATAR) / 2.),
+            ..Default::default()
+        },
+    );
+    w.insert(face, IgnorePointer);
+    (h.root, face, h.label)
+}
+
+/// Initials once the name is known, the person glyph until then; a wash
+/// while the profile is in front.
+pub(super) fn avatar_sync(w: &mut World, s: &mut State, active: bool) {
+    let name = s.name();
+    let key = name.clone().map(|n| (n, active));
+    if s.drawn == key && s.drawn.is_some() {
+        return;
+    }
+    let children = children_of(w, s.avatar);
+    let (wash, glyph) = (children.first().copied(), Some(s.glyph));
+    if let Some(wash) = wash {
+        if active {
+            w.remove::<Hidden>(wash);
+        } else {
+            w.insert(wash, Hidden);
+        }
+    }
+    for child in children_of(w, s.face) {
+        despawn(w, child);
+    }
+    match &name {
+        Some(n) => {
+            Avatar::mount(w, s.face, UiId(1), AvatarProps::new(n).size(RAIL_AVATAR)).ok();
+            if let Some(g) = glyph {
+                w.insert(g, Hidden);
+            }
+        }
+        None => {
+            if let Some(g) = glyph {
+                w.remove::<Hidden>(g);
+            }
+        }
+    }
+    if let Some(semantics) = w.get_mut::<Semantics>(s.avatar) {
+        semantics.description = match &name {
+            Some(n) => format!("{n}, your profile"),
+            None => "Your profile".into(),
+        };
+    }
+    s.drawn = key;
+}
+
+pub(super) fn mount(w: &mut World, parent: Entity) -> Entity {
+    let root = node(
+        w,
+        parent,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_width: 0.,
+            ..Layout::row()
+        },
+    );
+    crate::ui::chrome::frame_body(w, root);
+    root
+}
+
+fn clear(w: &mut World, e: Entity) {
+    if w.resource::<Focus>()
+        .and_then(|f| f.entity)
+        .is_some_and(|f| crate::surfaces::descendant(w, f, e))
+    {
+        w.resource_mut::<Focus>().unwrap().entity = None;
+    }
+    for child in children_of(w, e) {
+        despawn(w, child);
+    }
+}
+
+pub(super) fn render(w: &mut World, s: &mut State) {
+    let refocus = s
+        .teach
+        .is_some_and(|f| w.resource::<Focus>().and_then(|x| x.entity) == Some(f));
+    clear(w, s.root);
+    s.actions.clear();
+    s.teach = None;
+    s.switch = None;
+    let scroller = node(
+        w,
+        s.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_width: 0.,
+            padding: 24.,
+            ..Layout::column()
+        },
+    );
+    w.insert(scroller, Scroll::default());
+    w.insert(
+        scroller,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let page = node(
+        w,
+        scroller,
+        Layout {
+            width: Size::Px(page_width(w, s)),
+            height: Size::Hug,
+            gap: 16.,
+            ..Layout::column()
+        },
+    );
+    if s.binding.is_none() {
+        empty(w, page, "Connect to a workshop to see your profile.");
+        return;
+    }
+    header(w, s, page);
+    teach_field(w, s, page, refocus);
+    let loaded = s.context.is_some();
+    if let Some(e) = s.error.clone() {
+        let row = node(
+            w,
+            page,
+            Layout {
+                width: Size::Fill,
+                gap: 8.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            row,
+            Align {
+                items: Items::Center,
+                ..Default::default()
+            },
+        );
+        let t = text(
+            w,
+            row,
+            &format!("Couldn't load your profile: {e}"),
+            Typography::Secondary,
+        );
+        w.insert(
+            t,
+            UiStyle {
+                foreground: Some(rndr_ui::Token::DangerText.into()),
+                ..Default::default()
+            },
+        );
+    }
+    if !loaded && s.loading() {
+        empty(w, page, "Loading your profile…");
+    } else if loaded {
+        shelves(w, s, page);
+    }
+    memories(w, s, page);
+    side(w, s);
+}
+
+/// The page keeps a reading width, narrower when the window is.
+fn page_width(w: &World, s: &State) -> f32 {
+    let side = if s.selected.is_some() { SIDE } else { 0. };
+    let room = w.get::<Rect>(s.root).map_or(PAGE, |r| r.w - side - 48.);
+    room.clamp(240., PAGE)
+}
+
+fn empty(w: &mut World, page: Entity, message: &str) {
+    let t = text(w, page, message, Typography::Secondary);
+    quiet(w, t);
+    w.insert(
+        t,
+        Padding {
+            top: 24.,
+            ..Padding::default()
+        },
+    );
+}
+
+fn header(w: &mut World, s: &mut State, page: Entity) {
+    let row = node(
+        w,
+        page,
+        Layout {
+            width: Size::Fill,
+            gap: 14.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        row,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let name = s.name();
+    let face = node(
+        w,
+        row,
+        Layout {
+            width: Size::Px(HEADER_AVATAR),
+            height: Size::Px(HEADER_AVATAR),
+            ..Layout::column()
+        },
+    );
+    Avatar::mount(
+        w,
+        face,
+        UiId(1),
+        AvatarProps::new(name.clone().unwrap_or_else(|| "You".into())).size(HEADER_AVATAR),
+    )
+    .ok();
+    let words = node(
+        w,
+        row,
+        Layout {
+            width: Size::Fill,
+            min_width: 0.,
+            gap: 2.,
+            ..Layout::column()
+        },
+    );
+    text(
+        w,
+        words,
+        name.as_deref().unwrap_or("You"),
+        Typography::Title,
+    );
+    let count = |shelf: &[Shelf]| {
+        s.entries
+            .iter()
+            .filter(|e| shelf.contains(&e.shelf))
+            .count()
+    };
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let summary = if s.context.is_some() {
+        [
+            plural(
+                count(&[Shelf::Person, Shelf::Connection]),
+                "person",
+                "people",
+            ),
+            plural(count(&[Shelf::Preference]), "preference", "preferences"),
+            plural(count(&[Shelf::Fact]), "fact", "facts"),
+        ]
+        .join(" · ")
+    } else {
+        "What Medousa knows about you".into()
+    };
+    let t = text(w, words, &summary, Typography::Secondary);
+    quiet(w, t);
+    let profiles = s
+        .profiles
+        .as_ref()
+        .map(|p| p.profiles.iter().filter(|r| !r.archived).count())
+        .unwrap_or(0);
+    if profiles > 1 {
+        let id = act(s, Action::Switch);
+        let h = style::document_action(w, row, id, "Switch profile", s.mutation.is_none());
+        s.switch = Some(h.root);
+    }
+    let id = act(s, Action::Refresh);
+    style::document_action(w, row, id, "Refresh", !s.loading());
+}
+
+fn teach_field(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
+    let well = style::inset_well(
+        w,
+        page,
+        Layout {
+            width: Size::Fill,
+            gap: 8.,
+            padding: 4.,
+            ..Layout::row()
+        },
+        12.,
+    );
+    w.insert(
+        well,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let field = w.spawn((
+        Layout {
+            width: Size::Fill,
+            min_width: 0.,
+            height: Size::Px(36.),
+            padding: 8.,
+            ..Layout::column()
+        },
+        Label::new(s.teach_text.clone()),
+        Focusable,
+        Prompt {
+            submit_on_enter: true,
+            max_lines: 1,
+            ..Default::default()
+        },
+        Placeholder::new("Tell Medousa something about you…"),
+        Semantics {
+            name: Some("Tell Medousa something about you".into()),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, field, well);
+    s.teach = Some(field);
+    if refocus {
+        request_focus(w, field);
+    }
+    let id = act(s, Action::Remember);
+    let busy = s.mutation.is_some();
+    style::document_action(w, well, id, "Remember", !busy);
+    if let Some(notice) = s.notice.clone() {
+        let t = text(w, page, &notice, Typography::Caption);
+        quiet(w, t);
+        w.insert(
+            t,
+            Padding {
+                left: 8.,
+                ..Padding::default()
+            },
+        );
+    } else {
+        let t = text(
+            w,
+            page,
+            "Like “Sam is my manager”, “My timezone is Europe/Lisbon”, “I prefer short answers” or “Call me Dee”.",
+            Typography::Caption,
+        );
+        quiet(w, t);
+        w.insert(
+            t,
+            Padding {
+                left: 8.,
+                ..Padding::default()
+            },
+        );
+    }
+}
+
+fn list(w: &mut World, page: Entity, title: &str) -> Entity {
+    let list = node(
+        w,
+        page,
+        Layout {
+            width: Size::Fill,
+            ..Layout::column()
+        },
+    );
+    style::landing_section(w, list, title);
+    list
+}
+
+fn row(w: &mut World, list: Entity, id: u64, title: &str, meta: Option<String>, selected: bool) {
+    let h = NavigationRow::mount(
+        w,
+        list,
+        UiId(id),
+        ButtonProps::new(title, HostIntent::Command(id)),
+        NavigationMeta {
+            selected,
+            secondary: meta.filter(|m| !m.trim().is_empty()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        h.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(ROW_HEIGHT),
+            padding: 0.,
+            ..Layout::column()
+        },
+    );
+    w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+    style::trailing_meta(w, h);
+    // A person's role is what the row is for; give it more than a count.
+    let mut stack = children_of(w, h.root);
+    while let Some(e) = stack.pop() {
+        if let Some(fit) = w.get_mut::<style::FitLabel>(e) {
+            fit.max = 280.;
+        }
+        stack.extend(children_of(w, e));
+    }
+}
+
+fn shelves(w: &mut World, s: &mut State, page: Entity) {
+    if s.entries.is_empty() {
+        empty(
+            w,
+            page,
+            "Medousa doesn't know much about you yet. Tell it something above.",
+        );
+        return;
+    }
+    for (title, shelf) in [
+        ("People", &[Shelf::Person, Shelf::Connection][..]),
+        ("Preferences", &[Shelf::Preference][..]),
+        ("Facts", &[Shelf::Fact][..]),
+    ] {
+        let entries: Vec<Entry> = s
+            .entries
+            .iter()
+            .filter(|e| shelf.contains(&e.shelf))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let l = list(w, page, title);
+        for e in entries {
+            let sel = Selected::Entry(e.id.clone());
+            let selected = s.selected.as_ref() == Some(&sel);
+            let id = act(s, Action::Select(sel));
+            let meta = match e.shelf {
+                Shelf::Fact => None,
+                _ => Some(e.detail.clone()),
+            };
+            row(w, l, id, &e.title, meta, selected);
+        }
+    }
+}
+
+/// A memory's one-line title.
+pub(super) fn headline(node: &LocusNodeSummary) -> String {
+    let line = node.context_summary.lines().find(|l| !l.trim().is_empty());
+    line.map(|l| l.trim().to_string())
+        .unwrap_or_else(|| "Memory".into())
+}
+
+fn memories(w: &mut World, s: &mut State, page: Entity) {
+    let Some(nodes) = s.nodes.clone() else {
+        return;
+    };
+    if nodes.is_empty() {
+        return;
+    }
+    let l = list(w, page, "Recent memories");
+    for n in nodes.iter().take(s.shown) {
+        let sel = Selected::Memory(n.sync_key.clone());
+        let selected = s.selected.as_ref() == Some(&sel);
+        let id = act(s, Action::Select(sel));
+        row(
+            w,
+            l,
+            id,
+            &headline(n),
+            Some(style::relative_day(n.timestamp)),
+            selected,
+        );
+    }
+    if nodes.len() > s.shown {
+        let id = act(s, Action::More);
+        let h = style::document_action(w, l, id, "Show more", true);
+        w.insert(
+            h.root,
+            Padding {
+                left: 4.,
+                ..Padding::default()
+            },
+        );
+    }
+}
+
+fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool) {
+    let block = node(
+        w,
+        card,
+        Layout {
+            width: Size::Fill,
+            gap: 4.,
+            ..Layout::column()
+        },
+    );
+    let line = node(
+        w,
+        block,
+        Layout {
+            width: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    text(w, line, name, Typography::Caption);
+    let v = rndr_ui::text(w, line, &format!("{value:.2}"), Typography::Caption).unwrap();
+    w.get_mut::<Layout>(v).unwrap().width = Size::Hug;
+    quiet(w, v);
+    if !scaled {
+        return;
+    }
+    ProgressBar::mount(
+        w,
+        block,
+        UiId(next()),
+        name,
+        Some(value.clamp(0., 1.) as f32),
+    )
+    .ok();
+}
+
+fn side(w: &mut World, s: &mut State) {
+    let Some(sel) = s.selected.clone() else {
+        return;
+    };
+    let entry = match &sel {
+        Selected::Entry(id) => s.entries.iter().find(|e| &e.id == id).cloned().map(Ok),
+        Selected::Memory(key) => s
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| &n.sync_key == key)
+            .cloned()
+            .map(Err),
+    };
+    let Some(entry) = entry else {
+        s.selected = None;
+        return;
+    };
+    let card = node(
+        w,
+        s.root,
+        Layout {
+            width: Size::Px(SIDE),
+            height: Size::Fill,
+            gap: 12.,
+            padding: 18.,
+            ..Layout::column()
+        },
+    );
+    style::navigation_frame(w, card);
+    let head = node(
+        w,
+        card,
+        Layout {
+            width: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        head,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let kind = match &entry {
+        Ok(e) => e.shelf.label(),
+        Err(_) => "Memory",
+    };
+    let k = text(w, head, kind, Typography::Secondary);
+    style::section_heading(w, k);
+    let id = act(s, Action::Close);
+    style::icon_action(w, head, id, Icon::X, "Close", true);
+    match entry {
+        Ok(e) => {
+            text(w, card, &e.title, Typography::Heading);
+            if !e.detail.is_empty() && e.detail != e.title {
+                let d = text(w, card, &e.detail, Typography::Secondary);
+                quiet(w, d);
+            }
+            if let Some(t) = e.trust {
+                bar(w, card, "Trust", t, true);
+            }
+            if let Some(c) = e.confidence {
+                bar(w, card, "Confidence", c, true);
+            }
+            let id = act(s, Action::Correct(e.correction.clone()));
+            style::document_action(w, card, id, "Correct…", true);
+        }
+        Err(n) => {
+            let when = format!(
+                "{} · {}",
+                style::relative_day(n.timestamp),
+                n.timestamp
+                    .with_timezone(&chrono::Local)
+                    .format("%-I:%M %p")
+            );
+            let t = text(w, card, &when, Typography::Caption);
+            quiet(w, t);
+            text(w, card, n.context_summary.trim(), Typography::Reading);
+            if let Some(tags) = n.semantic_tags.as_ref().filter(|t| !t.is_empty()) {
+                let t = text(w, card, &tags.join(" · "), Typography::Caption);
+                quiet(w, t);
+            }
+            if let Some(posture) = posture(&n) {
+                let k = text(w, card, "How it felt", Typography::Secondary);
+                style::section_heading(w, k);
+                for (name, value) in posture {
+                    // ψ isn't a share of anything; it reads as a number.
+                    bar(w, card, name, value, name != "ψ");
+                }
+            }
+        }
+    }
+}
+
+/// The person's profiles, the active one checked.
+pub(super) fn switch_menu(s: &State) -> Menu {
+    let mut menu = Menu::default();
+    let Some(p) = s.profiles.as_ref() else {
+        return menu;
+    };
+    for r in p.profiles.iter().filter(|r| !r.archived) {
+        let id = r.profile_id.clone();
+        let current = r.profile_id == p.active_profile_id;
+        menu = menu
+            .item(r.display_name.clone(), move |w| {
+                if !current {
+                    run(w, Action::Activate(id));
+                }
+            })
+            .checked(current);
+    }
+    menu
+}

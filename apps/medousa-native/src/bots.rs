@@ -106,7 +106,7 @@ fn button(w: &mut World, p: Entity, id: u64, s: &str, on: bool) -> Entity {
 }
 /// Equal-size native targets: every focus/hover layer fills the target, not
 /// the text button's old Hug-height capsule. Decorative artwork is independent.
-fn rail_button(
+pub(crate) fn rail_button(
     w: &mut World,
     p: Entity,
     id: u64,

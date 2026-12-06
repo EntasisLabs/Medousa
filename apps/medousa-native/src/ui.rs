@@ -385,6 +385,7 @@ fn setup(world: &mut World) {
     workshop_status::mount(world, crate::surfaces::rail(world).expect("rail"));
     crate::surfaces::settings_to_foot(world);
     crate::bots::mount(world, root);
+    crate::profile::mount(world);
     command_palette::mount(world, root);
     let (navigation_split, details_split) = workspace::mount(world, chat_root);
     let prefs = world.resource::<workspace::Workspace>().unwrap().prefs;
@@ -1550,6 +1551,12 @@ fn update(world: &mut World) {
                 }
                 continue;
             }
+            crate::surfaces::SurfaceId::Profile => {
+                if let Some(host) = host {
+                    crate::profile::action(world, &host);
+                }
+                continue;
+            }
             crate::surfaces::SurfaceId::Workspace | crate::surfaces::SurfaceId::Web => continue,
             crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots => {}
         }
@@ -1609,6 +1616,7 @@ fn update(world: &mut World) {
     crate::artifacts::sync(world);
     crate::reviews::sync(world);
     crate::calendar::sync(world);
+    crate::profile::sync(world);
     crate::create::sync(world);
     crate::settings::sync(world);
     crate::peers::sync(world);
