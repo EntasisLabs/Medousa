@@ -1579,9 +1579,12 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     if said.is_empty() {
         return;
     }
-    // About as wide as the words, up to a reading measure.
+    // As wide as the words, up to a reading measure.
     let room = (s.space.size[0] - s.space.inset - 2. * GLASS - 220.).clamp(200., 420.);
-    let room = room.min(said.chars().count() as f32 * 5.6 + 20.);
+    let ui = w.resource::<UiTheme>().cloned().unwrap_or_default();
+    let style = ui.typography(Typography::Caption);
+    let wide = rndr_core::text_engine(w).layout(&said, &style, &[], f32::INFINITY).width;
+    let room = room.min(wide.ceil() + 2.);
     let cell = inset(w, glass, 8., 8., 6.);
     let t = rndr_ui::text(w, cell, &said, Typography::Caption).unwrap();
     w.get_mut::<Layout>(t).unwrap().width = Size::Px(room);
@@ -2223,9 +2226,158 @@ fn circle(at: [f64; 2], r: f64) -> Path {
     Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
 }
 
-/// About how wide `words` set at `px` reads, in view points.
-fn across(words: &str, px: f64) -> f64 {
-    words.chars().count() as f64 * px * 0.56
+/// How wide and tall `words` set at `px` view points, wrapped at `wrap`,
+/// read: measured by the text engine that draws them.
+fn measure(world: &World, ui: &UiTheme, words: &str, px: f64, weight: u16, wrap: f64) -> [f64; 2] {
+    let mut style = ui.typography(Typography::Caption);
+    style.size = px as f32;
+    style.weight = weight;
+    let laid = rndr_core::text_engine(world).layout(words, &style, &[], wrap as f32);
+    [f64::from(laid.width), f64::from(laid.height)]
+}
+
+/// How wide `words` set at `px` view points read.
+fn across(world: &World, ui: &UiTheme, words: &str, px: f64, weight: u16) -> f64 {
+    measure(world, ui, words, px, weight, f64::INFINITY)[0]
+}
+
+/// A label to place, in view points: its size, the node it names (centre
+/// and radius), the sides to try in order, and whether it shows even
+/// where nothing is free.
+#[derive(Clone, Debug)]
+pub(super) struct Want {
+    pub size: [f64; 2],
+    pub node: [f64; 2],
+    pub r: f64,
+    pub sides: Vec<[f64; 2]>,
+    pub must: bool,
+}
+
+/// The gap between a node's edge and its label, in view points.
+const LABEL_GAP: f64 = 6.;
+
+/// Where a label of `size` sits on side `d` of a node: its near edge or
+/// corner faces the node, a gap off its edge. `[x, y, w, h]`.
+fn spot(node: [f64; 2], r: f64, size: [f64; 2], d: [f64; 2]) -> [f64; 4] {
+    let g = r + LABEL_GAP;
+    let along = |c: f64, d: f64, len: f64| {
+        if d > 0.3 {
+            c + d * g
+        } else if d < -0.3 {
+            c + d * g - len
+        } else {
+            c - len / 2.
+        }
+    };
+    [
+        along(node[0], d[0], size[0]),
+        along(node[1], d[1], size[1]),
+        size[0],
+        size[1],
+    ]
+}
+
+/// The eight compass sides of a node, the nearest to `first` first: a
+/// label straight above or beside its node sits centred on it.
+pub(super) fn around(first: [f64; 2]) -> Vec<[f64; 2]> {
+    let a0 = first[1].atan2(first[0]);
+    let off = |a: f64| ((a - a0 + PI).rem_euclid(TAU) - PI).abs();
+    let mut sides: Vec<f64> = (0..8).map(|k| f64::from(k) * PI / 4.).collect();
+    sides.sort_by(|a, b| off(*a).total_cmp(&off(*b)));
+    sides.into_iter().map(|a| [a.cos(), a.sin()]).collect()
+}
+
+/// Places labels in order, each on the first of its sides where it stays
+/// inside `frame`, clear of the `taken` boxes (the glass over the space),
+/// and overlaps no label already placed and no node but its own. One that
+/// must show tries again a little further out each time, and with no
+/// room anywhere takes its first side; any other is left out.
+pub(super) fn arrange(
+    wants: &[Want],
+    nodes: &[([f64; 2], f64)],
+    frame: [f64; 2],
+    taken: &[[f64; 4]],
+) -> Vec<Option<[f64; 4]>> {
+    let mut placed: Vec<[f64; 4]> = taken.to_vec();
+    let inside =
+        |b: &[f64; 4]| b[0] >= 0. && b[1] >= 0. && b[0] + b[2] <= frame[0] && b[1] + b[3] <= frame[1];
+    let hits = |a: &[f64; 4], b: &[f64; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+    let covers = |a: &[f64; 4], (c, r): &([f64; 2], f64)| {
+        let x = c[0].clamp(a[0], a[0] + a[2]);
+        let y = c[1].clamp(a[1], a[1] + a[3]);
+        (x - c[0]).hypot(y - c[1]) < *r
+    };
+    wants
+        .iter()
+        .map(|want| {
+            let reaches: &[f64] = if want.must {
+                &[0., 14., 28., 48.]
+            } else {
+                &[0.]
+            };
+            let free = reaches
+                .iter()
+                .flat_map(|out| {
+                    want.sides
+                        .iter()
+                        .map(move |d| spot(want.node, want.r + out, want.size, *d))
+                })
+                .find(|b| {
+                    inside(b)
+                        && !placed.iter().any(|p| hits(b, p))
+                        && !nodes.iter().any(|n| {
+                            (n.0[0] - want.node[0]).hypot(n.0[1] - want.node[1]) > 0.5
+                                && covers(b, n)
+                        })
+                });
+            let chosen = free.or_else(|| {
+                want.must
+                    .then(|| want.sides.first())
+                    .flatten()
+                    .map(|d| spot(want.node, want.r, want.size, *d))
+            });
+            if let Some(b) = chosen {
+                placed.push(b);
+            }
+            chosen
+        })
+        .collect()
+}
+
+/// One piece of a label's line.
+struct Run {
+    words: String,
+    px: f64,
+    weight: u16,
+    color: Color,
+    /// Wraps at this many view points.
+    wrap: f64,
+}
+impl Run {
+    fn new(words: impl Into<String>, px: f64, weight: u16, color: Color) -> Self {
+        Self {
+            words: words.into(),
+            px,
+            weight,
+            color,
+            wrap: f64::INFINITY,
+        }
+    }
+}
+
+/// A label: lines of runs on a backing, by a node.
+struct Tag {
+    lines: Vec<Vec<Run>>,
+    /// The node, in space units, and its radius in view points.
+    at: [f64; 2],
+    r: f64,
+    first: [f64; 2],
+    must: bool,
+    /// A card, for a sentence, rather than a pill.
+    card: bool,
+    fade: f32,
 }
 
 /// Words at `px` screen points with their top left at `at`, wrapped at
@@ -2435,7 +2587,7 @@ impl CanvasPainter for Painter {
                     line(1.),
                 );
                 let name = PARTS[k];
-                let wide = px(across(name, 10.));
+                let wide = px(across(world, ui, name, 10., 500));
                 let off = px(6.);
                 let x = if dx < -0.3 {
                     tip[0] - off - wide
@@ -2608,177 +2760,272 @@ impl CanvasPainter for Painter {
             }
         }
 
-        // Words, each at the zoom it can be read.
-        let centred = |canvas: &mut Canvas,
-                       words_: &str,
-                       at: [f64; 2],
-                       size: f64,
-                       color: Color,
-                       weight: u16| {
-            let wide = across(words_, size);
-            words(
-                canvas,
-                world,
-                ui,
-                words_,
-                [at[0] - px(wide / 2.), at[1]],
-                size,
-                f64::INFINITY,
-                z,
-                color,
-                weight,
-            );
+        // Words, at a size that reads at any zoom. Each label is measured,
+        // sits on a soft backing, and takes the first side of its node
+        // that's clear of other nodes and of the labels placed before it:
+        // you first, then areas, groups, and items last.
+        let shade = if ui.appearance == rndr_ui::Appearance::Light {
+            ui.color(Token::Canvas)
+        } else {
+            mix(ui.color(Token::Canvas), Color::rgba(0., 0., 0., 1.), 0.35)
         };
+        let view = |p: [f64; 2]| cam.content_to_view(p);
+        let mut tags: Vec<Tag> = vec![];
         if reading.is_none() {
             let name = s.person().unwrap_or_else(|| "You".into());
-            centred(canvas, &name, [0., ME + px(10.)], 14., text, 600);
+            tags.push(Tag {
+                lines: vec![vec![Run::new(name, 14., 600, text)]],
+                at: [0., 0.],
+                r: ME * z,
+                first: [0., 1.],
+                must: true,
+                card: false,
+                fade: 1.,
+            });
         }
-        // Each area's name under its hub; from above, the one the pointer
-        // is on says what Medousa knows there.
+        if let Some(i) = reading {
+            // Named under its posture.
+            let c = &scene.chips[i];
+            let mut run = Run::new(c.title.clone(), 13., 600, text);
+            run.wrap = 260.;
+            tags.push(Tag {
+                lines: vec![vec![run]],
+                at: scene.pos(i, t),
+                r: c.r * 4.6 * z,
+                first: [0., 1.],
+                must: true,
+                card: false,
+                fade: 1.,
+            });
+        }
+        // Each area's name and how much it holds, on the side away from
+        // you; from above, how much more waits inside, and for the one the
+        // pointer is on, what Medousa knows there, as a card.
         for zone in &scene.zones {
             if reading.is_some() || !seen(zone.at, zone.r) {
                 continue;
             }
-            let below = zone.at[1] + HUB + px(8.);
-            if zone.count == 0 {
-                centred(
-                    canvas,
-                    &format!("{} · none yet", zone.region.title()),
-                    [zone.at[0], below],
+            let f = fade(zone.region) as f32;
+            let mut lines = vec![if zone.count == 0 {
+                vec![Run::new(
+                    format!("{} · none yet", zone.region.title()),
                     12.,
-                    alpha(quiet, fade(zone.region) as f32),
                     500,
-                );
-            } else {
-                centred(
-                    canvas,
-                    zone.region.title(),
-                    [zone.at[0], below],
-                    13.,
-                    alpha(text, fade(zone.region) as f32),
-                    600,
-                );
-            }
-            // From above, how much more waits inside, on a small pill.
-            if open.is_none() && zone.hidden > 0 {
-                let more = format!("+{}", zone.hidden);
-                let (w_, h_) = (px(across(&more, 10.) + 10.), px(16.));
-                let corner = [zone.at[0] + HUB * 0.7, zone.at[1] - HUB * 0.7 - h_];
-                canvas.fill(
-                    Path::round_rect(
-                        Rect {
-                            x: corner[0] as f32,
-                            y: corner[1] as f32,
-                            w: w_ as f32,
-                            h: h_ as f32,
-                        },
-                        (h_ / 2.) as f32,
-                    ),
-                    alpha(mix(raised, text, 0.12), 0.95 * fade(zone.region) as f32),
-                    FillRule::NonZero,
-                );
-                words(
-                    canvas,
-                    world,
-                    ui,
-                    &more,
-                    [corner[0] + px(5.), corner[1] + px(2.)],
-                    10.,
-                    f64::INFINITY,
-                    z,
-                    alpha(quiet, fade(zone.region) as f32),
-                    600,
-                );
-            }
-            if near == Some(zone.region) {
-                let wrap = 240.;
-                let wide = across(&zone.sentence, 12.).min(wrap);
-                words(
-                    canvas,
-                    world,
-                    ui,
-                    &zone.sentence,
-                    [zone.at[0] - px(wide / 2.), below + px(20.)],
-                    12.,
-                    wrap,
-                    z,
                     quiet,
-                    450,
-                );
+                )]
+            } else {
+                vec![
+                    Run::new(zone.region.title(), 13., 600, text),
+                    Run::new(format!(" · {}", zone.count), 12., 500, quiet),
+                ]
+            }];
+            let pointed = near == Some(zone.region);
+            if open.is_none() && zone.hidden > 0 && !pointed {
+                lines.push(vec![Run::new(
+                    format!("{} more inside", zone.hidden),
+                    11.,
+                    500,
+                    quiet,
+                )]);
             }
+            if pointed {
+                let mut said = Run::new(zone.sentence.clone(), 12., 450, quiet);
+                said.wrap = 240.;
+                lines.push(vec![said]);
+            }
+            let dormant = zone.count == 0;
+            tags.push(Tag {
+                lines,
+                at: zone.at,
+                r: if dormant { HUB * 0.7 } else { HUB } * z,
+                first: zone.heading,
+                must: true,
+                card: pointed,
+                fade: f,
+            });
         }
         // Inside an area, each group's name by its node, and for a session
-        // when it happened.
+        // when it happened, away from the hub.
         for c in scene.clusters.iter().filter(|c| c.node) {
             if open != Some(c.region) || reading.is_some() || !seen(c.at, c.r + px(200.)) {
                 continue;
             }
-            let title = clip(&c.title, 26);
             let [hx, hy] = hub_of(c.region);
-            // On the side away from the hub, clear of the spoke.
-            let up = c.at[1] < hy - 1. || (c.at[0] - hx).abs() < 1. && c.at[1] < hy;
-            let y = if up {
-                c.at[1] - SUB - px(if c.when.is_empty() { 20. } else { 34. })
-            } else {
-                c.at[1] + SUB + px(6.)
-            };
-            centred(canvas, &title, [c.at[0], y], 12., text, 600);
+            let mut lines = vec![vec![Run::new(clip(&c.title, 26), 12., 600, text)]];
             if !c.when.is_empty() {
-                centred(canvas, &c.when, [c.at[0], y + px(15.)], 11., quiet, 500);
+                lines.push(vec![Run::new(c.when.clone(), 11., 500, quiet)]);
             }
+            tags.push(Tag {
+                lines,
+                at: c.at,
+                r: SUB * z,
+                first: [c.at[0] - hx, c.at[1] - hy],
+                must: false,
+                card: false,
+                fade: 1.,
+            });
         }
+        // Items: what's hovered, open or linked first, as they must show;
+        // then, inside an area, the rest where there's room, beside each on
+        // the side away from its group.
+        let mut items: Vec<(bool, usize)> = vec![];
         for (i, c) in scene.chips.iter().enumerate() {
             let at = scene.pos(i, t);
             let on = picked == Some(i) || hover_chip == Some(i) || lit.contains(&i);
             let room = c.r * z >= 6. && open == Some(c.region);
-            if !(on || room) || !seen(at, c.r + px(200.)) {
+            if reading == Some(i) || !(on || room) || !seen(at, c.r + px(200.)) {
                 continue;
             }
-            if reading.is_some() && reading != Some(i) && !lit.contains(&i) {
+            if reading.is_some() && !lit.contains(&i) {
                 continue;
             }
+            items.push((on, i));
+        }
+        items.sort_by_key(|(on, _)| !on);
+        for (on, i) in items {
+            let c = &scene.chips[i];
+            let at = scene.pos(i, t);
+            let from = scene.clusters[c.cluster].at;
             let shows = if felt_shows(scene, i, s.felt) {
                 1.
             } else {
                 0.3
             };
-            if reading == Some(i) {
-                // Named under its posture.
-                let wide = across(&c.title, 13.).min(260.);
-                words(
-                    canvas,
-                    world,
-                    ui,
-                    &c.title,
-                    [at[0] - px(wide / 2.), at[1] + c.r * 4.6 + px(10.)],
-                    13.,
-                    260.,
-                    z,
-                    text,
-                    600,
-                );
-                continue;
+            tags.push(Tag {
+                lines: vec![vec![Run::new(
+                    clip(&c.title, 30),
+                    12.,
+                    if on { 600 } else { 500 },
+                    if on { text } else { quiet },
+                )]],
+                at,
+                r: c.r * z,
+                first: [at[0] - from[0], at[1] - from[1]],
+                must: on,
+                card: false,
+                fade: shows,
+            });
+        }
+
+        // What labels keep clear of: every node that shows, in view points.
+        let mut nodes: Vec<([f64; 2], f64)> = vec![(view([0., 0.]), ME * z)];
+        for zone in &scene.zones {
+            let r = if zone.count == 0 { HUB * 0.7 } else { HUB };
+            nodes.push((view(zone.at), r * z + 2.));
+        }
+        for c in scene.clusters.iter().filter(|c| c.node) {
+            nodes.push((view(c.at), SUB * z + 2.));
+        }
+        for (i, c) in scene.chips.iter().enumerate() {
+            if scene.shows(i, open) && c.r * z >= 1. {
+                let r = if reading == Some(i) { c.r * 4.6 } else { c.r };
+                nodes.push((view(scene.pos(i, t)), r * z + 2.));
             }
-            // Beside it, on the side away from its group.
-            let from = scene.clusters[c.cluster].at;
-            let label = clip(&c.title, 30);
-            let x = if at[0] >= from[0] - 1. {
-                at[0] + c.r + px(6.)
-            } else {
-                at[0] - c.r - px(6.) - px(across(&label, 12.))
+        }
+
+        // Each label's lines, measured, with room round them on the backing.
+        let pad = |card: bool| if card { [10., 7.] } else { [6., 2.] };
+        // Each run's size, line by line, and the whole label's.
+        type Sized = (Vec<Vec<[f64; 2]>>, [f64; 2]);
+        let sized: Vec<Sized> = tags
+            .iter()
+            .map(|tag| {
+                let runs: Vec<Vec<[f64; 2]>> = tag
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.iter()
+                            .map(|r| measure(world, ui, &r.words, r.px, r.weight, r.wrap))
+                            .collect()
+                    })
+                    .collect();
+                let [px_, py_] = pad(tag.card);
+                let w_ = runs
+                    .iter()
+                    .map(|l| l.iter().map(|m| m[0]).sum::<f64>())
+                    .fold(0., f64::max);
+                let h_: f64 = runs
+                    .iter()
+                    .map(|l| l.iter().map(|m| m[1]).fold(0., f64::max))
+                    .sum();
+                (runs, [w_ + px_ * 2., h_ + py_ * 2.])
+            })
+            .collect();
+        let wants: Vec<Want> = tags
+            .iter()
+            .zip(&sized)
+            .map(|(tag, (_, size))| Want {
+                size: *size,
+                node: view(tag.at),
+                r: tag.r,
+                sides: around(if tag.first[0].hypot(tag.first[1]) > 1e-6 {
+                    tag.first
+                } else {
+                    [0., 1.]
+                }),
+                must: tag.must,
+            })
+            .collect();
+        // The glass over the space: where you are and the feelings along
+        // the top, the bar along the foot, and an open card at the right.
+        let (fw, fh) = (f64::from(rect.w), f64::from(rect.h));
+        let top = f64::from(BAR + 2. * GLASS);
+        let dock = f64::from(DOCK_WIDTH).min(fw - 2. * f64::from(GLASS));
+        let foot = f64::from(DOCK + 2. * GLASS);
+        let card = f64::from(sp.inset);
+        let taken = [
+            [0., 0., fw, top],
+            [(fw - card - dock) / 2., fh - foot, dock, foot],
+            [fw - card, 0., card, fh],
+        ];
+        let spots = arrange(&wants, &nodes, [fw, fh], &taken);
+        for ((tag, (runs, _)), b) in tags.iter().zip(&sized).zip(spots) {
+            let Some([bx, by, bw, bh]) = b else {
+                continue;
             };
-            words(
-                canvas,
-                world,
-                ui,
-                &label,
-                [x, at[1] - px(7.)],
-                12.,
-                f64::INFINITY,
-                z,
-                alpha(if on { text } else { quiet }, shows),
-                if on { 600 } else { 500 },
+            let o = cam.view_to_content([bx, by]);
+            let backing = Path::round_rect(
+                Rect {
+                    x: o[0] as f32,
+                    y: o[1] as f32,
+                    w: px(bw) as f32,
+                    h: px(bh) as f32,
+                },
+                px(if tag.card { 8. } else { bh / 2. }) as f32,
             );
+            if tag.card {
+                canvas.fill_stroke(
+                    backing,
+                    alpha(mix(shade, text, 0.08), 0.95 * tag.fade),
+                    FillRule::NonZero,
+                    alpha(text, 0.12 * tag.fade),
+                    line(1.),
+                );
+            } else {
+                canvas.fill(backing, alpha(shade, 0.62 * tag.fade), FillRule::NonZero);
+            }
+            let [px_, py_] = pad(tag.card);
+            let mut y = by + py_;
+            for (line, sizes) in tag.lines.iter().zip(runs) {
+                let tall = sizes.iter().map(|m| m[1]).fold(0., f64::max);
+                let mut x = bx + px_;
+                for (run, m) in line.iter().zip(sizes) {
+                    words(
+                        canvas,
+                        world,
+                        ui,
+                        &run.words,
+                        cam.view_to_content([x, y + (tall - m[1])]),
+                        run.px,
+                        run.wrap,
+                        z,
+                        alpha(run.color, tag.fade),
+                        run.weight,
+                    );
+                    x += m[0];
+                }
+                y += tall;
+            }
         }
 
     }

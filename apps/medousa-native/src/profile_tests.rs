@@ -762,6 +762,71 @@ fn areas_share_the_circle_by_how_much_they_hold() {
 }
 
 #[test]
+fn labels_take_the_first_clear_side_and_never_overlap() {
+    use space::{Want, arrange, around};
+    // Straight out from a node first, then the sides nearest it.
+    let sides = around([0.1, -1.]);
+    assert_eq!(sides[0].map(|v| v.round()), [0., -1.]);
+    assert!(sides.len() == 8);
+
+    let want = |node: [f64; 2], first: [f64; 2], must: bool| Want {
+        size: [60., 18.],
+        node,
+        r: 10.,
+        sides: around(first),
+        must,
+    };
+    let frame = [800., 600.];
+    // Two labels facing each other across a gap too small for both: the
+    // second finds another side.
+    let wants = [
+        want([300., 300.], [1., 0.], true),
+        want([420., 300.], [-1., 0.], true),
+    ];
+    let nodes = [([300., 300.], 10.), ([420., 300.], 10.)];
+    let got = arrange(&wants, &nodes, frame, &[]);
+    let (a, b) = (got[0].unwrap(), got[1].unwrap());
+    let overlap = |a: [f64; 4], b: [f64; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+    assert!(!overlap(a, b), "{a:?} {b:?}");
+    let covers = |b: [f64; 4], (c, r): ([f64; 2], f64)| {
+        let x = c[0].clamp(b[0], b[0] + b[2]);
+        let y = c[1].clamp(b[1], b[1] + b[3]);
+        (x - c[0]).hypot(y - c[1]) < r
+    };
+    assert!(!covers(a, nodes[1]) && !covers(b, nodes[0]), "no label on another node");
+    assert_eq!(a[0], 316., "the first takes its right, a gap off its edge");
+
+    // Ringed by nodes with no room: a label that needn't show is left out,
+    // one that must steps further out.
+    let ring: Vec<([f64; 2], f64)> = (0..12)
+        .map(|k| {
+            let t = f64::from(k) * std::f64::consts::TAU / 12.;
+            ([400. + t.cos() * 30., 300. + t.sin() * 30.], 12.)
+        })
+        .chain([([400., 300.], 6.)])
+        .collect();
+    let got = arrange(
+        &[want([400., 300.], [0., 1.], false), want([400., 300.], [0., 1.], true)],
+        &ring,
+        frame,
+        &[],
+    );
+    assert_eq!(got[0], None);
+    let must = got[1].unwrap();
+    assert!(!ring[..12].iter().any(|n| covers(must, *n)), "{must:?}");
+
+    // Never under the glass or past the edge, when there's another way.
+    let top = [0., 0., 800., 70.];
+    let got = arrange(&[want([400., 80.], [0., -1.], true)], &[], frame, &[top]);
+    assert!(!overlap(got[0].unwrap(), top));
+    let got = arrange(&[want([795., 300.], [1., 0.], true)], &[], frame, &[]);
+    let b = got[0].unwrap();
+    assert!(b[0] + b[2] <= 800.);
+}
+
+#[test]
 fn a_full_area_shows_twelve_from_above_and_an_empty_one_sleeps() {
     let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
     land(&mut app);

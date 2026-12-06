@@ -29,9 +29,10 @@ everything again, and export and import.
 
 The space answers one question: what does Medousa know? You sit in the
 middle, as your own orb, with a thread out to each of six areas around you.
-Each area is a hub with what's in it branching off. Point at an area and it
-lights up, with a thin ring in its own colour and what Medousa knows there
-in a sentence:
+Each area is a hub with what's in it branching off, named on its outer side
+with how many things it holds, such as **Projects · 18**. Point at an area
+and it lights up with a thin ring in its own colour, and its name opens into
+a small card that says what Medousa knows there:
 
 - **About you**: the name you go by, your timezone, and the facts Medousa
   knows about you.
@@ -54,8 +55,12 @@ in a sentence:
 Areas that hold more get more room around you. An area with nothing in it
 yet is small and faint, with a dashed edge, and says so, such as **Notes ·
 none yet**. Seen from **Everything**, an area shows at most twelve of its
-things, spread across its groups; a small badge such as **+18** says how
-many more there are. Go into the area to see them all.
+things, spread across its groups, and its name says how many more there
+are, such as **18 more inside**. Go into the area to see them all.
+
+Names sit on a soft backing beside what they name, clear of everything
+else. Where there isn't room for every name, the ones for single things
+step aside first; what you point at or open is always named.
 
 Only memories have colour. Everything else is grey, so colour in the space
 always means how something felt. Notes are small pages. Older things look
