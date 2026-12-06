@@ -1171,6 +1171,18 @@ fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
     assert_eq!(v.get("fit"), [1.]);
     assert_eq!(v.get("radius"), [14.], "fits, with its corners");
     assert_eq!(v.get("base"), [0.1, 0.1, 0.15, 1.], "an opaque base");
+    assert_eq!(v.get("nebula"), [0.; 4], "no memories, no nebula");
+    let misty = atmosphere::Sky {
+        nebula: Some([0.2, 0.5, 0.4, 0.5]),
+        ..Default::default()
+    };
+    let mut v = blank();
+    atmosphere::fill(&misty, &mut v);
+    assert_eq!(
+        v.get("nebula"),
+        [0.2, 0.5, 0.4, 0.5],
+        "its colour and strength"
+    );
 }
 
 #[test]
@@ -1203,6 +1215,71 @@ fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
         state(app.world()).space.level,
         space::Level::Item(space::Thing::Memory("b1".into()))
     );
+}
+
+#[test]
+fn panning_leaves_far_things_trailing_until_it_stops() {
+    let (mut app, _dir) = open_space();
+    let clock = rndr_core::ManualClock::handle();
+    app.set_clock(clock.clone());
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Lately),
+    );
+    land(&mut app);
+    let memory = |id: &str| space::Thing::Memory(id.into());
+    let mut by_depth: Vec<space::Thing> = ["a1", "a2", "a3", "b1"].map(memory).into();
+    by_depth.sort_by(|a, b| {
+        let depth = |t| space::depth_of(state(app.world()), t).unwrap();
+        depth(a).total_cmp(&depth(b))
+    });
+    let (near, far) = (&by_depth[0], &by_depth[3]);
+    let trailing = |app: &App, t| space::trailing(state(app.world()), t);
+    assert_eq!(trailing(&app, far), [0., 0.], "at rest, all in place");
+
+    // Dragging to the right: what's farther back moves less than what's
+    // nearer, as if it were deeper.
+    let from = on_screen(&app, &space::Target::Chip(memory("b1")));
+    pointer(&mut app, from, true, true, false);
+    for k in 1..=6 {
+        let at = [from[0] + 15. * k as f32, from[1]];
+        pointer(&mut app, at, false, true, false);
+    }
+    let (n, f) = (trailing(&app, near), trailing(&app, far));
+    assert!(f[0] + 0.5 < n[0], "far {f:?} trails near {n:?}");
+    pointer(&mut app, [from[0] + 90., from[1]], false, false, true);
+
+    // Once the camera stops, everything settles back in place.
+    for _ in 0..180 {
+        clock.advance(std::time::Duration::from_secs_f64(1. / 60.));
+        app.update();
+    }
+    assert!(trailing(&app, far)[0].abs() < 0.05);
+
+    // A camera that jumps leaves nothing behind.
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Projects),
+    );
+    land(&mut app);
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Lately),
+    );
+    land(&mut app);
+    assert_eq!(trailing(&app, far), [0., 0.]);
+
+    // Nor does a drag under reduced motion.
+    app.world_mut()
+        .insert_resource(rndr_core::motion::MotionSettings {
+            reduced_motion: true,
+            ..Default::default()
+        });
+    let from = on_screen(&app, &space::Target::Chip(memory("b1")));
+    pointer(&mut app, from, true, true, false);
+    pointer(&mut app, [from[0] + 60., from[1]], false, true, false);
+    assert_eq!(trailing(&app, far), [0., 0.]);
+    assert_eq!(trailing(&app, near), [0., 0.]);
 }
 
 /// The nearest of `e`'s ancestors that floats as glass.

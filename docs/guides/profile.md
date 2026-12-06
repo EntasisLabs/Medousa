@@ -80,13 +80,17 @@ upper left: people, sessions and other things are small lit pearls, each
 area's hub is a piece of glass, and each memory is a small turning crystal
 in the colours of how it felt. Notes are small pages. When you zoom out far
 enough that they'd be specks, they become plain dots. Older things look
-faded, and things Medousa isn't sure of yet have a dashed edge. Each memory
+faded and sit farther back, a little smaller and softer, and things Medousa
+isn't sure of yet have a dashed edge. What you point at or open is always
+sharp. As you move around, things farther back trail behind and nearer
+ones move ahead, settling once you stop. Each memory
 glows as a soft cloud in its colours, and clouds that come close run
 together. The area you're in glows softly too, and keeps its coloured
 ring. The
 space has its own sky, brightest in the middle and darker toward its edges,
 so your wallpaper doesn't show through it. In a dark appearance, a few faint
-stars sit behind everything and shift as you move.
+stars sit behind everything and shift as you move, and farther back still,
+a faint nebula takes the mix of how your memories felt.
 
 The camera glides between three levels:
 
@@ -136,8 +140,8 @@ making them larger, so nothing swells to fill the space.
 
 Orbs and the glints on threads drift slowly, except while you read a memory
 or the window is in the background. With **Reduce motion** on in your system
-settings, they and an open memory's crystal hold still, and the camera moves and things lift and
-fade without easing.
+settings, they and an open memory's crystal hold still, nothing trails as
+you move, and the camera moves and things lift and fade without easing.
 
 ## Your profile as a list
 

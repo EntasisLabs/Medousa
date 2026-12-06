@@ -3,7 +3,8 @@
 //! - Each session and memory glows as a soft cloud, and clouds that come
 //!   close run together.
 //! - A sparse field of faint stars sits behind them and shifts at three
-//!   depths as the person pans.
+//!   depths as the person pans, and farther back still, a faint nebula in
+//!   the mix of how memories felt.
 //! - Over a base, the sky darkens toward its edges, so the middle, where
 //!   the person sits, reads brightest.
 //! - The memory being read becomes a lit orb whose surface flows between
@@ -62,6 +63,9 @@ pub(super) struct Sky {
     pub base: Option<[f32; 3]>,
     /// The slot's corner radius in points: the sky is clipped to it.
     pub radius: f32,
+    /// A faint nebula far behind the stars: its colour, and how strong it
+    /// is, 0 to 1. None draws no nebula.
+    pub nebula: Option<[f32; 4]>,
 }
 
 /// The sky the space writes and the effect reads.
@@ -113,6 +117,8 @@ pub(super) fn inputs() -> Inputs {
         .vec4s("hues", 5)
         // Its alpha is 0 with no base.
         .color("base")
+        // Its alpha is how strong the nebula is, 0 with none.
+        .color("nebula")
         // Each cloud as where it is, its radius and weight, then its colour.
         .vec4s("blobs", (MAX * 2) as u32)
 }
@@ -136,6 +142,9 @@ pub(super) fn fill(sky: &Sky, values: &mut Values) {
     }
     if let Some([r, g, b]) = sky.base {
         values.set("base", Color::rgb(r, g, b));
+    }
+    if let Some([r, g, b, a]) = sky.nebula {
+        values.set("nebula", Color::rgba(r, g, b, a));
     }
     for (i, b) in sky.blobs.iter().take(MAX).enumerate() {
         values.set_at("blobs", i * 2, [b.at[0], b.at[1], b.r, b.weight]);
@@ -164,6 +173,37 @@ fn stars(p: vec2<f32>) -> f32 {
         s += shown * smoothstep(size + 1.0, 0.0, d) * (0.16 + 0.3 * h.y) * twinkle;
     }
     return s;
+}
+
+fn noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i).x;
+    let b = hash2(i + vec2<f32>(1.0, 0.0)).x;
+    let c = hash2(i + vec2<f32>(0.0, 1.0)).x;
+    let d = hash2(i + vec2<f32>(1.0, 1.0)).x;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var k = 0; k < 5; k++) {
+        v += a * noise(q);
+        q = q * 2.03 + vec2<f32>(1.7, 9.2);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Wisps of nebula, farther back than the farthest stars, so they barely
+// follow the pan, and folding over slowly as time drifts.
+fn nebula(p: vec2<f32>) -> f32 {
+    let q = (p - inputs.pan * 0.02) / 340.0;
+    let warp = vec2<f32>(fbm(q + vec2<f32>(0.0, inputs.time * 0.008)), fbm(q + vec2<f32>(5.2, 1.3)));
+    return pow(smoothstep(0.42, 1.0, fbm(q + warp * 1.5)), 1.4);
 }
 
 fn arc(a: f32, b: f32) -> f32 {
@@ -203,6 +243,10 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         cloud = cloud * 0.55;
     }
     var out = vec4<f32>(colour * cloud, cloud);
+    if (inputs.nebula.a > 0.0) {
+        let mist = nebula(p) * inputs.nebula.a * (1.0 - 0.6 * edge) * select(0.1, 0.04, light);
+        out = out + vec4<f32>(inputs.nebula.rgb * mist, mist) * (1.0 - out.a);
+    }
     if (!light && inputs.stars > 0.5) {
         let star = stars(p) * (1.0 - cloud) * (1.0 - 0.75 * edge);
         out = vec4<f32>(out.rgb + vec3<f32>(0.9, 0.93, 1.0) * star, max(out.a, star));

@@ -21,7 +21,8 @@ use rndr_core::motion::{self, Anim, Curve, Easing};
 use rndr_paint::items::{self, Nav, Shape};
 use rndr_paint::labels::{self, Clear};
 use rndr_paint::{
-    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, PathGradient, Stroke, TextSource,
+    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, PathGradient, SceneLayer,
+    Stroke, TextSource,
 };
 use rndr_ui::{Token, Typography, UiTheme};
 use std::collections::{BTreeMap, HashSet};
@@ -246,6 +247,9 @@ struct Scene {
     chips: Vec<Chip>,
     /// People and what mentions them, as chip pairs.
     links: Vec<(usize, usize)>,
+    /// How far, in space units, the camera has run ahead of where it was
+    /// a moment ago: things farther back trail it and nearer ones lead.
+    lag: [f64; 2],
 }
 impl Scene {
     fn chip(&self, t: &Thing) -> Option<usize> {
@@ -274,7 +278,17 @@ impl Scene {
         let c = &self.chips[i];
         let a = t * (0.18 + c.seed * 0.12) + c.seed * TAU;
         let sway = 2.5;
-        [c.at[0] + a.cos() * sway, c.at[1] + (a * 1.3).sin() * sway]
+        let k = (self.depth(i) - 0.5) * 2. * PARALLAX;
+        [
+            c.at[0] + a.cos() * sway + self.lag[0] * k,
+            c.at[1] + (a * 1.3).sin() * sway + self.lag[1] * k,
+        ]
+    }
+    /// How far back chip `i` sits, 0 nearest to 1 farthest: older things
+    /// farther, with a little scatter so a group isn't flat.
+    fn depth(&self, i: usize) -> f64 {
+        let c = &self.chips[i];
+        (1. - c.fresh) * 0.6 + c.seed * 0.4
     }
 }
 
@@ -325,6 +339,9 @@ pub(super) struct Space {
     /// it, 0 to 1: they fade in and out rather than at once.
     focused: Option<Region>,
     focus: f64,
+    /// Where the middle of the view was last frame, and where it was a
+    /// moment ago, following the camera a little behind; in space units.
+    trail: Option<[[f64; 2]; 2]>,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -352,11 +369,16 @@ impl Default for Space {
             lifted: None,
             focused: None,
             focus: 0.,
+            trail: None,
         }
     }
 }
 
 // ---------------------------------------------------------------- building
+
+/// How much of the camera's lag the farthest things trail by, and the
+/// nearest lead by.
+const PARALLAX: f64 = 0.12;
 
 fn seed(s: &str) -> f64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1869,7 +1891,9 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         let loaded = s.context.is_some();
         let sp = &mut s.space;
         sp.fresh = loaded && scene.zones.iter().all(|z| z.count == 0);
+        let lag = sp.scene.lag;
         sp.scene = scene;
+        sp.scene.lag = lag;
         if let Level::Item(t) = &sp.level
             && sp.scene.chip(t).is_none()
         {
@@ -1926,6 +1950,31 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     if spinning {
         sp.spin += delta.clamp(0., 0.1);
     }
+    // Moving the camera leaves things farther back trailing it and nearer
+    // ones running ahead, settling once it stops. A camera that jumps
+    // rather than moves leaves nothing behind, and nothing trails under
+    // reduced motion or while a memory is read.
+    let z = sp.camera.zoom;
+    let centre = sp
+        .camera
+        .view_to_content(sp.size.map(|v| f64::from(v) / 2.));
+    let [last, trail] = sp.trail.unwrap_or([centre, centre]);
+    let jumped = (centre[0] - last[0]).hypot(centre[1] - last[1]) * z > 150.;
+    let trail = if jumped { centre } else { trail };
+    let k = 1. - (-delta.clamp(0., 0.1) / 0.3).exp();
+    let trail = [
+        trail[0] + (centre[0] - trail[0]) * k,
+        trail[1] + (centre[1] - trail[1]) * k,
+    ];
+    sp.trail = Some([centre, trail]);
+    let lag = [centre[0] - trail[0], centre[1] - trail[1]];
+    let most = 120. / z;
+    let len = lag[0].hypot(lag[1]);
+    sp.scene.lag = if reduced || sp.reading().is_some() || len < 1e-3 {
+        [0., 0.]
+    } else {
+        lag.map(|v| v * (most / len).min(1.))
+    };
 
     let input = w.resource::<Input>().cloned().unwrap_or_default();
     let p = &input.pointer;
@@ -2087,8 +2136,26 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     } else {
         mix(canvas, Color::rgba(0., 0., 0., 1.), 0.35)
     };
+    // Far behind it all, a faint nebula in the mix of how memories felt,
+    // stronger the more there are.
+    let moods: Vec<Color> = scene
+        .chips
+        .iter()
+        .filter(|c| felt_at(c.tint))
+        .map(|c| color(ui, c.tint))
+        .collect();
+    let nebula = (!moods.is_empty()).then(|| {
+        let n = moods.len() as f32;
+        let sum = |f: fn(&Color) -> f32| moods.iter().map(f).sum::<f32>() / n;
+        let [r, g, b] = [sum(|c| c.r), sum(|c| c.g), sum(|c| c.b)];
+        // Mixed colours grey out: give the mix back its hue.
+        let grey = (r + g + b) / 3.;
+        let hue = |v: f32| (grey + (v - grey) * 2.2).clamp(0., 1.);
+        [hue(r), hue(g), hue(b), (n / 6.).min(1.)]
+    });
     let next = Sky {
         blobs,
+        nebula,
         pan: [cam.pan_x as f32, cam.pan_y as f32],
         time: sp.time as f32,
         light,
@@ -2164,6 +2231,23 @@ pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
 pub(super) fn settle(s: &mut State) {
     s.space.surface = PanZoom::new(SLOT);
     s.space.camera = s.space.frame(&s.space.level);
+}
+
+/// How far back `t` sits, 0 nearest to 1 farthest.
+#[cfg(test)]
+pub(super) fn depth_of(s: &State, t: &Thing) -> Option<f64> {
+    s.space.scene.chip(t).map(|i| s.space.scene.depth(i))
+}
+
+/// How far, in space units, `t` is drawn from its place by the camera's
+/// lag.
+#[cfg(test)]
+pub(super) fn trailing(s: &State, t: &Thing) -> [f64; 2] {
+    let scene = &s.space.scene;
+    scene.chip(t).map_or([0., 0.], |i| {
+        let k = (scene.depth(i) - 0.5) * 2. * PARALLAX;
+        scene.lag.map(|v| v * k)
+    })
 }
 
 /// How long an opened memory's crystal has turned, in seconds.
@@ -3028,7 +3112,10 @@ impl CanvasPainter for Painter {
             if reading == Some(i) {
                 c.r
             } else {
-                drawn(c.r, z, MOST_ITEM) * Space::lifted(world, &Target::Chip(c.thing.clone()))
+                // Farther back, a little smaller.
+                drawn(c.r, z, MOST_ITEM)
+                    * Space::lifted(world, &Target::Chip(c.thing.clone()))
+                    * (1. - 0.2 * scene.depth(i))
             }
         };
 
@@ -3299,11 +3386,37 @@ impl CanvasPainter for Painter {
             canvas.stroke(circle(c.at, sub_r), alpha(tint, 0.45 * f), line(1.));
         }
         // The items, with rings for what's hovered, open, linked, or the
-        // keyboard's.
-        for (i, c) in scene.chips.iter().enumerate() {
+        // keyboard's, farthest first. What sits well back, large enough to
+        // tell, and isn't pointed at, open or linked is softened in one
+        // blurred layer beneath the rest.
+        let soft = |i: usize| {
+            let c = &scene.chips[i];
+            let near = reading == Some(i)
+                || picked == Some(i)
+                || hover_chip == Some(i)
+                || lit.contains(&i)
+                || sp.cursor == Some(Target::Chip(c.thing.clone()));
+            !near && scene.depth(i) > 0.55 && chip_r(i) * z * 2. >= DETAIL
+        };
+        let mut order: Vec<usize> = (0..scene.chips.len())
+            .filter(|&i| scene.shows(i, open) && seen(scene.pos(i, t), scene.chips[i].r))
+            .collect();
+        order.sort_by(|&a, &b| {
+            soft(b)
+                .cmp(&soft(a))
+                .then(scene.depth(b).total_cmp(&scene.depth(a)))
+        });
+        let mut softened = false;
+        for i in order {
+            let c = &scene.chips[i];
             let at = scene.pos(i, t);
-            if !scene.shows(i, open) || !seen(at, c.r) {
-                continue;
+            if soft(i) != softened {
+                if softened {
+                    canvas.pop_layer();
+                } else {
+                    canvas.push_layer(SceneLayer::default().with_blur(px(0.9) as f32));
+                }
+                softened = !softened;
             }
             let tint = color(ui, c.tint);
             let shows = if felt_shows(scene, i, s.felt) {
@@ -3314,7 +3427,8 @@ impl CanvasPainter for Painter {
             let dim = if reading == Some(i) {
                 1.
             } else {
-                (fade(c.region) * shows * (0.5 + 0.5 * c.fresh)) as f32
+                (fade(c.region) * shows * (0.5 + 0.5 * c.fresh) * (1. - 0.2 * scene.depth(i)))
+                    as f32
             };
             let cr = chip_r(i);
             let shape = match c.thing {
@@ -3384,6 +3498,9 @@ impl CanvasPainter for Painter {
                 let cr = if open { c.r * CRYSTAL_REACH } else { cr };
                 canvas.stroke(circle(at, cr + px(7.)), focus_ring, line(2.));
             }
+        }
+        if softened {
+            canvas.pop_layer();
         }
 
         // Words, at a size that reads at any zoom. Each label is measured,
