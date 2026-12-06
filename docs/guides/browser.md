@@ -56,7 +56,8 @@ existing navigation editor.
   Closing the tab in front brings forward the one that took its place.
 - Hovering or clicking the toolbar leaves the page in place: button hints
   appear beside their buttons, and clicking the address keeps the page until
-  you start typing.
+  you start typing. Menus and hints that reach over the page, such as a tab's
+  menu, are drawn on top of it, so the page stays up while you use them.
 - Tabs keep their page state when switching destinations.
 - <a id="browse-beside-a-chat-or-review"></a>**Browse beside a chat or
   review.** In **Workspace**, split a pane and choose **Browser** from **Open
@@ -65,8 +66,8 @@ existing navigation editor.
   switching to the Browser destination. There is one browser: going to the
   **Browser** destination brings it back there, and returning to Workspace puts
   it back in its pane. The page is hidden
-  while another destination, modal, or host popup is active so it cannot cover
-  or intercept those controls.
+  while another destination or a dialog is in front, so it cannot cover or
+  take the keys from them.
 - **Ask Medousa about this page** (the sparkles button beside **+**, a tab's
   menu, or **⇧⌘A**) opens a new chat that starts with the page's title and
   address, ready for your question. Only the title and address go into the

@@ -1978,37 +1978,28 @@ fn sweep(w: &mut World, s: &State) {
     motion::play(w, s.sweep, Prop::X, &pass);
 }
 #[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
-fn occluded(w: &World, page: Rect) -> bool {
-    w.entities_with::<Modal>()
-        .iter()
-        .chain(w.entities_with::<AnchoredPopup>().iter())
-        .any(|e| {
-            // A tooltip beside a toolbar button leaves the page be; only one
-            // that reaches over it would be hidden beneath it.
-            if w.has::<PassivePopup>(*e) {
-                let Some(r) = w.get::<Rect>(*e) else {
-                    return false;
-                };
-                let over = r.x < page.x + page.w
-                    && page.x < r.x + r.w
-                    && r.y < page.y + page.h
-                    && page.y < r.y + r.h;
-                if !over {
-                    return false;
-                }
+/// A dialog is up. Menus, tooltips and other popups are painted over the
+/// page instead (see `Host::browse`); a dialog takes the keys, so the page
+/// steps away for it.
+fn occluded(w: &World) -> bool {
+    // An open menu is marked modal too, but only to catch clicks outside it;
+    // it is painted over the page instead.
+    w.entities_with::<Modal>().iter().any(|e| {
+        if w.has::<AnchoredPopup>(*e) {
+            return false;
+        }
+        let mut current = Some(*e);
+        for _ in 0..128 {
+            let Some(entity) = current else {
+                return true;
+            };
+            if w.has::<Hidden>(entity) {
+                return false;
             }
-            let mut current = Some(*e);
-            for _ in 0..128 {
-                let Some(entity) = current else {
-                    return true;
-                };
-                if w.has::<Hidden>(entity) {
-                    return false;
-                }
-                current = w.get::<Parent>(entity).map(|p| p.entity);
-            }
-            true
-        })
+            current = w.get::<Parent>(entity).map(|p| p.entity);
+        }
+        true
+    })
 }
 
 /// Compose both native guests without sharing their security or cookie state.
@@ -2017,6 +2008,9 @@ pub struct Host {
     artifacts: crate::artifact_preview::Host,
     #[cfg(all(target_os = "macos", feature = "native-browser"))]
     browsers: std::collections::HashMap<u64, rndr_browser::Browser>,
+    /// Popups over the page, painted as images in front of it.
+    #[cfg(all(target_os = "macos", feature = "native-browser"))]
+    overlays: crate::artifact_preview::overlays::Cache,
 }
 impl rndr_render::NativeHost for Host {
     fn frame(&mut self, w: &mut World, c: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
@@ -2031,6 +2025,7 @@ impl rndr_render::NativeHost for Host {
         #[cfg(all(target_os = "macos", feature = "native-browser"))]
         {
             self.browsers.clear();
+            self.overlays.clear();
         }
         self.artifacts.detach(w);
     }
@@ -2040,11 +2035,7 @@ impl Host {
     fn browse(&mut self, w: &mut World, c: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
         use rndr_browser::{Browser, BrowserEvent, ClientRect, LoadOutcome};
         let active = in_front(w);
-        let page = w
-            .resource::<State>()
-            .and_then(|s| w.get::<Rect>(s.viewport).copied())
-            .unwrap_or_default();
-        let visible = active && c.visible && !occluded(w, page);
+        let visible = active && c.visible && !occluded(w);
         // The start view covers the page while you edit the address.
         let covered = w.resource::<State>().is_some_and(|s| s.shown);
         let Some(mut s) = w.resource::<State>().cloned() else {
@@ -2093,8 +2084,35 @@ impl Host {
         let rect = w.get::<Rect>(s.viewport).copied().unwrap_or_default();
         let mut prompted = false;
         let mut opened = Vec::new();
+        // Popups that reach over the page are painted above it, so it stays
+        // up while you use a menu or read a hint. If they can't be painted,
+        // the page steps away for them as before.
+        let mut in_front = visible && !covered && rect.w > 0. && rect.h > 0.;
+        let overlays: &[rndr_browser::OverlayBitmap] = if in_front {
+            match self
+                .overlays
+                .sync(w, rect, c.scale_factor as f32, c.physical_size)
+            {
+                Ok(overlays) => overlays,
+                Err(_) => {
+                    in_front = false;
+                    &[]
+                }
+            }
+        } else {
+            self.overlays.clear();
+            &[]
+        };
         for (id, b) in &mut self.browsers {
-            if visible && !covered && *id == s.active && rect.w > 0. && rect.h > 0. {
+            // Refused images leave the page hidden rather than covering them.
+            let refused = b
+                .set_overlays(if in_front && *id == s.active {
+                    overlays
+                } else {
+                    &[]
+                })
+                .is_err();
+            if in_front && *id == s.active && !refused {
                 if let Ok(bounds) = ClientRect::try_new(rect.x, rect.y, rect.w, rect.h) {
                     if b.set_bounds(bounds).is_ok() {
                         b.show();
@@ -2795,35 +2813,41 @@ mod tests {
     #[test]
     fn modals_and_popups_suspend_guest() {
         let mut w = World::new();
-        let page = Rect {
-            x: 0.,
-            y: 100.,
-            w: 800.,
-            h: 600.,
-        };
-        assert!(!occluded(&w, page));
+        assert!(!occluded(&w));
         let modal = w.spawn((Modal,));
-        assert!(occluded(&w, page));
+        assert!(occluded(&w));
         w.insert(modal, Hidden);
-        assert!(!occluded(&w, page));
-        // A tooltip in the bar leaves the page up; one over it does not.
-        let tip = w.spawn((
+        assert!(!occluded(&w));
+        // Menus and tooltips are painted over the page instead.
+        w.spawn((
             AnchoredPopup {
                 anchor: modal,
                 max_height: 160.,
                 closed: |_, _| {},
             },
-            PassivePopup,
             Rect {
                 x: 40.,
-                y: 60.,
+                y: 200.,
                 w: 90.,
                 h: 30.,
             },
         ));
-        assert!(!occluded(&w, page));
-        w.get_mut::<Rect>(tip).unwrap().y = 90.;
-        assert!(occluded(&w, page));
+        assert!(!occluded(&w));
+        // An open menu is marked modal to catch clicks outside it, and still
+        // leaves the page up.
+        let anchor = w.spawn((Layout::row(),));
+        let menu = w.spawn((
+            AnchoredPopup {
+                anchor,
+                max_height: 160.,
+                closed: |_, _| {},
+            },
+            Rect::default(),
+            Modal,
+        ));
+        assert!(!occluded(&w));
+        w.remove::<AnchoredPopup>(menu);
+        assert!(occluded(&w));
     }
     #[test]
     fn viewport_and_tab_strip_are_bounded_at_small_sizes() {

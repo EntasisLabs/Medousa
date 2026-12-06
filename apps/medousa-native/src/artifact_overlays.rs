@@ -4,7 +4,7 @@ use rndr_browser::{ClientRect, OverlayBitmap};
 use rndr_paint::{Frame, Op};
 
 #[derive(Default)]
-pub(super) struct Cache {
+pub(crate) struct Cache {
     exporter: Option<rndr_render::Exporter>,
     entries: Vec<Entry>,
     overlays: Vec<OverlayBitmap>,
@@ -18,12 +18,12 @@ struct Entry {
 }
 
 impl Cache {
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.overlays.clear();
     }
 
-    pub(super) fn sync(
+    pub(crate) fn sync(
         &mut self,
         world: &World,
         guest: Rect,
