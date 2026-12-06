@@ -13,7 +13,14 @@ use rndr_ui::{
 };
 
 pub(super) const RAIL_AVATAR: f32 = 28.;
-const HEADER_AVATAR: f32 = 56.;
+const HEADER_AVATAR: f32 = 44.;
+/// Things to tell Medousa, one shown at a time in the empty field.
+const EXAMPLES: [&str; 4] = [
+    "“Sam is my manager”",
+    "“My timezone is Europe/Lisbon”",
+    "“I prefer short answers”",
+    "“Call me Dee”",
+];
 const SIDE: f32 = 320.;
 const PAGE: f32 = 640.;
 
@@ -202,9 +209,9 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     s.teach = None;
     s.ask = None;
     s.switch = None;
-    s.modes = None;
     if s.mode == Mode::Space && s.binding.is_some() {
-        // The space takes the whole width below the header.
+        // The header, then the space on its own sky, filling the rest with
+        // a narrow margin round it.
         let main = node(
             w,
             s.root,
@@ -213,23 +220,64 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 height: Size::Fill,
                 min_width: 0.,
                 min_height: 0.,
-                padding: 24.,
-                gap: 16.,
                 ..Layout::column()
             },
         );
-        top(w, s, main, refocus);
-        let well = space::view(w, s, main, SIDE);
+        let head = node(
+            w,
+            main,
+            Layout {
+                width: Size::Fill,
+                min_width: 0.,
+                gap: 12.,
+                ..Layout::column()
+            },
+        );
+        w.insert(
+            head,
+            Padding {
+                top: 20.,
+                right: 24.,
+                bottom: 16.,
+                left: 24.,
+            },
+        );
+        top(w, s, head, false);
+        let room = node(
+            w,
+            main,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                min_width: 0.,
+                min_height: 0.,
+                ..Layout::column()
+            },
+        );
+        w.insert(
+            room,
+            Padding {
+                top: 0.,
+                right: 12.,
+                bottom: 12.,
+                left: 12.,
+            },
+        );
+        let well = space::view(w, s, room, SIDE);
         if space && let Some(slot) = rndr_paint::pan_zoom::slot_entity(w, space::SLOT) {
             request_focus(w, slot);
         }
-        if asking && let Some(field) = s.ask {
+        let field = if s.asking { s.ask } else { s.teach };
+        if (refocus || asking || std::mem::take(&mut s.focus_bar))
+            && let Some(field) = field
+        {
             request_focus(w, field);
         }
         // The card floats over the space as glass.
         side(w, s, well, true);
         return;
     }
+    s.focus_bar = false;
     let scroller = node(
         w,
         s.root,
@@ -263,7 +311,10 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         empty(w, page, "Connect to a workshop to see your profile.");
         return;
     }
-    top(w, s, page, refocus);
+    top(w, s, page, true);
+    if refocus && let Some(field) = s.teach {
+        request_focus(w, field);
+    }
     let loaded = s.context.is_some();
     if !loaded && s.loading() {
         empty(w, page, "Loading your profile…");
@@ -276,11 +327,13 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     side(w, s, root, false);
 }
 
-/// Who the person is, the field to tell Medousa something, and what went
-/// wrong loading.
-fn top(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
+/// Who the person is, the field to tell Medousa something (the space has
+/// its own bar for that), and what went wrong loading.
+fn top(w: &mut World, s: &mut State, page: Entity, teach: bool) {
     header(w, s, page);
-    teach_field(w, s, page, refocus);
+    if teach {
+        teach_field(w, s, page);
+    }
     importing(w, s, page);
     let Some(e) = s.error.clone() else {
         return;
@@ -335,13 +388,15 @@ fn empty(w: &mut World, page: Entity, message: &str) {
     );
 }
 
+/// One row: the person's orb and name, the profile they're in, what
+/// Medousa knows in a line, the Space/List switch and a menu.
 fn header(w: &mut World, s: &mut State, page: Entity) {
     let row = node(
         w,
         page,
         Layout {
             width: Size::Fill,
-            gap: 14.,
+            gap: 12.,
             ..Layout::row()
         },
     );
@@ -352,23 +407,7 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
             ..Default::default()
         },
     );
-    let name = s.name();
-    let face = node(
-        w,
-        row,
-        Layout {
-            width: Size::Px(HEADER_AVATAR),
-            height: Size::Px(HEADER_AVATAR),
-            ..Layout::column()
-        },
-    );
-    Avatar::mount(
-        w,
-        face,
-        UiId(1),
-        AvatarProps::new(name.clone().unwrap_or_else(|| "You".into())).size(HEADER_AVATAR),
-    )
-    .ok();
+    face(w, s, row);
     let words = node(
         w,
         row,
@@ -379,73 +418,301 @@ fn header(w: &mut World, s: &mut State, page: Entity) {
             ..Layout::column()
         },
     );
-    text(
+    let line = node(
         w,
         words,
-        name.as_deref().unwrap_or("You"),
-        Typography::Title,
+        Layout {
+            width: Size::Fill,
+            min_width: 0.,
+            gap: 8.,
+            ..Layout::row()
+        },
     );
+    w.insert(
+        line,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let who = s.person().unwrap_or_else(|| "You".into());
+    let t = rndr_ui::text(w, line, &who, Typography::Title).unwrap();
+    w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+    w.get_mut::<Label>(t).unwrap().overflow = TextOverflow::Ellipsis;
+    profile_chip(w, s, line);
+    let t = text(w, words, &summary(s), Typography::Secondary);
+    quiet(w, t);
+
+    let tabs = node(
+        w,
+        row,
+        Layout {
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
+    let first = next();
+    next();
+    style::palette_tabs(
+        w,
+        tabs,
+        first,
+        &[("Space", s.mode == Mode::Space), ("List", s.mode == Mode::List)],
+        90.,
+    );
+    s.actions.insert(first, Action::Mode(Mode::Space));
+    s.actions.insert(first + 1, Action::Mode(Mode::List));
+    let id = act(s, Action::Menu);
+    let h = style::icon_action(w, row, id, Icon::Ellipsis, "More", true);
+    s.more = Some(h.root);
+}
+
+/// The person's orb, lit like the rail's, with their initials; a plain
+/// avatar until Medousa knows what to call them.
+fn face(w: &mut World, s: &State, row: Entity) {
+    let Some(name) = s.name() else {
+        let face = node(
+            w,
+            row,
+            Layout {
+                width: Size::Px(HEADER_AVATAR),
+                height: Size::Px(HEADER_AVATAR),
+                ..Layout::column()
+            },
+        );
+        Avatar::mount(
+            w,
+            face,
+            UiId(1),
+            AvatarProps::new("You").size(HEADER_AVATAR),
+        )
+        .ok();
+        return;
+    };
+    let orb = w.spawn((
+        Layout {
+            width: Size::Px(HEADER_AVATAR),
+            height: Size::Px(HEADER_AVATAR),
+            ..Layout::column()
+        },
+        EffectSlot::new(atmosphere::AVATAR),
+        Align {
+            items: Items::Center,
+            justify: Justify::Center,
+        },
+    ));
+    set_parent(w, orb, row);
+    let t = rndr_ui::text(w, orb, &initials(&name), Typography::Heading).unwrap();
+    w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+    w.insert(
+        t,
+        UiStyle {
+            foreground: Some(rndr_ui::Token::OnAccent.into()),
+            ..Default::default()
+        },
+    );
+}
+
+/// The profile the person is in, as a quiet chip beside their name; with
+/// more than one, it switches between them.
+fn profile_chip(w: &mut World, s: &mut State, line: Entity) {
+    let Some(profile) = s.profile_name() else {
+        return;
+    };
+    let profiles = s
+        .profiles
+        .as_ref()
+        .map(|p| p.profiles.iter().filter(|r| !r.archived).count())
+        .unwrap_or(0);
+    let chip = node(
+        w,
+        line,
+        Layout {
+            height: Size::Px(24.),
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        chip,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    style::plane(w, chip, style::raised());
+    w.insert(chip, Radius(12.));
+    if profiles > 1 {
+        let id = act(s, Action::Switch);
+        let h = style::document_action(w, chip, id, &profile, s.mutation.is_none());
+        w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(24.);
+        w.insert(h.root, Radius(12.));
+        style::action_hint(w, h.root, "Switch profile");
+        s.switch = Some(h.root);
+    } else {
+        let t = rndr_ui::text(w, chip, &profile, Typography::Caption).unwrap();
+        w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+        quiet(w, t);
+        w.insert(
+            t,
+            Padding {
+                left: 10.,
+                right: 10.,
+                ..Padding::default()
+            },
+        );
+    }
+}
+
+/// What Medousa knows, in a line: only what there is.
+fn summary(s: &State) -> String {
+    if s.context.is_none() {
+        return "What Medousa knows about you".into();
+    }
     let count = |shelf: &[Shelf]| {
         s.entries
             .iter()
             .filter(|e| shelf.contains(&e.shelf))
             .count()
     };
-    let plural =
-        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let summary = if s.context.is_some() {
-        [
-            plural(
-                count(&[Shelf::Person, Shelf::Connection]),
-                "person",
-                "people",
-            ),
-            plural(count(&[Shelf::Preference]), "preference", "preferences"),
-            plural(count(&[Shelf::Fact]), "fact", "facts"),
-        ]
-        .join(" · ")
+    let parts: Vec<String> = [
+        (count(&[Shelf::Person, Shelf::Connection]), "person", "people"),
+        (count(&[Shelf::Preference]), "preference", "preferences"),
+        (count(&[Shelf::Fact]), "fact", "facts"),
+    ]
+    .into_iter()
+    .filter(|(n, ..)| *n > 0)
+    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+    .collect();
+    if parts.is_empty() {
+        "Just getting to know you".into()
     } else {
-        "What Medousa knows about you".into()
-    };
-    let t = text(w, words, &summary, Typography::Secondary);
-    quiet(w, t);
-    let profiles = s
-        .profiles
-        .as_ref()
-        .map(|p| p.profiles.iter().filter(|r| !r.archived).count())
-        .unwrap_or(0);
-    let modes = [
-        rndr_ui::selection::SelectOption::new(0, "Space"),
-        rndr_ui::selection::SelectOption::new(1, "List"),
-    ];
-    s.modes = rndr_ui::SegmentedControl::mount(
-        w,
-        row,
-        UiId(next()),
-        rndr_ui::selection::SelectionProps::new("Show your profile as"),
-        &modes,
-        Some(rndr_ui::selection::OptionId(match s.mode {
-            Mode::Space => 0,
-            Mode::List => 1,
-        })),
-    )
-    .ok()
-    .map(|h| h.root);
-    if profiles > 1 {
-        let id = act(s, Action::Switch);
-        let h = style::document_action(w, row, id, "Switch profile", s.mutation.is_none());
-        s.switch = Some(h.root);
-    }
-    let id = act(s, Action::Refresh);
-    style::document_action(w, row, id, "Refresh", !s.loading());
-    if s.profiles.is_some() {
-        let id = act(s, Action::Menu);
-        let h = style::icon_action(w, row, id, Icon::Ellipsis, "More", s.mutation.is_none());
-        s.more = Some(h.root);
+        parts.join(" · ")
     }
 }
 
-fn teach_field(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
+/// The empty field's suggestion: a different example as more is known.
+fn suggestion(s: &State) -> String {
+    let example = EXAMPLES[s.entries.len() % EXAMPLES.len()];
+    format!("Tell Medousa something, like {example}")
+}
+
+/// The space's bar along its foot: tell Medousa something, or ask what it
+/// knows, with what came of the last one above.
+pub(super) fn command_bar(w: &mut World, s: &mut State, dock: Entity, width: f32) {
+    let glass = node(
+        w,
+        dock,
+        Layout {
+            width: Size::Px(width),
+            padding: 6.,
+            gap: 2.,
+            ..Layout::column()
+        },
+    );
+    style::plane(w, glass, rndr_ui::Token::Glass);
+    style::frosted_sheet(w, glass);
+    let said = if s.asking {
+        s.space.said.clone()
+    } else {
+        s.notice.clone()
+    };
+    if let Some(said) = said {
+        let t = text(w, glass, &said, Typography::Caption);
+        quiet(w, t);
+        w.insert(
+            t,
+            Padding {
+                top: 4.,
+                left: 10.,
+                right: 10.,
+                bottom: 2.,
+            },
+        );
+    }
+    let row = node(
+        w,
+        glass,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(space::DOCK - 12.),
+            gap: 6.,
+            ..Layout::row()
+        },
+    );
+    w.insert(
+        row,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let modes = node(
+        w,
+        row,
+        Layout {
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
+    let first = next();
+    next();
+    style::palette_tabs(
+        w,
+        modes,
+        first,
+        &[("Tell", !s.asking), ("Ask", s.asking)],
+        60.,
+    );
+    s.actions.insert(first, Action::Asking(false));
+    s.actions.insert(first + 1, Action::Asking(true));
+    let (text, placeholder, name) = if s.asking {
+        (
+            s.ask_text.clone(),
+            "Ask what Medousa knows: a name, a project, an area…".to_string(),
+            "Ask what Medousa knows",
+        )
+    } else {
+        (
+            s.teach_text.clone(),
+            suggestion(s),
+            "Tell Medousa something about you",
+        )
+    };
+    let field = w.spawn((
+        Layout {
+            width: Size::Fill,
+            min_width: 0.,
+            height: Size::Px(36.),
+            padding: 8.,
+            ..Layout::column()
+        },
+        Label::new(text),
+        Focusable,
+        Prompt {
+            submit_on_enter: true,
+            max_lines: 1,
+            ..Default::default()
+        },
+        Placeholder::new(placeholder),
+        Semantics {
+            name: Some(name.into()),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, field, row);
+    let busy = s.mutation.is_some();
+    if s.asking {
+        s.ask = Some(field);
+        let id = act(s, Action::Ask);
+        style::document_action(w, row, id, "Ask", true);
+    } else {
+        s.teach = Some(field);
+        let id = act(s, Action::Remember);
+        style::document_action(w, row, id, "Remember", !busy);
+    }
+}
+
+fn teach_field(w: &mut World, s: &mut State, page: Entity) {
     let well = style::inset_well(
         w,
         page,
@@ -479,7 +746,7 @@ fn teach_field(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
             max_lines: 1,
             ..Default::default()
         },
-        Placeholder::new("Tell Medousa something about you…"),
+        Placeholder::new(suggestion(s)),
         Semantics {
             name: Some("Tell Medousa something about you".into()),
             ..Default::default()
@@ -487,29 +754,11 @@ fn teach_field(w: &mut World, s: &mut State, page: Entity, refocus: bool) {
     ));
     set_parent(w, field, well);
     s.teach = Some(field);
-    if refocus {
-        request_focus(w, field);
-    }
     let id = act(s, Action::Remember);
     let busy = s.mutation.is_some();
     style::document_action(w, well, id, "Remember", !busy);
     if let Some(notice) = s.notice.clone() {
         let t = text(w, page, &notice, Typography::Caption);
-        quiet(w, t);
-        w.insert(
-            t,
-            Padding {
-                left: 8.,
-                ..Padding::default()
-            },
-        );
-    } else {
-        let t = text(
-            w,
-            page,
-            "Like “Sam is my manager”, “My timezone is Europe/Lisbon”, “I prefer short answers” or “Call me Dee”.",
-            Typography::Caption,
-        );
         quiet(w, t);
         w.insert(
             t,

@@ -12,10 +12,7 @@ use medousa_types::{
     VaultNotesListResponse, VaultNotesQuery, profile::ProfileExportBundle,
 };
 use rndr_core::*;
-use rndr_ui::{
-    controls::HostIntent,
-    selection::{SelectionChange, SelectionValue},
-};
+use rndr_ui::controls::HostIntent;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -160,8 +157,11 @@ enum Action {
     Import,
     ConfirmImport,
     CancelImport,
-    /// Choose which feeling the space shows, from the menu.
-    FeltMenu,
+    /// Show the space or the list.
+    Mode(Mode),
+    /// The space's bar: tell Medousa something, or ask what it knows.
+    Asking(bool),
+    /// Show only memories that felt mostly like a part, or all of them.
     Felt(Option<usize>),
     OpenNote(String),
     /// Glide the space to a level, from the breadcrumb or a card's links.
@@ -206,8 +206,6 @@ struct State {
     redraw: bool,
     mode: Mode,
     space: space::Space,
-    /// The Space/List control, for its selection changes.
-    modes: Option<Entity>,
     notes_read: Option<u64>,
     notes: Option<Vec<VaultNoteSummary>>,
     /// A profile file chosen for import, waiting for the person to confirm
@@ -215,14 +213,17 @@ struct State {
     pending: Option<(Box<ProfileExportBundle>, ImportUserProfileResponse)>,
     /// The part of how memories felt the space shows; the rest fade.
     felt: Option<usize>,
-    /// Anchors for the header menu and the feeling menu.
+    /// The anchor for the header menu.
     more: Option<Entity>,
-    felt_button: Option<Entity>,
     work_read: Option<u64>,
     work: Option<Vec<Value>>,
     /// The space's ask field and what it says.
     ask: Option<Entity>,
     ask_text: String,
+    /// The space's bar asks rather than tells.
+    asking: bool,
+    /// Put the caret in the space's bar when it's next drawn.
+    focus_bar: bool,
 }
 impl State {
     fn new(root: Entity, avatar: Entity, face: Entity, glyph: Entity) -> Self {
@@ -257,17 +258,17 @@ impl State {
             redraw: true,
             mode: Mode::Space,
             space: space::Space::default(),
-            modes: None,
             notes_read: None,
             notes: None,
             pending: None,
             felt: None,
             more: None,
-            felt_button: None,
             work_read: None,
             work: None,
             ask: None,
             ask_text: String::new(),
+            asking: false,
+            focus_bar: false,
         }
     }
     fn enqueue(&mut self, kind: Kind) -> u64 {
@@ -304,20 +305,25 @@ impl State {
     /// The name the person goes by: what they asked to be called, else the
     /// active profile's name.
     fn name(&self) -> Option<String> {
-        let called = self
-            .context
+        self.person().or_else(|| self.profile_name())
+    }
+    /// What the person asked to be called, and nothing else: a profile's
+    /// name ("Personal", "Work") is not who they are.
+    fn person(&self) -> Option<String> {
+        self.context
             .as_ref()
             .and_then(|c| c.pointer("/user/preferences/display_name"))
             .map(display)
-            .filter(|n| !n.trim().is_empty());
-        called.or_else(|| {
-            let p = self.profiles.as_ref()?;
-            p.profiles
-                .iter()
-                .find(|r| r.profile_id == p.active_profile_id)
-                .map(|r| r.display_name.clone())
-                .filter(|n| !n.trim().is_empty())
-        })
+            .filter(|n| !n.trim().is_empty())
+    }
+    /// The active profile's name.
+    fn profile_name(&self) -> Option<String> {
+        let p = self.profiles.as_ref()?;
+        p.profiles
+            .iter()
+            .find(|r| r.profile_id == p.active_profile_id)
+            .map(|r| r.display_name.clone())
+            .filter(|n| !n.trim().is_empty())
     }
     /// Read everything again: after a switch or an import.
     fn reload(&mut self) {
@@ -394,24 +400,6 @@ pub fn sync(w: &mut World) {
     if asked {
         run(w, Action::Ask);
     }
-    let changes: Vec<SelectionChange> = events::<SelectionChange>(w).to_vec();
-    with(w, |_, s| {
-        for c in changes {
-            let SelectionValue::Selected(ids) = c.value else {
-                continue;
-            };
-            let Some(id) = ids.first().map(|i| i.0) else {
-                continue;
-            };
-            if Some(c.control) == s.modes {
-                s.mode = match id {
-                    0 => Mode::Space,
-                    _ => Mode::List,
-                };
-                s.redraw = true;
-            }
-        }
-    });
     let can_render = can_deactivate(w) && !crate::menus::is_open(w);
     with(w, |w, s| {
         if s.binding != binding {
@@ -505,7 +493,10 @@ fn run(w: &mut World, a: Action) {
                 s.mutation = Some(s.enqueue(Kind::Remember(request)));
             }
             Action::Correct(text) => {
-                if let Some(field) = s.teach {
+                if s.asking {
+                    s.asking = false;
+                    s.focus_bar = true;
+                } else if let Some(field) = s.teach {
                     if let Some(label) = w.get_mut::<Label>(field) {
                         label.text = text.clone();
                     }
@@ -528,17 +519,27 @@ fn run(w: &mut World, a: Action) {
             Action::Menu => {
                 if let Some(anchor) = s.more {
                     let busy = s.mutation.is_some();
+                    let (loading, known) = (s.loading(), s.profiles.is_some());
                     let menu = crate::menus::Menu::default()
+                        .item("Refresh", move |w| {
+                            if !loading {
+                                run(w, Action::Refresh);
+                            }
+                        })
+                        .enabled(!loading)
+                        .separator()
                         .item("Export profile…", move |w| {
                             if !busy {
                                 run(w, Action::Export);
                             }
                         })
+                        .enabled(known && !busy)
                         .item("Import profile…", move |w| {
                             if !busy {
                                 run(w, Action::Import);
                             }
-                        });
+                        })
+                        .enabled(known && !busy);
                     crate::menus::open_below(w, anchor, menu);
                 }
                 return;
@@ -578,11 +579,10 @@ fn run(w: &mut World, a: Action) {
                 s.mutation = Some(s.enqueue(Kind::Import(bundle)));
             }
             Action::CancelImport => s.pending = None,
-            Action::FeltMenu => {
-                if let Some(anchor) = s.felt_button {
-                    crate::menus::open_below(w, anchor, space::felt_menu(s.felt));
-                }
-                return;
+            Action::Mode(mode) => s.mode = mode,
+            Action::Asking(asking) => {
+                s.asking = asking;
+                s.focus_bar = true;
             }
             Action::Felt(part) => s.felt = part,
             Action::OpenNote(path) => {

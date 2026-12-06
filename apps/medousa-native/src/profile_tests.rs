@@ -725,6 +725,22 @@ fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: boo
 }
 
 #[test]
+fn an_area_glows_only_while_you_point_at_it() {
+    let (mut app, _dir) = open_space();
+    land(&mut app);
+    let resting = space::sky_now(app.world()).blobs.len();
+    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
+    pointer(&mut app, people, false, false, false);
+    let pointed = space::sky_now(app.world()).blobs.len();
+    assert!(
+        pointed > resting,
+        "the area and its groups glow: {resting} clouds at rest, {pointed} pointed at"
+    );
+    pointer(&mut app, [2., 2.], false, false, false);
+    assert_eq!(space::sky_now(app.world()).blobs.len(), resting);
+}
+
+#[test]
 fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
     let (app, _dir) = open_space();
     let sky = space::sky_now(app.world());
@@ -754,14 +770,24 @@ fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
     let v = atmosphere::pack(&many, [10., 20., 30., 40.], [800, 600], 2.);
     assert_eq!(
         v.len(),
-        (10 + atmosphere::MAX * 2) * 4,
+        (11 + atmosphere::MAX * 2) * 4,
         "fits the shader's block"
     );
     assert_eq!(&v[0..4], &[10., 20., 30., 40.]);
     assert_eq!(&v[4..8], &[800., 600., 2., 4.]);
     assert_eq!(v[12], atmosphere::MAX as f32, "at most MAX clouds");
-    assert_eq!(&v[40..44], &[1., 2., 3., 0.5]);
-    assert_eq!(&v[44..47], &[0.1, 0.2, 0.3]);
+    assert_eq!(&v[40..44], &[0., 0., 0., 0.], "no base: the sky stays clear");
+    assert_eq!(&v[44..48], &[1., 2., 3., 0.5]);
+    assert_eq!(&v[48..51], &[0.1, 0.2, 0.3]);
+    let based = atmosphere::Sky {
+        base: Some([0.1, 0.1, 0.15]),
+        radius: 14.,
+        fit: true,
+        ..Default::default()
+    };
+    let v = atmosphere::pack(&based, [0.; 4], [800, 600], 2.);
+    assert_eq!(&v[12..16], &[0., 0., 1., 14.], "fits, with its corners");
+    assert_eq!(&v[40..44], &[0.1, 0.1, 0.15, 1.], "an opaque base");
 }
 
 #[test]
@@ -796,13 +822,34 @@ fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
     );
 }
 
+/// The nearest of `e`'s ancestors that floats as glass.
+fn glass_over(w: &World, e: Entity) -> Option<Entity> {
+    let mut at = w.get::<Parent>(e)?.entity;
+    loop {
+        if w.has::<BackdropBlur>(at) {
+            return Some(at);
+        }
+        at = w.get::<Parent>(at)?.entity;
+    }
+}
+
 #[test]
-fn the_breadcrumb_and_ask_float_as_glass() {
-    let (app, _dir) = open_space();
+fn the_breadcrumb_and_the_bar_float_as_glass() {
+    let (mut app, _dir) = open_space();
+    // The bar tells Medousa something until it's switched to ask.
+    let s = state(app.world());
+    assert!(s.teach.is_some() && s.ask.is_none(), "it tells first");
+    assert!(glass_over(app.world(), s.teach.unwrap()).is_some());
+    run(app.world_mut(), Action::Asking(true));
+    app.update();
     let w = app.world();
     let ask = state(w).ask.expect("the ask field");
-    let bar = w.get::<Parent>(ask).unwrap().entity;
-    assert!(w.has::<Absolute>(bar) && w.has::<BackdropBlur>(bar));
+    assert!(state(w).teach.is_none(), "one field at a time");
+    // It floats along the foot, in a dock whose margins let the space
+    // take the pointer.
+    let bar = glass_over(w, ask).expect("glass");
+    let dock = w.get::<Parent>(bar).unwrap().entity;
+    assert!(w.has::<Absolute>(dock) && w.has::<PointerPassThrough>(dock));
     assert!(
         state(w)
             .actions
@@ -827,9 +874,15 @@ fn profile_space_visual_acceptance() {
         crate::ui::visual_tests::render_sized(app, name, 1280, 860);
     };
     capture(&mut app, "profile-space-all", None);
-    // The same view in a light appearance: paler clouds, no stars.
+    // The same view in a light appearance: no stars, and the edges fall
+    // off only a little.
     space::install(app.world_mut());
     crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-light", 1280, 860, false);
+    // Pointed at, an area glows as a whole.
+    let people = on_screen(&app, &space::Target::Zone(space::Region::People));
+    pointer(&mut app, people, false, false, false);
+    capture(&mut app, "profile-space-hover", None);
+    pointer(&mut app, [2., 2.], false, false, false);
     capture(
         &mut app,
         "profile-space-people",

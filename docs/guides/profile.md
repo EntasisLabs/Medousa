@@ -15,21 +15,22 @@ offline, the profile keeps what it last showed.
 
 ## What you see
 
-The **header** shows your avatar, your name, and how many people,
-preferences and facts Medousa knows. **Refresh** reads them again. With more
-than one profile, **Switch profile** lists them with the active one checked;
-pick another to switch. See [Memory & identity](memory-and-identity.md#your-profile-and-saved-context)
+The **header** shows your orb, the name Medousa calls you (**You** until you
+tell it one), the profile you're in, and how many people, preferences and
+facts Medousa knows. With more than one profile, click the profile's name to
+switch: the active one is checked. See [Memory & identity](memory-and-identity.md#your-profile-and-saved-context)
 for what profiles are.
 
-**Space** and **List**, beside the header, choose how the rest is shown. The
-profile opens as a space.
+**Space** and **List**, at the header's right, choose how the rest is shown.
+The profile opens as a space. **⋯** beside them has **Refresh**, which reads
+everything again, and export and import.
 
 ## Your profile as a space
 
 The space answers one question: what does Medousa know? You sit in the
 middle, as your own orb, with a thread out to each of six areas around you.
-Each area is a hub with what's in it branching off, on a soft halo in its
-own colour. Point at an area to read what Medousa knows there in a sentence:
+Each area is a hub with what's in it branching off. Point at an area and it
+glows in its own colour, with what Medousa knows there in a sentence:
 
 - **About you**: the name you go by, your timezone, and the facts Medousa
   knows about you.
@@ -51,15 +52,17 @@ own colour. Point at an area to read what Medousa knows there in a sentence:
 
 Notes are small orange pages. Older things look faded, and things Medousa
 isn't sure of yet have a dashed edge. Each orb glows as a soft cloud, and
-clouds that come close run together. In a dark appearance, stars sit behind
-them and shift as you move.
+clouds that come close run together. The area you're in glows too. The
+space has its own sky, brightest in the middle and darker toward its edges,
+so your wallpaper doesn't show through it. In a dark appearance, a few faint
+stars sit behind everything and shift as you move.
 
 The camera glides between three levels:
 
 | Level | What it shows |
 |-------|---------------|
-| **Everything** | You and the six areas, named. The line at the foot of the space says how to get around |
-| **An area** | Its groups, each named, with every item named beside it. Its sentence moves to the bar along the top |
+| **Everything** | You and the six areas, named. Until you move, the line under **Everything** says how to get around |
+| **An area** | Its groups, each named, with every item named beside it. Its sentence shows under where you are |
 | **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
 
 A card for a person lists **Also shows up in**: the work, memories and notes
@@ -67,14 +70,19 @@ that mention them by name. Choose one to glide across to it. **Open in
 Notes**, on a note's card, shows it there when Notes is about the same
 workshop as your profile.
 
-The bar along the top shows where you are, such as **Everything › People ›
-Sam**. Click a step to go back to it. Or type into **Ask what Medousa
-knows…** and press **Enter** to go straight to it, such as *Sam* or
-*projects*. If Medousa doesn't know anything about it, the bar says so.
+The top left of the space shows where you are, such as **Everything ›
+People › Sam**. Click a step to go back to it.
 
-**Felt** filters memories by how they felt. Choose a feeling, such as
-**Mostly Logic**, and memories that felt most strongly some other way fade.
-The bar says how many match. **Any feeling** shows them all again.
+The bar along the foot of the space tells Medousa something, or asks what it
+knows. **Tell** is chosen first (see [Tell Medousa something](#tell-medousa-something)).
+Choose **Ask**, type a name or a word, such as *Sam* or *projects*, and
+press **Enter** to go straight to it. If Medousa doesn't know anything about
+it, the bar says so.
+
+**Felt**, at the top right, filters memories by how they felt: one dot for
+each of stability, friction, logic, autonomy and ψ, in its colour. Click a
+dot and memories that felt most strongly some other way fade; the line under
+where you are says how many match. Click the same dot again to show them all.
 
 - **Click** an area to move in to it, and anything inside to open it. Click
   your own orb to see everything again.
@@ -113,8 +121,8 @@ tags, and how it felt then: stability, friction, logic, autonomy and ψ.
 
 ## Tell Medousa something
 
-Type into **Tell Medousa something about you…** and press **Enter** or
-**Remember**:
+In the space, use the bar along its foot with **Tell** chosen; in the list,
+the field at the top. Type and press **Enter** or **Remember**:
 
 | You type | Medousa saves |
 |----------|---------------|
@@ -124,7 +132,8 @@ Type into **Tell Medousa something about you…** and press **Enter** or
 | *Call me Dee* | The name Medousa uses for you, and your avatar's initials |
 | Anything else | A fact, in your words |
 
-The line under the field says what happened. Some facts wait for you to
+What happened shows above the bar in the space, or under the field in the
+list. Some facts wait for you to
 confirm them first. To fix something, select it and choose **Correct…**:
 the field starts with the right wording, ready for you to finish.
 
@@ -133,7 +142,7 @@ on this device.
 
 ## Export and import
 
-**⋯** beside **Refresh** has **Export profile…** and **Import profile…**.
+**⋯** at the header's right has **Export profile…** and **Import profile…**.
 
 - **Export profile…** saves the active profile to a file on this device:
   who Medousa knows you as, the people around you, and your saved memories.

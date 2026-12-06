@@ -29,6 +29,10 @@ pub(super) const SLOT: u64 = 0x5052_5350;
 pub(super) const BAR: f32 = 50.;
 /// The gap between the glass and the edge of the space.
 pub(super) const GLASS: f32 = 10.;
+/// The bar to tell or ask Medousa something, along the space's foot: its
+/// height, and its width at most.
+pub(super) const DOCK: f32 = 52.;
+const DOCK_WIDTH: f32 = 600.;
 /// The parts of how a memory felt, in posture order.
 pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy", "ψ"];
 const HUES: [Token; 5] = [
@@ -253,6 +257,8 @@ pub(super) struct Space {
     pub(super) read: HashSet<String>,
     /// What the ask field found nothing for.
     pub(super) said: Option<String>,
+    /// The person has moved around: the hint on how to stops showing.
+    pub(super) touched: bool,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -273,6 +279,7 @@ impl Default for Space {
             access: vec![],
             read: HashSet::new(),
             said: None,
+            touched: false,
         }
     }
 }
@@ -930,9 +937,11 @@ fn shift(scene: &mut Scene, z: usize, d: [f64; 2]) {
 
 impl Space {
     fn stage(&self) -> (f64, f64, f64) {
+        // Clear of the glass along the top, and of the bar along the foot.
         let top = f64::from(BAR + 2. * GLASS);
+        let foot = f64::from(DOCK + 2. * GLASS);
         let w = f64::from(self.size[0] - self.inset);
-        (top, w, (f64::from(self.size[1]) - top).max(1.))
+        (top, w, (f64::from(self.size[1]) - top - foot).max(1.))
     }
     fn region_of(&self, level: &Level) -> Option<Region> {
         match level {
@@ -940,6 +949,16 @@ impl Space {
             Level::Region(r) => Some(*r),
             Level::Item(t) => self.scene.chip(t).map(|i| self.scene.chips[i].region),
         }
+    }
+    /// The area the pointer, or the keyboard when its focus shows, is on,
+    /// from above.
+    fn near(&self, keyboard: bool) -> Option<Region> {
+        match (&self.hovered, &self.cursor) {
+            (Some(Target::Zone(r)), _) => Some(*r),
+            (_, Some(Target::Zone(r))) if keyboard => Some(*r),
+            _ => None,
+        }
+        .filter(|_| self.region_of(&self.level).is_none())
     }
     /// The memory being read up close.
     fn reading(&self) -> Option<usize> {
@@ -1097,6 +1116,7 @@ pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
             r: size / 2. - 1.5,
             hues,
         }),
+        fit: true,
         light: ui.appearance == rndr_ui::Appearance::Light,
         ..Sky::default()
     };
@@ -1110,6 +1130,7 @@ pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
 pub(super) fn go(s: &mut State, level: Level) {
     let sp = &mut s.space;
     sp.said = None;
+    sp.touched = true;
     sp.cursor = match (&sp.level, &level) {
         (_, Level::Item(t)) => Some(Target::Chip(t.clone())),
         (Level::Item(t), Level::Region(_)) => Some(Target::Chip(t.clone())),
@@ -1280,21 +1301,6 @@ pub(super) fn crumbs(s: &State) -> Vec<(String, Option<Level>)> {
     out
 }
 
-/// The feeling filter's menu.
-pub(super) fn felt_menu(felt: Option<usize>) -> crate::menus::Menu {
-    let mut menu = crate::menus::Menu::default()
-        .item("Any feeling", |w| run(w, Action::Felt(None)))
-        .checked(felt.is_none());
-    for (k, name) in PARTS.iter().enumerate() {
-        menu = menu
-            .item(format!("Mostly {name}"), move |w| {
-                run(w, Action::Felt(Some(k)))
-            })
-            .checked(felt == Some(k));
-    }
-    menu
-}
-
 /// The strongest part of how a memory felt.
 fn strongest(t: Tint) -> Option<usize> {
     let Tint::Posture(p) = t else {
@@ -1318,23 +1324,21 @@ pub(super) fn take_wheel(w: &mut World, s: &mut State) {
     s.space.surface.take_wheel(w);
 }
 
-/// The breadcrumb, the feeling filter and the ask field float as glass
-/// along the top of the space, below the header. Returns the well, which
-/// the card floats in.
+/// The space, on its own sky below the header. Where you are floats as
+/// glass at its top left, the feeling filter at its top right, and the bar
+/// to tell or ask Medousa something along its foot. Returns the space,
+/// which the card floats in.
 pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
     s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
-    let well = style::inset_well(
-        w,
-        parent,
-        Layout {
-            width: Size::Fill,
-            height: Size::Fill,
-            min_width: 0.,
-            min_height: 0.,
-            ..Layout::column()
-        },
-        12.,
-    );
+    let well = w.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        min_width: 0.,
+        min_height: 0.,
+        ..Layout::column()
+    },));
+    set_parent(w, well, parent);
+    w.insert(well, Radius(sky_radius(w)));
     // The atmosphere draws first; the painted space is its child, on top.
     let sky = w.spawn((
         Layout {
@@ -1365,15 +1369,182 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     w.insert(slot, Focusable);
     w.insert(slot, KeyNavigation(keys));
     w.insert(slot, AccessOverlayActivate(assist));
-    let bar = w.spawn((
+    whereabouts(w, s, well);
+    feelings(w, s, well);
+    let dock = w.spawn((
         Layout {
-            gap: 6.,
-            padding: 4.,
+            width: Size::Fill,
             ..Layout::row()
+        },
+        Absolute {
+            left: Some(GLASS),
+            right: Some(GLASS + s.space.inset),
+            bottom: Some(GLASS),
+            ..Default::default()
+        },
+        Align {
+            items: Items::End,
+            justify: Justify::Center,
+        },
+        PointerPassThrough,
+    ));
+    set_parent(w, dock, well);
+    let room = s.space.size[0] - s.space.inset - 2. * GLASS;
+    let width = if room > 0. { room.min(DOCK_WIDTH) } else { DOCK_WIDTH };
+    view::command_bar(w, s, dock, width);
+    well
+}
+
+/// The sky's corners: a card's.
+fn sky_radius(w: &World) -> f32 {
+    w.resource::<rndr_ui::RadiusScale>()
+        .copied()
+        .unwrap_or_default()
+        .of(rndr_ui::RadiusRole::Card)
+}
+
+/// What the space says under the breadcrumb: what was asked or filtered
+/// for, what Medousa knows in the area that's open, or, until the person
+/// has moved, how to get around.
+fn caption(s: &State) -> String {
+    if let Some(k) = s.felt {
+        let n = s
+            .space
+            .scene
+            .chips
+            .iter()
+            .filter(|c| matches!(c.thing, Thing::Memory(_)) && strongest(c.tint) == Some(k))
+            .count();
+        return match n {
+            0 => format!("No memory felt mostly like {}", PARTS[k]),
+            1 => format!("1 memory felt mostly like {}", PARTS[k]),
+            n => format!("{n} memories felt mostly like {}", PARTS[k]),
+        };
+    }
+    match &s.space.level {
+        Level::Region(r) => s
+            .space
+            .scene
+            .zone(*r)
+            .map(|z| z.sentence.clone())
+            .unwrap_or_default(),
+        Level::All if !s.space.touched => {
+            "Drag to move · Scroll to zoom · Click an area to go in".into()
+        }
+        _ => String::new(),
+    }
+}
+
+/// The breadcrumb, as glass at the space's top left, with its caption.
+fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
+    let glass = w.spawn((
+        Layout {
+            padding: 4.,
+            gap: 0.,
+            ..Layout::column()
         },
         Absolute {
             top: Some(GLASS),
             left: Some(GLASS),
+            ..Default::default()
+        },
+    ));
+    set_parent(w, glass, well);
+    style::plane(w, glass, Token::Glass);
+    style::frosted_sheet(w, glass);
+    let row = w.spawn((
+        Layout {
+            gap: 2.,
+            height: Size::Px(BAR - 14.),
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    ));
+    set_parent(w, row, glass);
+    let steps = crumbs(s);
+    let last = steps.len() - 1;
+    for (k, (name, to)) in steps.into_iter().enumerate() {
+        match to {
+            Some(level) => {
+                let id = next();
+                s.actions.insert(id, Action::Visit(level));
+                let h = style::document_action(w, row, id, &name, true);
+                view::quiet(w, h.label);
+            }
+            None => {
+                let cell = inset(w, row, 8., 8., 0.);
+                let t = rndr_ui::text(w, cell, &name, Typography::Emphasis).unwrap();
+                w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+            }
+        }
+        if k < last {
+            let t = rndr_ui::text(w, row, "›", Typography::Label).unwrap();
+            w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+            view::quiet(w, t);
+            w.insert(
+                t,
+                Padding {
+                    left: 2.,
+                    right: 2.,
+                    ..Padding::default()
+                },
+            );
+        }
+    }
+    let said = caption(s);
+    if said.is_empty() {
+        return;
+    }
+    // About as wide as the words, up to a reading measure.
+    let room = (s.space.size[0] - s.space.inset - 2. * GLASS - 220.).clamp(200., 420.);
+    let room = room.min(said.chars().count() as f32 * 5.6 + 20.);
+    let cell = inset(w, glass, 8., 8., 6.);
+    let t = rndr_ui::text(w, cell, &said, Typography::Caption).unwrap();
+    w.get_mut::<Layout>(t).unwrap().width = Size::Px(room);
+    w.get_mut::<Label>(t).unwrap().overflow = TextOverflow::Wrap;
+    view::quiet(w, t);
+}
+
+/// A cell inset from its sides, for words that need room round them.
+fn inset(w: &mut World, parent: Entity, left: f32, right: f32, bottom: f32) -> Entity {
+    let cell = w.spawn((Layout::row(),));
+    set_parent(w, cell, parent);
+    w.insert(
+        cell,
+        Padding {
+            left,
+            right,
+            bottom,
+            top: 0.,
+        },
+    );
+    cell
+}
+
+/// The feeling filter: a dot in each part's colour, as glass at the space's
+/// top right. Choosing one fades memories that felt mostly some other way;
+/// choosing it again shows them all. Only while some memory has a feeling.
+fn feelings(w: &mut World, s: &mut State, well: Entity) {
+    let any = s
+        .space
+        .scene
+        .chips
+        .iter()
+        .any(|c| matches!(c.tint, Tint::Posture(_)));
+    if !any {
+        return;
+    }
+    let glass = w.spawn((
+        Layout {
+            padding: 4.,
+            gap: 0.,
+            ..Layout::row()
+        },
+        Absolute {
+            top: Some(GLASS),
             right: Some(GLASS),
             ..Default::default()
         },
@@ -1382,104 +1553,61 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
             ..Default::default()
         },
     ));
-    set_parent(w, bar, well);
-    style::plane(w, bar, Token::Glass);
-    style::frosted_sheet(w, bar);
-    let steps = crumbs(s);
-    let last = steps.len() - 1;
-    for (k, (name, to)) in steps.into_iter().enumerate() {
-        match to {
-            Some(level) => {
-                let id = next();
-                s.actions.insert(id, Action::Visit(level));
-                style::document_action(w, bar, id, &name, true);
-            }
-            None => {
-                let t = rndr_ui::text(w, bar, &name, Typography::Reading).unwrap();
-                w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
-                w.insert(
-                    t,
-                    Padding {
-                        left: 8.,
-                        right: 8.,
-                        ..Padding::default()
-                    },
-                );
-            }
-        }
-        if k < last {
-            let t = rndr_ui::text(w, bar, "›", Typography::Reading).unwrap();
-            w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
-            view::quiet(w, t);
+    set_parent(w, glass, well);
+    style::plane(w, glass, Token::Glass);
+    style::frosted_sheet(w, glass);
+    let label = rndr_ui::text(w, glass, "Felt", Typography::Caption).unwrap();
+    w.get_mut::<Layout>(label).unwrap().width = Size::Hug;
+    view::quiet(w, label);
+    w.insert(
+        label,
+        Padding {
+            left: 8.,
+            right: 4.,
+            ..Padding::default()
+        },
+    );
+    for (k, part) in PARTS.iter().enumerate() {
+        let on = s.felt == Some(k);
+        let id = next();
+        s.actions.insert(id, Action::Felt((!on).then_some(k)));
+        let name = if on {
+            format!("Showing what felt mostly {part}: show every feeling")
+        } else {
+            format!("Show what felt mostly {part}")
+        };
+        let h = style::icon_action(w, glass, id, Icon::Circle, &name, true);
+        w.insert(h.label, Hidden);
+        let size = if on { 14. } else { 10. };
+        let dot = w.spawn((
+            Layout {
+                width: Size::Px(size),
+                height: Size::Px(size),
+                ..Layout::column()
+            },
+            Absolute {
+                left: Some((style::ACTION_SIZE - size) / 2.),
+                top: Some((style::ACTION_SIZE - size) / 2.),
+                ..Default::default()
+            },
+            IgnorePointer,
+        ));
+        set_parent(w, dot, h.root);
+        style::plane(w, dot, HUES[k]);
+        w.insert(dot, Radius(size / 2.));
+        if on {
+            let ring = style::color(w, Token::Text);
+            w.insert(
+                dot,
+                Border {
+                    color: ring,
+                    width: 1.5,
+                },
+            );
+        } else if s.felt.is_some() {
+            w.insert(dot, Opacity(0.35));
         }
     }
-    let said = match (&s.space.said, s.felt) {
-        (Some(said), _) => said.clone(),
-        (None, Some(k)) => {
-            let n = s
-                .space
-                .scene
-                .chips
-                .iter()
-                .filter(|c| matches!(c.thing, Thing::Memory(_)) && strongest(c.tint) == Some(k))
-                .count();
-            match n {
-                1 => format!("1 memory felt mostly like {}", PARTS[k]),
-                n => format!("{n} memories felt mostly like {}", PARTS[k]),
-            }
-        }
-        (None, None) => match &s.space.level {
-            Level::Region(r) => s
-                .space
-                .scene
-                .zone(*r)
-                .map(|z| z.sentence.clone())
-                .unwrap_or_default(),
-            _ => String::new(),
-        },
-    };
-    let hint = rndr_ui::text(w, bar, &said, Typography::Caption).unwrap();
-    w.get_mut::<Layout>(hint).unwrap().width = Size::Fill;
-    w.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Ellipsis;
-    view::quiet(w, hint);
-    let id = next();
-    s.actions.insert(id, Action::FeltMenu);
-    let label = match s.felt {
-        Some(k) => format!("Felt: {}", PARTS[k]),
-        None => "Felt: any".into(),
-    };
-    let enabled = s
-        .space
-        .scene
-        .chips
-        .iter()
-        .any(|c| matches!(c.tint, Tint::Posture(_)));
-    s.felt_button = Some(style::document_action(w, bar, id, &label, enabled).root);
-    let field = w.spawn((
-        Layout {
-            width: Size::Px(260.),
-            height: Size::Px(36.),
-            padding: 8.,
-            ..Layout::column()
-        },
-        Label::new(s.ask_text.clone()),
-        Focusable,
-        Prompt {
-            submit_on_enter: true,
-            max_lines: 1,
-            ..Default::default()
-        },
-        Placeholder::new("Ask what Medousa knows…"),
-        Semantics {
-            name: Some("Ask what Medousa knows".into()),
-            ..Default::default()
-        },
-    ));
-    set_parent(w, field, bar);
-    style::plane(w, field, Token::Content);
-    w.insert(field, Radius(8.));
-    s.ask = Some(field);
-    well
 }
 
 /// Each frame while the space shows: lay out what changed, take the input,
@@ -1488,7 +1616,7 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
 pub(super) fn update(w: &mut World, s: &mut State) {
     if s.space.stale {
         s.space.stale = false;
-        let name = s.name();
+        let name = s.person();
         let known = Known {
             entries: &s.entries,
             nodes: s.nodes.as_deref().unwrap_or(&[]),
@@ -1523,6 +1651,10 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     sp.camera = frame.camera;
     if frame.moved {
         sp.framed = false;
+        if !sp.touched {
+            sp.touched = true;
+            s.redraw = true;
+        }
     }
     sp.size = [frame.rect.w, frame.rect.h];
     let fit = [frame.rect.w, frame.rect.h, sp.inset];
@@ -1605,6 +1737,7 @@ pub(super) fn update(w: &mut World, s: &mut State) {
 /// The glow behind what shows: the person, each area, its clusters and
 /// items, and the memory being read as a lit orb.
 fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
+    let corner = sky_radius(w);
     let Some(ui) = w.resource::<UiTheme>() else {
         return;
     };
@@ -1615,6 +1748,9 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     let rgb = |c: Color| [c.r, c.g, c.b];
     let [width, height] = sp.size.map(f64::from);
     let open = sp.region_of(&sp.level);
+    // Only the area you point at, or are in, glows as a whole.
+    let keyboard = pan_zoom::slot_entity(w, SLOT).is_some_and(|e| focus_ring_visible(w, e));
+    let lit = sp.near(keyboard).or(open);
     let mut blobs = vec![];
     let mut add = |at: [f64; 2], reach: f64, weight: f64, color: Color| {
         let r = reach * z;
@@ -1636,15 +1772,15 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         }) * if reading.is_some() { 0.35 } else { 1. }
     };
     add([0., 0.], ME * 2.6, 1., ui.color(Token::Accent));
-    for zone in &scene.zones {
+    for zone in scene.zones.iter().filter(|z| lit == Some(z.region)) {
         add(
             zone.at,
             zone.r * 0.85,
-            0.16 * quiet(zone.region),
+            0.22 * quiet(zone.region),
             ui.color(zone.region.hue()),
         );
     }
-    for c in &scene.clusters {
+    for c in scene.clusters.iter().filter(|c| lit == Some(c.region)) {
         add(c.at, c.r * 0.8, 0.45 * quiet(c.region), color(ui, c.tint));
     }
     for (i, c) in scene.chips.iter().enumerate() {
@@ -1678,13 +1814,25 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
             }),
         })
     });
+    // Its own night (or day), so the wallpaper never shows through what
+    // the space's colours mean.
+    let light = ui.appearance == rndr_ui::Appearance::Light;
+    let canvas = ui.color(Token::Canvas);
+    let base = if light {
+        canvas
+    } else {
+        mix(canvas, Color::rgba(0., 0., 0., 1.), 0.35)
+    };
     let next = Sky {
         blobs,
         pan: [cam.pan_x as f32, cam.pan_y as f32],
         time: sp.time as f32,
-        light: ui.appearance == rndr_ui::Appearance::Light,
+        light,
         stars: true,
         orb,
+        fit: false,
+        base: Some([base.r, base.g, base.b]),
+        radius: corner,
     };
     if let Some(h) = w.resource::<Heavens>() {
         h.0.set(next);
@@ -2041,13 +2189,7 @@ impl CanvasPainter for Painter {
             Some(Target::Chip(th)) => scene.chip(th),
             _ => None,
         };
-        // The area the pointer or keyboard is on, from above.
-        let near = match (&sp.hovered, &sp.cursor) {
-            (Some(Target::Zone(r)), _) => Some(*r),
-            (_, Some(Target::Zone(r))) if keyboard => Some(*r),
-            _ => None,
-        }
-        .filter(|_| open.is_none());
+        let near = sp.near(keyboard);
         let lit: Vec<usize> = picked
             .or(hover_chip)
             .map(|i| scene.linked(i))
@@ -2060,8 +2202,7 @@ impl CanvasPainter for Painter {
         };
         let hub_of = |region: Region| scene.zone(region).map_or([0., 0.], |z| z.at);
 
-        // Each area sits on a faint halo, with a dotted line to its
-        // neighbours around you.
+        // A dotted line from each area to its neighbours around you.
         let n = scene.zones.len();
         for (k, zone) in scene.zones.iter().enumerate() {
             let next = &scene.zones[(k + 1) % n];
@@ -2072,19 +2213,6 @@ impl CanvasPainter for Painter {
                 path.build(),
                 alpha(text, 0.07 * (fade(zone.region) * fade(next.region)) as f32),
                 line(1.).dashed(vec![px(2.) as f32, px(6.) as f32]),
-            );
-        }
-        for zone in &scene.zones {
-            if !seen(zone.at, zone.r) {
-                continue;
-            }
-            let hue = ui.color(zone.region.hue());
-            let f = fade(zone.region) as f32;
-            let glow = if near == Some(zone.region) { 1.6 } else { 1. };
-            canvas.fill(
-                circle(zone.at, zone.r * 0.9),
-                alpha(mix(raised, hue, 0.12), 0.26 * f * glow),
-                FillRule::NonZero,
             );
         }
         // A curved thread from you to each area.
@@ -2365,7 +2493,7 @@ impl CanvasPainter for Painter {
             );
         };
         if reading.is_none() {
-            let name = s.name().unwrap_or_else(|| "You".into());
+            let name = s.person().unwrap_or_else(|| "You".into());
             centred(canvas, &name, [0., ME + px(10.)], 14., text, 600);
         }
         // Each area's name, in its colour, under its hub; from above, the
@@ -2475,23 +2603,5 @@ impl CanvasPainter for Painter {
             );
         }
 
-        // From above, how to get around, at the foot of the space.
-        if open.is_none() && picked.is_none() {
-            // The canvas keeps one camera, so the line goes where the
-            // view's corner is in the space.
-            let at = cam.view_to_content([16., f64::from(rect.h) - 30.]);
-            words(
-                canvas,
-                world,
-                ui,
-                "Drag to move · Scroll to zoom · Click an area to go in",
-                at,
-                12.,
-                f64::INFINITY,
-                z,
-                alpha(quiet, 0.8),
-                450,
-            );
-        }
     }
 }
