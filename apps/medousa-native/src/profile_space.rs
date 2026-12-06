@@ -39,7 +39,7 @@ pub(super) const DOCK: f32 = 52.;
 const DOCK_WIDTH: f32 = 600.;
 /// The parts of how a memory felt, in posture order.
 pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy", "ψ"];
-const HUES: [Token; 5] = [
+pub(super) const HUES: [Token; 5] = [
     Token::HueBlue,
     Token::HueRed,
     Token::HueYellow,
@@ -1726,6 +1726,9 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
             );
         }
     }
+    // Measured again whenever the text engine or its fonts change; with
+    // nothing to say there's nothing to measure, and nothing to redo.
+    s.space.measured = rndr_core::text_revision(w);
     let said = caption(s);
     if said.is_empty() {
         return;
@@ -1735,8 +1738,6 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     let ui = w.resource::<UiTheme>().cloned().unwrap_or_default();
     let style = ui.typography(Typography::Caption);
     let wide = rndr_core::text_engine(w).layout(&said, &style, &[], f32::INFINITY).width;
-    // Measured again whenever the text engine or its fonts change.
-    s.space.measured = rndr_core::text_revision(w);
     let room = room.min(wide.ceil() + 2.);
     let cell = inset(w, glass, 8., 8., 6.);
     let t = rndr_ui::text(w, cell, &said, Typography::Caption).unwrap();
@@ -2462,20 +2463,34 @@ fn crystal(
         .map(|(i, f)| (i, f.iter().map(|&v| seen[v].1).sum::<f64>() / 3.))
         .collect();
     faces.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (i, depth) in faces {
+    // Each corner is lit by how near it is, and shines a little where it
+    // faces the light at the upper left, as the pearl does; the colours
+    // blend across each face.
+    let corner = |v: usize, k: usize| {
+        let (p, depth) = seen[v];
         let near = (depth + 1.) / 2.;
         let bright = 0.14 + near * 0.42;
+        let lit = ((at[0] - p[0]) + (at[1] - p[1])) / (scale * std::f64::consts::SQRT_2);
+        let shine = (lit.max(0.) * near * 0.35) as f32;
+        let h = hue(k);
+        let c = Color::rgba(
+            h.r + (1. - h.r) * shine,
+            h.g + (1. - h.g) * shine,
+            h.b + (1. - h.b) * shine,
+            1.,
+        );
+        alpha(c, (bright * w(k) * 0.65 + bright * 0.28).min(0.82) as f32)
+    };
+    for (i, depth) in faces {
+        let near = (depth + 1.) / 2.;
         let k = i % 4;
-        let [a, b, c] = FACES[i].map(|v| seen[v].0);
+        let points = FACES[i].map(|v| [seen[v].0[0] as f32, seen[v].0[1] as f32]);
+        canvas.triangles(&points, &FACES[i].map(|v| corner(v, k)), &[0, 1, 2]);
+        let [a, b, c] = points;
         let mut path = Path::builder();
-        path.move_to([a[0] as f32, a[1] as f32])
-            .line_to([b[0] as f32, b[1] as f32])
-            .line_to([c[0] as f32, c[1] as f32])
-            .close();
-        canvas.fill_stroke(
+        path.move_to(a).line_to(b).line_to(c).close();
+        canvas.stroke(
             path.build(),
-            alpha(hue(k), (bright * w(k) * 0.65 + bright * 0.28).min(0.82) as f32),
-            FillRule::NonZero,
             alpha(white, (0.07 + near * 0.11) as f32),
             Stroke::solid(px(0.5) as f32),
         );

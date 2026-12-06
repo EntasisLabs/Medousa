@@ -740,6 +740,41 @@ fn opening_a_memory_reads_its_session_and_opens_it_as_a_crystal() {
         (view[0] - f64::from(rect.w - 344.) / 2.).abs() < 1.,
         "the memory is centred in what the card leaves"
     );
+    // How it felt: a bar for each part but ψ, in that part's colour. The
+    // card stays as it is from frame to frame, even once the text engine
+    // has changed, so its bars are drawn.
+    app.world_mut().insert_resource(
+        std::sync::Arc::new(rndr_render::ParleyText::new()) as std::sync::Arc<dyn rndr_core::TextEngine>,
+    );
+    for _ in 0..3 {
+        app.update();
+    }
+    let bars = |app: &App| -> Vec<(Entity, String, Option<Color>)> {
+        let w = app.world();
+        w.entities_with::<AccessMark>()
+            .into_iter()
+            .filter(|e| w.get::<AccessMark>(*e).map(|m| m.0) == Some(AccessRole::ProgressIndicator))
+            .map(|e| {
+                let name = w.get::<Semantics>(e).and_then(|s| s.name.clone()).unwrap_or_default();
+                let fill = rndr_core::children_of(w, e)
+                    .into_iter()
+                    .find(|c| !w.has::<Hidden>(*c))
+                    .and_then(|c| w.get::<Color>(c).copied());
+                (e, name, fill)
+            })
+            .collect()
+    };
+    let before = bars(&app);
+    app.update();
+    assert_eq!(bars(&app), before, "the card isn't built again every frame");
+    let ui = app.world().resource::<rndr_ui::UiTheme>().unwrap();
+    for (k, part) in space::PARTS[..4].iter().enumerate() {
+        let hue = ui.color(space::HUES[k]);
+        assert!(
+            before.iter().any(|(_, name, fill)| name == part && *fill == Some(hue)),
+            "{part} in its colour: {before:?}"
+        );
+    }
     // It's drawn as a crystal that turns, not by the atmosphere.
     assert!(space::sky_now(app.world()).orb.is_none());
     let clock = rndr_core::ManualClock::handle();
@@ -1117,27 +1152,25 @@ fn the_sky_carries_clouds_for_what_shows_and_packs_them_in_order() {
         time: 4.,
         ..Default::default()
     };
-    let v = atmosphere::pack(&many, [10., 20., 30., 40.], [800, 600], 2.);
-    assert_eq!(
-        v.len(),
-        (11 + atmosphere::MAX * 2) * 4,
-        "fits the shader's block"
-    );
-    assert_eq!(&v[0..4], &[10., 20., 30., 40.]);
-    assert_eq!(&v[4..8], &[800., 600., 2., 4.]);
-    assert_eq!(v[12], atmosphere::MAX as f32, "at most MAX clouds");
-    assert_eq!(&v[40..44], &[0., 0., 0., 0.], "no base: the sky stays clear");
-    assert_eq!(&v[44..48], &[1., 2., 3., 0.5]);
-    assert_eq!(&v[48..51], &[0.1, 0.2, 0.3]);
+    let inputs = std::sync::Arc::new(atmosphere::inputs());
+    let blank = || inputs.values(rndr_render::wgpu::TextureFormat::Rgba8Unorm);
+    let mut v = blank();
+    atmosphere::fill(&many, &mut v);
+    assert_eq!(v.get("time"), [4.]);
+    assert_eq!(v.get("count"), [atmosphere::MAX as f32], "at most MAX clouds");
+    assert_eq!(v.get("base"), [0., 0., 0., 0.], "no base: the sky stays clear");
+    assert_eq!(v.get("blobs")[..8], [1., 2., 3., 0.5, 0.1, 0.2, 0.3, 0.]);
     let based = atmosphere::Sky {
         base: Some([0.1, 0.1, 0.15]),
         radius: 14.,
         fit: true,
         ..Default::default()
     };
-    let v = atmosphere::pack(&based, [0.; 4], [800, 600], 2.);
-    assert_eq!(&v[12..16], &[0., 0., 1., 14.], "fits, with its corners");
-    assert_eq!(&v[40..44], &[0.1, 0.1, 0.15, 1.], "an opaque base");
+    let mut v = blank();
+    atmosphere::fill(&based, &mut v);
+    assert_eq!(v.get("fit"), [1.]);
+    assert_eq!(v.get("radius"), [14.], "fits, with its corners");
+    assert_eq!(v.get("base"), [0.1, 0.1, 0.15, 1.], "an opaque base");
 }
 
 #[test]
@@ -1486,3 +1519,4 @@ fn exporting_saves_the_active_profile_and_importing_asks_first() {
     assert!(s.pending.is_none());
     assert!(s.profiles_read.is_some(), "everything is read again");
 }
+

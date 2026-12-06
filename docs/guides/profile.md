@@ -148,7 +148,8 @@ In either view, what you click opens in a card: beside the list, or as
 frosted glass over the space. **×** closes the
 card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
 relationship and how sure it is. For a memory you see its full summary, its
-tags, and how it felt then: stability, friction, logic, autonomy and ψ.
+tags, and how it felt then: stability, friction, logic and autonomy, each
+as a bar in its own colour, and ψ as a number.
 
 ## Tell Medousa something
 

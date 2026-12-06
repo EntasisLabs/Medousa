@@ -942,7 +942,9 @@ fn memories(w: &mut World, s: &mut State, page: Entity) {
     }
 }
 
-fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool) {
+/// A labelled value on a card, with a bar when it's a share, in `hue`
+/// when its colour means something.
+fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool, hue: Option<rndr_ui::Token>) {
     let block = node(
         w,
         card,
@@ -967,14 +969,19 @@ fn bar(w: &mut World, card: Entity, name: &str, value: f64, scaled: bool) {
     if !scaled {
         return;
     }
-    ProgressBar::mount(
+    let Ok(bar) = ProgressBar::mount(
         w,
         block,
         UiId(next()),
         name,
         Some(value.clamp(0., 1.) as f32),
-    )
-    .ok();
+    ) else {
+        return;
+    };
+    if let (Some(hue), Some(ui)) = (hue, w.resource::<rndr_ui::UiTheme>()) {
+        let color = ui.color(hue);
+        bar.set_tint(w, Some(color)).ok();
+    }
 }
 
 /// The card for what's selected: beside the list, or `floating` as glass
@@ -1151,10 +1158,10 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                 quiet(w, d);
             }
             if let Some(t) = e.trust {
-                bar(w, card, "Trust", t, true);
+                bar(w, card, "Trust", t, true, None);
             }
             if let Some(c) = e.confidence {
-                bar(w, card, "Confidence", c, true);
+                bar(w, card, "Confidence", c, true, None);
             }
             let id = act(s, Action::Correct(e.correction.clone()));
             style::document_action(w, card, id, "Correct…", true);
@@ -1179,7 +1186,12 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                 style::section_heading(w, k);
                 for (name, value) in posture {
                     // ψ isn't a share of anything; it reads as a number.
-                    bar(w, card, name, value, name != "ψ");
+                    // Each feeling's bar is in its own colour.
+                    let hue = space::PARTS
+                        .iter()
+                        .position(|p| *p == name)
+                        .map(|k| space::HUES[k]);
+                    bar(w, card, name, value, name != "ψ", hue);
                 }
             }
         }
