@@ -16,8 +16,9 @@ use super::*;
 use crate::native_style as style;
 use chrono::{DateTime, Utc};
 use rndr_paint::pan_zoom::{self, Camera, PanZoom};
+use rndr_core::GradientStop;
 use rndr_paint::{
-    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, Stroke, TextSource,
+    Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, PathGradient, Stroke, TextSource,
 };
 use rndr_ui::{Token, Typography, UiTheme};
 use std::collections::{BTreeMap, HashSet};
@@ -63,6 +64,10 @@ const FOCUS_TIME: f64 = 0.3;
 /// How far the areas sit from the person, at least.
 const AREA_RING: f64 = 320.;
 const MEMORY_ZOOM: f64 = 6.;
+/// An opened memory's crystal, and how far it and its glow reach, in its
+/// own radii.
+const CRYSTAL: f64 = 3.;
+const CRYSTAL_REACH: f64 = 3.45;
 const ITEM_ZOOM: f64 = 2.6;
 /// Sessions shown lately, and items per cluster; a session whose own
 /// memories were read shows more.
@@ -289,6 +294,8 @@ pub(super) struct Space {
     framed_for: [f32; 3],
     /// Seconds of drift so far.
     time: f64,
+    /// Seconds an opened memory's crystal has turned.
+    spin: f64,
     hovered: Option<Target>,
     pub(super) cursor: Option<Target>,
     press: Option<Press>,
@@ -299,8 +306,8 @@ pub(super) struct Space {
     pub(super) said: Option<String>,
     /// The person has moved around: the hint on how to stops showing.
     pub(super) touched: bool,
-    /// The glass's words were measured by the app's own text engine.
-    measured: bool,
+    /// The text revision the glass's words were measured at.
+    measured: u64,
     /// Medousa knows nothing yet: you, and suggestions round you, instead
     /// of six empty areas.
     pub(super) fresh: bool,
@@ -328,6 +335,7 @@ impl Default for Space {
             framed: true,
             framed_for: [0.; 3],
             time: 0.,
+            spin: 0.,
             hovered: None,
             cursor: None,
             press: None,
@@ -335,7 +343,7 @@ impl Default for Space {
             read: HashSet::new(),
             said: None,
             touched: false,
-            measured: false,
+            measured: 0,
             fresh: false,
             prefill: None,
             lifted: None,
@@ -1152,7 +1160,7 @@ impl Space {
                 Some(i) => (
                     self.scene.pos(i, self.time),
                     if matches!(t, Thing::Memory(_)) {
-                        let reach = self.scene.chips[i].r * 4.6;
+                        let reach = self.scene.chips[i].r * CRYSTAL_REACH;
                         MEMORY_ZOOM
                             .min((w / 2. - 72.) / reach)
                             .min((h / 2. - 36.) / reach)
@@ -1689,14 +1697,9 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     let ui = w.resource::<UiTheme>().cloned().unwrap_or_default();
     let style = ui.typography(Typography::Caption);
     let wide = rndr_core::text_engine(w).layout(&said, &style, &[], f32::INFINITY).width;
-    // Until the app's text engine is in, words measure by a rough guess:
-    // take the full measure, and build again once it's there.
-    s.space.measured = engine_ready(w);
-    let room = if s.space.measured {
-        room.min(wide.ceil() + 2.)
-    } else {
-        room
-    };
+    // Measured again whenever the text engine or its fonts change.
+    s.space.measured = rndr_core::text_revision(w);
+    let room = room.min(wide.ceil() + 2.);
     let cell = inset(w, glass, 8., 8., 6.);
     let t = rndr_ui::text(w, cell, &said, Typography::Caption).unwrap();
     w.get_mut::<Layout>(t).unwrap().width = Size::Px(room);
@@ -1810,7 +1813,7 @@ fn feelings(w: &mut World, s: &mut State, well: Entity) {
 /// keep the camera on its level, light the sky, and publish the space to
 /// assistive technology.
 pub(super) fn update(w: &mut World, s: &mut State) {
-    if !s.space.measured && engine_ready(w) {
+    if s.space.measured != rndr_core::text_revision(w) {
         s.redraw = true;
     }
     if s.space.stale {
@@ -1880,6 +1883,10 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     if drifting {
         sp.time += delta.clamp(0., 0.1);
     }
+    let spinning = !reduced && !away && sp.reading().is_some();
+    if spinning {
+        sp.spin += delta.clamp(0., 0.1);
+    }
 
     let input = w.resource::<Input>().cloned().unwrap_or_default();
     let p = &input.pointer;
@@ -1945,7 +1952,7 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         _ => at.map(|_| CursorStyle::Arrow),
     };
     let held = sp.press.is_some();
-    sp.surface.keep_awake(w, drifting || held || easing);
+    sp.surface.keep_awake(w, drifting || spinning || held || easing);
     sky(w, sp, drifting, felt);
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
@@ -2031,21 +2038,6 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     }
     blobs.sort_by(|a, b| b.r.total_cmp(&a.r));
     blobs.truncate(atmosphere::MAX);
-    let orb = reading.and_then(|i| {
-        let Tint::Posture(p) = scene.chips[i].tint else {
-            return None;
-        };
-        let weights = weights(p);
-        let [x, y] = cam.content_to_view(scene.pos(i, sp.time));
-        Some(Orb {
-            at: [x as f32, y as f32],
-            r: (scene.chips[i].r * z) as f32,
-            hues: std::array::from_fn(|k| {
-                let c = ui.color(HUES[k]);
-                [c.r, c.g, c.b, weights[k] as f32]
-            }),
-        })
-    });
     // Its own night (or day), so the wallpaper never shows through what
     // the space's colours mean.
     let light = ui.appearance == rndr_ui::Appearance::Light;
@@ -2061,7 +2053,7 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         time: sp.time as f32,
         light,
         stars: true,
-        orb,
+        orb: None,
         fit: false,
         base: Some([base.r, base.g, base.b]),
         radius: corner,
@@ -2240,6 +2232,12 @@ pub(super) fn settle(s: &mut State) {
     s.space.camera = s.space.frame(&s.space.level);
 }
 
+/// How long an opened memory's crystal has turned, in seconds.
+#[cfg(test)]
+pub(super) fn spin_of(s: &State) -> f64 {
+    s.space.spin
+}
+
 #[cfg(test)]
 pub(super) fn camera(s: &State) -> Camera {
     s.space.camera
@@ -2390,15 +2388,191 @@ fn alpha(c: Color, a: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a * a)
 }
 
-fn circle(at: [f64; 2], r: f64) -> Path {
-    Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
+/// An opened memory as an icosahedron of `scale` space units about `at`:
+/// its faces tinted by stability, friction, logic and autonomy as strongly
+/// as each was felt, streams of each running in from either side, and a
+/// pearl at its heart. `spin` seconds turn it.
+fn crystal(
+    canvas: &mut Canvas,
+    ui: &UiTheme,
+    at: [f64; 2],
+    scale: f64,
+    weights: [f64; 5],
+    spin: f64,
+    z: f64,
+) {
+    const PHI: f64 = std::f64::consts::GOLDEN_RATIO;
+    const VERTS: [[f64; 3]; 12] = [
+        [-1., PHI, 0.],
+        [1., PHI, 0.],
+        [-1., -PHI, 0.],
+        [1., -PHI, 0.],
+        [0., -1., PHI],
+        [0., 1., PHI],
+        [0., -1., -PHI],
+        [0., 1., -PHI],
+        [PHI, 0., -1.],
+        [PHI, 0., 1.],
+        [-PHI, 0., -1.],
+        [-PHI, 0., 1.],
+    ];
+    const FACES: [[usize; 3]; 20] = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    let hue = |k: usize| ui.color(HUES[k]);
+    let w = |k: usize| weights[k];
+    // What it felt like overall: the four parts, mixed by strength.
+    let total: f64 = (0..4).map(w).sum::<f64>().max(1e-6);
+    let mixed = (0..4).fold(Color::rgba(0., 0., 0., 1.), |c, k| {
+        let h = hue(k);
+        let f = (w(k) / total) as f32;
+        Color::rgba(c.r + h.r * f, c.g + h.g * f, c.b + h.b * f, 1.)
+    });
+    let white = Color::rgba(1., 1., 1., 1.);
+    let px = |v: f64| v / z;
+    // It turns, and breathes a little.
+    let t = 6. + spin * 0.48;
+    let scale = scale * (1. + (t * 0.28).sin() * 0.03);
+    let unit = scale / 78.;
+
+    let stop = |offset: f64, c: Color, a: f64| GradientStop::new(offset as f32, alpha(c, a as f32));
+    let glow = |r: f64, stops: [(f64, f64); 3]| {
+        PathGradient::radial(
+            [at[0] as f32, at[1] as f32],
+            r as f32,
+            stops.iter().map(|&(o, a)| stop(o, mixed, a)).collect(),
+        )
+    };
+    // A soft light around it.
+    canvas.fill_gradient(
+        circle(at, scale * 1.55),
+        glow(scale * 1.55, [(0., 0.11), (0.5, 0.05), (1., 0.)]),
+        FillRule::NonZero,
+    );
+
+    // Streams of each part, the strongest first, running in from either
+    // side and fading in and out.
+    let mut order = [0, 1, 2, 3];
+    order.sort_by(|a, b| w(*b).total_cmp(&w(*a)));
+    let mut seed: f64 = 0.;
+    for side in [-1., 1.] {
+        for (n, &k) in order.iter().enumerate() {
+            let count = (w(k) * 3.).round() as usize + 1;
+            let (from, to) = (hue(k), hue(order[(n + 1) % 4]));
+            for j in 0..count {
+                seed += 1.;
+                let phase = (seed * 12.9898).sin().fract().abs() * TAU;
+                let speed = 0.35 + (seed * 78.233).sin().fract().abs() * 0.25;
+                let offset = (j as f64 - (count as f64 - 1.) / 2.) * 6. * unit;
+                let (sx, ex) = (at[0] + side * 2.08 * scale, at[0] + side * 0.85 * scale);
+                let y = at[1] + offset;
+                let wave = (t * speed + phase).sin() * (10. * unit + offset.abs() * 0.4);
+                let mut path = Path::builder();
+                path.move_to([sx as f32, y as f32]).cubic_to(
+                    [(sx + (ex - sx) * 0.37) as f32, (y + wave) as f32],
+                    [(sx + (ex - sx) * 0.79) as f32, (y - wave * 0.5) as f32],
+                    [ex as f32, (y + offset * 0.1) as f32],
+                );
+                // From where it starts to the crystal's edge.
+                let stops = if side < 0. {
+                    vec![stop(0., from, 0.), stop(0.4, from, 0.48), stop(0.85, to, 0.28), stop(1., to, 0.)]
+                } else {
+                    vec![stop(0., from, 0.), stop(0.15, from, 0.28), stop(0.6, to, 0.48), stop(1., to, 0.)]
+                };
+                canvas.stroke_gradient(
+                    path.build(),
+                    PathGradient::linear([sx as f32, 0.], [ex as f32, 0.], stops),
+                    Stroke::solid(((w(k) * 2.4 + 0.4) * unit) as f32).with_cap(rndr_paint::Cap::Round),
+                );
+            }
+        }
+    }
+
+    // A soft light inside it.
+    canvas.fill_gradient(
+        circle(at, scale * 0.75),
+        glow(scale * 0.75, [(0., 0.15), (0.5, 0.07), (1., 0.)]),
+        FillRule::NonZero,
+    );
+
+    // Its faces, the far ones first.
+    let (rx, ry, rz) = (t * 0.17, t * 0.23, t * 0.07);
+    let seen: Vec<([f64; 2], f64)> = VERTS
+        .iter()
+        .map(|v| {
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let [x, y, z] = [v[0] / n, v[1] / n, v[2] / n];
+            let (y1, z1) = (y * rx.cos() - z * rx.sin(), y * rx.sin() + z * rx.cos());
+            let (x2, z2) = (x * ry.cos() + z1 * ry.sin(), -x * ry.sin() + z1 * ry.cos());
+            let (x3, y3) = (x2 * rz.cos() - y1 * rz.sin(), x2 * rz.sin() + y1 * rz.cos());
+            let fov = 3. / (3. + z2);
+            ([at[0] + x3 * scale * fov, at[1] + y3 * scale * fov], z2)
+        })
+        .collect();
+    let mut faces: Vec<(usize, f64)> = FACES
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i, f.iter().map(|&v| seen[v].1).sum::<f64>() / 3.))
+        .collect();
+    faces.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for (i, depth) in faces {
+        let near = (depth + 1.) / 2.;
+        let bright = 0.14 + near * 0.42;
+        let k = i % 4;
+        let [a, b, c] = FACES[i].map(|v| seen[v].0);
+        let mut path = Path::builder();
+        path.move_to([a[0] as f32, a[1] as f32])
+            .line_to([b[0] as f32, b[1] as f32])
+            .line_to([c[0] as f32, c[1] as f32])
+            .close();
+        canvas.fill_stroke(
+            path.build(),
+            alpha(hue(k), (bright * w(k) * 0.65 + bright * 0.28).min(0.82) as f32),
+            FillRule::NonZero,
+            alpha(white, (0.07 + near * 0.11) as f32),
+            Stroke::solid(px(0.5) as f32),
+        );
+    }
+
+    // The pearl at its heart, lit from the upper left.
+    let r = scale * 0.22;
+    let lit = [at[0] - r * 0.3, at[1] - r * 0.35];
+    canvas.fill_gradient(
+        circle(at, r),
+        PathGradient::radial(
+            [lit[0] as f32, lit[1] as f32],
+            (r * 1.35) as f32,
+            vec![
+                stop(0., white, 0.88 + (t * 0.56).sin() * 0.08),
+                stop(0.4 / 1.35, mixed, 0.72),
+                stop(1., mixed, 0.),
+            ],
+        ),
+        FillRule::NonZero,
+    );
 }
 
-/// Whether the app's text engine, with its fonts, is in to measure by,
-/// rather than core's temporary bitmap one.
-fn engine_ready(w: &World) -> bool {
-    w.resource::<std::sync::Arc<dyn rndr_core::TextEngine>>().is_some()
-        && !rndr_core::has_implicit_text_engine(w)
+fn circle(at: [f64; 2], r: f64) -> Path {
+    Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
 }
 
 /// `r` space units, no larger than `most` view points at zoom `z`.
@@ -2414,11 +2588,6 @@ fn measure(world: &World, ui: &UiTheme, words: &str, px: f64, weight: u16, wrap:
     style.weight = weight;
     let laid = rndr_core::text_engine(world).layout(words, &style, &[], wrap as f32);
     [f64::from(laid.width), f64::from(laid.height)]
-}
-
-/// How wide `words` set at `px` view points read.
-fn across(world: &World, ui: &UiTheme, words: &str, px: f64, weight: u16) -> f64 {
-    measure(world, ui, words, px, weight, f64::INFINITY)[0]
 }
 
 /// A label to place, in view points: its size, the node it names (centre
@@ -2747,63 +2916,11 @@ impl CanvasPainter for Painter {
             }
         }
 
-        // The memory being read opens into its posture: a petal for each
-        // part, as long as it was strong.
+        // The memory being read opens into a crystal, turning slowly.
         if let Some(i) = reading
             && let Tint::Posture(p) = scene.chips[i].tint
         {
-            let at = scene.pos(i, t);
-            let r = scene.chips[i].r;
-            for (k, v) in weights(p).iter().enumerate() {
-                let a = -std::f64::consts::FRAC_PI_2 + k as f64 * TAU / 5.;
-                let (dx, dy) = (a.cos(), a.sin());
-                let (nx, ny) = (-dy, dx);
-                let length = r * (1.3 + 3.2 * v);
-                let tip = [at[0] + dx * length, at[1] + dy * length];
-                let bend = |side: f64| {
-                    [
-                        (at[0] + dx * length * 0.55 + nx * length * 0.3 * side) as f32,
-                        (at[1] + dy * length * 0.55 + ny * length * 0.3 * side) as f32,
-                    ]
-                };
-                let base = [(at[0] + dx * r) as f32, (at[1] + dy * r) as f32];
-                let mut path = Path::builder();
-                path.move_to(base)
-                    .quad_to(bend(1.), [tip[0] as f32, tip[1] as f32])
-                    .quad_to(bend(-1.), base)
-                    .close();
-                let hue = ui.color(HUES[k]);
-                canvas.fill_stroke(
-                    path.build(),
-                    alpha(hue, 0.35),
-                    FillRule::NonZero,
-                    alpha(hue, 0.8),
-                    line(1.),
-                );
-                let name = PARTS[k];
-                let wide = px(across(world, ui, name, 10., 500));
-                let off = px(6.);
-                let x = if dx < -0.3 {
-                    tip[0] - off - wide
-                } else if dx > 0.3 {
-                    tip[0] + off
-                } else {
-                    tip[0] - wide / 2.
-                };
-                let y = tip[1] + dy * (off + px(6.)) - px(6.);
-                words(
-                    canvas,
-                    world,
-                    ui,
-                    name,
-                    [x, y],
-                    10.,
-                    f64::INFINITY,
-                    z,
-                    alpha(hue, 0.95),
-                    500,
-                );
-            }
+            crystal(canvas, ui, scene.pos(i, t), scene.chips[i].r * CRYSTAL, weights(p), sp.spin, z);
         }
 
         // You, inside two tilted orbits that turn slowly.
@@ -2954,7 +3071,7 @@ impl CanvasPainter for Painter {
                 ),
                 _ => circle(at, cr),
             };
-            // The atmosphere draws the memory being read as its orb.
+            // The memory being read is its crystal.
             if reading != Some(i) {
                 let mut edge = line(1.);
                 // What Medousa isn't sure of yet has a broken edge.
@@ -2975,11 +3092,13 @@ impl CanvasPainter for Painter {
                     edge,
                 );
             }
-            if picked == Some(i) || hover_chip == Some(i) || lit.contains(&i) {
+            let open = reading == Some(i);
+            if !open && (picked == Some(i) || hover_chip == Some(i) || lit.contains(&i)) {
                 let ring = if lit.contains(&i) { text } else { tint };
                 canvas.stroke(circle(at, cr + px(4.)), alpha(ring, 0.9), line(2.));
             }
             if keyboard && sp.cursor == Some(Target::Chip(c.thing.clone())) {
+                let cr = if open { c.r * CRYSTAL_REACH } else { cr };
                 canvas.stroke(circle(at, cr + px(7.)), focus_ring, line(2.));
             }
         }
@@ -3034,7 +3153,7 @@ impl CanvasPainter for Painter {
             tags.push(Tag {
                 lines: vec![vec![run]],
                 at: scene.pos(i, t),
-                r: c.r * 4.6 * z,
+                r: c.r * CRYSTAL_REACH * z,
                 first: [0., 1.],
                 must: true,
                 card: false,
@@ -3164,7 +3283,11 @@ impl CanvasPainter for Painter {
         }
         for (i, c) in scene.chips.iter().enumerate() {
             if scene.shows(i, open) && c.r * z >= 1. {
-                let r = if reading == Some(i) { c.r * 4.6 } else { chip_r(i) };
+                let r = if reading == Some(i) {
+                    c.r * CRYSTAL_REACH
+                } else {
+                    chip_r(i)
+                };
                 nodes.push((view(scene.pos(i, t)), r * z + 2.));
             }
         }

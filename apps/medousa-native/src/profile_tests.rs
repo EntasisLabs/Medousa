@@ -696,7 +696,7 @@ fn stale_answers_and_another_workshop_leave_the_profile_alone() {
 }
 
 #[test]
-fn opening_a_memory_reads_its_session_and_lights_it_as_an_orb() {
+fn opening_a_memory_reads_its_session_and_opens_it_as_a_crystal() {
     let (mut app, _dir) = open_space();
     space::go(
         state_mut(app.world_mut()),
@@ -740,17 +740,26 @@ fn opening_a_memory_reads_its_session_and_lights_it_as_an_orb() {
         (view[0] - f64::from(rect.w - 344.) / 2.).abs() < 1.,
         "the memory is centred in what the card leaves"
     );
-    let sky = space::sky_now(app.world());
-    let orb = sky.orb.expect("the memory becomes an orb");
-    assert!((f64::from(orb.at[0]) - view[0]).abs() < 1.);
-    assert_eq!(orb.hues[0][3], 0.8, "stability, as strong as it felt");
+    // It's drawn as a crystal that turns, not by the atmosphere.
+    assert!(space::sky_now(app.world()).orb.is_none());
+    let clock = rndr_core::ManualClock::handle();
+    app.set_clock(clock.clone());
+    let before = space::spin_of(state(app.world()));
+    for _ in 0..5 {
+        clock.advance(std::time::Duration::from_millis(16));
+        app.update();
+    }
+    assert!(space::spin_of(state(app.world())) > before, "it turns");
 
     assert!(key(&mut app, NamedKey::Escape));
     assert_eq!(
         state(app.world()).space.level,
         space::Level::Region(space::Region::Lately)
     );
-    assert!(space::sky_now(app.world()).orb.is_none());
+    let still = space::spin_of(state(app.world()));
+    clock.advance(std::time::Duration::from_millis(16));
+    app.update();
+    assert_eq!(space::spin_of(state(app.world())), still, "and stops once it's closed");
 }
 
 fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: bool) {
@@ -1227,9 +1236,6 @@ fn profile_space_visual_acceptance() {
         space::install(app.world_mut());
         crate::ui::visual_tests::render_sized(app, name, 1280, 860);
     };
-    // The first render installs the text engine the glass measures by; the
-    // app builds again on its next frame, and so does this.
-    capture(&mut app, "profile-space-all", None);
     capture(&mut app, "profile-space-all", None);
     // The same view in a light appearance: no stars, and the edges fall
     // off only a little.
@@ -1302,7 +1308,6 @@ fn profile_space_visual_acceptance() {
 
     // A profile with nothing in it yet: you, and three suggestions.
     let (mut app, _dir) = blank();
-    capture(&mut app, "profile-space-new", None);
     capture(&mut app, "profile-space-new", None);
     let manager = on_screen(&app, &space::Target::Example(1));
     pointer(&mut app, manager, false, false, false);
