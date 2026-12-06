@@ -851,6 +851,116 @@ fn labels_take_the_first_clear_side_and_never_overlap() {
     let got = arrange(&[want([795., 300.], [1., 0.], true)], &[], frame, &[]);
     let b = got[0].unwrap();
     assert!(b[0] + b[2] <= 800.);
+
+    // What must show is placed first, wherever it's listed: a name that
+    // can give way finds another side.
+    let wants = [
+        want([300., 300.], [1., 0.], false),
+        want([420., 300.], [-1., 0.], true),
+    ];
+    let got = arrange(&wants, &[([300., 300.], 10.), ([420., 300.], 10.)], frame, &[]);
+    assert_eq!(got[1].unwrap()[0], 420. - 16. - 60., "the one that must keeps its side");
+    assert!(!overlap(got[0].unwrap(), got[1].unwrap()));
+    // With no room in the window, not even one that must show.
+    let got = arrange(&[want([400., 900.], [0., 1.], true)], &[], frame, &[]);
+    assert_eq!(got[0], None);
+}
+
+/// Paint `app` at `size` on `level` and check every label it placed: inside
+/// the window, clear of the glass, of every other label, and of every node
+/// but its own.
+fn labels_hold(app: &mut App, size: [f32; 2], level: Option<space::Level>, scene: &str) {
+    app.world_mut().insert_resource(Viewport::new(size[0], size[1]));
+    if let Some(level) = level.clone() {
+        space::go(state_mut(app.world_mut()), level);
+    }
+    land(app);
+    rndr_paint::frame(app);
+    let laid = space::laid();
+    let at = format!("{scene} at {size:?} on {level:?}");
+    assert!(!laid.labels.is_empty(), "nothing named, {at}");
+    let hits = |a: &[f64; 4], b: &[f64; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+    let [fw, fh] = laid.frame;
+    for (k, (said, own, b)) in laid.labels.iter().enumerate() {
+        assert!(
+            b[0] >= 0. && b[1] >= 0. && b[0] + b[2] <= fw && b[1] + b[3] <= fh,
+            "{said:?} past the edge, {at}: {b:?}"
+        );
+        for glass in &laid.taken {
+            assert!(!hits(b, glass), "{said:?} under the glass {glass:?}, {at}");
+        }
+        for (other, _, c) in &laid.labels[k + 1..] {
+            assert!(!hits(b, c), "{said:?} over {other:?}, {at}: {b:?} {c:?}");
+        }
+        for (c, r) in &laid.nodes {
+            if (c[0] - own[0]).hypot(c[1] - own[1]) <= 0.5 {
+                continue;
+            }
+            let x = c[0].clamp(b[0], b[0] + b[2]);
+            let y = c[1].clamp(b[1], b[1] + b[3]);
+            assert!(
+                (x - c[0]).hypot(y - c[1]) >= *r,
+                "{said:?} over a node at {c:?}, {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn labels_never_overlap_anywhere_in_the_space() {
+    use space::{Level, Region, Thing};
+    let sizes = [[1280., 860.], [760., 700.]];
+    let areas = [
+        Region::You,
+        Region::People,
+        Region::Projects,
+        Region::Lately,
+        Region::Notes,
+        Region::Preferences,
+    ];
+    let engine = || {
+        std::sync::Arc::new(rndr_render::ParleyText::new()) as std::sync::Arc<dyn rndr_core::TextEngine>
+    };
+
+    let (mut app, _dir) = open_space();
+    app.world_mut().insert_resource(engine());
+    for size in sizes {
+        labels_hold(&mut app, size, Some(Level::All), "the fixture");
+        // Pointed at, an area's name opens into a card.
+        let people = on_screen(&app, &space::Target::Zone(Region::People));
+        pointer(&mut app, people, false, false, false);
+        labels_hold(&mut app, size, None, "the fixture, pointing at People");
+        pointer(&mut app, [2., 2.], false, false, false);
+        for r in areas {
+            labels_hold(&mut app, size, Some(Level::Region(r)), "the fixture");
+        }
+        for thing in [
+            Thing::Entry("contact:c1".into()),
+            Thing::Work("w1".into()),
+            Thing::Memory("a2".into()),
+        ] {
+            labels_hold(&mut app, size, Some(Level::Item(thing)), "the fixture");
+        }
+        run(app.world_mut(), Action::Felt(Some(1)));
+        labels_hold(&mut app, size, Some(Level::Region(Region::Lately)), "felt");
+        run(app.world_mut(), Action::Felt(None));
+    }
+
+    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
+    app.world_mut().insert_resource(engine());
+    for size in sizes {
+        labels_hold(&mut app, size, Some(Level::All), "a full profile");
+        labels_hold(&mut app, size, Some(Level::Region(Region::Projects)), "a full profile");
+        labels_hold(&mut app, size, Some(Level::Item(Thing::Work("w7".into()))), "a full profile");
+    }
+
+    let (mut app, _dir) = blank();
+    app.world_mut().insert_resource(engine());
+    for size in sizes {
+        labels_hold(&mut app, size, Some(Level::All), "a new profile");
+    }
 }
 
 #[test]
@@ -1166,6 +1276,29 @@ fn profile_space_visual_acceptance() {
         "profile-space-felt",
         Some(space::Level::Region(space::Region::Lately)),
     );
+    run(app.world_mut(), Action::Felt(None));
+    // A narrow window, dark and light: what's named gives way, and an
+    // open card leaves the space beside it.
+    for dark in [true, false] {
+        let shade = if dark { "dark" } else { "light" };
+        for (name, level) in [
+            ("all", space::Level::All),
+            ("people", space::Level::Region(space::Region::People)),
+            ("sam", space::Level::Item(space::Thing::Entry("contact:c1".into()))),
+            ("memory", space::Level::Item(space::Thing::Memory("a2".into()))),
+        ] {
+            space::go(state_mut(app.world_mut()), level);
+            land(&mut app);
+            space::install(app.world_mut());
+            crate::ui::visual_tests::render_sized_as(
+                &mut app,
+                &format!("profile-space-narrow-{shade}-{name}"),
+                760,
+                700,
+                dark,
+            );
+        }
+    }
 
     // A profile with nothing in it yet: you, and three suggestions.
     let (mut app, _dir) = blank();
@@ -1177,6 +1310,8 @@ fn profile_space_visual_acceptance() {
     pointer(&mut app, [2., 2.], false, false, false);
     space::install(app.world_mut());
     crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-new-light", 1280, 860, false);
+    space::install(app.world_mut());
+    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-new-narrow", 760, 700, true);
 
     // A full area takes more of the circle and shows twelve from above;
     // an empty one sleeps.
@@ -1187,6 +1322,10 @@ fn profile_space_visual_acceptance() {
         "profile-space-full-projects",
         Some(space::Level::Region(space::Region::Projects)),
     );
+    space::go(state_mut(app.world_mut()), space::Level::All);
+    land(&mut app);
+    space::install(app.world_mut());
+    crate::ui::visual_tests::render_sized_as(&mut app, "profile-space-full-narrow-light", 760, 700, false);
 }
 
 fn many_tasks(n: usize) -> Value {

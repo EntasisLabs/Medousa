@@ -68,7 +68,9 @@ are, such as **18 more inside**. Go into the area to see them all.
 
 Names sit on a soft backing beside what they name, clear of everything
 else. Where there isn't room for every name, the ones for single things
-step aside first; what you point at or open is always named.
+step aside first; what you point at or open is named before anything
+else. A name never sits under the glass or runs off the edge of the
+window: if there's no room for it, it waits until there is.
 
 Only memories have colour. Everything else is grey, so colour in the space
 always means how something felt. Notes are small pages. Older things look
@@ -86,7 +88,7 @@ The camera glides between three levels:
 |-------|---------------|
 | **Everything** | You and the six areas, named, each with up to twelve of its things. Until you move, the line under **Everything** says how to get around |
 | **An area** | Everything in it, its groups named and each item named beside it where there's room. Its sentence shows under where you are |
-| **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
+| **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, as large as the room beside its card allows, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
 
 A card for a person lists **Also shows up in**: the work, memories and notes
 that mention them by name, joined to it by a dashed line while it's open

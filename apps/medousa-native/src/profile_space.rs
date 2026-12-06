@@ -1146,11 +1146,17 @@ impl Space {
                 Some(z) => fit(z.at, [z.r, z.r], 2.),
                 None => ([0., 0.], 1.),
             },
+            // A memory opens as large as it can with its petals, their
+            // names and its own name clear of the glass.
             Level::Item(t) => match self.scene.chip(t) {
                 Some(i) => (
                     self.scene.pos(i, self.time),
                     if matches!(t, Thing::Memory(_)) {
+                        let reach = self.scene.chips[i].r * 4.6;
                         MEMORY_ZOOM
+                            .min((w / 2. - 72.) / reach)
+                            .min((h / 2. - 36.) / reach)
+                            .max(1.)
                     } else {
                         ITEM_ZOOM
                     },
@@ -2309,6 +2315,29 @@ pub(super) fn showing(s: &State) -> Vec<String> {
         .collect()
 }
 
+/// What the painter last laid out: each label it placed, with its words,
+/// its own node and its box, and what labels keep clear of, all in view
+/// points.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct Laid {
+    pub labels: Vec<(String, [f64; 2], [f64; 4])>,
+    pub nodes: Vec<([f64; 2], f64)>,
+    pub frame: [f64; 2],
+    pub taken: Vec<[f64; 4]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAID: std::cell::RefCell<Laid> = std::cell::RefCell::default();
+}
+
+/// The labels of the last frame painted on this thread.
+#[cfg(test)]
+pub(super) fn laid() -> Laid {
+    LAID.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
 #[cfg(test)]
 pub(super) fn sky_now(w: &World) -> Sky {
     w.resource::<Heavens>()
@@ -2438,11 +2467,12 @@ pub(super) fn around(first: [f64; 2]) -> Vec<[f64; 2]> {
     sides.into_iter().map(|a| [a.cos(), a.sin()]).collect()
 }
 
-/// Places labels in order, each on the first of its sides where it stays
-/// inside `frame`, clear of the `taken` boxes (the glass over the space),
-/// and overlaps no label already placed and no node but its own. One that
-/// must show tries again a little further out each time, and with no
-/// room anywhere takes its first side; any other is left out.
+/// Places labels, those that must show first and otherwise in order, each
+/// on the first of its sides where it stays inside `frame`, clear of the
+/// `taken` boxes (the glass over the space), and overlaps no label already
+/// placed and no node but its own. One that must show tries again a little
+/// further out each time, and with no room anywhere takes its first side,
+/// if that's in the frame and clear of the glass; any other is left out.
 pub(super) fn arrange(
     wants: &[Want],
     nodes: &[([f64; 2], f64)],
@@ -2460,9 +2490,12 @@ pub(super) fn arrange(
         let y = c[1].clamp(a[1], a[1] + a[3]);
         (x - c[0]).hypot(y - c[1]) < *r
     };
-    wants
-        .iter()
-        .map(|want| {
+    let mut order: Vec<usize> = (0..wants.len()).collect();
+    order.sort_by_key(|&k| !wants[k].must);
+    let mut spots = vec![None; wants.len()];
+    for k in order {
+        let want = &wants[k];
+        {
             let reaches: &[f64] = if want.must {
                 &[0., 14., 28., 48.]
             } else {
@@ -2488,13 +2521,15 @@ pub(super) fn arrange(
                     .then(|| want.sides.first())
                     .flatten()
                     .map(|d| spot(want.node, want.r, want.size, *d))
+                    .filter(|b| inside(b) && !taken.iter().any(|g| hits(b, g)))
             });
             if let Some(b) = chosen {
                 placed.push(b);
             }
-            chosen
-        })
-        .collect()
+            spots[k] = chosen;
+        }
+    }
+    spots
 }
 
 /// One piece of a label's line.
@@ -3181,15 +3216,36 @@ impl CanvasPainter for Painter {
         // the top, the bar along the foot, and an open card at the right.
         let (fw, fh) = (f64::from(rect.w), f64::from(rect.h));
         let top = f64::from(BAR + 2. * GLASS);
-        let dock = f64::from(DOCK_WIDTH).min(fw - 2. * f64::from(GLASS));
-        let foot = f64::from(DOCK + 2. * GLASS);
         let card = f64::from(sp.inset);
+        let room = fw - card - 2. * f64::from(GLASS);
+        let dock = if room > 0. {
+            room.min(f64::from(DOCK_WIDTH))
+        } else {
+            f64::from(DOCK_WIDTH)
+        };
+        let foot = f64::from(DOCK + 2. * GLASS);
         let taken = [
             [0., 0., fw, top],
             [(fw - card - dock) / 2., fh - foot, dock, foot],
             [fw - card, 0., card, fh],
         ];
         let spots = arrange(&wants, &nodes, [fw, fh], &taken);
+        #[cfg(test)]
+        LAID.with(|l| {
+            *l.borrow_mut() = Laid {
+                labels: tags
+                    .iter()
+                    .zip(&spots)
+                    .filter_map(|(tag, b)| {
+                        let said = tag.lines.iter().flatten().map(|r| r.words.as_str());
+                        b.map(|b| (said.collect::<String>(), view(tag.at), b))
+                    })
+                    .collect(),
+                nodes: nodes.clone(),
+                frame: [fw, fh],
+                taken: taken.to_vec(),
+            }
+        });
         for ((tag, (runs, _)), b) in tags.iter().zip(&sized).zip(spots) {
             let Some([bx, by, bw, bh]) = b else {
                 continue;
