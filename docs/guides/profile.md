@@ -1,9 +1,11 @@
 # Your profile in the native app
 
 In the RNDR-based native app, your avatar sits at the foot of the navigation
-rail, just above **Settings**. It shows your initials: the name you asked
-Medousa to call you, or the name of your active profile. Until Medousa knows
-either, it shows a person icon. Click it to open your profile. While the
+rail, just above **Settings**. It shows your initials, on a small version of
+your orb from the space below: lit in the colours of how your memories felt
+on average, or in the accent colour until they're read. The initials come
+from the name you asked Medousa to call you, or the name of your active
+profile. Until Medousa knows either, it shows a person icon. Click it to open your profile. While the
 profile is open, the avatar is highlighted.
 
 The profile shows what the workshop in front knows about you. That is the
@@ -45,7 +47,8 @@ glows as a soft cloud, and clouds that come close run together. In a dark
 appearance, stars sit behind them and shift as you move.
 
 Choose where to look with **You**, **All sessions**, **Session** and
-**Memory** above the space. The camera glides there:
+**Memory**, on the frosted glass along the top of the space. The camera
+glides there:
 
 | Level | What it shows |
 |-------|---------------|
@@ -66,8 +69,8 @@ says how many match. **Any feeling** shows them all again.
   fact to open its card. Click your own orb to come back to **You**.
 - **Drag** or **scroll** to move around. **Pinch**, or scroll while holding
   **⌘** (**Ctrl** on Windows and Linux), to zoom.
-- **Timeline**, along the foot of the space, places each session by when it
-  last happened. Click a dot to go to that session.
+- **Timeline**, on the frosted glass along the foot of the space, places
+  each session by when it last happened. Click a dot to go to that session.
 
 With the keyboard, **Tab** to the space. Then:
 

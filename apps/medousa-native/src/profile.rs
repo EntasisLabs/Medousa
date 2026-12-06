@@ -425,6 +425,7 @@ pub fn sync(w: &mut World) {
             s.redraw = false;
         }
         view::avatar_sync(w, s, active);
+        space::avatar(w, s, view::RAIL_AVATAR);
     });
 }
 

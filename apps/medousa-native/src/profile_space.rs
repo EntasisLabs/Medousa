@@ -41,9 +41,16 @@ pub(super) const PARTS: [&str; 5] = ["Stability", "Friction", "Logic", "Autonomy
 /// Memories sit on orbits squashed this much top to bottom.
 const SQUASH: f64 = 0.72;
 const MEMORY_ZOOM: f64 = 6.;
-/// The timeline band along the space's foot, in view points.
-const TIMELINE: f32 = 40.;
-const TIMELINE_LEFT: f32 = 84.;
+/// The timeline strip's height, floating as glass along the space's foot.
+const TIMELINE: f32 = 32.;
+/// Where the track starts inside the strip, after its name.
+const TIMELINE_LEFT: f32 = 76.;
+/// The timeline's own slot, painted on the glass strip.
+pub(super) const TIMELINE_SLOT: u64 = 0x5052_544C;
+/// About the level bar's height, floating as glass along the space's top.
+pub(super) const BAR: f32 = 50.;
+/// The gap between the glass and the edge of the space.
+pub(super) const GLASS: f32 = 10.;
 /// A press that moves this far, in view points, pans instead of choosing.
 const DRAG_SLOP: f32 = 4.;
 const LEVELS: [&str; 4] = ["You", "All sessions", "Session", "Memory"];
@@ -487,6 +494,8 @@ pub(super) struct Space {
     inset: f32,
     /// The size and inset the camera last framed the level for.
     framed_for: [f32; 3],
+    /// The timeline strip, in view points: x, y, width, height.
+    strip: Option<[f32; 4]>,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -508,24 +517,28 @@ impl Default for Space {
             last_memory: None,
             inset: 0.,
             framed_for: [0.; 3],
+            strip: None,
         }
     }
 }
 
 impl Space {
-    /// The height memories are centred in: above the timeline when there is one.
-    fn stage(&self) -> f64 {
-        let band = if self.scene.groups.is_empty() {
+    /// The top and height memories are centred in: below the level bar,
+    /// and above the timeline when there is one.
+    fn stage(&self) -> (f64, f64) {
+        let top = BAR + 2. * GLASS;
+        let foot = if self.scene.groups.is_empty() {
             0.
         } else {
-            TIMELINE
+            TIMELINE + 2. * GLASS
         };
-        f64::from(self.size[1] - band)
+        (f64::from(top), f64::from(self.size[1] - top - foot).max(1.))
     }
     /// The camera that frames `level` in the current view.
     fn frame(&self, level: &Level) -> Camera {
         // Centred in what the card leaves uncovered.
-        let [w, h] = [f64::from(self.size[0] - self.inset), self.stage()];
+        let w = f64::from(self.size[0] - self.inset);
+        let (top, h) = self.stage();
         let scene = &self.scene;
         let t = self.time;
         let (center, zoom) = match level {
@@ -560,7 +573,7 @@ impl Space {
         Camera {
             zoom,
             pan_x: w / 2. - center[0] * zoom,
-            pan_y: h / 2. - center[1] * zoom,
+            pan_y: top + h / 2. - center[1] * zoom,
         }
     }
     /// The bodies the keyboard moves between at this level.
@@ -621,7 +634,9 @@ impl Space {
             .map(|(g, _)| g)
     }
     fn on_timeline(&self, at: [f32; 2]) -> bool {
-        !self.scene.groups.is_empty() && at[1] >= self.size[1] - TIMELINE
+        self.strip.is_some_and(|[x, y, w, h]| {
+            at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h
+        })
     }
 }
 
@@ -631,7 +646,8 @@ fn timeline(sp: &Space) -> Option<Vec<(usize, f32)>> {
     let first = groups.iter().map(|g| g.newest).min()?;
     let last = groups.iter().map(|g| g.newest).max()?;
     let span = (last - first).num_seconds() as f32;
-    let (left, right) = (TIMELINE_LEFT, sp.size[0] - 24.);
+    let [x, _, w, _] = sp.strip?;
+    let (left, right) = (x + TIMELINE_LEFT, x + w - 16.);
     Some(
         groups
             .iter()
@@ -655,10 +671,67 @@ pub(super) fn install(w: &mut World) {
     }
     if let Some(r) = w.resource_mut::<CanvasRegistry>() {
         r.insert(SLOT, Painter);
+        r.insert(TIMELINE_SLOT, Track);
     }
     w.insert_resource(MotionWatch { active: true });
-    let sky = atmosphere::install(w);
+    let sky = atmosphere::install(w, atmosphere::EFFECT);
     w.insert_resource(Heavens(sky));
+    let face = atmosphere::install(w, atmosphere::AVATAR);
+    w.insert_resource(Face(face));
+}
+
+/// The sky the rail avatar's orb reads.
+struct Face(atmosphere::Shared);
+
+/// How the person's memories felt, on average.
+fn mood(nodes: &[LocusNodeSummary]) -> Option<[f64; 5]> {
+    let felt: Vec<[f64; 5]> = nodes.iter().filter_map(feel).collect();
+    if felt.is_empty() {
+        return None;
+    }
+    let mut sum = [0.; 5];
+    for p in &felt {
+        for k in 0..5 {
+            sum[k] += p[k] / felt.len() as f64;
+        }
+    }
+    Some(sum)
+}
+
+/// The rail avatar's orb: lit in the colours of how the person's memories
+/// felt on average, or the accent until those are read. `size` is the
+/// avatar's width in points.
+pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
+    let Some(ui) = w.resource::<UiTheme>() else {
+        return;
+    };
+    let hues: [[f32; 4]; 5] = match s.nodes.as_deref().and_then(mood) {
+        Some(p) => {
+            let weights = weights(p);
+            std::array::from_fn(|k| {
+                let c = ui.color(HUES[k]);
+                [c.r, c.g, c.b, weights[k] as f32]
+            })
+        }
+        None => {
+            let c = ui.color(Token::Accent);
+            [[c.r, c.g, c.b, 1.]; 5]
+        }
+    };
+    let next = Sky {
+        orb: Some(Orb {
+            at: [size / 2., size / 2.],
+            r: size / 2. - 1.5,
+            hues,
+        }),
+        light: ui.appearance == rndr_ui::Appearance::Light,
+        ..Sky::default()
+    };
+    if let Some(f) = w.resource::<Face>()
+        && f.0.get() != next
+    {
+        f.0.set(next);
+    }
 }
 
 /// The sky the atmosphere effect reads.
@@ -669,12 +742,20 @@ struct Heavens(atmosphere::Shared);
 /// which the card floats in.
 pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> Entity {
     s.space.inset = if s.selected.is_some() { card + 24. } else { 0. };
-    let bar = w.spawn((Layout {
-        width: Size::Fill,
-        gap: 8.,
-        ..Layout::row()
-    },));
-    set_parent(w, bar, parent);
+    // The levels float as glass along the top of the space.
+    let bar = w.spawn((
+        Layout {
+            gap: 8.,
+            padding: 4.,
+            ..Layout::row()
+        },
+        Absolute {
+            top: Some(GLASS),
+            left: Some(GLASS),
+            right: Some(GLASS),
+            ..Default::default()
+        },
+    ));
     w.insert(
         bar,
         Align {
@@ -682,6 +763,8 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
             ..Default::default()
         },
     );
+    style::plane(w, bar, Token::Glass);
+    style::frosted_sheet(w, bar);
     let sp = &s.space;
     let can = [
         true,
@@ -799,7 +882,44 @@ pub(super) fn view(w: &mut World, s: &mut State, parent: Entity, card: f32) -> E
     w.insert(slot, Focusable);
     w.insert(slot, KeyNavigation(keys));
     w.insert(slot, AccessOverlayActivate(assist));
+    set_parent(w, bar, well);
+    // The timeline floats as glass along the foot. Presses fall through it
+    // to the space, which knows where its dots are.
+    if !s.space.scene.groups.is_empty() {
+        let strip = w.spawn((
+            Layout {
+                height: Size::Px(TIMELINE),
+                ..Layout::column()
+            },
+            Absolute {
+                left: Some(GLASS),
+                right: Some(GLASS),
+                bottom: Some(GLASS),
+                ..Default::default()
+            },
+            IgnorePointer,
+        ));
+        set_parent(w, strip, well);
+        style::plane(w, strip, Token::Glass);
+        style::frosted_sheet(w, strip);
+        let track = w.spawn((
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                ..Layout::column()
+            },
+            SurfaceSlot { id: TIMELINE_SLOT },
+        ));
+        set_parent(w, track, strip);
+    }
     well
+}
+
+/// The timeline strip in the space's view points, while it is laid out.
+fn strip(w: &World) -> Option<[f32; 4]> {
+    let space = pan_zoom::slot_rect(w, SLOT)?;
+    let r = pan_zoom::slot_rect(w, TIMELINE_SLOT)?;
+    Some([r.x - space.x, r.y - space.y, r.w, r.h])
 }
 
 /// The level a segmented option asks for: Session and Memory return to the
@@ -991,6 +1111,11 @@ pub(super) fn update(w: &mut World, s: &mut State) {
         sp.framed = false;
     }
     sp.size = [frame.rect.w, frame.rect.h];
+    sp.strip = if sp.scene.groups.is_empty() {
+        None
+    } else {
+        strip(w)
+    };
     let fit = [frame.rect.w, frame.rect.h, sp.inset];
     if fit != sp.framed_for {
         let first = sp.framed_for[0] <= 0.;
@@ -1211,9 +1336,10 @@ pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
 
 /// Where the keyboard starts: what's nearest the middle of the view.
 fn nearest(sp: &Space, reach: &[usize]) -> Option<usize> {
+    let (top, h) = sp.stage();
     let middle = sp
         .camera
-        .view_to_content([f64::from(sp.size[0]) / 2., sp.stage() / 2.]);
+        .view_to_content([f64::from(sp.size[0]) / 2., top + h / 2.]);
     reach
         .iter()
         .map(|&i| {
@@ -1338,6 +1464,7 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         pan: [cam.pan_x as f32, cam.pan_y as f32],
         time: sp.time as f32,
         light: ui.appearance == rndr_ui::Appearance::Light,
+        stars: true,
         orb,
     };
     if let Some(h) = w.resource::<Heavens>() {
@@ -1354,6 +1481,21 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     {
         effect.animated = drifting;
     }
+}
+
+#[cfg(test)]
+pub(super) fn face_now(w: &World) -> Sky {
+    w.resource::<Face>().map(|f| f.0.get()).unwrap_or_default()
+}
+
+/// Where session `g`'s dot sits on the timeline, in view points.
+#[cfg(test)]
+pub(super) fn dot(s: &State, id: &str) -> Option<[f32; 2]> {
+    let sp = &s.space;
+    let g = sp.scene.groups.iter().position(|g| g.id == id)?;
+    let [_, y, _, h] = sp.strip?;
+    let x = timeline(sp)?.into_iter().find(|t| t.0 == g)?.1;
+    Some([x, y + h / 2.])
 }
 
 #[cfg(test)]
@@ -1677,32 +1819,47 @@ impl CanvasPainter for Painter {
             };
             label(canvas, world, ui, words, place, px, z, color, weight);
         }
+    }
+}
 
-        // The timeline, flat along the foot of the view.
-        let Some(track) = timeline(sp) else {
+/// Paints the timeline on its glass strip, in the space's view points.
+struct Track;
+
+impl CanvasPainter for Track {
+    fn paint(&self, world: &World, canvas: &mut Canvas) {
+        let Some(s) = world.resource::<Slot>().and_then(|s| s.0.as_ref()) else {
             return;
         };
-        let Some(back) = cam.affine().inverse() else {
+        let (Some(rect), Some(ui)) = (
+            pan_zoom::slot_rect(world, SLOT),
+            world.resource::<UiTheme>(),
+        ) else {
             return;
         };
-        canvas.push_transform(back);
-        let (w, h) = (rect.w, rect.h);
-        let band = Rect {
-            x: 0.,
-            y: h - TIMELINE,
-            w,
-            h: TIMELINE,
+        let sp = &s.space;
+        let scene = &sp.scene;
+        let (Some(track), Some([x0, y0, w, h])) = (timeline(sp), strip(world)) else {
+            return;
         };
-        canvas.fill(
-            Path::round_rect(band, 0.),
-            alpha(ui.color(Token::Raised), 0.85),
-            FillRule::NonZero,
+        canvas.set_camera(Affine::translate(rect.x, rect.y));
+        let faint = alpha(ui.color(Token::Text), 0.12);
+        let text = ui.color(Token::Text);
+        let quiet = ui.color(Token::Secondary);
+        let y = f64::from(y0 + h / 2.);
+        label(
+            canvas,
+            world,
+            ui,
+            "Timeline",
+            [f64::from(x0) + 12., y],
+            11.,
+            1.,
+            quiet,
+            600,
         );
-        let y = f64::from(h - TIMELINE / 2.);
-        label(canvas, world, ui, "Timeline", [12., y], 11., 1., quiet, 600);
-        let (left, right) = (TIMELINE_LEFT, w - 24.);
         let mut path = Path::builder();
-        path.move_to([left, y as f32]).line_to([right, y as f32]);
+        path.move_to([x0 + TIMELINE_LEFT, y as f32])
+            .line_to([x0 + w - 16., y as f32]);
         canvas.stroke(path.build(), faint, Stroke::solid(1.));
         let current = match &sp.level {
             Level::Session(id) => scene.group(id).map(|g| g.body),
@@ -1732,7 +1889,6 @@ impl CanvasPainter for Painter {
                 );
             }
         }
-        canvas.pop_transform();
     }
 }
 

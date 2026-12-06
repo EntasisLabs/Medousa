@@ -296,6 +296,23 @@ fn the_rail_avatar_opens_the_profile_with_what_medousa_knows() {
         w.has::<Hidden>(state(w).glyph),
         "initials replace the glyph"
     );
+    // The initials sit on a small version of the person's orb, in the
+    // accent until their memories are read.
+    let orb = children_of(w, state(w).face)[0];
+    assert_eq!(
+        w.get::<EffectSlot>(orb).map(|e| e.id),
+        Some(atmosphere::AVATAR)
+    );
+    let initials = children_of(w, orb)[0];
+    assert_eq!(w.get::<Label>(initials).unwrap().text, "DV");
+    let face = space::face_now(w);
+    let accent = w
+        .resource::<rndr_ui::UiTheme>()
+        .unwrap()
+        .color(rndr_ui::Token::Accent);
+    let lit = face.orb.expect("an orb");
+    assert_eq!(lit.hues[0][..3], [accent.r, accent.g, accent.b]);
+    assert!(face.blobs.is_empty() && !face.stars, "only the orb");
 
     press(&mut app, OPEN);
     assert_eq!(crate::surfaces::active(app.world()), SurfaceId::Profile);
@@ -303,6 +320,8 @@ fn the_rail_avatar_opens_the_profile_with_what_medousa_knows() {
     show(&mut app, Mode::List);
     let s = state(app.world());
     assert_eq!(s.nodes.as_ref().unwrap()[0].sync_key, "new", "newest first");
+    let felt = space::face_now(app.world()).orb.unwrap();
+    assert_ne!(felt.hues, lit.hues, "the orb takes how memories felt");
     assert!(s.switch.is_some(), "two profiles offer a switch");
     let wash = children_of(app.world(), avatar)[0];
     assert!(
@@ -623,6 +642,35 @@ fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
     assert_eq!(
         state(app.world()).space.level,
         space::Level::Session("b".into())
+    );
+}
+
+#[test]
+fn the_levels_and_timeline_float_as_glass_and_dots_take_clicks() {
+    let (mut app, _dir) = open_space();
+    space::go(state_mut(app.world_mut()), space::Level::Sessions);
+    take_commands(app.world_mut());
+    app.update();
+    space::settle(state_mut(app.world_mut()));
+    let w = app.world();
+    let levels = state(w).levels.unwrap();
+    let bar = w.get::<Parent>(levels).unwrap().entity;
+    assert!(w.has::<Absolute>(bar) && w.has::<BackdropBlur>(bar));
+    let strip = rndr_paint::pan_zoom::slot_entity(w, space::TIMELINE_SLOT).unwrap();
+    let glass = w.get::<Parent>(strip).unwrap().entity;
+    assert!(w.has::<BackdropBlur>(glass) && w.has::<IgnorePointer>(glass));
+
+    // A dot on the glass goes to its session; the press falls through to
+    // the space beneath.
+    let rect = rndr_paint::pan_zoom::slot_rect(w, space::SLOT).unwrap();
+    let [x, y] = space::dot(state(w), "a").unwrap();
+    let at = [rect.x + x, rect.y + y];
+    pointer(&mut app, at, true, true, false);
+    pointer(&mut app, at, false, false, true);
+    pointer(&mut app, at, false, false, false);
+    assert_eq!(
+        state(app.world()).space.level,
+        space::Level::Session("a".into())
     );
 }
 

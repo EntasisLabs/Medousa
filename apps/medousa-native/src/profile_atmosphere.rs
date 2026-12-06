@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 
 /// The atmosphere's `EffectSlot` id.
 pub(super) const EFFECT: u64 = 0x5052_4154;
+/// The rail avatar's orb: the same shader, with only an orb.
+pub(super) const AVATAR: u64 = 0x5052_4156;
 /// Clouds drawn at once; the largest win.
 pub(super) const MAX: usize = 128;
 /// Vec4s ahead of the clouds: rect, frame, view, info, orb, five hues.
@@ -50,6 +52,8 @@ pub(super) struct Sky {
     pub time: f32,
     /// A light appearance: clouds are paler and there are no stars.
     pub light: bool,
+    /// Draw stars, in a dark appearance.
+    pub stars: bool,
     pub orb: Option<Orb>,
 }
 
@@ -67,14 +71,14 @@ impl Shared {
 }
 
 /// Registers the effect and returns the sky it reads.
-pub(super) fn install(w: &mut World) -> Shared {
+pub(super) fn install(w: &mut World, id: u64) -> Shared {
     let shared = Shared::default();
     if w.resource::<GpuEffects>().is_none() {
         w.insert_resource(GpuEffects::new());
     }
     if let Some(effects) = w.resource_mut::<GpuEffects>() {
         effects.insert(
-            EFFECT,
+            id,
             Effect {
                 sky: shared.clone(),
                 pipes: HashMap::new(),
@@ -92,7 +96,12 @@ pub(super) fn pack(sky: &Sky, rect: [f32; 4], size: [u32; 2], scale: f32) -> Vec
     put(1, [size[0] as f32, size[1] as f32, scale, sky.time]);
     put(
         2,
-        [sky.pan[0], sky.pan[1], 0., f32::from(u8::from(sky.light))],
+        [
+            sky.pan[0],
+            sky.pan[1],
+            f32::from(u8::from(sky.stars)),
+            f32::from(u8::from(sky.light)),
+        ],
     );
     let count = sky.blobs.len().min(MAX);
     put(
@@ -187,7 +196,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         cloud = cloud * 0.55;
     }
     var out = vec4<f32>(colour * cloud, cloud);
-    if (!light) {
+    if (!light && u.view.z > 0.5) {
         let star = stars(p) * (1.0 - cloud);
         out = vec4<f32>(out.rgb + vec3<f32>(0.9, 0.93, 1.0) * star, max(out.a, star));
     }

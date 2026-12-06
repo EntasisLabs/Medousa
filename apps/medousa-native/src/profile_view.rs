@@ -12,7 +12,7 @@ use rndr_ui::{
     controls::{ButtonProps, NavigationMeta, NavigationRow},
 };
 
-const RAIL_AVATAR: f32 = 28.;
+pub(super) const RAIL_AVATAR: f32 = 28.;
 const HEADER_AVATAR: f32 = 56.;
 const SIDE: f32 = 320.;
 const PAGE: f32 = 640.;
@@ -108,7 +108,29 @@ pub(super) fn avatar_sync(w: &mut World, s: &mut State, active: bool) {
     }
     match &name {
         Some(n) => {
-            Avatar::mount(w, s.face, UiId(1), AvatarProps::new(n).size(RAIL_AVATAR)).ok();
+            // A small version of the person's orb, their initials on it.
+            let orb = w.spawn((
+                Layout {
+                    width: Size::Px(RAIL_AVATAR),
+                    height: Size::Px(RAIL_AVATAR),
+                    ..Layout::column()
+                },
+                EffectSlot::new(atmosphere::AVATAR),
+                Align {
+                    items: Items::Center,
+                    justify: Justify::Center,
+                },
+            ));
+            set_parent(w, orb, s.face);
+            let t = rndr_ui::text(w, orb, &initials(n), Typography::Caption).unwrap();
+            w.get_mut::<Layout>(t).unwrap().width = Size::Hug;
+            w.insert(
+                t,
+                UiStyle {
+                    foreground: Some(rndr_ui::Token::OnAccent.into()),
+                    ..Default::default()
+                },
+            );
             if let Some(g) = glyph {
                 w.insert(g, Hidden);
             }
@@ -126,6 +148,21 @@ pub(super) fn avatar_sync(w: &mut World, s: &mut State, active: bool) {
         };
     }
     s.drawn = key;
+}
+
+/// Up to two initials: the first letters of the first and last words.
+pub(super) fn initials(name: &str) -> String {
+    let first = |w: &str| {
+        w.chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+    };
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [one] => first(one).unwrap_or_default(),
+        [a, .., b] => [first(a), first(b)].into_iter().flatten().collect(),
+    }
 }
 
 pub(super) fn mount(w: &mut World, parent: Entity) -> Entity {
@@ -687,8 +724,8 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         w.insert(
             card,
             Absolute {
-                top: Some(12.),
-                right: Some(12.),
+                top: Some(space::BAR + 2. * space::GLASS),
+                right: Some(space::GLASS),
                 ..Default::default()
             },
         );
