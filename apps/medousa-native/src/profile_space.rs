@@ -17,6 +17,8 @@ use crate::native_style as style;
 use chrono::{DateTime, Utc};
 use rndr_paint::pan_zoom::{self, Camera, PanZoom};
 use rndr_core::GradientStop;
+use rndr_core::motion::{self, Anim, Curve, Easing};
+use rndr_paint::labels::{self, Clear};
 use rndr_paint::{
     Affine, Canvas, CanvasPainter, CanvasRegistry, FillRule, Path, PathGradient, Stroke, TextSource,
 };
@@ -61,6 +63,9 @@ const MOST_ITEM: f64 = 16.;
 const LIFT: f64 = 0.08;
 const LIFT_TIME: f64 = 0.14;
 const FOCUS_TIME: f64 = 0.3;
+/// The keys rndr eases what lifts, and the fade round an open area, by.
+const LIFTED: &str = "profile.lifted";
+const FOCUSED: &str = "profile.focused";
 /// How far the areas sit from the person, at least.
 const AREA_RING: f64 = 320.;
 const MEMORY_ZOOM: f64 = 6.;
@@ -156,7 +161,7 @@ pub(super) enum Level {
 }
 
 /// What the pointer or keyboard is on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
     Me,
     Zone(Region),
@@ -314,9 +319,8 @@ pub(super) struct Space {
     /// What a chosen suggestion starts the bar with, for the profile to
     /// put there.
     pub(super) prefill: Option<String>,
-    /// What last lifted under the pointer, and how far it has, 0 to 1.
+    /// What last lifted under the pointer.
     lifted: Option<Target>,
-    lift: f64,
     /// The area last gone into, and how far the others have faded for
     /// it, 0 to 1: they fade in and out rather than at once.
     focused: Option<Region>,
@@ -347,7 +351,6 @@ impl Default for Space {
             fresh: false,
             prefill: None,
             lifted: None,
-            lift: 0.,
             focused: None,
             focus: 0.,
         }
@@ -1101,15 +1104,10 @@ impl Space {
         };
         f * if self.reading().is_some() { reading } else { 1. }
     }
-    /// How much `t` is lifted: up to [`LIFT`] larger, eased in, while the
-    /// pointer is on it.
-    fn lifted(&self, t: &Target) -> f64 {
-        if self.lifted.as_ref() == Some(t) && self.hovered.as_ref() == Some(t) {
-            let e = self.lift.clamp(0., 1.);
-            1. + LIFT * e * e * (3. - 2. * e)
-        } else {
-            1.
-        }
+    /// How much `t` is lifted: up to [`LIFT`] larger, eased in while the
+    /// pointer is on it and back out once it leaves.
+    fn lifted(w: &World, t: &Target) -> f64 {
+        1. + LIFT * motion::value_of(w, (LIFTED, t)).map_or(0., f64::from)
     }
     /// The area the pointer, or the keyboard when its focus shows, is on,
     /// from above.
@@ -1925,34 +1923,35 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     }
     let over = at.and_then(|at| sp.hit(at)).filter(choosable);
     sp.hovered = over.clone();
-    // What the pointer is on lifts, and the other areas fade while you're
-    // in one, easing rather than at once; under reduced motion, at once.
+    // What the pointer is on lifts and settles back once it leaves, and
+    // the other areas fade while you're in one. rndr eases both, keeps
+    // frames coming meanwhile, and jumps them under reduced motion.
+    let tween = |secs: f64| Anim::new(Curve::tween(secs as f32, Easing::EaseInOut));
     if sp.hovered != sp.lifted {
-        sp.lifted = sp.hovered.clone();
-        sp.lift = 0.;
-    }
-    let ease = |v: f64, to: f64, secs: f64| {
-        if reduced {
-            to
-        } else if v < to {
-            (v + delta.clamp(0., 0.1) / secs).min(to)
-        } else {
-            (v - delta.clamp(0., 0.1) / secs).max(to)
+        if let Some(left) = sp.lifted.take() {
+            motion::animate_value(w, (LIFTED, left), 0., tween(LIFT_TIME));
         }
-    };
-    sp.lift = ease(sp.lift, 1., LIFT_TIME);
+        if let Some(on) = sp.hovered.clone() {
+            if motion::value_of(w, (LIFTED, &on)).is_none() {
+                motion::set_value(w, (LIFTED, &on), 0.);
+            }
+            motion::animate_value(w, (LIFTED, &on), 1., tween(LIFT_TIME));
+        }
+        sp.lifted = sp.hovered.clone();
+    }
     if open.is_some() {
         sp.focused = open;
     }
-    sp.focus = ease(sp.focus, if open.is_some() { 1. } else { 0. }, FOCUS_TIME);
-    let easing = (sp.lifted.is_some() && sp.lift < 1.) || (sp.focus > 0. && sp.focus < 1.);
+    let focus = if open.is_some() { 1. } else { 0. };
+    motion::animate_value(w, FOCUSED, focus, tween(FOCUS_TIME));
+    sp.focus = motion::value_of(w, FOCUSED).map_or(f64::from(focus), f64::from);
     let cursor = match (&sp.press, &over) {
         (Some(p), _) if p.moved => Some(CursorStyle::Grabbing),
         (_, Some(_)) => Some(CursorStyle::Hand),
         _ => at.map(|_| CursorStyle::Arrow),
     };
     let held = sp.press.is_some();
-    sp.surface.keep_awake(w, drifting || spinning || held || easing);
+    sp.surface.keep_awake(w, drifting || spinning || held);
     sky(w, sp, drifting, felt);
     if let Some(cursor) = cursor {
         w.insert_resource(cursor);
@@ -2236,6 +2235,12 @@ pub(super) fn settle(s: &mut State) {
 #[cfg(test)]
 pub(super) fn spin_of(s: &State) -> f64 {
     s.space.spin
+}
+
+/// How much `t` is lifted, 1 at rest.
+#[cfg(test)]
+pub(super) fn lift_of(w: &World, t: &Target) -> f64 {
+    Space::lifted(w, t)
 }
 
 #[cfg(test)]
@@ -2571,6 +2576,21 @@ fn crystal(
     );
 }
 
+/// A quadratic curve from `a` round `mid` to `b`, as eight straight
+/// pieces.
+fn bent(a: [f64; 2], mid: [f64; 2], b: [f64; 2]) -> Vec<([f64; 2], [f64; 2])> {
+    let at = |t: f64| {
+        let u = 1. - t;
+        [
+            u * u * a[0] + 2. * u * t * mid[0] + t * t * b[0],
+            u * u * a[1] + 2. * u * t * mid[1] + t * t * b[1],
+        ]
+    };
+    (0..8)
+        .map(|k| (at(f64::from(k) / 8.), at(f64::from(k + 1) / 8.)))
+        .collect()
+}
+
 fn circle(at: [f64; 2], r: f64) -> Path {
     Path::ellipse([at[0] as f32, at[1] as f32], [r as f32, r as f32])
 }
@@ -2588,117 +2608,6 @@ fn measure(world: &World, ui: &UiTheme, words: &str, px: f64, weight: u16, wrap:
     style.weight = weight;
     let laid = rndr_core::text_engine(world).layout(words, &style, &[], wrap as f32);
     [f64::from(laid.width), f64::from(laid.height)]
-}
-
-/// A label to place, in view points: its size, the node it names (centre
-/// and radius), the sides to try in order, and whether it shows even
-/// where nothing is free.
-#[derive(Clone, Debug)]
-pub(super) struct Want {
-    pub size: [f64; 2],
-    pub node: [f64; 2],
-    pub r: f64,
-    pub sides: Vec<[f64; 2]>,
-    pub must: bool,
-}
-
-/// The gap between a node's edge and its label, in view points.
-const LABEL_GAP: f64 = 6.;
-
-/// Where a label of `size` sits on side `d` of a node: its near edge or
-/// corner faces the node, a gap off its edge. `[x, y, w, h]`.
-fn spot(node: [f64; 2], r: f64, size: [f64; 2], d: [f64; 2]) -> [f64; 4] {
-    let g = r + LABEL_GAP;
-    let along = |c: f64, d: f64, len: f64| {
-        if d > 0.3 {
-            c + d * g
-        } else if d < -0.3 {
-            c + d * g - len
-        } else {
-            c - len / 2.
-        }
-    };
-    [
-        along(node[0], d[0], size[0]),
-        along(node[1], d[1], size[1]),
-        size[0],
-        size[1],
-    ]
-}
-
-/// The eight compass sides of a node, the nearest to `first` first: a
-/// label straight above or beside its node sits centred on it.
-pub(super) fn around(first: [f64; 2]) -> Vec<[f64; 2]> {
-    let a0 = first[1].atan2(first[0]);
-    let off = |a: f64| ((a - a0 + PI).rem_euclid(TAU) - PI).abs();
-    let mut sides: Vec<f64> = (0..8).map(|k| f64::from(k) * PI / 4.).collect();
-    sides.sort_by(|a, b| off(*a).total_cmp(&off(*b)));
-    sides.into_iter().map(|a| [a.cos(), a.sin()]).collect()
-}
-
-/// Places labels, those that must show first and otherwise in order, each
-/// on the first of its sides where it stays inside `frame`, clear of the
-/// `taken` boxes (the glass over the space), and overlaps no label already
-/// placed and no node but its own. One that must show tries again a little
-/// further out each time, and with no room anywhere takes its first side,
-/// if that's in the frame and clear of the glass; any other is left out.
-pub(super) fn arrange(
-    wants: &[Want],
-    nodes: &[([f64; 2], f64)],
-    frame: [f64; 2],
-    taken: &[[f64; 4]],
-) -> Vec<Option<[f64; 4]>> {
-    let mut placed: Vec<[f64; 4]> = taken.to_vec();
-    let inside =
-        |b: &[f64; 4]| b[0] >= 0. && b[1] >= 0. && b[0] + b[2] <= frame[0] && b[1] + b[3] <= frame[1];
-    let hits = |a: &[f64; 4], b: &[f64; 4]| {
-        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
-    };
-    let covers = |a: &[f64; 4], (c, r): &([f64; 2], f64)| {
-        let x = c[0].clamp(a[0], a[0] + a[2]);
-        let y = c[1].clamp(a[1], a[1] + a[3]);
-        (x - c[0]).hypot(y - c[1]) < *r
-    };
-    let mut order: Vec<usize> = (0..wants.len()).collect();
-    order.sort_by_key(|&k| !wants[k].must);
-    let mut spots = vec![None; wants.len()];
-    for k in order {
-        let want = &wants[k];
-        {
-            let reaches: &[f64] = if want.must {
-                &[0., 14., 28., 48.]
-            } else {
-                &[0.]
-            };
-            let free = reaches
-                .iter()
-                .flat_map(|out| {
-                    want.sides
-                        .iter()
-                        .map(move |d| spot(want.node, want.r + out, want.size, *d))
-                })
-                .find(|b| {
-                    inside(b)
-                        && !placed.iter().any(|p| hits(b, p))
-                        && !nodes.iter().any(|n| {
-                            (n.0[0] - want.node[0]).hypot(n.0[1] - want.node[1]) > 0.5
-                                && covers(b, n)
-                        })
-                });
-            let chosen = free.or_else(|| {
-                want.must
-                    .then(|| want.sides.first())
-                    .flatten()
-                    .map(|d| spot(want.node, want.r, want.size, *d))
-                    .filter(|b| inside(b) && !taken.iter().any(|g| hits(b, g)))
-            });
-            if let Some(b) = chosen {
-                placed.push(b);
-            }
-            spots[k] = chosen;
-        }
-    }
-    spots
 }
 
 /// One piece of a label's line.
@@ -2820,10 +2729,10 @@ impl CanvasPainter for Painter {
         let hub_of = |region: Region| scene.zone(region).map_or([0., 0.], |z| z.at);
         // How large each thing looks: never more than a few dozen points
         // across, and what the pointer is on a little larger.
-        let me_r = drawn(ME, z, MOST_ME) * sp.lifted(&Target::Me);
+        let me_r = drawn(ME, z, MOST_ME) * Space::lifted(world, &Target::Me);
         let hub_r = |zone: &Zone| {
             let r = if zone.count == 0 { HUB * 0.7 } else { HUB };
-            drawn(r, z, MOST_HUB) * sp.lifted(&Target::Zone(zone.region))
+            drawn(r, z, MOST_HUB) * Space::lifted(world, &Target::Zone(zone.region))
         };
         let sub_r = drawn(SUB, z, MOST_SUB);
         let chip_r = |i: usize| {
@@ -2831,19 +2740,22 @@ impl CanvasPainter for Painter {
             if reading == Some(i) {
                 c.r
             } else {
-                drawn(c.r, z, MOST_ITEM) * sp.lifted(&Target::Chip(c.thing.clone()))
+                drawn(c.r, z, MOST_ITEM) * Space::lifted(world, &Target::Chip(c.thing.clone()))
             }
         };
 
         // While Medousa knows nothing yet, the areas wait: you, and the
         // suggestions round you, instead.
         let zones = scene.zones.iter().filter(|_| !sp.fresh);
+        // Every line drawn, in space units, for the names to keep off.
+        let mut lines: Vec<([f64; 2], [f64; 2])> = vec![];
         // A curved thread from you to each area, heavier the more it holds.
         for zone in zones.clone() {
             let [x, y] = zone.at;
             let len = x.hypot(y).max(1.);
             let bend = len * 0.12;
             let mid = [x / 2. - y / len * bend, y / 2. + x / len * bend];
+            lines.extend(bent([0., 0.], mid, [x, y]));
             let mut path = Path::builder();
             path.move_to([0., 0.])
                 .quad_to([mid[0] as f32, mid[1] as f32], [x as f32, y as f32]);
@@ -2865,6 +2777,7 @@ impl CanvasPainter for Painter {
         for c in &scene.clusters {
             if c.node && seen(c.at, c.r) {
                 let [hx, hy] = hub_of(c.region);
+                lines.push(([hx, hy], c.at));
                 let mut path = Path::builder();
                 path.move_to([hx as f32, hy as f32])
                     .line_to([c.at[0] as f32, c.at[1] as f32]);
@@ -2889,6 +2802,7 @@ impl CanvasPainter for Painter {
             } else {
                 0.3
             };
+            lines.push((from, at));
             let mut path = Path::builder();
             path.move_to([from[0] as f32, from[1] as f32])
                 .line_to([at[0] as f32, at[1] as f32]);
@@ -2905,6 +2819,7 @@ impl CanvasPainter for Painter {
                 let b = scene.pos(j, t);
                 let bend = (b[0] - a[0]).hypot(b[1] - a[1]) * 0.18;
                 let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2. - bend];
+                lines.extend(bent(a, mid, b));
                 let mut path = Path::builder();
                 path.move_to([a[0] as f32, a[1] as f32])
                     .quad_to([mid[0] as f32, mid[1] as f32], [b[0] as f32, b[1] as f32]);
@@ -2967,7 +2882,7 @@ impl CanvasPainter for Painter {
                 let at = example_at(k);
                 let target = Target::Example(k);
                 let on = sp.hovered.as_ref() == Some(&target);
-                let r = drawn(ORB + 2., z, MOST_ITEM) * sp.lifted(&target);
+                let r = drawn(ORB + 2., z, MOST_ITEM) * Space::lifted(world, &target);
                 let mut path = Path::builder();
                 path.move_to([0., 0.]).line_to([at[0] as f32, at[1] as f32]);
                 canvas.stroke(
@@ -3320,18 +3235,15 @@ impl CanvasPainter for Painter {
                 (runs, [w_ + px_ * 2., h_ + py_ * 2.])
             })
             .collect();
-        let wants: Vec<Want> = tags
+        let pt = |p: [f64; 2]| [p[0] as f32, p[1] as f32];
+        let wants: Vec<labels::Want> = tags
             .iter()
             .zip(&sized)
-            .map(|(tag, (_, size))| Want {
-                size: *size,
-                node: view(tag.at),
-                r: tag.r,
-                sides: around(if tag.first[0].hypot(tag.first[1]) > 1e-6 {
-                    tag.first
-                } else {
-                    [0., 1.]
-                }),
+            .map(|(tag, (_, size))| labels::Want {
+                size: pt(*size),
+                at: pt(view(tag.at)),
+                radius: tag.r as f32,
+                toward: pt(tag.first),
                 must: tag.must,
             })
             .collect();
@@ -3352,7 +3264,24 @@ impl CanvasPainter for Painter {
             [(fw - card - dock) / 2., fh - foot, dock, foot],
             [fw - card, 0., card, fh],
         ];
-        let spots = arrange(&wants, &nodes, [fw, fh], &taken);
+        let clear = Clear {
+            frame: [fw as f32, fh as f32],
+            boxes: taken
+                .iter()
+                .map(|t| Rect {
+                    x: t[0] as f32,
+                    y: t[1] as f32,
+                    w: t[2] as f32,
+                    h: t[3] as f32,
+                })
+                .collect(),
+            dots: nodes.iter().map(|(c, r)| (pt(*c), *r as f32)).collect(),
+            lines: lines.iter().map(|(a, b)| (pt(view(*a)), pt(view(*b)))).collect(),
+        };
+        let spots: Vec<Option<[f64; 4]>> = labels::place(&wants, &clear)
+            .into_iter()
+            .map(|b| b.map(|b| [b.x, b.y, b.w, b.h].map(f64::from)))
+            .collect();
         #[cfg(test)]
         LAID.with(|l| {
             *l.borrow_mut() = Laid {

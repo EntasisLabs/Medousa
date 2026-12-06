@@ -67,7 +67,7 @@ things, spread across its groups, and its name says how many more there
 are, such as **18 more inside**. Go into the area to see them all.
 
 Names sit on a soft backing beside what they name, clear of everything
-else. Where there isn't room for every name, the ones for single things
+else, and off the lines between things wherever there's a side that is. Where there isn't room for every name, the ones for single things
 step aside first; what you point at or open is named before anything
 else. A name never sits under the glass or runs off the edge of the
 window: if there's no room for it, it waits until there is.
@@ -124,8 +124,8 @@ With the keyboard, **Tab** to the space. Then:
 
 Screen readers hear each area with its sentence, and each item by name.
 
-What you point at lifts a little, and while you're in an area the others
-fade back, easing in and out. Zooming in spreads things apart rather than
+What you point at lifts a little and settles back once you move on, and
+while you're in an area the others fade back, easing in and out. Zooming in spreads things apart rather than
 making them larger, so nothing swells to fill the space.
 
 Orbs drift slowly, except while you read a memory or the window is in the

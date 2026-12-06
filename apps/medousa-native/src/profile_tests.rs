@@ -797,84 +797,6 @@ fn areas_share_the_circle_by_how_much_they_hold() {
     assert_eq!(space::slots(3, 5), [0, 1, 2]);
 }
 
-#[test]
-fn labels_take_the_first_clear_side_and_never_overlap() {
-    use space::{Want, arrange, around};
-    // Straight out from a node first, then the sides nearest it.
-    let sides = around([0.1, -1.]);
-    assert_eq!(sides[0].map(|v| v.round()), [0., -1.]);
-    assert!(sides.len() == 8);
-
-    let want = |node: [f64; 2], first: [f64; 2], must: bool| Want {
-        size: [60., 18.],
-        node,
-        r: 10.,
-        sides: around(first),
-        must,
-    };
-    let frame = [800., 600.];
-    // Two labels facing each other across a gap too small for both: the
-    // second finds another side.
-    let wants = [
-        want([300., 300.], [1., 0.], true),
-        want([420., 300.], [-1., 0.], true),
-    ];
-    let nodes = [([300., 300.], 10.), ([420., 300.], 10.)];
-    let got = arrange(&wants, &nodes, frame, &[]);
-    let (a, b) = (got[0].unwrap(), got[1].unwrap());
-    let overlap = |a: [f64; 4], b: [f64; 4]| {
-        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
-    };
-    assert!(!overlap(a, b), "{a:?} {b:?}");
-    let covers = |b: [f64; 4], (c, r): ([f64; 2], f64)| {
-        let x = c[0].clamp(b[0], b[0] + b[2]);
-        let y = c[1].clamp(b[1], b[1] + b[3]);
-        (x - c[0]).hypot(y - c[1]) < r
-    };
-    assert!(!covers(a, nodes[1]) && !covers(b, nodes[0]), "no label on another node");
-    assert_eq!(a[0], 316., "the first takes its right, a gap off its edge");
-
-    // Ringed by nodes with no room: a label that needn't show is left out,
-    // one that must steps further out.
-    let ring: Vec<([f64; 2], f64)> = (0..12)
-        .map(|k| {
-            let t = f64::from(k) * std::f64::consts::TAU / 12.;
-            ([400. + t.cos() * 30., 300. + t.sin() * 30.], 12.)
-        })
-        .chain([([400., 300.], 6.)])
-        .collect();
-    let got = arrange(
-        &[want([400., 300.], [0., 1.], false), want([400., 300.], [0., 1.], true)],
-        &ring,
-        frame,
-        &[],
-    );
-    assert_eq!(got[0], None);
-    let must = got[1].unwrap();
-    assert!(!ring[..12].iter().any(|n| covers(must, *n)), "{must:?}");
-
-    // Never under the glass or past the edge, when there's another way.
-    let top = [0., 0., 800., 70.];
-    let got = arrange(&[want([400., 80.], [0., -1.], true)], &[], frame, &[top]);
-    assert!(!overlap(got[0].unwrap(), top));
-    let got = arrange(&[want([795., 300.], [1., 0.], true)], &[], frame, &[]);
-    let b = got[0].unwrap();
-    assert!(b[0] + b[2] <= 800.);
-
-    // What must show is placed first, wherever it's listed: a name that
-    // can give way finds another side.
-    let wants = [
-        want([300., 300.], [1., 0.], false),
-        want([420., 300.], [-1., 0.], true),
-    ];
-    let got = arrange(&wants, &[([300., 300.], 10.), ([420., 300.], 10.)], frame, &[]);
-    assert_eq!(got[1].unwrap()[0], 420. - 16. - 60., "the one that must keeps its side");
-    assert!(!overlap(got[0].unwrap(), got[1].unwrap()));
-    // With no room in the window, not even one that must show.
-    let got = arrange(&[want([400., 900.], [0., 1.], true)], &[], frame, &[]);
-    assert_eq!(got[0], None);
-}
-
 /// Paint `app` at `size` on `level` and check every label it placed: inside
 /// the window, clear of the glass, of every other label, and of every node
 /// but its own.
@@ -1036,6 +958,43 @@ fn going_into_an_area_fades_the_others_gradually_and_back() {
         frame(&mut app);
     }
     assert_eq!(others(&app), 1.);
+}
+
+#[test]
+fn what_you_point_at_lifts_and_settles_back_once_you_leave() {
+    let (mut app, _dir) = open_space();
+    let clock = rndr_core::ManualClock::handle();
+    app.set_clock(clock.clone());
+    land(&mut app);
+    let frame = |app: &mut App| {
+        clock.advance(std::time::Duration::from_millis(16));
+        app.update();
+    };
+    let people = space::Target::Zone(space::Region::People);
+    let lift = |app: &App| space::lift_of(app.world(), &space::Target::Zone(space::Region::People));
+    assert_eq!(lift(&app), 1.);
+    let at = on_screen(&app, &people);
+    pointer(&mut app, at, false, false, false);
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let rising = lift(&app);
+    assert!(rising > 1. && rising < 1.08, "it eases up: {rising}");
+    for _ in 0..20 {
+        frame(&mut app);
+    }
+    assert!((lift(&app) - 1.08).abs() < 1e-6, "then rests lifted");
+    // Leaving, it settles back rather than dropping.
+    pointer(&mut app, [2., 2.], false, false, false);
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let settling = lift(&app);
+    assert!(settling > 1. && settling < 1.08, "it eases back: {settling}");
+    for _ in 0..20 {
+        frame(&mut app);
+    }
+    assert_eq!(lift(&app), 1.);
 }
 
 fn blank() -> (App, tempfile::TempDir) {
