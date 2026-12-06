@@ -4,7 +4,9 @@ use rndr_core::*;
 use rndr_ui::{
     Typography, UiId,
     controls::{Button, ButtonProps, ButtonVariant, HostIntent, IconButton},
-    tabs::{TabId, TabSpec, TabStrip, TabStripEvent, TabStripEventKind, TabStripProps},
+    tabs::{
+        TabId, TabSpec, TabStrip, TabStripEvent, TabStripEventKind, TabStripHandle, TabStripProps,
+    },
 };
 use std::time::Duration;
 #[path = "browser_memory.rs"]
@@ -108,8 +110,10 @@ struct State {
     address: Entity,
     viewport: Entity,
     status: Entity,
-    /// The tab row, shown once there is more than one tab.
+    /// The tab row, shown once there is more than one tab. In the Browser
+    /// destination the tabs sit up in the titlebar instead.
     tabs_bar: Entity,
+    strip: Option<TabStripHandle>,
     /// Padlock, warning or search mark at the start of the address.
     site: Entity,
     /// A thin track under the toolbar while the page loads, and its sweep.
@@ -212,7 +216,9 @@ fn button(w: &mut World, p: Entity, text: &str, action: Action, key: u64, width:
             Some(s) => format!("{name}  {}", s.primary().display(platform)),
             None => name,
         };
-        crate::native_style::action_hint(w, h.root, &hint);
+        let tip = crate::native_style::action_hint(w, h.root, &hint);
+        // Beside the button, inside the bar, so the page stays up.
+        w.insert(tip, PopupPlacement::Beside);
         h
     } else {
         Button::mount(w, p, UiId(key), props).unwrap()
@@ -412,6 +418,7 @@ pub fn mount(w: &mut World, parent: Entity) {
         viewport,
         status,
         tabs_bar,
+        strip: None,
         site,
         progress,
         sweep,
@@ -1122,7 +1129,10 @@ fn start_view(w: &mut World, s: &mut State) {
         s.typed.clear();
         s.pick = 0;
     }
-    s.shown = empty || within;
+    // On a page, the page stays until you type: clicking the address alone
+    // doesn't swap it away.
+    let edited = s.typed != t.url;
+    s.shown = empty || (within && edited);
     if s.shown {
         w.remove::<Hidden>(s.start);
     } else {
@@ -1673,8 +1683,44 @@ fn find_as_you_type(w: &mut World) {
     }
     perform(w, Action::FindNext(false));
 }
+/// The tabs are up in the titlebar rather than in the browser's own row.
+fn titled(w: &World, s: &State) -> bool {
+    s.strip.is_some_and(|strip| {
+        w.get::<Parent>(strip.scroll)
+            .and_then(|bar| w.get::<Parent>(bar.entity))
+            .is_some_and(|p| p.entity != strip.root)
+    })
+}
+/// In the Browser destination the tabs go up into the titlebar, where its
+/// name would be; in a Workspace pane, which has no titlebar of its own,
+/// they come back to the browser's own row.
+fn place_tabs(w: &mut World) {
+    use crate::surfaces::{SurfaceId, active};
+    let Some(s) = w.resource::<State>().cloned() else {
+        return;
+    };
+    let Some(strip) = s.strip else {
+        return;
+    };
+    match active(w) {
+        SurfaceId::Web => {
+            crate::ui::chrome::browser_tabs(w, strip);
+        }
+        SurfaceId::Workspace => crate::ui::chrome::return_browser_tabs(w, strip, 36.),
+        _ => return,
+    }
+    let shown = s.tabs.len() > 1 && !titled(w, &s);
+    if shown == w.has::<Hidden>(s.tabs_bar) {
+        if shown {
+            w.remove::<Hidden>(s.tabs_bar);
+        } else {
+            w.insert(s.tabs_bar, Hidden);
+        }
+    }
+}
 /// Browser-only styling on RNDR's semantic strip; interaction stays RNDR-owned.
 pub fn layout(w: &mut World) {
+    place_tabs(w);
     let Some(s) = w.resource::<State>().cloned() else {
         return;
     };
@@ -1782,12 +1828,13 @@ fn sync(w: &mut World) {
         .unwrap();
         // WebKit's retained viewport is below the strip, not inside a tab panel.
         w.insert(strip.body, Hidden);
+        s.strip = Some(strip);
         for id in s.tabs.iter().map(|t| t.id) {
             if let Some(e) = strip.tab(w, TabId(id)) {
                 crate::menus::attach(w, e, move |w| tab_menu(w, id));
             }
         }
-        if s.tabs.len() > 1 {
+        if s.tabs.len() > 1 && !titled(w, &s) {
             w.remove::<Hidden>(s.tabs_bar);
         } else {
             w.insert(s.tabs_bar, Hidden);
@@ -1845,7 +1892,6 @@ fn sync(w: &mut World) {
         }
         s.dirty = false;
     }
-    start_view(w, &mut s);
     let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
     // Taking the keys shows the whole address, chosen, ready to replace;
     // letting go shows the site's name again.
@@ -1868,6 +1914,8 @@ fn sync(w: &mut World) {
             );
         }
     }
+    start_view(w, &mut s);
+    let t = s.tabs.iter().find(|t| t.id == s.active).unwrap();
     if t.loading != s.sweeping {
         s.sweeping = t.loading;
         sweep(w, &s);
@@ -1930,11 +1978,25 @@ fn sweep(w: &mut World, s: &State) {
     motion::play(w, s.sweep, Prop::X, &pass);
 }
 #[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
-fn occluded(w: &World) -> bool {
+fn occluded(w: &World, page: Rect) -> bool {
     w.entities_with::<Modal>()
         .iter()
         .chain(w.entities_with::<AnchoredPopup>().iter())
         .any(|e| {
+            // A tooltip beside a toolbar button leaves the page be; only one
+            // that reaches over it would be hidden beneath it.
+            if w.has::<PassivePopup>(*e) {
+                let Some(r) = w.get::<Rect>(*e) else {
+                    return false;
+                };
+                let over = r.x < page.x + page.w
+                    && page.x < r.x + r.w
+                    && r.y < page.y + page.h
+                    && page.y < r.y + r.h;
+                if !over {
+                    return false;
+                }
+            }
             let mut current = Some(*e);
             for _ in 0..128 {
                 let Some(entity) = current else {
@@ -1978,7 +2040,11 @@ impl Host {
     fn browse(&mut self, w: &mut World, c: rndr_render::NativeHostContext<'_>) -> Option<Duration> {
         use rndr_browser::{Browser, BrowserEvent, ClientRect, LoadOutcome};
         let active = in_front(w);
-        let visible = active && c.visible && !occluded(w);
+        let page = w
+            .resource::<State>()
+            .and_then(|s| w.get::<Rect>(s.viewport).copied())
+            .unwrap_or_default();
+        let visible = active && c.visible && !occluded(w, page);
         // The start view covers the page while you edit the address.
         let covered = w.resource::<State>().is_some_and(|s| s.shown);
         let Some(mut s) = w.resource::<State>().cloned() else {
@@ -2729,11 +2795,35 @@ mod tests {
     #[test]
     fn modals_and_popups_suspend_guest() {
         let mut w = World::new();
-        assert!(!occluded(&w));
+        let page = Rect {
+            x: 0.,
+            y: 100.,
+            w: 800.,
+            h: 600.,
+        };
+        assert!(!occluded(&w, page));
         let modal = w.spawn((Modal,));
-        assert!(occluded(&w));
+        assert!(occluded(&w, page));
         w.insert(modal, Hidden);
-        assert!(!occluded(&w));
+        assert!(!occluded(&w, page));
+        // A tooltip in the bar leaves the page up; one over it does not.
+        let tip = w.spawn((
+            AnchoredPopup {
+                anchor: modal,
+                max_height: 160.,
+                closed: |_, _| {},
+            },
+            PassivePopup,
+            Rect {
+                x: 40.,
+                y: 60.,
+                w: 90.,
+                h: 30.,
+            },
+        ));
+        assert!(!occluded(&w, page));
+        w.get_mut::<Rect>(tip).unwrap().y = 90.;
+        assert!(occluded(&w, page));
     }
     #[test]
     fn viewport_and_tab_strip_are_bounded_at_small_sizes() {
@@ -2751,12 +2841,15 @@ mod tests {
         let s = w.resource::<State>().unwrap();
         assert_eq!(s.tabs.len(), MAX_TABS);
         let viewport = w.get::<Rect>(s.viewport).unwrap();
-        let strip = w.get::<Rect>(s.tabs_root).unwrap();
+        // The tabs are up in the titlebar, scrolling within the window.
+        assert!(titled(w, s));
+        let strip = w.get::<Rect>(s.strip.unwrap().scroll).unwrap();
         assert!(viewport.w > 300. && viewport.h > 200., "{viewport:?}");
         assert!(viewport.x >= crate::surfaces::RAIL_WIDTH);
         assert!(viewport.x + viewport.w <= 761.);
-        assert!(strip.x + strip.w <= 761.);
-        assert!(w.has::<Clip>(s.tabs_root));
+        assert!(strip.x + strip.w <= 761., "{strip:?}");
+        assert!(strip.y < viewport.y);
+        assert!(w.has::<Hidden>(s.tabs_bar));
     }
     #[test]
     #[ignore = "GPU browser chrome visual acceptance"]
@@ -2910,7 +3003,7 @@ mod tests {
     }
     fn tab(w: &World, i: usize) -> Entity {
         let s = w.resource::<State>().unwrap();
-        let root = children_of(w, s.tabs_root)[0];
+        let root = s.strip.unwrap().list;
         let mut tabs = w.entities_with::<rndr_core::Tab>();
         tabs.retain(|e| crate::surfaces::descendant(w, *e, root));
         tabs.sort_by(|a, b| {
@@ -3112,5 +3205,39 @@ mod tests {
         assert_eq!(zoom_step(0.5, -1), 0.5);
         assert_eq!(zoom_step(1.3, -1), 1.25);
         assert_eq!(zoom_step(2., 0), 1.);
+    }
+    #[test]
+    fn tabs_sit_in_the_titlebar_and_come_back_for_a_workspace_pane() {
+        let mut app = paged(&["https://one.test/", "https://two.test/"]);
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(titled(w, s));
+        assert!(w.has::<Hidden>(s.tabs_bar));
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Workspace);
+        app.update();
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(!titled(w, s));
+        assert!(!w.has::<Hidden>(s.tabs_bar));
+        assert_eq!(w.get::<Layout>(s.tabs_root).unwrap().height, Size::Px(36.));
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Web);
+        app.update();
+        let w = app.world();
+        assert!(titled(w, w.resource::<State>().unwrap()));
+    }
+    #[test]
+    fn clicking_the_address_keeps_the_page_until_you_type() {
+        let mut app = paged(&["https://one.test/"]);
+        let w = app.world_mut();
+        w.resource_mut::<Focus>().unwrap().entity = None;
+        sync(w);
+        assert!(!w.resource::<State>().unwrap().shown);
+        let address = w.resource::<State>().unwrap().address;
+        request_focus(w, address);
+        sync(w);
+        assert!(!w.resource::<State>().unwrap().shown);
+        replace_field_text(w, address, "rust");
+        sync(w);
+        assert!(w.resource::<State>().unwrap().shown);
     }
 }

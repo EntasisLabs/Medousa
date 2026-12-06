@@ -8,7 +8,8 @@ world. If hidden by your saved navigation layout, enable **Browser** in the
 existing navigation editor.
 
 - Use **+** for a new tab, select a tab to return to it, or **×** to close it.
-  The tab row sits above the toolbar and appears once a second tab is open.
+  The tabs sit in the window's title bar, above the toolbar. In a Workspace
+  pane they sit above the toolbar instead, once a second tab is open.
   Closing the last tab leaves a fresh blank tab, which shows **Where to?**
   instead of an empty page. Up to 16 tabs can stay open; tabs can be dragged to
   reorder; overflow controls appear when they no longer fit.
@@ -53,6 +54,9 @@ existing navigation editor.
   | **⌘+** / **⌘−** / **⌘0** | Zoom the page in / out / back to actual size |
 
   Closing the tab in front brings forward the one that took its place.
+- Hovering or clicking the toolbar leaves the page in place: button hints
+  appear beside their buttons, and clicking the address keeps the page until
+  you start typing.
 - Tabs keep their page state when switching destinations.
 - <a id="browse-beside-a-chat-or-review"></a>**Browse beside a chat or
   review.** In **Workspace**, split a pane and choose **Browser** from **Open
