@@ -57,6 +57,8 @@ const ITEM_ZOOM: f64 = 2.6;
 const SESSIONS: usize = 8;
 const PER_CLUSTER: usize = 12;
 const PER_SESSION: usize = 40;
+/// Items an area shows from above, at most; the rest wait until you go in.
+const OVERVIEW: usize = 12;
 /// A press that moves this far, in view points, pans instead of choosing.
 const DRAG_SLOP: f32 = 4.;
 
@@ -88,12 +90,6 @@ impl Region {
             Self::Notes => "Notes",
             Self::Preferences => "Preferences",
         }
-    }
-    /// Which way from the person the area sits.
-    fn heading(self) -> [f64; 2] {
-        let k = REGIONS.iter().position(|r| *r == self).unwrap_or(0) as f64;
-        let a = -PI / 2. + k * TAU / REGIONS.len() as f64;
-        [a.cos(), a.sin()]
     }
     fn hue(self) -> Token {
         match self {
@@ -160,9 +156,14 @@ enum Tint {
 
 struct Zone {
     region: Region,
+    /// Which way from the person it sits.
+    heading: [f64; 2],
     at: [f64; 2],
     r: f64,
     sentence: String,
+    /// What's in it, and how much of that waits until you go in.
+    count: usize,
+    hidden: usize,
 }
 struct Cluster {
     region: Region,
@@ -193,6 +194,8 @@ struct Chip {
     /// Lowercase words to find mentions and answers in.
     words: String,
     seed: f64,
+    /// Shown from above, not only once you go into its area.
+    overview: bool,
 }
 
 #[derive(Default)]
@@ -209,6 +212,11 @@ impl Scene {
     }
     fn zone(&self, r: Region) -> Option<&Zone> {
         self.zones.iter().find(|z| z.region == r)
+    }
+    /// Whether chip `i` shows with `open` the area you're in.
+    fn shows(&self, i: usize, open: Option<Region>) -> bool {
+        let c = &self.chips[i];
+        c.overview || open == Some(c.region)
     }
     fn linked(&self, i: usize) -> Vec<usize> {
         self.links
@@ -760,9 +768,15 @@ fn cluster_tint(items: &[Item]) -> Tint {
 
 fn build(name: Option<&str>, k: &Known) -> Scene {
     let mut scene = Scene::default();
-    for region in REGIONS {
-        let ds = drafts(region, k);
+    let drafted: Vec<(Region, Vec<Draft>)> = REGIONS.iter().map(|&r| (r, drafts(r, k))).collect();
+    let counts: Vec<usize> = drafted
+        .iter()
+        .map(|(_, ds)| ds.iter().map(|d| d.items.len()).sum())
+        .collect();
+    for ((region, ds), (angle, width)) in drafted.into_iter().zip(slices(&counts)) {
         let said = sentence(region, name, k.entries, &ds);
+        let count: usize = ds.iter().map(|d| d.items.len()).sum();
+        let quota = quotas(&ds.iter().map(|d| d.items.len()).collect::<Vec<_>>(), OVERVIEW);
         // A tree: the area's hub, a node for each of its groups around it
         // when there's more than one, and each group's items around that.
         let rings: Vec<f64> = ds
@@ -776,7 +790,7 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
         let grouped = ds.len() > 1;
         // Nothing sits on the thread in from you: things start half a step
         // round from it.
-        let h = region.heading();
+        let h = [angle.cos(), angle.sin()];
         let inward = (-h[1]).atan2(-h[0]);
         let widest = rings.iter().copied().fold(0., f64::max);
         let mut placed: Vec<[f64; 2]> = vec![];
@@ -796,15 +810,21 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
             widest + ORB + 26.
         };
         let r = r.max(HUB + 50.);
-        let d = AREA_RING.max(r + ME + 120.);
+        // Far enough out that the area fits the angle it was given.
+        let d = AREA_RING
+            .max(r + ME + 120.)
+            .max((r + 30.) / (width / 2.).min(1.2).sin());
         let at = [h[0] * d, h[1] * d];
         scene.zones.push(Zone {
             region,
+            heading: h,
             at,
             r,
             sentence: said,
+            count,
+            hidden: count - quota.iter().sum::<usize>(),
         });
-        for ((draft, ring), off) in ds.into_iter().zip(rings).zip(placed) {
+        for (((draft, ring), off), shown) in ds.into_iter().zip(rings).zip(placed).zip(quota) {
             let c = [at[0] + off[0], at[1] + off[1]];
             let cluster = scene.clusters.len();
             // Around a group's own node, or the hub, clear of the spoke in
@@ -825,8 +845,10 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
                 node: grouped,
             });
             let n = draft.items.len().max(1) as f64;
+            let slot = slots(draft.items.len(), shown);
             for (j, it) in draft.items.into_iter().enumerate() {
-                let a = free[(((j as f64 + 0.5) / n) * free.len() as f64) as usize % free.len()];
+                let a = free
+                    [(((slot[j] as f64 + 0.5) / n) * free.len() as f64) as usize % free.len()];
                 let s = match &it.thing {
                     Thing::Entry(x) | Thing::Work(x) | Thing::Memory(x) | Thing::Note(x) => seed(x),
                 };
@@ -843,6 +865,7 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
                     sure: it.sure,
                     words: it.words,
                     seed: s,
+                    overview: j < shown,
                 });
             }
         }
@@ -856,7 +879,7 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
                 let gap = (za.at[0] - zb.at[0]).hypot(za.at[1] - zb.at[1]) - za.r - zb.r - 60.;
                 if gap < 0. {
                     for z in [a, b] {
-                        let h = scene.zones[z].region.heading();
+                        let h = scene.zones[z].heading;
                         shift(&mut scene, z, [h[0] * -gap * 0.75, h[1] * -gap * 0.75]);
                     }
                     moved = true;
@@ -892,6 +915,71 @@ fn build(name: Option<&str>, k: &Known) -> Scene {
         }
     }
     scene
+}
+
+/// Each area's direction from you and the angle it's given, clockwise
+/// with the first centred at the top. Each gets a floor, smaller when
+/// empty, and shares the rest by the square root of how much it holds, so
+/// a full area has room without crowding the others out.
+pub(super) fn slices(counts: &[usize]) -> Vec<(f64, f64)> {
+    let floor = |n: usize| if n == 0 { 0.35 } else { 0.5 };
+    let weights: Vec<f64> = counts.iter().map(|&n| (n as f64).sqrt()).collect();
+    let total: f64 = weights.iter().sum();
+    let spare = TAU - counts.iter().map(|&n| floor(n)).sum::<f64>();
+    let widths: Vec<f64> = counts
+        .iter()
+        .zip(&weights)
+        .map(|(&n, w)| {
+            floor(n)
+                + if total > 0. {
+                    spare * w / total
+                } else {
+                    spare / counts.len() as f64
+                }
+        })
+        .collect();
+    let mut at = -PI / 2. - widths.first().copied().unwrap_or(0.) / 2.;
+    widths
+        .iter()
+        .map(|&w| {
+            let centre = at + w / 2.;
+            at += w;
+            (centre, w)
+        })
+        .collect()
+}
+
+/// How many of each group's items show from above: one at a time to each
+/// group in turn, first group first, until `cap` in all.
+pub(super) fn quotas(sizes: &[usize], cap: usize) -> Vec<usize> {
+    let mut q = vec![0; sizes.len()];
+    let mut left = cap;
+    loop {
+        let mut gave = false;
+        for (k, &n) in sizes.iter().enumerate() {
+            if left > 0 && q[k] < n {
+                q[k] += 1;
+                left -= 1;
+                gave = true;
+            }
+        }
+        if !gave {
+            return q;
+        }
+    }
+}
+
+/// Where round a ring of `n` each item goes, in order: the first `q`,
+/// which show from above, spread evenly, and the rest between them.
+pub(super) fn slots(n: usize, q: usize) -> Vec<usize> {
+    let q = q.min(n);
+    let mut taken = vec![false; n];
+    let mut out: Vec<usize> = (0..q).map(|j| j * n / q).collect();
+    for &s in &out {
+        taken[s] = true;
+    }
+    out.extend((0..n).filter(|s| !taken[*s]));
+    out
 }
 
 /// The angles around a circle, a degree apart, outside each `(angle,
@@ -1030,6 +1118,7 @@ impl Space {
     /// person, or the area around them.
     fn hit(&self, at: [f32; 2]) -> Option<Target> {
         let z = self.camera.zoom;
+        let open = self.region_of(&self.level);
         let p = self
             .camera
             .view_to_content([f64::from(at[0]), f64::from(at[1])]);
@@ -1039,7 +1128,7 @@ impl Space {
             .chips
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.r * z >= 3.)
+            .filter(|(i, c)| c.r * z >= 3. && self.scene.shows(*i, open))
             .map(|(i, c)| (i, d(self.scene.pos(i, self.time)) - c.r))
             .filter(|(_, gap)| *gap * z <= 6.)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -1783,7 +1872,7 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
         add(c.at, c.r * 0.8, 0.45 * quiet(c.region), color(ui, c.tint));
     }
     for (i, c) in scene.chips.iter().enumerate() {
-        if !felt_at(c.tint) {
+        if !felt_at(c.tint) || !scene.shows(i, open) {
             continue;
         }
         let shows = if felt_shows(scene, i, felt) { 1. } else { 0.15 };
@@ -2045,6 +2134,28 @@ pub(super) fn clusters_of(s: &State, r: Region) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// Each area: where it sits, how far it reaches, what's in it, and how
+/// much of that waits until you go in.
+#[cfg(test)]
+pub(super) fn zones(s: &State) -> Vec<(Region, [f64; 2], f64, usize, usize)> {
+    s.space
+        .scene
+        .zones
+        .iter()
+        .map(|z| (z.region, z.at, z.r, z.count, z.hidden))
+        .collect()
+}
+
+/// How many of an area's items show where the camera is.
+#[cfg(test)]
+pub(super) fn shown(s: &State, r: Region) -> usize {
+    let sc = &s.space.scene;
+    let open = s.space.region_of(&s.space.level);
+    (0..sc.chips.len())
+        .filter(|&i| sc.chips[i].region == r && sc.shows(i, open))
+        .count()
+}
+
 /// The memories that show under the feeling filter.
 #[cfg(test)]
 pub(super) fn showing(s: &State) -> Vec<String> {
@@ -2194,7 +2305,10 @@ impl CanvasPainter for Painter {
         let lit: Vec<usize> = picked
             .or(hover_chip)
             .map(|i| scene.linked(i))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&j| scene.shows(j, open))
+            .collect();
         let fade = |region: Region| {
             (match open {
                 Some(r) if r != region => 0.3,
@@ -2226,10 +2340,16 @@ impl CanvasPainter for Painter {
             path.move_to([0., 0.])
                 .quad_to([mid[0] as f32, mid[1] as f32], [x as f32, y as f32]);
             let on = near == Some(zone.region) || open == Some(zone.region);
+            // To an area with nothing in it yet, a faint broken thread.
+            let (strength, stroke) = if zone.count == 0 {
+                (0.12, line(1.).dashed(vec![px(3.) as f32, px(4.) as f32]))
+            } else {
+                (0.22, line(1.))
+            };
             canvas.stroke(
                 path.build(),
-                alpha(text, (if on { 0.55 } else { 0.22 }) * fade(zone.region) as f32),
-                line(1.),
+                alpha(text, (if on { 0.55 } else { strength }) * fade(zone.region) as f32),
+                stroke,
             );
         }
         // Spokes: from each hub to its groups, and from each group to its
@@ -2249,7 +2369,7 @@ impl CanvasPainter for Painter {
         }
         for (i, c) in scene.chips.iter().enumerate() {
             let at = scene.pos(i, t);
-            if !seen(at, c.r + 200.) {
+            if !scene.shows(i, open) || !seen(at, c.r + 200.) {
                 continue;
             }
             let from = scene.clusters[c.cluster].at;
@@ -2382,13 +2502,21 @@ impl CanvasPainter for Painter {
         // ring while you point at it or are in it.
         let hub = color(ui, Tint::Plain);
         for zone in &scene.zones {
-            let f = fade(zone.region) as f32;
+            // An area with nothing in it yet is dormant: smaller, fainter,
+            // and only outlined.
+            let dormant = zone.count == 0;
+            let f = fade(zone.region) as f32 * if dormant { 0.6 } else { 1. };
+            let (size, edge) = if dormant {
+                (HUB * 0.7, line(1.).dashed(vec![px(3.) as f32, px(3.) as f32]))
+            } else {
+                (HUB, line(1.))
+            };
             canvas.fill_stroke(
-                circle(zone.at, HUB),
-                alpha(mix(hub, raised, 0.6), f),
+                circle(zone.at, size),
+                alpha(mix(hub, raised, if dormant { 0.85 } else { 0.6 }), f),
                 FillRule::NonZero,
                 alpha(hub, 0.9 * f),
-                line(1.),
+                edge,
             );
             if near == Some(zone.region) || open == Some(zone.region) {
                 let hue = ui.color(zone.region.hue());
@@ -2423,7 +2551,7 @@ impl CanvasPainter for Painter {
         // keyboard's.
         for (i, c) in scene.chips.iter().enumerate() {
             let at = scene.pos(i, t);
-            if !seen(at, c.r) {
+            if !scene.shows(i, open) || !seen(at, c.r) {
                 continue;
             }
             let tint = color(ui, c.tint);
@@ -2512,14 +2640,56 @@ impl CanvasPainter for Painter {
                 continue;
             }
             let below = zone.at[1] + HUB + px(8.);
-            centred(
-                canvas,
-                zone.region.title(),
-                [zone.at[0], below],
-                13.,
-                alpha(text, fade(zone.region) as f32),
-                600,
-            );
+            if zone.count == 0 {
+                centred(
+                    canvas,
+                    &format!("{} · none yet", zone.region.title()),
+                    [zone.at[0], below],
+                    12.,
+                    alpha(quiet, fade(zone.region) as f32),
+                    500,
+                );
+            } else {
+                centred(
+                    canvas,
+                    zone.region.title(),
+                    [zone.at[0], below],
+                    13.,
+                    alpha(text, fade(zone.region) as f32),
+                    600,
+                );
+            }
+            // From above, how much more waits inside, on a small pill.
+            if open.is_none() && zone.hidden > 0 {
+                let more = format!("+{}", zone.hidden);
+                let (w_, h_) = (px(across(&more, 10.) + 10.), px(16.));
+                let corner = [zone.at[0] + HUB * 0.7, zone.at[1] - HUB * 0.7 - h_];
+                canvas.fill(
+                    Path::round_rect(
+                        Rect {
+                            x: corner[0] as f32,
+                            y: corner[1] as f32,
+                            w: w_ as f32,
+                            h: h_ as f32,
+                        },
+                        (h_ / 2.) as f32,
+                    ),
+                    alpha(mix(raised, text, 0.12), 0.95 * fade(zone.region) as f32),
+                    FillRule::NonZero,
+                );
+                words(
+                    canvas,
+                    world,
+                    ui,
+                    &more,
+                    [corner[0] + px(5.), corner[1] + px(2.)],
+                    10.,
+                    f64::INFINITY,
+                    z,
+                    alpha(quiet, fade(zone.region) as f32),
+                    600,
+                );
+            }
             if near == Some(zone.region) {
                 let wrap = 240.;
                 let wide = across(&zone.sentence, 12.).min(wrap);

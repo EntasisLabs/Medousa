@@ -51,6 +51,12 @@ in a sentence:
 - **Notes**: the notes you wrote that aren't from a recent chat.
 - **Preferences**: the preferences you've saved, such as your timezone.
 
+Areas that hold more get more room around you. An area with nothing in it
+yet is small and faint, with a dashed edge, and says so, such as **Notes ·
+none yet**. Seen from **Everything**, an area shows at most twelve of its
+things, spread across its groups; a small badge such as **+18** says how
+many more there are. Go into the area to see them all.
+
 Only memories have colour. Everything else is grey, so colour in the space
 always means how something felt. Notes are small pages. Older things look
 faded, and things Medousa isn't sure of yet have a dashed edge. Each memory
@@ -65,7 +71,7 @@ The camera glides between three levels:
 
 | Level | What it shows |
 |-------|---------------|
-| **Everything** | You and the six areas, named. Until you move, the line under **Everything** says how to get around |
+| **Everything** | You and the six areas, named, each with up to twelve of its things. Until you move, the line under **Everything** says how to get around |
 | **An area** | Its groups, each named, with every item named beside it. Its sentence shows under where you are |
 | **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a lit orb, its posture as five petals, longer where the feeling was stronger. Opening a memory reads all of its session's memories, not just the newest ones |
 

@@ -250,6 +250,11 @@ fn work() -> Value {
 
 /// The profile open on its space, with everything answered.
 fn open_space() -> (App, tempfile::TempDir) {
+    open_space_with(work(), notes())
+}
+
+/// The profile open on its space, with this work and these notes.
+fn open_space_with(work: Value, notes: Vec<VaultNoteSummary>) -> (App, tempfile::TempDir) {
     let (mut app, dir) = app();
     answer(app.world_mut());
     answer(app.world_mut());
@@ -264,13 +269,13 @@ fn open_space() -> (App, tempfile::TempDir) {
                     nodes: sessions(),
                 }),
                 Kind::Notes => Response::Notes(VaultNotesListResponse {
-                    notes: notes(),
+                    notes: notes.clone(),
                     vault_generation: None,
                     next_cursor: None,
                     truncated: false,
                     reset_required: false,
                 }),
-                Kind::Work => Response::Work(work()),
+                Kind::Work => Response::Work(work.clone()),
                 _ => continue,
             });
             apply(app.world_mut(), Update { command, result });
@@ -733,6 +738,56 @@ fn pointer(app: &mut App, at: [f32; 2], pressed: bool, down: bool, released: boo
 }
 
 #[test]
+fn areas_share_the_circle_by_how_much_they_hold() {
+    // Equal areas split it evenly, the first centred at the top.
+    let even = space::slices(&[3; 6]);
+    for (k, (centre, width)) in even.iter().enumerate() {
+        assert!((width - std::f64::consts::TAU / 6.).abs() < 1e-9);
+        let want = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::TAU / 6.;
+        assert!((centre - want).abs() < 1e-9);
+    }
+    // A full area gets more, but not so much it crowds the rest out; an
+    // empty one gets least.
+    let w: Vec<f64> = space::slices(&[3, 3, 90, 3, 0, 3]).iter().map(|s| s.1).collect();
+    assert!((w.iter().sum::<f64>() - std::f64::consts::TAU).abs() < 1e-9);
+    assert!(w[2] > w[0] * 2. && w[2] < std::f64::consts::PI);
+    assert!(w[4] < w[0] && w[4] > 0.3);
+
+    // From above, each group gets a turn until twelve show.
+    assert_eq!(space::quotas(&[40, 2, 30], 12), [5, 2, 5]);
+    assert_eq!(space::quotas(&[3, 2], 12), [3, 2]);
+    // The ones that show spread round their ring, the rest fill between.
+    assert_eq!(space::slots(6, 3), [0, 2, 4, 1, 3, 5]);
+    assert_eq!(space::slots(3, 5), [0, 1, 2]);
+}
+
+#[test]
+fn a_full_area_shows_twelve_from_above_and_an_empty_one_sleeps() {
+    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
+    land(&mut app);
+    let s = state(app.world());
+    let zones = space::zones(s);
+    let of = |r: space::Region| zones.iter().find(|z| z.0 == r).unwrap();
+    let projects = of(space::Region::Projects);
+    assert_eq!((projects.3, projects.4), (30, 18), "30 in it, 18 wait inside");
+    assert_eq!(space::shown(s, space::Region::Projects), 12);
+    assert_eq!(of(space::Region::Notes).3, 0, "no notes: Notes sleeps");
+    for (k, a) in zones.iter().enumerate() {
+        for b in &zones[k + 1..] {
+            let apart = (a.1[0] - b.1[0]).hypot(a.1[1] - b.1[1]);
+            assert!(apart >= a.2 + b.2, "{:?} and {:?} overlap", a.0, b.0);
+        }
+    }
+    // Going in shows everything.
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Projects),
+    );
+    land(&mut app);
+    assert_eq!(space::shown(state(app.world()), space::Region::Projects), 30);
+}
+
+#[test]
 fn an_area_glows_only_while_you_point_at_it() {
     let (mut app, _dir) = open_space();
     land(&mut app);
@@ -927,6 +982,29 @@ fn profile_space_visual_acceptance() {
         "profile-space-felt",
         Some(space::Level::Region(space::Region::Lately)),
     );
+
+    // A full area takes more of the circle and shows twelve from above;
+    // an empty one sleeps.
+    let (mut app, _dir) = open_space_with(many_tasks(30), vec![]);
+    capture(&mut app, "profile-space-full", None);
+    capture(
+        &mut app,
+        "profile-space-full-projects",
+        Some(space::Level::Region(space::Region::Projects)),
+    );
+}
+
+fn many_tasks(n: usize) -> Value {
+    Value::Array(
+        (0..n)
+            .map(|i| {
+                json!({"id": format!("w{i}"), "title": format!("Task {i}"), "brief": "",
+                       "human_phase": "running",
+                       "target": {"kind": "git", "repo_path": format!("/code/repo{}", i % 3)},
+                       "updated_at": "2026-12-01T10:00:00Z"})
+            })
+            .collect(),
+    )
 }
 
 #[test]
