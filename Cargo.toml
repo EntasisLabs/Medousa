@@ -30,6 +30,7 @@ members = [
     "crates/medousa-host",
     "crates/medousa-desktop-host",
     "crates/medousa-store",
+    "crates/medousa-data",
     "crates/medousa-work",
     "crates/medousa-browser-lite",
     "crates/medousa-browser-bridge",
@@ -89,6 +90,7 @@ medousa-secrets = { path = "crates/medousa-secrets", optional = true }
 medousa-engine = { path = "crates/medousa-engine", optional = true }
 medousa-runtime = { path = "crates/medousa-runtime", optional = true }
 medousa-host = { path = "crates/medousa-host", optional = true }
+medousa-data = { path = "crates/medousa-data", optional = true }
 medousa-store = { path = "crates/medousa-store", optional = true }
 medousa-work = { path = "crates/medousa-work", optional = true }
 medousa-sdk = { path = "crates/medousa-sdk", optional = true }
@@ -251,6 +253,7 @@ full-daemon = [
     "dep:medousa-engine",
     "dep:medousa-runtime",
     "dep:medousa-store",
+    "dep:medousa-data",
     "dep:medousa-create",
     "dep:medousa-work",
     "dep:genai",
@@ -339,6 +342,7 @@ embedded-daemon = [
     "dep:medousa-engine",
     "dep:medousa-runtime",
     "dep:medousa-store",
+    "dep:medousa-data",
     "dep:medousa-create",
     "dep:genai",
     "dep:tempfile",

@@ -7654,6 +7654,7 @@ dependencies = [
  "medousa-browser-lite",
  "medousa-computer-bridge",
  "medousa-create",
+ "medousa-data",
  "medousa-engine",
  "medousa-forge",
  "medousa-host",
@@ -7902,6 +7903,19 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "uuid 1.23.1",
+]
+
+[[package]]
+name = "medousa-data"
+version = "0.12.0"
+dependencies = [
+ "medousa-store",
+ "medousa-types",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "uuid 1.23.1",
 ]
 

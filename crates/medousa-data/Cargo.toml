@@ -1,0 +1,18 @@
+[package]
+name = "medousa-data"
+version = "0.12.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Bounded read-only SQLite execution for the Medousa workshop"
+
+[dependencies]
+medousa-store = { path = "../medousa-store" }
+medousa-types = { path = "../medousa-types" }
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits", "column_decltype"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "time"] }
