@@ -645,6 +645,117 @@ mod tests {
     const METRICS: [f32; 6] = [402., 874., 0., 62., 0., 780.];
 
     #[test]
+    fn chat_state_scroll_cpu_probe() {
+        use medousa_fixture_chat::chat::State;
+        use std::time::Instant;
+        for (phase, scenario) in [
+            ("quiet", Scenario::TallMessage),
+            ("draft", Scenario::TallMessage),
+            ("empty", Scenario::TallDelayed),
+            ("transient", Scenario::TallTransient),
+            ("titles", Scenario::TitleList),
+        ] {
+            let (_dir, mut chat) = fixture(scenario);
+            let mut app = App::new();
+            let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+            app.world_mut().insert_resource(engine);
+            app.add_system(Schedule::PostUpdate, NearbyText::keep_hot);
+            rndr::window::publish_metrics(app.world_mut(), 1206, 2622, 3.);
+            let mut scene = Scene::default();
+            if phase == "titles" {
+                chat.back().unwrap();
+            }
+            if matches!(phase, "empty" | "transient") {
+                chat.send("Fixture send".into()).unwrap();
+            }
+            scene.draw(app.world_mut(), &chat, METRICS, 3.);
+            let base = if phase == "titles" {
+                0.
+            } else {
+                let i = chat
+                    .history
+                    .iter()
+                    .position(|e| e.turn.content.starts_with("Tall message start"))
+                    .unwrap();
+                let top = scene.body.y;
+                let index = &scene.transcript.index;
+                let (y, h) = index.row(i, &index.window(false, top, top + scene.body.h, 0.));
+                assert!(h > 3000.);
+                top - y - 1250.
+            };
+            if phase != "titles" {
+                scene.scroll = base;
+                scene.scroll_transcript(app.world_mut());
+            } else {
+                assert!(scene.max_scroll > 240.);
+            }
+            for _ in 0..3 {
+                rndr::frame(&mut app);
+            }
+            let mut samples = Vec::new();
+            let (mut draws, mut send_changes, mut jobs, mut follows, mut recoveries) =
+                (0, 0, 0, 0, 0);
+            let mut enabled = chat.can_send();
+            for n in 0..120 {
+                let mut completed = false;
+                if n % 3 == 0 && matches!(phase, "draft" | "empty" | "transient") {
+                    let busy_enabled = false;
+                    send_changes += usize::from(enabled != busy_enabled);
+                    enabled = busy_enabled;
+                    chat.set_draft(format!("Fixture draft {n}")).unwrap();
+                    jobs += 1;
+                    completed = true;
+                } else if matches!(phase, "empty" | "transient") && chat.pending().is_some() {
+                    match chat.state {
+                        State::Offline => chat.reconnect(),
+                        State::Connecting => {
+                            recoveries += 1;
+                            chat.tick().unwrap();
+                        }
+                        State::Online => {
+                            follows += 1;
+                            if let Err(error) = chat.tick() {
+                                chat.fail(error);
+                            }
+                        }
+                        s => panic!("Unexpected fixture state {s:?}"),
+                    }
+                    jobs += 1;
+                    completed = true;
+                }
+                send_changes += usize::from(enabled != chat.can_send());
+                enabled = chat.can_send();
+                // Jobs above model the serialized worker. Time only main-thread
+                // scene and RNDR CPU work, with the same drag in each arm.
+                let start = Instant::now();
+                scene.scroll = base + (n % 31) as f32 * 8.;
+                if completed || phase == "titles" {
+                    draws += 1;
+                    scene.draw(app.world_mut(), &chat, METRICS, 3.);
+                } else {
+                    scene.scroll_transcript(app.world_mut());
+                }
+                rndr::frame(&mut app);
+                samples.push(start.elapsed().as_micros());
+            }
+            samples.sort_unstable();
+            let tails = [50usize, 95, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1]);
+            println!(
+                "{phase}: samples={} jobs={jobs} follow={follows} recover={recoveries} full_draws={draws} send_enabled_changes={send_changes} CPU_us p50/p95/p99={tails:?}",
+                samples.len()
+            );
+            assert_eq!(
+                chat.client.post_count(),
+                usize::from(matches!(phase, "empty" | "transient"))
+            );
+            if matches!(phase, "empty" | "transient") {
+                assert_eq!(follows, 40);
+                assert_eq!(recoveries, if phase == "transient" { 2 } else { 0 });
+                assert!(chat.pending().is_none());
+            }
+        }
+    }
+    #[test]
     fn viewport_clip_bounds_tall_transcript_geometry() {
         // Same fixture rows, app, engine, and coordinates for both arms.
         // Simulator CPU wall time only: no surface, input queue, or GPU here.
