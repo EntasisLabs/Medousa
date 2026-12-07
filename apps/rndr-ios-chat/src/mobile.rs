@@ -86,7 +86,8 @@ fn collect_touches(w: &mut World) {
         .unwrap()
         .iter()
         .filter(|c| {
-            c.kind == PointerKind::Touch && (c.pressed || c.released || !c.samples.is_empty())
+            c.kind == PointerKind::Touch
+                && (c.pressed || c.released || c.cancelled || !c.samples.is_empty())
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -97,6 +98,7 @@ struct Host {
     bar: *mut c_void,
     scene: Scene,
     metrics: [f32; 6],
+    scale: f64,
     gesture: Option<(u64, f32, f32, bool)>,
     tick: Instant,
     stream_step: Duration,
@@ -161,9 +163,8 @@ impl Host {
         if c.released || c.cancelled {
             let tap = !*drag && !c.cancelled;
             self.gesture = None;
-            if tap && let Some((_, action)) = self.scene.hits.iter().find(|(r, _)| r.contains(x, y))
-            {
-                self.action(action.clone());
+            if tap && let Some(action) = self.scene.hit(x, y) {
+                self.action(action);
             }
         }
     }
@@ -178,7 +179,8 @@ impl NativeHost for Host {
         }
         let updated = self.model.borrow_mut().poll();
         let touches = std::mem::take(&mut w.resource_mut::<Touches>().unwrap().0);
-        let mut dirty = updated || !touches.is_empty();
+        let scroll_before = self.scene.scroll;
+        let mut dirty = updated;
         for c in touches {
             self.touch(c)
         }
@@ -208,7 +210,6 @@ impl NativeHost for Host {
                 m.queue(|chat| chat.live_tick());
                 #[cfg(not(feature = "live"))]
                 m.queue(|chat| chat.tick());
-                dirty = true;
                 self.tick = Instant::now() + self.stream_step;
             }
             (
@@ -235,10 +236,21 @@ impl NativeHost for Host {
                 height - insets.bottom
             },
         ];
-        if dirty || metrics != self.metrics || Some(state) != self.last_state {
+        let scrolled = self.scene.scroll != scroll_before;
+        if dirty
+            || metrics != self.metrics
+            || ctx.scale_factor != self.scale
+            || Some(state) != self.last_state
+            || (scrolled && !visible)
+        {
             self.metrics = metrics;
             self.last_state = Some(state);
-            self.scene.draw(w, &self.model.borrow(), metrics);
+            self.scale = ctx.scale_factor;
+            self.scene
+                .draw(w, &self.model.borrow(), metrics, self.scale);
+            ctx.request_redraw()
+        } else if scrolled {
+            self.scene.scroll_transcript(w);
             ctx.request_redraw()
         }
         Some(Duration::from_millis(if state == State::Suspended {
@@ -303,6 +315,7 @@ pub fn run() {
                 bar: std::ptr::null_mut(),
                 scene: Scene::default(),
                 metrics: [0.; 6],
+                scale: 0.,
                 gesture: None,
                 tick: Instant::now(),
                 #[cfg(feature = "live")]

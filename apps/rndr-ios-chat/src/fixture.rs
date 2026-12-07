@@ -13,6 +13,7 @@ pub enum Scenario {
     Away,
     LostAck,
     Pages,
+    LongTranscript,
     Expired,
     Revoked,
     Denied,
@@ -29,6 +30,7 @@ impl Scenario {
             "away" => Self::Away,
             "lost-ack" => Self::LostAck,
             "pages" => Self::Pages,
+            "long-transcript" => Self::LongTranscript,
             "expired" => Self::Expired,
             "revoked" => Self::Revoked,
             "denied" => Self::Denied,
@@ -114,6 +116,8 @@ const SEED: &[(&str, &str)] = &[
     ("user", "Ready for a test message."),
     ("assistant", "Send a message below."),
 ];
+const LONG_ROWS: usize = 256;
+
 impl Fixture {
     pub fn open(store: Store, scenario: Scenario) -> Result<Self> {
         Ok(Self {
@@ -148,8 +152,16 @@ impl Fixture {
         }
         Ok(())
     }
+    fn seed_len(&self) -> usize {
+        SEED.len()
+            + if self.scenario == Scenario::LongTranscript {
+                LONG_ROWS
+            } else {
+                0
+            }
+    }
     fn append(&mut self, chat: &SessionRef, role: &str, text: &str, turn: Option<&str>) {
-        let seq = (SEED.len() + self.db.entries.len() + 1) as u64;
+        let seq = (self.seed_len() + self.db.entries.len() + 1) as u64;
         let mut row = entry(seq, role, text);
         row.caused_by = turn.map(|id| ExecutionRef {
             authority_id: chat.authority_id.clone(),
@@ -266,11 +278,26 @@ impl ChatClient for Fixture {
         if self.scenario == Scenario::Denied && chat.session_id.as_str() == "workshop-chat" {
             return Err(ChatError::Forbidden);
         }
-        let mut rows: Vec<_> = SEED
-            .iter()
-            .enumerate()
-            .map(|(i, (r, t))| entry(i as u64 + 1, r, t))
+        let extra = self.seed_len() - SEED.len();
+        let mut rows: Vec<_> = (0..extra)
+            .map(|i| {
+                let text = format!(
+                    "Fixture message {}\n{}",
+                    i + 1,
+                    "A line of history that wraps on a phone. ".repeat(i % 9)
+                );
+                entry(
+                    i as u64 + 1,
+                    if i % 2 == 0 { "assistant" } else { "user" },
+                    &text,
+                )
+            })
             .collect();
+        rows.extend(
+            SEED.iter()
+                .enumerate()
+                .map(|(i, (r, t))| entry((extra + i) as u64 + 1, r, t)),
+        );
         rows.extend(
             self.db
                 .entries
@@ -285,7 +312,11 @@ impl ChatClient for Fixture {
         if end == 0 || end > rows.len() {
             return Err(ChatError::InvalidInput);
         }
-        let start = end.saturating_sub(12);
+        let start = if self.scenario == Scenario::LongTranscript {
+            0
+        } else {
+            end.saturating_sub(12)
+        };
         Ok(SessionHistoryResponse {
             authority_id: chat.authority_id.clone(),
             session_id: chat.session_id.to_string(),

@@ -4,6 +4,8 @@ mod mobile;
 mod mobile_worker;
 #[cfg(target_os = "ios")]
 mod screen;
+#[cfg(any(target_os = "ios", test))]
+mod transcript;
 #[cfg(target_os = "ios")]
 fn main() {
     mobile::run()

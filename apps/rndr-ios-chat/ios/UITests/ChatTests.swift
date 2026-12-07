@@ -79,6 +79,18 @@ final class ChatTests: RNDRChatTestCase {
         sendButton.tap()
     }
 
+    func testLongMixedHeightTranscriptReturnsToBottom() throws {
+        try start("long-transcript")
+        let upper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        for _ in 0..<4 { upper.press(forDuration: 0.05, thenDragTo: lower) }
+        XCTAssertTrue(try labels().contains { $0.0.hasPrefix("Fixture message") })
+        XCTAssertFalse(try labels().contains { $0.0 == "Send a message below." })
+        shot("long-transcript-older")
+        for _ in 0..<5 { lower.press(forDuration: 0.05, thenDragTo: upper) }
+        try find("Send a message below.")
+    }
+
     func testReplayScrollAndResume() throws {
         try start("replay")
         let recent = try labels().map { $0.0 }

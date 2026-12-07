@@ -1,6 +1,7 @@
 use crate::{client::*, store::Store};
 use medousa_types::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +85,8 @@ pub struct ChatView {
     pub error: Option<ChatError>,
     pub sessions: Vec<SessionHistorySummary>,
     list_cursor: Option<String>,
-    pub history: Vec<TranscriptEntry>,
+    // Worker snapshots and the scene share settled history across stream ticks.
+    pub history: Arc<Vec<TranscriptEntry>>,
     history_cursor: Option<String>,
     pub reviewed: bool,
 }
@@ -153,7 +155,7 @@ impl<C: ChatClient> Chat<C> {
                 error,
                 sessions: vec![],
                 list_cursor: None,
-                history: vec![],
+                history: Arc::default(),
                 history_cursor: None,
                 reviewed: false,
             },
@@ -203,7 +205,7 @@ impl<C: ChatClient> Chat<C> {
                 let pin = self.client.pair()?;
                 if self.view.saved.pin.as_ref().is_some_and(|old| old != &pin) {
                     self.view.saved = Journal::default();
-                    self.view.history.clear();
+                    self.view.history = Arc::default();
                     self.view.sessions.clear();
                 }
                 self.view.saved.pin = Some(pin);
@@ -288,7 +290,7 @@ impl<C: ChatClient> Chat<C> {
         };
         let page = self.client.history(&chat, None)?;
         Self::check_page(&chat, &page)?;
-        self.view.history.clear();
+        self.view.history = Arc::default();
         self.merge(page);
         self.view.saved.display_name = self
             .sessions
@@ -307,7 +309,7 @@ impl<C: ChatClient> Chat<C> {
         self.list(false)?;
         self.view.saved.selected = None;
         self.view.saved.draft.clear();
-        self.view.history.clear();
+        self.view.history = Arc::default();
         self.save()
     }
     fn check_page(chat: &SessionRef, page: &SessionHistoryResponse) -> Result<()> {
@@ -317,19 +319,17 @@ impl<C: ChatClient> Chat<C> {
         Ok(())
     }
     fn merge(&mut self, page: SessionHistoryResponse) {
-        for entry in page.turns {
-            if let Some(old) = self
-                .view
-                .history
-                .iter_mut()
-                .find(|e| e.entry_id == entry.entry_id)
-            {
-                *old = entry
-            } else {
-                self.view.history.push(entry)
+        if !page.turns.is_empty() {
+            let history = Arc::make_mut(&mut self.view.history);
+            for entry in page.turns {
+                if let Some(old) = history.iter_mut().find(|e| e.entry_id == entry.entry_id) {
+                    *old = entry
+                } else {
+                    history.push(entry)
+                }
             }
+            history.sort_by_key(|e| e.entry_seq);
         }
-        self.view.history.sort_by_key(|e| e.entry_seq);
         self.view.history_cursor = page.next_cursor;
     }
     pub fn load_older(&mut self) -> Result<()> {
