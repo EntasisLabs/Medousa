@@ -6,7 +6,7 @@ use medousa_fixture_chat::{
 };
 use medousa_types::TranscriptEntry;
 use rndr::*;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 const PAPER: Color = Color::rgb(0.95, 0.96, 0.94);
 const INK: Color = Color::rgb(0.08, 0.17, 0.16);
 const MUTED: Color = Color::rgb(0.27, 0.38, 0.35);
@@ -39,6 +39,118 @@ fn style(size: f32, bold: bool) -> TextStyle {
 }
 fn label(s: &str, color: Color) -> Label {
     Label::new(s).with_color(color).overflow(TextOverflow::Wrap)
+}
+
+// Keep the three nearest settled rows on each edge eligible. Cache-only:
+// offscreen rows have no entities, text layout pass, hit targets, or paint.
+const WARM_ROWS_PER_EDGE: usize = 3;
+const MAX_WARM_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+pub(crate) struct NearbyText {
+    history: Arc<Vec<TranscriptEntry>>,
+    visible: Range<usize>,
+    width: f32,
+    epoch: u64,
+    prepared: Vec<usize>,
+}
+impl NearbyText {
+    fn indices(visible: Range<usize>, len: usize) -> impl Iterator<Item = usize> {
+        let before = visible.start.min(len);
+        let after = visible.end.min(len);
+        let empty = visible.is_empty();
+        (1..=WARM_ROWS_PER_EDGE).flat_map(move |distance| {
+            [before.checked_sub(distance), Some(after + distance - 1)]
+                .into_iter()
+                .flatten()
+                .filter(move |&i| !empty && i < len)
+        })
+    }
+
+    fn set_window(
+        w: &mut World,
+        history: &Arc<Vec<TranscriptEntry>>,
+        visible: Range<usize>,
+        width: f32,
+    ) {
+        if w.resource::<Self>().is_none() {
+            w.insert_resource(Self::default());
+        }
+        let cache = w.resource_mut::<Self>().unwrap();
+        if !Arc::ptr_eq(&cache.history, history) || cache.width != width {
+            cache.prepared.clear();
+            cache.history = Arc::clone(history);
+            cache.width = width;
+        }
+        if cache.visible != visible {
+            cache
+                .prepared
+                .retain(|i| Self::indices(visible.clone(), history.len()).any(|j| j == *i));
+            cache.visible = visible;
+        }
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = (usize, &str)> {
+        Self::indices(self.visible.clone(), self.history.len()).filter_map(|i| {
+            let text = self.history[i].turn.content.as_str();
+            (text.len() <= MAX_WARM_BYTES).then_some((i, text))
+        })
+    }
+
+    fn wrap_width(&self, engine: &dyn TextEngine, font: &TextStyle) -> f32 {
+        if self.width > 0. {
+            LabelBox::CONTENT.text_width(self.width, engine.unit_advance(font))
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    /// Run after RNDR rotates its two-frame cache and before it lays out text.
+    /// Parley's touch_cached is hit-only. This also keeps a just-departed
+    /// row hot for a reversal without keeping any of its scene entities.
+    pub(crate) fn keep_hot(w: &mut World) {
+        let Some(cache) = w.resource::<Self>() else {
+            return;
+        };
+        let mut rows = cache.candidates().peekable();
+        if rows.peek().is_none() {
+            return;
+        }
+        let engine = text_engine(w);
+        let font = style(17., false);
+        let width = cache.wrap_width(engine.as_ref(), &font);
+        for (_, text) in rows {
+            engine.touch_cached(text, &font, &[], width);
+        }
+    }
+
+    /// One candidate per quiet host callback, not on a scroll update. A
+    /// jump or an oversized body can still take the normal visible path.
+    pub(crate) fn prewarm_one(w: &mut World) -> bool {
+        if w.resource::<Self>()
+            .is_none_or(|cache| cache.candidates().next().is_none())
+        {
+            return false;
+        }
+        let engine = text_engine(w);
+        let cache = w.resource_mut::<Self>().unwrap();
+        let epoch = engine.cache_epoch();
+        if cache.epoch != epoch {
+            cache.prepared.clear();
+            cache.epoch = epoch;
+        }
+        let font = style(17., false);
+        let width = cache.wrap_width(engine.as_ref(), &font);
+        let Some((index, text)) = cache
+            .candidates()
+            .find(|(i, _)| !cache.prepared.contains(i))
+        else {
+            return false;
+        };
+        drop(engine.layout(text, &font, &[], width));
+        cache.prepared.push(index);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -279,6 +391,9 @@ impl Scene {
                 despawn(w, button);
             }
             self.transcript = Transcript::default();
+            if let Some(cache) = w.resource_mut::<NearbyText>() {
+                *cache = NearbyText::default();
+            }
             if m.state == State::Online {
                 self.body = rect(x, body_top, inner, (bottom - body_top).max(0.));
                 self.max_scroll = (m.sessions.len() as f32 * 72. + 54. - self.body.h).max(0.);
@@ -417,6 +532,7 @@ impl Scene {
             }
         });
         let bubble_w = inner - 30.;
+        NearbyText::set_window(w, &t.history, window.visible.clone(), bubble_w - 28.);
         for i in window.visible.clone() {
             let (y, h) = t.index.row(i, &window);
             let (role, text) = if let Some(entry) = t.history.get(i) {
@@ -489,26 +605,235 @@ mod tests {
         store::Store,
     };
 
-    #[test]
-    fn long_transcript_scroll_retains_entities_and_does_not_remeasure_history() {
+    fn fixture(scenario: Scenario) -> (tempfile::TempDir, Chat<Fixture>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store(dir.path().to_owned());
-        let mut chat = Chat::open(
-            store.clone(),
-            Fixture::open(store, Scenario::LongTranscript).unwrap(),
-        )
-        .unwrap();
+        let mut chat = Chat::open(store.clone(), Fixture::open(store, scenario).unwrap()).unwrap();
         chat.pair();
         chat.tick().unwrap();
         chat.tick().unwrap();
         chat.select("workshop-chat").unwrap();
+        (dir, chat)
+    }
+
+    const METRICS: [f32; 6] = [402., 874., 0., 62., 0., 780.];
+
+    #[test]
+    fn nearby_warming_moves_cold_shapes_off_message_entry() {
+        let (_dir, chat) = fixture(Scenario::LongTranscript);
+        let sample = |warm| {
+            let mut app = App::new();
+            let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+            app.world_mut().insert_resource(engine.clone());
+            if warm {
+                app.add_system(Schedule::PostUpdate, NearbyText::keep_hot);
+            }
+            let mut scene = Scene::default();
+            scene.draw(app.world_mut(), &chat, METRICS, 1.);
+            scene.scroll = scene.max_scroll / 2.;
+            scene.scroll_transcript(app.world_mut());
+            // Expire the one-off geometry measurement cache. Real RNDR
+            // frames perform the same cache rotation and label layout.
+            for _ in 0..3 {
+                rndr::frame(&mut app);
+            }
+            let mut entry_shapes = 0;
+            let mut entering = 0;
+            let mut warmed_shapes = 0;
+            let mut seen = std::collections::HashSet::new();
+            let start = scene.scroll;
+            for offset in (0..220)
+                .map(|i| i as f32 * 13.)
+                .chain([2820., 2810., 2820.])
+            {
+                if warm {
+                    // One quiet callback between these logical scroll steps.
+                    let before = engine.shape_count();
+                    NearbyText::prewarm_one(app.world_mut());
+                    warmed_shapes += engine.shape_count() - before;
+                    assert!(engine.shape_count() - before <= 1);
+                }
+                let before = engine.shape_count();
+                let old = scene.transcript.rows.clone();
+                scene.scroll = start + offset;
+                scene.scroll_transcript(app.world_mut());
+                rndr::frame(&mut app);
+                let new_count = scene
+                    .transcript
+                    .rows
+                    .keys()
+                    .filter(|i| !old.contains_key(i))
+                    .count();
+                let cache = app.world().resource::<NearbyText>().unwrap();
+                assert_eq!(scene.transcript.rows.len(), cache.visible.len());
+                assert!(cache.prepared.len() <= 2 * WARM_ROWS_PER_EDGE);
+                assert!(
+                    scene
+                        .transcript
+                        .rows
+                        .keys()
+                        .all(|i| cache.visible.contains(i))
+                );
+                for (i, entities) in old {
+                    if let Some(row) = scene.transcript.rows.get(&i) {
+                        assert_eq!(*row, entities);
+                    } else {
+                        assert!(entities.iter().all(|&e| !app.world().is_alive(e)));
+                    }
+                }
+                if new_count > 0 {
+                    entering += new_count;
+                    entry_shapes += engine.shape_count() - before;
+                }
+                seen.extend(scene.transcript.rows.keys().copied());
+            }
+            assert!(seen.len() > 15);
+            (entering, entry_shapes, warmed_shapes)
+        };
+        let baseline = sample(false);
+        let warmed = sample(true);
+        println!(
+            "270 mixed rows; (row creations, entry-frame shapes, quiet-callback shapes): baseline {baseline:?}, warmed {warmed:?}"
+        );
+        assert_eq!(baseline.0, warmed.0);
+        assert!(baseline.1 > 10);
+        assert!(warmed.1 * 2 < baseline.1);
+    }
+
+    #[test]
+    fn tall_row_and_its_neighbors_survive_immediate_direction_change() {
+        let (_dir, chat) = fixture(Scenario::LongTranscript);
+        let mut view = (*chat).clone();
+        let i = 135;
+        Arc::make_mut(&mut view.history)[i].turn.content = "A distinct tall message. ".repeat(240);
+        let mut app = App::new();
+        let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+        app.world_mut().insert_resource(engine.clone());
+        app.add_system(Schedule::PostUpdate, NearbyText::keep_hot);
+        let mut scene = Scene::default();
+        scene.draw(app.world_mut(), &view, METRICS, 1.);
+        let bottom = scene.body.y + scene.body.h;
+        let window = scene
+            .transcript
+            .index
+            .window(false, scene.body.y, bottom, 0.);
+        let (y, h) = scene.transcript.index.row(i, &window);
+        assert!(h > scene.body.h + 100.);
+        scene.scroll = scene.body.y - y - 100.;
+        scene.scroll_transcript(app.world_mut());
+        rndr::frame(&mut app);
+        let row = scene.transcript.rows[&i];
+        let shapes = engine.shape_count();
+        scene.scroll += 30.;
+        scene.scroll_transcript(app.world_mut());
+        rndr::frame(&mut app);
+        assert_eq!(scene.transcript.rows[&i], row);
+        assert_eq!(engine.shape_count(), shapes);
+
+        // Move off the tall body, then back in the next frame with no idle
+        // warmup. Its existing Parley entry is promoted while offscreen.
+        scene.scroll = bottom - y + 1.;
+        scene.scroll_transcript(app.world_mut());
+        rndr::frame(&mut app);
+        assert!(!scene.transcript.rows.contains_key(&i));
+        let shapes = engine.shape_count();
+        scene.scroll -= 2.;
+        scene.scroll_transcript(app.world_mut());
+        rndr::frame(&mut app);
+        assert_ne!(scene.transcript.rows[&i], row);
+        assert_eq!(engine.shape_count(), shapes);
+    }
+
+    #[test]
+    fn loading_earlier_preserves_shared_rows_on_screen() {
+        let (_dir, mut chat) = fixture(Scenario::Normal);
+        let mut world = World::new();
+        let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+        world.insert_resource(engine);
+        let mut scene = Scene::default();
+        scene.draw(&mut world, &chat, METRICS, 1.);
+        scene.scroll = f32::MAX;
+        scene.scroll_transcript(&mut world);
+        let (_, hit) = scene.transcript.earlier_button.unwrap();
+        assert!(matches!(
+            scene.hit(hit.x + 4., hit.y + 4.),
+            Some(Action::Older)
+        ));
+        let anchors: Vec<_> = scene
+            .transcript
+            .rows
+            .iter()
+            .map(|(&i, row)| {
+                (
+                    chat.history[i].entry_id.clone(),
+                    world.get::<Rect>(row[0]).unwrap().y,
+                )
+            })
+            .collect();
+        let count = chat.history.len();
+        chat.load_older().unwrap();
+        assert!(chat.history.len() > count);
+        scene.draw(&mut world, &chat, METRICS, 1.);
+        for (id, y) in anchors {
+            let i = chat
+                .history
+                .iter()
+                .position(|row| row.entry_id == id)
+                .unwrap();
+            let row = scene.transcript.rows[&i];
+            assert_eq!(world.get::<Rect>(row[0]).unwrap().y, y);
+        }
+        assert!(scene.transcript.earlier_button.is_none());
+        scene.scroll = -1.;
+        scene.scroll_transcript(&mut world);
+        assert_eq!(scene.scroll, 0.);
+        assert!(
+            scene
+                .transcript
+                .rows
+                .contains_key(&(chat.history.len() - 1))
+        );
+    }
+
+    #[test]
+    fn lookahead_skips_oversized_rows_and_resets_on_width_or_scale_change() {
+        let (_dir, chat) = fixture(Scenario::LongTranscript);
+        let mut history = chat.history.clone();
+        let window = 131..138;
+        Arc::make_mut(&mut history)[130].turn.content = "x".repeat(MAX_WARM_BYTES + 1);
+        let mut world = World::new();
+        let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+        world.insert_resource(engine.clone());
+        NearbyText::set_window(&mut world, &history, window.clone(), 300.);
+        let indices: Vec<_> = world
+            .resource::<NearbyText>()
+            .unwrap()
+            .candidates()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(indices, [138, 129, 139, 128, 140]);
+        for _ in &indices {
+            assert!(NearbyText::prewarm_one(&mut world));
+        }
+        assert!(!NearbyText::prewarm_one(&mut world));
+        engine.set_pixels_per_point(3.);
+        assert!(NearbyText::prewarm_one(&mut world));
+        assert_eq!(world.resource::<NearbyText>().unwrap().prepared, [138]);
+        NearbyText::set_window(&mut world, &history, window, 280.);
+        assert!(world.resource::<NearbyText>().unwrap().prepared.is_empty());
+        assert!(NearbyText::prewarm_one(&mut world));
+    }
+
+    #[test]
+    fn long_transcript_scroll_retains_entities_and_does_not_remeasure_history() {
+        let (_dir, mut chat) = fixture(Scenario::LongTranscript);
         assert_eq!(chat.history.len(), 270);
 
         let mut world = World::new();
         let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
         world.insert_resource(engine.clone());
         let mut scene = Scene::default();
-        let metrics = [402., 874., 0., 62., 0., 780.];
+        let metrics = METRICS;
         scene.draw(&mut world, &chat, metrics, 3.);
         let first = scene.transcript.rows.clone();
         let shapes = engine.shape_count();

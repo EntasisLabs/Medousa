@@ -1,4 +1,4 @@
-use crate::screen::{Action, Scene};
+use crate::screen::{Action, NearbyText, Scene};
 #[cfg(feature = "live")]
 use medousa_fixture_chat::client::ChatError;
 use medousa_fixture_chat::{chat::State, store::Store};
@@ -252,6 +252,9 @@ impl NativeHost for Host {
         } else if scrolled {
             self.scene.scroll_transcript(w);
             ctx.request_redraw()
+        } else if visible && ctx.visible && NearbyText::prewarm_one(w) {
+            // Fill the small lookahead between presents without forcing a redraw.
+            return Some(Duration::from_millis(16));
         }
         Some(Duration::from_millis(if state == State::Suspended {
             500
@@ -308,6 +311,7 @@ pub fn run() {
     MODEL.with(|slot| *slot.borrow_mut() = Rc::downgrade(&model));
     app.world_mut().insert_resource(Touches::default());
     app.add_system(Schedule::Update, collect_touches);
+    app.add_system(Schedule::PostUpdate, NearbyText::keep_hot);
     Session::new(app)
         .native_host(move |_| {
             Box::new(Host {
