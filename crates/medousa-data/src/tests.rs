@@ -169,11 +169,30 @@ async fn cancel_running_query_and_release_worker_slot() {
     assert!(f.run(query("SELECT 1")).await.is_ok());
 }
 
+fn bot(suffix: char) -> medousa_types::BotId {
+    medousa_types::BotId::parse(format!("bot_{}", suffix.to_string().repeat(32))).unwrap()
+}
+
+fn grant(f: &Fixture, query: bool, result_context: bool) {
+    f.service
+        .set_agent_grant(
+            &Caller::Owner,
+            DataAgentGrant {
+                connection_id: f.id.clone(),
+                bot_id: bot('a'),
+                query,
+                result_context,
+            },
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn agent_context_and_connection_revocations_are_independent() {
     let f = Fixture::new().await;
-    let agent = Caller::Agent("one".into());
-    let other = Caller::Agent("two".into());
+    let agent = Caller::Agent(bot('a'));
+    let other = Caller::Agent(bot('b'));
+    let request = f.request(query("SELECT 1"));
     assert_eq!(
         f.service
             .register(&agent, registration(&f.path))
@@ -182,35 +201,121 @@ async fn agent_context_and_connection_revocations_are_independent() {
         Error::Denied
     );
     assert_eq!(f.service.list(&agent).unwrap_err(), Error::Denied);
-    f.service
-        .set_agent_context(&Caller::Owner, &f.id, Some("one".into()))
-        .unwrap();
+    grant(&f, false, true);
     assert_eq!(
-        f.service
-            .run(&other, f.request(query("SELECT 1")))
-            .await
-            .unwrap_err(),
+        f.service.agent_run(&agent, request.clone()).await,
+        Err(Error::Denied)
+    );
+    grant(&f, true, false);
+    assert_eq!(f.service.list(&agent).unwrap().connections[0].id, f.id);
+    assert_eq!(
+        f.service.agent_run(&agent, request.clone()).await,
+        Err(Error::Denied)
+    );
+    grant(&f, true, true);
+    assert_eq!(
+        f.service.agent_run(&other, request.clone()).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        f.service.agent_run(&Caller::Owner, request.clone()).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        f.service.run(&agent, request.clone()).await.unwrap_err(),
         Error::Denied
     );
-    assert!(
-        f.service
-            .run(&agent, f.request(query("SELECT 1")))
-            .await
-            .is_ok()
-    );
-    f.service
-        .set_agent_context(&Caller::Owner, &f.id, None)
-        .unwrap();
+    assert_eq!(f.service.agent_run(&agent, request.clone()).await, Ok(()));
+    grant(&f, false, false);
     assert_eq!(
-        f.service
-            .run(&agent, f.request(query("SELECT 1")))
-            .await
-            .unwrap_err(),
-        Error::Denied
+        f.service.agent_run(&agent, request).await,
+        Err(Error::Denied)
     );
     assert!(f.run(query("SELECT 1")).await.is_ok());
     f.service.revoke(&Caller::Owner, &f.id).unwrap();
     assert_eq!(f.run(query("SELECT 1")).await.unwrap_err(), Error::Missing);
+}
+
+#[tokio::test]
+async fn saved_chart_refresh_checks_the_refresher_and_snapshot() {
+    let f = Fixture::new().await;
+    let agent = Caller::Agent(bot('a'));
+    let other = Caller::Agent(bot('b'));
+    grant(&f, true, true);
+    let saved = f.service.save_weekly(&agent, &f.id).await.unwrap();
+    assert_eq!(
+        f.service.save_weekly(&Caller::Owner, &f.id).await.unwrap(),
+        saved
+    );
+    let req = DataChartRefresh {
+        query: saved,
+        run_id: Uuid::new_v4().to_string(),
+    };
+    assert_eq!(
+        f.service.agent_refresh(&other, req.clone()).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(f.service.agent_refresh(&agent, req.clone()).await, Ok(()));
+    let chart = f
+        .service
+        .refresh_chart(&Caller::Owner, req.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        chart.points.iter().map(|p| p.signups).collect::<Vec<_>>(),
+        [2, 1]
+    );
+    let check = DataChartCheck {
+        query: chart.query,
+        snapshot_id: chart.snapshot_id,
+    };
+    assert!(f.service.check_chart(&Caller::Owner, check.clone()).is_ok());
+    assert_eq!(
+        f.service.check_chart(&other, check.clone()).unwrap_err(),
+        Error::Denied
+    );
+    rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute("INSERT INTO signups VALUES ('2026-12-02', 'new')", [])
+        .unwrap();
+    assert_eq!(
+        f.service.agent_refresh(&agent, req.clone()).await,
+        Err(Error::FixtureChanged)
+    );
+    f.service
+        .reload_fixture(&Caller::Owner, &f.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service.check_chart(&Caller::Owner, check).unwrap_err(),
+        Error::Missing
+    );
+    let chart = f
+        .service
+        .refresh_chart(&Caller::Owner, req.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        chart.points.iter().map(|p| p.signups).collect::<Vec<_>>(),
+        [3, 1]
+    );
+    grant(&f, true, false);
+    assert_eq!(
+        f.service.agent_refresh(&agent, req.clone()).await,
+        Err(Error::Denied)
+    );
+    f.service.revoke(&Caller::Owner, &f.id).unwrap();
+    assert_eq!(
+        f.service
+            .refresh_chart(&Caller::Owner, req.clone())
+            .await
+            .err(),
+        Some(Error::Missing)
+    );
+    assert_eq!(
+        f.service.agent_refresh(&agent, req).await,
+        Err(Error::Denied)
+    );
 }
 
 #[cfg(unix)]
@@ -268,14 +373,12 @@ async fn revocation_interrupts_active_execution_and_cleans_snapshot() {
         .snapshot
         .path()
         .to_owned();
-    let caller = Caller::Agent("one".into());
-    f.service
-        .set_agent_context(&Caller::Owner, &f.id, Some("one".into()))
-        .unwrap();
+    let caller = Caller::Agent(bot('a'));
+    grant(&f, true, true);
     let request = f.request(query(LONG));
     let running = tokio::spawn({
         let service = f.service.clone();
-        async move { service.run(&caller, request).await }
+        async move { service.agent_run(&caller, request).await }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(f.run(query("SELECT 1")).await.unwrap_err(), Error::Busy);

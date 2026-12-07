@@ -71,3 +71,72 @@ pub struct DataResult {
     pub truncated: bool,
     pub elapsed_ms: u64,
 }
+
+/// Two independent opt-ins for one Bot on the named workshop connection.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataAgentGrant {
+    pub connection_id: String,
+    pub bot_id: crate::BotId,
+    pub query: bool,
+    pub result_context: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataConnectionRequest {
+    pub connection_id: String,
+}
+
+/// Immutable version pinned by a chart. No rows or creator authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataSavedQuery {
+    pub connection_id: String,
+    pub query_id: String,
+    pub version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct DataSavedQueries {
+    pub queries: Vec<DataSavedQuery>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataChartRefresh {
+    pub query: DataSavedQuery,
+    pub run_id: String,
+}
+
+/// The private chart payload. Not a feed, artifact or tool return value.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct DataChart {
+    pub query: DataSavedQuery,
+    pub refreshed_at_unix_ms: u64,
+    pub snapshot_id: String,
+    pub points: Vec<DataChartPoint>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct DataChartPoint {
+    pub week: String,
+    pub signups: u64,
+}
+
+/// Check an already rendered chart without re-running its query or returning rows.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataChartCheck {
+    pub query: DataSavedQuery,
+    pub snapshot_id: String,
+}

@@ -1,5 +1,6 @@
 //! A single workshop-owned profile for a closed, disposable SQLite fixture.
 //! Source paths never enter SQL or go to a caller other than registration.
+mod analytics;
 mod sqlite;
 
 use std::fs::{File, Metadata};
@@ -37,7 +38,7 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caller {
     Owner,
-    Agent(String),
+    Agent(medousa_types::BotId),
 }
 
 #[derive(Clone, Default)]
@@ -47,8 +48,8 @@ pub struct Workbench(Arc<Mutex<State>>);
 struct State {
     profile: Option<Arc<Profile>>,
     active: Option<Active>,
-    // A separate, explicit result/context grant, not ordinary connection access.
-    agent_context: Option<String>,
+    grant: Option<DataAgentGrant>,
+    saved: Option<DataSavedQuery>,
     registering: bool,
 }
 
@@ -57,6 +58,7 @@ struct Profile {
     source: PathBuf,
     stamp: Stamp,
     snapshot: NamedTempFile,
+    snapshot_id: String,
     _directory: TempDir,
 }
 
@@ -67,10 +69,27 @@ struct Active {
 }
 
 impl State {
+    fn authorize_result(&self, caller: &Caller, id: &str) -> Result<Arc<Profile>, Error> {
+        let profile = self.authorize(caller, id)?;
+        if matches!(caller, Caller::Agent(_))
+            && !self.grant.as_ref().is_some_and(|g| g.result_context)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(profile)
+    }
+
     fn authorized(&self, caller: &Caller) -> bool {
         match caller {
             Caller::Owner => true,
-            Caller::Agent(subject) => self.agent_context.as_ref() == Some(subject),
+            Caller::Agent(bot) => self.grant.as_ref().is_some_and(|grant| {
+                &grant.bot_id == bot
+                    && grant.query
+                    && self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| p.public.id == grant.connection_id)
+            }),
         }
     }
 
@@ -138,7 +157,8 @@ impl Workbench {
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         state.authorize(caller, id)?;
-        state.agent_context = None;
+        state.grant = None;
+        state.saved = None;
         if let Some(active) = &state.active {
             active.stopped.store(true, Ordering::Relaxed);
         }
@@ -146,33 +166,50 @@ impl Workbench {
         Ok(DataChanged { changed: true })
     }
 
-    pub fn set_agent_context(
+    pub fn set_agent_grant(
         &self,
         caller: &Caller,
-        id: &str,
-        subject: Option<String>,
+        grant: DataAgentGrant,
     ) -> Result<DataChanged, Error> {
         if caller != &Caller::Owner {
             return Err(Error::Denied);
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        state.authorize(caller, id)?;
+        state.authorize(caller, &grant.connection_id)?;
         if let Some(active) = &state.active
-            && matches!(active.caller, Caller::Agent(_))
-            && state.agent_context != subject
+            && let Caller::Agent(bot) = &active.caller
+            && (bot != &grant.bot_id || !grant.query || !grant.result_context)
         {
             active.stopped.store(true, Ordering::Relaxed);
         }
-        state.agent_context = subject;
+        // One admitted Bot in this preview. Replacing it removes both prior grants.
+        state.grant = (grant.query || grant.result_context).then_some(grant);
         Ok(DataChanged { changed: true })
     }
 
     pub async fn run(&self, caller: &Caller, request: DataRunRequest) -> Result<DataResult, Error> {
+        if caller != &Caller::Owner {
+            return Err(Error::Denied);
+        }
+        self.execute(caller, request, None)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn execute(
+        &self,
+        caller: &Caller,
+        request: DataRunRequest,
+        saved: Option<&DataSavedQuery>,
+    ) -> Result<(DataResult, String), Error> {
         let run_id = parse_id(&request.run_id)?;
         let (profile, stopped) = {
             let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-            let profile = state.authorize(caller, &request.connection_id)?;
-            if state.active.is_some() {
+            let profile = state.authorize_result(caller, &request.connection_id)?;
+            if saved.is_some_and(|reference| state.saved.as_ref() != Some(reference)) {
+                return Err(Error::Missing);
+            }
+            if state.active.is_some() || state.registering {
                 return Err(Error::Busy);
             }
             let stopped = Arc::new(AtomicBool::new(false));
@@ -203,9 +240,9 @@ impl Workbench {
                 )
             })();
             let state = workbench.0.lock().map_err(|_| Error::Unavailable)?;
-            state.authorize(&caller, &request.connection_id)?;
+            state.authorize_result(&caller, &request.connection_id)?;
             check_stop(&stopped, started)?;
-            result
+            result.map(|result| (result, profile.snapshot_id.clone()))
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -340,6 +377,7 @@ impl Profile {
             source,
             stamp,
             snapshot,
+            snapshot_id: Uuid::new_v4().to_string(),
             _directory: directory,
         };
         profile.revalidate()?;
