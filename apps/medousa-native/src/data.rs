@@ -164,6 +164,11 @@ pub(crate) fn can_rebind(world: &World) -> bool {
 }
 
 pub(crate) fn mount(world: &mut World, root: Entity) {
+    // Rebinding despawns the old view before mounting the new one. Remove its
+    // registered painter as well; replacing State below stops the old monitor.
+    if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
+        registry.remove(CHART_SLOT);
+    }
     let content = panel(
         world,
         root,

@@ -236,7 +236,8 @@ pub(crate) fn available(world: &World, view: crate::surfaces::SurfaceId) -> bool
         .is_none_or(|s| {
             s.bindings
                 .get(&view)
-                .is_some_and(|b| s.auxiliaries.contains_key(&b.authority))
+                .and_then(|b| s.auxiliaries.get(&b.authority))
+                .is_some_and(|aux| !aux.tx.is_closed())
         })
 }
 pub fn dispatch(world: &mut World) {
