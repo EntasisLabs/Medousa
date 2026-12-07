@@ -1405,6 +1405,8 @@ fn profile_space_visual_acceptance() {
         if let Some(level) = level {
             space::go(state_mut(app.world_mut()), level);
         }
+        app.update();
+        answer_stored(app);
         land(app);
         // Each capture is a new GPU device; the effects register afresh
         // for it.
@@ -1451,6 +1453,37 @@ fn profile_space_visual_acceptance() {
         "profile-space-memory",
         Some(space::Level::Item(space::Thing::Memory("a2".into()))),
     );
+    // Its stored form, the card scrolled down to it.
+    run(app.world_mut(), Action::Stored(Some("a2".into())));
+    // Drawn once at the capture's size, so the card is measured for it.
+    space::install(app.world_mut());
+    crate::ui::visual_tests::render_sized(&mut app, "profile-space-memory-stored", 1280, 860);
+    land(&mut app);
+    let body = state(app.world()).card.unwrap();
+    let shown = app.world().get::<Rect>(body).unwrap().h;
+    let scroll = app
+        .world_mut()
+        .get_mut::<Scroll>(body)
+        .expect("the card scrolls");
+    scroll.offset[1] = shown - scroll.content[1];
+    // Drawn as it stands: the capture helper's fresh text engine would
+    // redraw the card, back at its top.
+    space::install(app.world_mut());
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 1280, 860, 1.)
+            .unwrap()
+    });
+    image::save_buffer(
+        "verification/profile-space-memory-stored.png",
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    run(app.world_mut(), Action::Stored(None));
     run(app.world_mut(), Action::Felt(Some(1)));
     capture(
         &mut app,
@@ -1675,3 +1708,344 @@ fn exporting_saves_the_active_profile_and_importing_asks_first() {
     assert!(s.profiles_read.is_some(), "everything is read again");
 }
 
+/// Somewhere in the space with nothing under it, clear of the glass.
+fn empty_spot(app: &App) -> [f32; 2] {
+    let s = state(app.world());
+    let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
+    (3..8)
+        .flat_map(|i| (3..8).map(move |j| [rect.w * i as f32 / 10., rect.h * j as f32 / 10.]))
+        .find(|at| space::hit_of(s, *at).is_none())
+        .map(|[x, y]| [rect.x + x, rect.y + y])
+        .expect("an empty spot")
+}
+
+fn escape_anywhere(app: &mut App) {
+    let input = app.world_mut().resource_mut::<Input>().unwrap();
+    input.keys = vec![KeyEvent::named(NamedKey::Escape, Modifiers::default())];
+    app.update();
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .keys
+        .clear();
+    land(app);
+}
+
+#[test]
+fn there_is_always_a_way_back_out() {
+    use space::{Level, Region, Thing};
+    let (mut app, _dir) = open_space();
+    land(&mut app);
+    let memory = Level::Item(Thing::Memory("a2".into()));
+    let lately = Level::Region(Region::Lately);
+    let level = |app: &App| state(app.world()).space.level.clone();
+
+    // The card's × goes out a level, as Escape does.
+    space::go(state_mut(app.world_mut()), memory.clone());
+    take_commands(app.world_mut());
+    land(&mut app);
+    let close = state(app.world())
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Close))
+        .map(|(id, _)| *id)
+        .expect("the card has its ×");
+    press(&mut app, close);
+    land(&mut app);
+    assert_eq!(level(&app), lately);
+    assert_eq!(state(app.world()).selected, None, "and the card closes");
+
+    // The breadcrumb leads back out from the same place every time.
+    let back = |app: &App| {
+        state(app.world())
+            .actions
+            .iter()
+            .find(|(_, a)| matches!(a, Action::Visit(Level::All)))
+            .is_some()
+    };
+    assert!(back(&app));
+    assert!(
+        app.world()
+            .query::<Semantics>()
+            .iter()
+            .any(|(_, s)| s.name.as_deref() == Some("Back to Everything")),
+        "it says where it leads"
+    );
+
+    // Escape goes out a level whatever has the keys, except the bar.
+    escape_anywhere(&mut app);
+    assert_eq!(level(&app), Level::All);
+    assert!(
+        !app.world()
+            .query::<Semantics>()
+            .iter()
+            .any(|(_, s)| s.name.as_deref() == Some("Back to Everything")),
+        "there's nowhere out from everything"
+    );
+    space::go(state_mut(app.world_mut()), lately.clone());
+    land(&mut app);
+    let teach = state(app.world()).teach.expect("the bar");
+    app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(teach);
+    escape_anywhere(&mut app);
+    assert_eq!(
+        level(&app),
+        lately,
+        "typing in the bar keeps you where you are"
+    );
+    app.world_mut().resource_mut::<Focus>().unwrap().entity = None;
+
+    // A click on nothing goes out a level; a drag only moves.
+    let at = empty_spot(&app);
+    pointer(&mut app, at, true, true, false);
+    pointer(&mut app, [at[0] + 40., at[1]], false, true, false);
+    pointer(&mut app, [at[0] + 40., at[1]], false, false, true);
+    pointer(&mut app, [at[0] + 40., at[1]], false, false, false);
+    assert_eq!(level(&app), lately, "a drag stays");
+    land(&mut app);
+    let at = empty_spot(&app);
+    click(&mut app, at);
+    assert_eq!(level(&app), Level::All);
+
+    // Zooming well out past an area pulls back out of it; a little doesn't.
+    space::go(state_mut(app.world_mut()), lately.clone());
+    land(&mut app);
+    let middle = {
+        let rect = rndr_paint::pan_zoom::slot_rect(app.world(), space::SLOT).unwrap();
+        [rect.x + rect.w * 0.4, rect.y + rect.h * 0.5]
+    };
+    let zoom = |app: &mut App, by: f32| {
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.pointer.position = middle;
+        input.super_key = true;
+        input.ctrl = true;
+        input.scroll = [0., by];
+        app.update();
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.scroll = [0., 0.];
+        input.super_key = false;
+        input.ctrl = false;
+        app.update();
+    };
+    zoom(&mut app, -20.);
+    assert_eq!(level(&app), lately, "a little zoom stays in");
+    zoom(&mut app, -60.);
+    assert_eq!(level(&app), Level::All);
+
+    // The mouse's back button and ⌘[ go back to where you just were,
+    // such as across from a card's "Also shows up in".
+    space::go(state_mut(app.world_mut()), memory.clone());
+    take_commands(app.world_mut());
+    land(&mut app);
+    space::go(state_mut(app.world_mut()), Level::Region(Region::Notes));
+    land(&mut app);
+    let input = app.world_mut().resource_mut::<Input>().unwrap();
+    input.pointer.pressed = true;
+    input.pointer.button = PointerButton::Other(8);
+    app.update();
+    let input = app.world_mut().resource_mut::<Input>().unwrap();
+    input.pointer.pressed = false;
+    input.pointer.button = PointerButton::Left;
+    land(&mut app);
+    assert_eq!(level(&app), memory);
+    let platform = app
+        .world()
+        .resource::<Platform>()
+        .copied()
+        .unwrap_or_else(Platform::host);
+    let modifiers = Modifiers {
+        super_key: platform == Platform::Mac,
+        ctrl: platform != Platform::Mac,
+        ..Default::default()
+    };
+    app.world_mut().resource_mut::<Input>().unwrap().keys =
+        vec![KeyEvent::character('[', modifiers)];
+    app.update();
+    app.world_mut()
+        .resource_mut::<Input>()
+        .unwrap()
+        .keys
+        .clear();
+    land(&mut app);
+    assert_eq!(level(&app), Level::All, "and back again before that");
+}
+
+#[test]
+fn a_memory_card_shows_what_the_memory_holds() {
+    use space::{Level, Thing};
+    let (mut app, _dir) = open_space();
+    land(&mut app);
+    space::go(
+        state_mut(app.world_mut()),
+        Level::Item(Thing::Memory("a2".into())),
+    );
+    app.update();
+    let stored: Vec<Command> = take_commands(app.world_mut())
+        .into_iter()
+        .filter(|c| matches!(&c.kind, Kind::Stored(k) if k == "a2"))
+        .collect();
+    let [command] = <[Command; 1]>::try_from(stored)
+        .ok()
+        .expect("one read of how it's stored");
+    let labels = |app: &App| -> Vec<String> {
+        app.world()
+            .query::<Label>()
+            .iter()
+            .map(|(_, l)| l.text.clone())
+            .collect()
+    };
+    assert!(labels(&app).iter().any(|l| l == "Reading what it holds…"));
+    let raw = r#"⊕⟨ ⏣0{ trigger: manual, semantic_links: [{ rel: "depends_on", target: "node:a1", confidence: 0.9 }, { rel: "applies_to", target: "src/parser.rs", confidence: 0.9 }] } ⟩
+⦿⟨ ⏣0{ tier: raw, session_id: "a" } ⟩
+◈⟨ ⏣0{ memory_kind(.99): "decision", summary(.98): "Memory a2", repo_id(.99): "repo-1", dedupe_key(.99): "dk", author_agent(.99): "coder", paths(.98): ["src/parser.rs"], symbols(.4): ["Parser::value"] } ⟩
+⍉⟨ ⏣0{ rho: 0.9, kappa: 0.9, psi: 2.9 } ⟩"#;
+    let detail = LocusNodeDetailResponse {
+        node: state(app.world())
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.sync_key == "a2")
+            .cloned()
+            .unwrap(),
+        raw: raw.into(),
+    };
+    apply(
+        app.world_mut(),
+        Update {
+            command,
+            result: Ok(Response::Stored(detail)),
+        },
+    );
+    land(&mut app);
+    let shown = labels(&app);
+    for want in [
+        "What it holds",
+        "Kind",
+        "decision",
+        "Files",
+        "src/parser.rs",
+        "In the code · not sure",
+        "Connected to",
+        "Applies to: src/parser.rs",
+        "How it felt",
+        "Show how it's stored",
+    ] {
+        assert!(shown.iter().any(|l| l == want), "the card shows {want:?}");
+    }
+    for hidden in [
+        "Repo id",
+        "repo-1",
+        "Dedupe key",
+        "Author agent",
+        "Summary",
+        "Reading what it holds…",
+    ] {
+        assert!(
+            !shown.iter().any(|l| l == hidden),
+            "the card leaves out {hidden:?}"
+        );
+    }
+    // The stored form shows on asking, as it is.
+    let s = state(app.world());
+    let show = s
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Stored(Some(_))))
+        .map(|(id, _)| *id)
+        .unwrap();
+    press(&mut app, show);
+    land(&mut app);
+    assert!(labels(&app).iter().any(|l| l == raw.trim()));
+    assert!(labels(&app).iter().any(|l| l == "Hide how it's stored"));
+    // A link to a memory Medousa has read leads to it.
+    let to_a1 = state(app.world())
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Visit(Level::Item(Thing::Memory(k))) if k == "a1"))
+        .map(|(id, _)| *id)
+        .expect("the linked memory is a way across");
+    press(&mut app, to_a1);
+    land(&mut app);
+    assert_eq!(
+        state(app.world()).space.level,
+        Level::Item(Thing::Memory("a1".into()))
+    );
+
+    // An engine that can't say how a memory's stored leaves the card as it was.
+    app.update();
+    let commands = take_commands(app.world_mut());
+    let command = commands
+        .into_iter()
+        .find(|c| matches!(&c.kind, Kind::Stored(k) if k == "a1"))
+        .expect("the next memory is read too");
+    apply(
+        app.world_mut(),
+        Update {
+            command,
+            result: Err("404 Not Found".into()),
+        },
+    );
+    land(&mut app);
+    let shown = labels(&app);
+    assert!(shown.iter().any(|l| l == "How it felt"));
+    assert!(
+        !shown
+            .iter()
+            .any(|l| l == "What it holds" || l == "Reading what it holds…")
+    );
+    app.update();
+    assert!(
+        !take_commands(app.world_mut())
+            .iter()
+            .any(|c| matches!(&c.kind, Kind::Stored(_))),
+        "and doesn't ask again"
+    );
+}
+
+/// A memory Coder saved, as the engine stores it.
+const STORED: &str = r#"⊕⟨ ⏣0{ trigger: manual, response_format: temporal_node, origin_session: "a", compression_depth: 1, parent_node: null, semantic_links: [{ rel: "depends_on", target: "node:a1", confidence: 0.900 }, { rel: "applies_to", target: "the profile space", confidence: 0.800 }], prime: { attractor_config: { stability: 0.94, friction: 0.16, logic: 0.99, autonomy: 0.84 }, context_summary: "decision: Memory a2", relevant_tier: raw, retrieval_budget: 12, semantic_tags: ["kind:decision"] } } ⟩
+⦿⟨ ⏣0{ timestamp: "2026-12-01T10:00:00.000Z", tier: raw, session_id: "a", schema_version: "sttp-1.0", user_avec: { stability: 0.90, friction: 0.20, logic: 0.96, autonomy: 0.84, psi: 2.90 }, model_avec: { stability: 0.94, friction: 0.16, logic: 0.99, autonomy: 0.84, psi: 2.93 } } ⟩
+◈⟨ ⏣0{
+    memory_kind(.99): "decision",
+    summary(.98): "Memory a2",
+    observed_head(.99): "4b0ad6d1d",
+    dedupe_key(.99): "4f1c",
+    repo_id(.99): "repo-1",
+    work_id(.99): "w1",
+    branch(.99): "medousa/native-polish",
+    environment_id(.99): "9a:g1",
+    environment_generation(.99): 1,
+    author_agent(.99): "coder",
+    author_session(.99): "a",
+    author_turn(.99): "t-3",
+    author_attempt(.99): "1",
+    details(.95): "Light the profile's glass from the same side as the space, so every lit edge agrees.",
+    paths(.98): ["apps/medousa-native/src/profile_space.rs", "apps/medousa-native/src/profile_view.rs"],
+    symbols(.5): ["glass_sheet"]
+} ⟩
+⍉⟨ ⏣0{ rho: 0.98, kappa: 0.99, psi: 2.93, compression_avec: { stability: 0.94, friction: 0.16, logic: 0.99, autonomy: 0.84, psi: 2.93 } } ⟩"#;
+
+/// Answer any memory asked for as it's stored with [`STORED`].
+fn answer_stored(app: &mut App) {
+    for command in take_commands(app.world_mut()) {
+        let Kind::Stored(key) = &command.kind else {
+            continue;
+        };
+        let Some(node) = state(app.world())
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| &n.sync_key == key)
+            .cloned()
+        else {
+            continue;
+        };
+        let raw = STORED.into();
+        apply(
+            app.world_mut(),
+            Update {
+                command,
+                result: Ok(Response::Stored(LocusNodeDetailResponse { node, raw })),
+            },
+        );
+    }
+}

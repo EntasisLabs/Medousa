@@ -109,7 +109,9 @@ Notes**, on a note's card, shows it there when Notes is about the same
 workshop as your profile.
 
 The top left of the space shows where you are, such as **Everything ›
-People › Sam**. Click a step to go back to it.
+People › Sam**. Click a step to go back to it. Away from **Everything**,
+**‹** before it goes out one level; its hint says where to, such as
+**Back to People**.
 
 The bar along the foot of the space tells Medousa something, or asks what it
 knows. **Tell** is chosen first (see [Tell Medousa something](#tell-medousa-something)).
@@ -126,6 +128,17 @@ where you are says how many match. Click the same dot again to show them all.
   your own orb to see everything again.
 - **Drag** or **scroll** to move around. **Pinch**, or scroll while holding
   **⌘** (**Ctrl** on Windows and Linux), to zoom.
+
+To go back out:
+
+- **Click** empty space, choose **×** on the card, or press **Escape**, to
+  go out one level. Escape works wherever you are in the space, except
+  while you type in the bar. Dragging only moves the space.
+- **Zoom out** well past where you are, and the space pulls back out a
+  level.
+- The mouse's **back** button, or **⌘[** (**Ctrl+[** on Windows and
+  Linux), returns to where you were before, such as after gliding across
+  from **Also shows up in**.
 
 With the keyboard, **Tab** to the space. Then:
 
@@ -160,11 +173,27 @@ The list also shows your newest **Notes**.
 
 In either view, what you click opens in a card: beside the list, or as
 frosted glass over the space. **×** closes the
-card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
-relationship and how sure it is. For a memory you see its full summary, its
-tags, and how it felt then: stability, friction, logic and autonomy, each
-as a bar in its own colour, running along a faint wash of that colour, and
-ψ as a number.
+card. In the list, clicking the same row again also closes it. In the
+space, **×** goes out a level. A card too long for the window scrolls. For a person you see how much Medousa trusts the
+relationship and how sure it is.
+
+For a memory you see its full summary and its tags, then what the
+workshop has stored for it, read back:
+
+- **What it holds**: what was saved, each part named in words, such as
+  its **Kind**, **Details**, the **Files** and what's **In the code**.
+  Parts inside parts sit indented under their name. Anything the memory
+  isn't sure of says **not sure** and reads quieter. The store's own
+  bookkeeping, such as ids, keys and which agent wrote it, is left out.
+- **Connected to**: what the memory links to, such as **Depends on: …**.
+  Choose another memory Medousa has read to go to it.
+- **How it felt**: stability, friction, logic and autonomy, each as a bar
+  in its own colour, running along a faint wash of that colour, and ψ as a
+  number.
+- **Show how it's stored**: the memory exactly as the workshop keeps it.
+
+While it's read, the card says **Reading what it holds…**. If the workshop
+can't read it back, the card shows the rest without it.
 
 ## Tell Medousa something
 

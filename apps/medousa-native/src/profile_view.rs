@@ -1027,7 +1027,11 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
         parent,
         Layout {
             width: Size::Px(SIDE),
-            height: if floating { Size::Hug } else { Size::Fill },
+            height: match (floating, s.card_fit) {
+                (true, Some(h)) => Size::Px(h),
+                (true, None) => Size::Hug,
+                (false, _) => Size::Fill,
+            },
             gap: 12.,
             padding: 18.,
             ..Layout::column()
@@ -1071,6 +1075,37 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
     style::section_heading(w, k);
     let id = act(s, Action::Close);
     style::icon_action(w, head, id, Icon::X, "Close", true);
+    // Below its heading, a floating card scrolls once it would run past
+    // the foot of the space.
+    let card = if floating {
+        let clamped = s.card_fit.is_some();
+        let body = node(
+            w,
+            card,
+            Layout {
+                width: Size::Fill,
+                height: if clamped { Size::Fill } else { Size::Hug },
+                min_height: 0.,
+                gap: 12.,
+                ..Layout::column()
+            },
+        );
+        if clamped {
+            // Clear of the scroll bar.
+            w.insert(body, Scroll::default());
+            w.insert(
+                body,
+                Padding {
+                    right: 10.,
+                    ..Padding::default()
+                },
+            );
+        }
+        s.card = Some(body);
+        body
+    } else {
+        card
+    };
     match entry {
         Card::Work(v) => {
             text(
@@ -1175,9 +1210,38 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             let t = text(w, card, &when, Typography::Caption);
             quiet(w, t);
             text(w, card, n.context_summary.trim(), Typography::Reading);
-            if let Some(tags) = n.semantic_tags.as_ref().filter(|t| !t.is_empty()) {
+            // Tags like `kind:decision` are the store's own index.
+            let tags: Vec<&str> = n
+                .semantic_tags
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|t| !t.contains(':'))
+                .collect();
+            if !tags.is_empty() {
                 let t = text(w, card, &tags.join(" · "), Typography::Caption);
                 quiet(w, t);
+            }
+            // What it holds, read from how it's stored.
+            let stored = s.stored.get(&n.sync_key).cloned().flatten();
+            if s.stored_read
+                .as_ref()
+                .is_some_and(|(_, k)| *k == n.sync_key)
+            {
+                let t = text(w, card, "Reading what it holds…", Typography::Caption);
+                quiet(w, t);
+            }
+            if let Some(m) = &stored {
+                if !m.holds.is_empty() {
+                    let k = text(w, card, "What it holds", Typography::Secondary);
+                    style::section_heading(w, k);
+                    holds(w, card, &m.holds, 0);
+                }
+                if !m.links.is_empty() {
+                    let k = text(w, card, "Connected to", Typography::Secondary);
+                    style::section_heading(w, k);
+                    connected(w, s, card, &m.links);
+                }
             }
             if let Some(posture) = posture(&n) {
                 let k = text(w, card, "How it felt", Typography::Secondary);
@@ -1191,6 +1255,9 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                         .map(|k| space::HUES[k]);
                     bar(w, card, name, value, name != "ψ", hue);
                 }
+            }
+            if let Some(m) = &stored {
+                stored_form(w, s, card, &n.sync_key, &m.raw);
             }
         }
     }
@@ -1206,6 +1273,170 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
             }
         }
     }
+}
+
+/// Items of a list shown before "and more".
+const LISTED: usize = 6;
+/// Characters of a value shown before it's cut short.
+const VALUE_CHARS: usize = 400;
+
+/// A memory's fields, each named, nested ones set in beneath their name.
+/// What the memory isn't sure of says so and reads quieter.
+fn holds(w: &mut World, parent: Entity, fields: &[memory::Field], depth: usize) {
+    let block = node(
+        w,
+        parent,
+        Layout {
+            width: Size::Fill,
+            gap: 8.,
+            ..Layout::column()
+        },
+    );
+    if depth > 0 {
+        w.insert(
+            block,
+            Padding {
+                left: 12.,
+                ..Padding::default()
+            },
+        );
+    }
+    for f in fields {
+        let unsure = f.sure.is_some_and(|c| c < memory::UNSURE);
+        let field = node(
+            w,
+            block,
+            Layout {
+                width: Size::Fill,
+                gap: 2.,
+                ..Layout::column()
+            },
+        );
+        let mut name = memory::label(&f.key);
+        if unsure {
+            name.push_str(" · not sure");
+        }
+        let k = text(w, field, &name, Typography::Caption);
+        quiet(w, k);
+        let line = |w: &mut World, words: &str| {
+            let t = text(w, field, words, Typography::Label);
+            if unsure {
+                quiet(w, t);
+            }
+        };
+        match &f.val {
+            memory::Val::Fields(inner) if depth < 2 => holds(w, field, inner, depth + 1),
+            memory::Val::List(items) => {
+                for item in items.iter().take(LISTED) {
+                    line(w, &space::clip(&flat(item), VALUE_CHARS));
+                }
+                if items.len() > LISTED {
+                    let t = text(
+                        w,
+                        field,
+                        &format!("and {} more", items.len() - LISTED),
+                        Typography::Caption,
+                    );
+                    quiet(w, t);
+                }
+            }
+            v => line(w, &space::clip(&flat(v), VALUE_CHARS)),
+        }
+    }
+}
+
+/// A value on one line.
+fn flat(v: &memory::Val) -> String {
+    match v {
+        memory::Val::List(items) => items.iter().map(flat).collect::<Vec<_>>().join(", "),
+        memory::Val::Fields(fs) => fs
+            .iter()
+            .map(|f| format!("{}: {}", memory::label(&f.key), flat(&f.val)))
+            .collect::<Vec<_>>()
+            .join("; "),
+        v => memory::words(v).unwrap_or_default(),
+    }
+}
+
+/// What a memory links to: another memory Medousa has read opens it, here
+/// or in the space; anything else is named.
+fn connected(w: &mut World, s: &mut State, card: Entity, links: &[memory::Link]) {
+    for link in links {
+        let target = link.target.as_str();
+        let bare = target.split_once(':').map(|(_, k)| k);
+        let found = s
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.sync_key == target || Some(n.sync_key.as_str()) == bare)
+            .map(|n| (n.sync_key.clone(), n.context_summary.clone()));
+        match found {
+            Some((key, summary)) => {
+                let action = if s.mode == Mode::Space {
+                    Action::Visit(space::Level::Item(space::Thing::Memory(key)))
+                } else {
+                    Action::Select(Selected::Memory(key))
+                };
+                let id = act(s, action);
+                let label = format!("{}: {}", link.rel, space::clip(&summary, 48));
+                style::document_action(w, card, id, &label, true);
+            }
+            None => {
+                // In line with the words of the links that lead somewhere.
+                let cell = node(
+                    w,
+                    card,
+                    Layout {
+                        width: Size::Fill,
+                        ..Layout::row()
+                    },
+                );
+                w.insert(
+                    cell,
+                    Padding {
+                        left: 8.,
+                        right: 8.,
+                        ..Padding::default()
+                    },
+                );
+                text(
+                    w,
+                    cell,
+                    &format!("{}: {target}", link.rel),
+                    Typography::Label,
+                );
+            }
+        }
+    }
+}
+
+/// The memory as it's stored, behind a choice to show it.
+fn stored_form(w: &mut World, s: &mut State, card: Entity, key: &str, raw: &str) {
+    let shown = s.stored_shown.as_deref() == Some(key);
+    let id = act(s, Action::Stored((!shown).then(|| key.to_string())));
+    let label = if shown {
+        "Hide how it's stored"
+    } else {
+        "Show how it's stored"
+    };
+    style::document_action(w, card, id, label, true);
+    if !shown {
+        return;
+    }
+    let well = style::inset_well(
+        w,
+        card,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(220.),
+            padding: 10.,
+            ..Layout::column()
+        },
+        8.,
+    );
+    w.insert(well, Scroll::default());
+    let t = text(w, well, raw.trim(), Typography::Code);
+    quiet(w, t);
 }
 
 /// What the chosen profile file would add, and the choice to go ahead.

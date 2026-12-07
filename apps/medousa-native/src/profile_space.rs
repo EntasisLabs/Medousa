@@ -318,7 +318,7 @@ pub(super) struct Space {
     surface: PanZoom,
     scene: Scene,
     pub(super) stale: bool,
-    size: [f32; 2],
+    pub(super) size: [f32; 2],
     /// View points on the right that the floating card covers.
     inset: f32,
     /// The camera still frames the level: the person hasn't moved it.
@@ -361,6 +361,8 @@ pub(super) struct Space {
     /// still be shrinking back.
     opened: Option<Thing>,
     shut: Option<Thing>,
+    /// Where the person was before, newest last, for going back.
+    back: Vec<Level>,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -392,6 +394,7 @@ impl Default for Space {
             trail: None,
             opened: None,
             shut: None,
+            back: Vec::new(),
         }
     }
 }
@@ -414,7 +417,7 @@ fn seed(s: &str) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(super) fn clip(s: &str, n: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= n {
         return s.to_string();
@@ -1404,7 +1407,40 @@ pub(super) fn avatar(w: &mut World, s: &State, size: f32) {
     }
 }
 
+/// How many places back are remembered.
+const HISTORY: usize = 32;
+/// How far below a level's own framing zooming out pulls back out of it.
+const PULL_OUT: f64 = 0.55;
+
 pub(super) fn go(s: &mut State, level: Level) {
+    let sp = &mut s.space;
+    if sp.level != level {
+        if sp.back.len() == HISTORY {
+            sp.back.remove(0);
+        }
+        sp.back.push(sp.level.clone());
+    }
+    visit(s, level);
+}
+
+/// Back to where the person was before, passing over what's gone since.
+/// Returns whether there was somewhere.
+fn back(s: &mut State) -> bool {
+    while let Some(level) = s.space.back.pop() {
+        let there = match &level {
+            Level::All => true,
+            Level::Region(r) => s.space.scene.zone(*r).is_some(),
+            Level::Item(t) => s.space.scene.chip(t).is_some(),
+        };
+        if there && level != s.space.level {
+            visit(s, level);
+            return true;
+        }
+    }
+    false
+}
+
+fn visit(s: &mut State, level: Level) {
     let sp = &mut s.space;
     sp.said = None;
     sp.touched = true;
@@ -1453,7 +1489,7 @@ pub(super) fn go(s: &mut State, level: Level) {
 }
 
 /// One level out. Returns whether there was one.
-fn up(s: &mut State) -> bool {
+pub(super) fn up(s: &mut State) -> bool {
     let to = match &s.space.level {
         Level::Item(_) => match s.space.region_of(&s.space.level) {
             Some(r) => Level::Region(r),
@@ -1774,6 +1810,22 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     set_parent(w, row, glass);
     let steps = crumbs(s);
     let last = steps.len() - 1;
+    // Out a level, always in the same place.
+    if last > 0
+        && let (name, Some(level)) = &steps[last - 1]
+    {
+        let id = next();
+        s.actions.insert(id, Action::Visit(level.clone()));
+        let h = style::icon_action(
+            w,
+            row,
+            id,
+            Icon::ChevronLeft,
+            &format!("Back to {name}"),
+            true,
+        );
+        view::quiet(w, h.label);
+    }
     for (k, (name, to)) in steps.into_iter().enumerate() {
         match to {
             Some(level) => {
@@ -1969,11 +2021,20 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     let delta = w
         .resource::<rndr_core::Time>()
         .map_or(1. / 60., |t| t.delta.as_secs_f64());
+    let mut way = way_back(w, s);
     let sp = &mut s.space;
     let Some(frame) = sp.surface.update(w, sp.camera) else {
         return;
     };
     sp.camera = frame.camera;
+    // Zooming well out past what the level frames pulls back out of it.
+    if frame.moved
+        && sp.level != Level::All
+        && !sp.surface.gliding()
+        && sp.camera.zoom < sp.frame(&sp.level).zoom * PULL_OUT
+    {
+        way = way.or(Some(Way::Up));
+    }
     if frame.moved {
         sp.framed = false;
         if !sp.touched {
@@ -2065,7 +2126,11 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     let mut chosen = None;
     if p.released || !p.down {
         if let Some(press) = sp.press.take().filter(|p| !p.moved) {
-            chosen = sp.hit(press.from).filter(choosable);
+            // A click on nothing goes out a level.
+            match sp.hit(press.from) {
+                Some(t) => chosen = Some(t).filter(choosable),
+                None => way = way.or(Some(Way::Up)),
+            }
         }
         sp.surface.set_captured(false);
     }
@@ -2124,7 +2189,61 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     if let Some(t) = chosen {
         choose(s, t);
     }
+    match way {
+        Some(Way::Up) => {
+            up(s);
+        }
+        Some(Way::Back) => {
+            back(s);
+        }
+        None => {}
+    }
     publish(w, s);
+}
+
+/// Ways back out of where the person is.
+enum Way {
+    /// One level out.
+    Up,
+    /// To where they were before.
+    Back,
+}
+
+/// Escape goes out a level from anywhere in the space, and the mouse's
+/// back button or ⌘[ (Ctrl+[ elsewhere) back to where the person was;
+/// except while they type in the bar or a menu is open. The space itself
+/// takes Escape while it has the keys.
+fn way_back(w: &World, s: &State) -> Option<Way> {
+    let input = w.resource::<Input>()?;
+    if input.pointer.pressed && input.pointer.button == PointerButton::Other(8) {
+        return Some(Way::Back);
+    }
+    let focus = w.resource::<Focus>().and_then(|f| f.entity);
+    let typing = focus.is_some() && (focus == s.teach || focus == s.ask);
+    if typing || crate::menus::is_open(w) {
+        return None;
+    }
+    let platform = w
+        .resource::<Platform>()
+        .copied()
+        .unwrap_or_else(Platform::host);
+    let held = |k: &&KeyEvent| !k.released;
+    if input
+        .keys
+        .iter()
+        .filter(held)
+        .any(|k| Keystroke::character('[').primary().matches(k, platform))
+    {
+        return Some(Way::Back);
+    }
+    let spaced = focus
+        .and_then(|f| w.get::<SurfaceSlot>(f))
+        .is_some_and(|f| f.id == SLOT);
+    let escape = |k: &&KeyEvent| k.logical == LogicalKey::Named(NamedKey::Escape);
+    if !spaced && input.keys.iter().filter(held).any(|k| escape(&k)) {
+        return Some(Way::Up);
+    }
+    None
 }
 
 /// The glow behind what shows: the person, each area, its clusters and
@@ -2290,7 +2409,7 @@ pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
         Some(Nav::Focus(t)) => {
             // Moving between things while one is open opens the next.
             if let (Level::Item(_), Target::Chip(thing)) = (&s.space.level, &t) {
-                go(s, Level::Item(thing.clone()));
+                visit(s, Level::Item(thing.clone()));
             }
             s.space.cursor = Some(t);
             true
@@ -2320,6 +2439,12 @@ pub(super) fn settle(w: &mut World) {
             motion::set_value(w, (OPENED, Target::Chip(t)), to);
         }
     }
+}
+
+/// What's under `at`, in the space's own view points.
+#[cfg(test)]
+pub(super) fn hit_of(s: &State, at: [f32; 2]) -> Option<Target> {
+    s.space.hit(at)
 }
 
 /// How far memory `t` has grown into its crystal, 0 to 1.

@@ -7,9 +7,9 @@ use medousa_sdk::MedousaClient;
 use medousa_types::{
     ExportUserProfileRequest, ExportUserProfileResponse, IdentityContextRequest,
     IdentityRememberRequest, IdentityRememberResponse, ImportUserProfileRequest,
-    ImportUserProfileResponse, ListUserProfilesResponse, LocusNodeSummary, LocusNodesListResponse,
-    SetActiveUserProfileRequest, SetActiveUserProfileResponse, VaultNoteSummary,
-    VaultNotesListResponse, VaultNotesQuery, profile::ProfileExportBundle,
+    ImportUserProfileResponse, ListUserProfilesResponse, LocusNodeDetailResponse, LocusNodeSummary,
+    LocusNodesListResponse, SetActiveUserProfileRequest, SetActiveUserProfileResponse,
+    VaultNoteSummary, VaultNotesListResponse, VaultNotesQuery, profile::ProfileExportBundle,
 };
 use rndr_core::*;
 use rndr_ui::controls::HostIntent;
@@ -23,6 +23,8 @@ use std::{
 };
 #[path = "profile_atmosphere.rs"]
 mod atmosphere;
+#[path = "profile_memory.rs"]
+mod memory;
 #[path = "profile_space.rs"]
 mod space;
 #[path = "profile_view.rs"]
@@ -65,6 +67,8 @@ enum Kind {
     Import(Box<ProfileExportBundle>),
     /// The workshop's Forge work, gathered into projects on the map.
     Work,
+    /// One memory as it's stored, for its card.
+    Stored(String),
 }
 pub struct Update {
     command: Command,
@@ -83,6 +87,7 @@ enum Response {
     Picked(Option<(Box<ProfileExportBundle>, ImportUserProfileResponse)>),
     Imported(ImportUserProfileResponse),
     Work(Value),
+    Stored(LocusNodeDetailResponse),
 }
 
 /// Where an entry sits in the profile.
@@ -167,6 +172,8 @@ enum Action {
     /// Glide the space to a level, from the breadcrumb or a card's links.
     Visit(space::Level),
     Ask,
+    /// Show a memory's stored form on its card, or hide it.
+    Stored(Option<String>),
 }
 
 struct State {
@@ -217,6 +224,16 @@ struct State {
     more: Option<Entity>,
     work_read: Option<u64>,
     work: Option<Vec<Value>>,
+    /// The memory whose stored form is being read, and those read: what
+    /// each holds, or nothing when it couldn't be read.
+    stored_read: Option<(u64, String)>,
+    stored: HashMap<String, Option<memory::Memory>>,
+    /// The memory whose stored form shows on its card.
+    stored_shown: Option<String>,
+    /// The floating card's body, and the height the card is held to when
+    /// it would otherwise run past the foot of the space.
+    card: Option<Entity>,
+    card_fit: Option<f32>,
     /// The space's ask field and what it says.
     ask: Option<Entity>,
     ask_text: String,
@@ -265,6 +282,11 @@ impl State {
             more: None,
             work_read: None,
             work: None,
+            stored_read: None,
+            stored: HashMap::new(),
+            stored_shown: None,
+            card: None,
+            card_fit: None,
             ask: None,
             ask_text: String::new(),
             asking: false,
@@ -325,8 +347,21 @@ impl State {
             .map(|r| r.display_name.clone())
             .filter(|n| !n.trim().is_empty())
     }
+    /// Read the open memory as it's stored, unless it has been already.
+    fn read_stored(&mut self) {
+        let Some(Selected::Memory(key)) = &self.selected else {
+            return;
+        };
+        let reading = self.stored_read.as_ref().is_some_and(|(_, k)| k == key);
+        if self.binding.is_none() || reading || self.stored.contains_key(key) {
+            return;
+        }
+        let key = key.clone();
+        self.stored_read = Some((self.enqueue(Kind::Stored(key.clone())), key));
+    }
     /// Read everything again: after a switch or an import.
     fn reload(&mut self) {
+        self.stored.clear();
         self.profiles_read = None;
         self.context_read = None;
         self.nodes_read = None;
@@ -432,11 +467,15 @@ pub fn sync(w: &mut World) {
             s.redraw = true;
         }
         if active && s.mode == Mode::Space {
+            fit_card(w, s);
             space::update(w, s);
             if let Some(text) = s.space.prefill.take() {
                 prefill(w, s, text);
                 s.redraw = true;
             }
+        }
+        if active {
+            s.read_stored();
         }
         if s.redraw && can_render && active {
             view::render(w, s);
@@ -445,6 +484,36 @@ pub fn sync(w: &mut World) {
         view::avatar_sync(w, s, active);
         space::avatar(w, s, view::RAIL_AVATAR);
     });
+}
+
+/// Hold the floating card to the room below its top once it would run
+/// past the foot of the space, and let it go once what it shows fits.
+fn fit_card(w: &World, s: &mut State) {
+    let Some(body) = s.card.filter(|e| w.is_alive(*e)) else {
+        s.card_fit = None;
+        return;
+    };
+    let room = s.space.size[1] - space::BAR - 3. * space::GLASS;
+    let Some(card) = w.get::<Parent>(body).map(|p| p.entity) else {
+        return;
+    };
+    let Some(tall) = w.get::<Rect>(card).map(|r| r.h) else {
+        return;
+    };
+    let fits = match (s.card_fit, w.get::<Scroll>(body), w.get::<Rect>(body)) {
+        (Some(_), Some(scroll), Some(shown)) => scroll.content[1] <= shown.h + 0.5,
+        _ => tall <= room + 0.5,
+    };
+    let next = match s.card_fit {
+        // The room changed: measure it again.
+        Some(h) if (h - room).abs() > 0.5 => None,
+        _ if fits => None,
+        _ => Some(room.max(160.)),
+    };
+    if next != s.card_fit {
+        s.card_fit = next;
+        s.redraw = true;
+    }
 }
 
 /// Claims the wheel over the space before layout's scroll pass takes it.
@@ -493,6 +562,13 @@ fn run(w: &mut World, a: Action) {
         match a {
             Action::Select(sel) => {
                 s.selected = (s.selected.as_ref() != Some(&sel)).then_some(sel);
+            }
+            // In the space the card is where you are: closing it goes out
+            // a level.
+            Action::Close if s.mode == Mode::Space => {
+                if !space::up(s) {
+                    s.selected = None;
+                }
             }
             Action::Close => s.selected = None,
             Action::More => s.shown += SHOWN * 2,
@@ -593,6 +669,7 @@ fn run(w: &mut World, a: Action) {
                 s.focus_bar = true;
             }
             Action::Felt(part) => s.felt = part,
+            Action::Stored(key) => s.stored_shown = key,
             Action::OpenNote(path) => {
                 crate::notes::open_path(w, path, None);
                 return;
@@ -773,6 +850,13 @@ async fn read(client: &MedousaClient, kind: &Kind) -> Result<Response, String> {
             .post::<IdentityRememberResponse, _>("/v1/identity/remember", r)
             .await
             .map(Response::Remembered),
+        Kind::Stored(key) => http
+            .get::<LocusNodeDetailResponse>(&format!(
+                "/v1/locus/nodes/{}",
+                urlencoding::encode(key)
+            ))
+            .await
+            .map(Response::Stored),
         Kind::Activate(id) => http
             .put::<SetActiveUserProfileResponse, _>(
                 "/v1/identity/profiles/active",
@@ -802,6 +886,7 @@ fn apply_state(s: &mut State, u: Update) {
         Kind::Session(_) => s.session_read.as_ref().map(|(n, _)| *n) == serial,
         Kind::Notes => s.notes_read == serial,
         Kind::Work => s.work_read == serial,
+        Kind::Stored(_) => s.stored_read.as_ref().map(|(n, _)| *n) == serial,
         Kind::Remember(_) | Kind::Activate(_) | Kind::Export(..) | Kind::Pick | Kind::Import(_) => {
             s.mutation == serial
         }
@@ -893,6 +978,16 @@ fn apply_state(s: &mut State, u: Update) {
                 Err(e) => s.error = Some(e),
                 _ => {}
             }
+        }
+        (Kind::Stored(key), result) => {
+            s.stored_read = None;
+            // An engine too old to look it up, or a memory gone since, is
+            // left as the card already shows it.
+            let read = match result {
+                Ok(Response::Stored(d)) => Some(memory::read(&d.raw, &d.node.context_summary)),
+                _ => None,
+            };
+            s.stored.insert(key, read);
         }
         (Kind::Work, result) => {
             s.work_read = None;
