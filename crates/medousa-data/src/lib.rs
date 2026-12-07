@@ -176,6 +176,15 @@ impl Workbench {
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         state.authorize(caller, &grant.connection_id)?;
+        let clearing = !grant.query && !grant.result_context;
+        if clearing
+            && !state
+                .grant
+                .as_ref()
+                .is_some_and(|current| current.bot_id == grant.bot_id)
+        {
+            return Ok(DataChanged { changed: false });
+        }
         if let Some(active) = &state.active
             && let Caller::Agent(bot) = &active.caller
             && (bot != &grant.bot_id || !grant.query || !grant.result_context)
@@ -183,7 +192,7 @@ impl Workbench {
             active.stopped.store(true, Ordering::Relaxed);
         }
         // One admitted Bot in this preview. Replacing it removes both prior grants.
-        state.grant = (grant.query || grant.result_context).then_some(grant);
+        state.grant = (!clearing).then_some(grant);
         Ok(DataChanged { changed: true })
     }
 

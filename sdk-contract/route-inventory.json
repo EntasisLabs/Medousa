@@ -2151,6 +2151,22 @@
       "trust_group": "portal"
     },
     {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "data.agent_grant.post",
+      "path": "/v1/data/agent-grant",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
       "body_limit": 1024,
       "bootstrap_public": false,
       "browser_policy": "native_only",
@@ -2162,6 +2178,38 @@
       "operation_id": "data.cancel.post",
       "path": "/v1/data/cancel",
       "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "data.chart.check.post",
+      "path": "/v1/data/chart/check",
+      "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "data.chart.refresh.post",
+      "path": "/v1/data/chart/refresh",
+      "rate_limit_class": "read",
       "stream_transport": null,
       "streaming": false,
       "trust_group": "administration"
@@ -2215,6 +2263,22 @@
       "trust_group": "administration"
     },
     {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "data.reload_fixture.post",
+      "path": "/v1/data/reload-fixture",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
       "body_limit": 65536,
       "bootstrap_public": false,
       "browser_policy": "native_only",
@@ -2226,6 +2290,38 @@
       "operation_id": "data.run.post",
       "path": "/v1/data/run",
       "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "data.saved_queries.post",
+      "path": "/v1/data/saved-queries",
+      "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 2048,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "PUT",
+      "operation_id": "data.saved_queries.put",
+      "path": "/v1/data/saved-queries",
+      "rate_limit_class": "administration",
       "stream_transport": null,
       "streaming": false,
       "trust_group": "administration"

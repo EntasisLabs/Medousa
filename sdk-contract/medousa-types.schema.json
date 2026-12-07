@@ -20058,6 +20058,39 @@
       }
     }
   },
+  "DataAgentGrant": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataAgentGrant",
+    "description": "Two independent opt-ins for one Bot on the named workshop connection.",
+    "type": "object",
+    "required": [
+      "bot_id",
+      "connection_id",
+      "query",
+      "result_context"
+    ],
+    "properties": {
+      "bot_id": {
+        "$ref": "#/definitions/BotId"
+      },
+      "connection_id": {
+        "type": "string"
+      },
+      "query": {
+        "type": "boolean"
+      },
+      "result_context": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "BotId": {
+        "description": "Stable daemon-issued identity for one durable Bot profile.",
+        "type": "string"
+      }
+    }
+  },
   "DataCancelRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "DataCancelRequest",
@@ -20089,6 +20122,189 @@
       }
     }
   },
+  "DataChart": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChart",
+    "description": "The private chart payload. Not a feed, artifact or tool return value.",
+    "type": "object",
+    "required": [
+      "points",
+      "query",
+      "refreshed_at_unix_ms",
+      "snapshot_id",
+      "truncated"
+    ],
+    "properties": {
+      "points": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/DataChartPoint"
+        }
+      },
+      "query": {
+        "$ref": "#/definitions/DataSavedQuery"
+      },
+      "refreshed_at_unix_ms": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0.0
+      },
+      "snapshot_id": {
+        "type": "string"
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "DataChartPoint": {
+        "type": "object",
+        "required": [
+          "signups",
+          "week"
+        ],
+        "properties": {
+          "signups": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "week": {
+            "type": "string"
+          }
+        }
+      },
+      "DataSavedQuery": {
+        "description": "Immutable version pinned by a chart. No rows or creator authority.",
+        "type": "object",
+        "required": [
+          "connection_id",
+          "query_id",
+          "version"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "DataChartCheck": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChartCheck",
+    "description": "Check an already rendered chart without re-running its query or returning rows.",
+    "type": "object",
+    "required": [
+      "query",
+      "snapshot_id"
+    ],
+    "properties": {
+      "query": {
+        "$ref": "#/definitions/DataSavedQuery"
+      },
+      "snapshot_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "DataSavedQuery": {
+        "description": "Immutable version pinned by a chart. No rows or creator authority.",
+        "type": "object",
+        "required": [
+          "connection_id",
+          "query_id",
+          "version"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "DataChartPoint": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChartPoint",
+    "type": "object",
+    "required": [
+      "signups",
+      "week"
+    ],
+    "properties": {
+      "signups": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0.0
+      },
+      "week": {
+        "type": "string"
+      }
+    }
+  },
+  "DataChartRefresh": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChartRefresh",
+    "type": "object",
+    "required": [
+      "query",
+      "run_id"
+    ],
+    "properties": {
+      "query": {
+        "$ref": "#/definitions/DataSavedQuery"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "DataSavedQuery": {
+        "description": "Immutable version pinned by a chart. No rows or creator authority.",
+        "type": "object",
+        "required": [
+          "connection_id",
+          "query_id",
+          "version"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
   "DataConnection": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "DataConnection",
@@ -20117,6 +20333,20 @@
         ]
       }
     }
+  },
+  "DataConnectionRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataConnectionRequest",
+    "type": "object",
+    "required": [
+      "connection_id"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
   },
   "DataConnections": {
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -20312,6 +20542,72 @@
         ]
       }
     }
+  },
+  "DataSavedQueries": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataSavedQueries",
+    "type": "object",
+    "required": [
+      "queries"
+    ],
+    "properties": {
+      "queries": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/DataSavedQuery"
+        }
+      }
+    },
+    "definitions": {
+      "DataSavedQuery": {
+        "description": "Immutable version pinned by a chart. No rows or creator authority.",
+        "type": "object",
+        "required": [
+          "connection_id",
+          "query_id",
+          "version"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "DataSavedQuery": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataSavedQuery",
+    "description": "Immutable version pinned by a chart. No rows or creator authority.",
+    "type": "object",
+    "required": [
+      "connection_id",
+      "query_id",
+      "version"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      },
+      "query_id": {
+        "type": "string"
+      },
+      "version": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0.0
+      }
+    },
+    "additionalProperties": false
   },
   "DecideAgentModeProposalRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",

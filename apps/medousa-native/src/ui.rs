@@ -1397,6 +1397,7 @@ fn refresh_idle_chat(world: &mut World) {
 fn update(world: &mut World) {
     crate::workshops::tick(world);
     auxiliary::tick(world);
+    crate::data::tick(world);
     for reply in events::<Reply>(world).to_vec() {
         apply_reply(world, reply);
     }

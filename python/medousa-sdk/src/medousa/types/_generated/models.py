@@ -1015,6 +1015,20 @@ class CreativeProposalStatus(Enum):
     cancelled = 'cancelled'
 
 
+class DataChartPoint(MedousaModel):
+    signups: int = Field(..., ge=0)
+    week: str
+
+
+class DataSavedQuery(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    connection_id: str
+    query_id: str
+    version: int = Field(..., ge=0)
+
+
 class DataDialect(Enum):
     sqlite = 'sqlite'
 
@@ -4948,6 +4962,16 @@ class CreativeProposalDecision(MedousaModel):
     expected_revision: int = Field(..., ge=0)
 
 
+class DataAgentGrant(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    bot_id: BotId
+    connection_id: str
+    query: bool
+    result_context: bool
+
+
 class DataCancelRequest(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -4958,6 +4982,37 @@ class DataCancelRequest(MedousaModel):
 
 class DataChanged(MedousaModel):
     changed: bool
+
+
+class DataChart(MedousaModel):
+    points: list[DataChartPoint]
+    query: DataSavedQuery
+    refreshed_at_unix_ms: int = Field(..., ge=0)
+    snapshot_id: str
+    truncated: bool
+
+
+class DataChartCheck(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    query: DataSavedQuery
+    snapshot_id: str
+
+
+class DataChartRefresh(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    query: DataSavedQuery
+    run_id: str
+
+
+class DataConnectionRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    connection_id: str
 
 
 class DataConnections(MedousaModel):
@@ -4986,6 +5041,10 @@ class DataRunRequest(MedousaModel):
     connection_id: str
     operation: DataOperation
     run_id: str
+
+
+class DataSavedQueries(MedousaModel):
+    queries: list[DataSavedQuery]
 
 
 class DecideAgentModeProposalRequest(MedousaModel):

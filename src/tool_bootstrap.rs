@@ -64,6 +64,8 @@ pub const ENVIRONMENT_DOMAIN_TOOLS: &[&str] = &[
 
 /// Always-visible host console tools (~12+).
 pub const HOST_BOOTSTRAP_TOOLS: &[&str] = &[
+    #[cfg(feature = "full-daemon")]
+    "cognition_data",
     COGNITION_TOOLS_DISCOVER,
     "cognition_capability",
     "cognition_schema",

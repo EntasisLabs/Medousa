@@ -234,6 +234,7 @@ pub fn host_bus_tool_names() -> HashSet<String> {
         &[
             "cognition_tools_discover",
             "cognition_active_work_discover",
+            "cognition_data",
             "cognition_assistant_placement",
             "cognition_peer_delegate",
             "cognition_peer_discover",

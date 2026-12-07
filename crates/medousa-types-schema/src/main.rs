@@ -665,6 +665,14 @@ fn main() {
     export_type!(schemas, DataConnection, "DataConnection");
     export_type!(schemas, DataConnections, "DataConnections");
     export_type!(schemas, DataRegisterRequest, "DataRegisterRequest");
+    export_type!(schemas, DataAgentGrant, "DataAgentGrant");
+    export_type!(schemas, DataConnectionRequest, "DataConnectionRequest");
+    export_type!(schemas, DataSavedQuery, "DataSavedQuery");
+    export_type!(schemas, DataSavedQueries, "DataSavedQueries");
+    export_type!(schemas, DataChartRefresh, "DataChartRefresh");
+    export_type!(schemas, DataChartCheck, "DataChartCheck");
+    export_type!(schemas, DataChart, "DataChart");
+    export_type!(schemas, DataChartPoint, "DataChartPoint");
     export_type!(schemas, DataRunRequest, "DataRunRequest");
     export_type!(schemas, DataCancelRequest, "DataCancelRequest");
     export_type!(schemas, DataResult, "DataResult");

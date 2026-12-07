@@ -20,9 +20,24 @@ use crate::vault_handlers::vault_admin_policy;
 const CONNECTIONS: &str = "/v1/data/connections";
 const CONNECTION: &str = "/v1/data/connections/{id}";
 const RUN: &str = "/v1/data/run";
+const GRANT: &str = "/v1/data/agent-grant";
+const SAVED: &str = "/v1/data/saved-queries";
+const RELOAD: &str = "/v1/data/reload-fixture";
+const REFRESH: &str = "/v1/data/chart/refresh";
+const CHECK: &str = "/v1/data/chart/check";
 const CANCEL: &str = "/v1/data/cancel";
 
+/// One service for the single workshop hosted by this daemon process.
+pub fn workshop_service() -> Workbench {
+    static SERVICE: std::sync::OnceLock<Workbench> = std::sync::OnceLock::new();
+    SERVICE.get_or_init(Workbench::default).clone()
+}
+
 pub fn surface() -> DeclaredRouter<Workbench> {
+    let read = |path| crate::daemon::route_policy::RoutePolicy {
+        rate_limit_class: RateLimitClass::Read,
+        ..vault_admin_policy(Method::POST, path, 2048)
+    };
     DeclaredRouter::default()
         .methods([
             (
@@ -46,9 +61,21 @@ pub fn surface() -> DeclaredRouter<Workbench> {
             post(run),
         )
         .route(vault_admin_policy(Method::POST, CANCEL, 1024), post(cancel))
+        .route(vault_admin_policy(Method::POST, GRANT, 2048), post(grant))
+        .route(read(SAVED), post(saved))
+        .route(
+            vault_admin_policy(Method::PUT, SAVED, 2048),
+            axum::routing::put(save),
+        )
+        .route(
+            vault_admin_policy(Method::POST, RELOAD, 2048),
+            post(reload_fixture),
+        )
+        .route(read(REFRESH), post(refresh))
+        .route(read(CHECK), post(check))
 }
 
-fn owner(principal: &RequestPrincipal) -> Result<Caller, Error> {
+pub(crate) fn owner(principal: &RequestPrincipal) -> Result<Caller, Error> {
     // No shared-mode or ambient profile fallback. Only a co-located app, or
     // the existing personal Portal operator identity, can manage fixtures.
     if principal.capabilities().contains(Capability::AdminRuntime)
@@ -69,7 +96,7 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
     result.map(Json).map_err(|err| {
         let (status, message) = match err {
             Error::Denied => (StatusCode::FORBIDDEN, "Data Workbench access denied"),
-            Error::Missing => (StatusCode::NOT_FOUND, "Data connection not found"),
+            Error::Missing => (StatusCode::NOT_FOUND, "Data connection, saved query or snapshot not found"),
             Error::Busy => (
                 StatusCode::CONFLICT,
                 "Data Workbench is busy or already has a registered fixture",
@@ -80,7 +107,7 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
             ),
             Error::FixtureChanged => (
                 StatusCode::CONFLICT,
-                "Fixture changed; revoke and register it again",
+                "Fixture changed; reload it if updated in place, otherwise revoke and register again",
             ),
             Error::InvalidRequest => (StatusCode::BAD_REQUEST, "Invalid Data Workbench request"),
             Error::Cancelled => (StatusCode::CONFLICT, "Query cancelled"),
@@ -128,14 +155,21 @@ async fn revoke(
         &headers,
     )
 }
+type PrivateReply<T> =
+    Result<([(axum::http::header::HeaderName, &'static str); 1], Json<T>), DeclaredApiError>;
+
+fn private_reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> PrivateReply<T> {
+    reply(result, headers).map(|json| ([(axum::http::header::CACHE_CONTROL, "no-store")], json))
+}
+
 async fn run(
     State(s): State<Workbench>,
     Extension(p): Extension<RequestPrincipal>,
     headers: HeaderMap,
     Json(req): Json<DataRunRequest>,
-) -> Result<Json<DataResult>, DeclaredApiError> {
+) -> PrivateReply<DataResult> {
     let Json(caller) = reply(owner(&p), &headers)?;
-    reply(s.run(&caller, req).await, &headers)
+    private_reply(s.run(&caller, req).await, &headers)
 }
 async fn cancel(
     State(s): State<Workbench>,
@@ -147,6 +181,69 @@ async fn cancel(
         owner(&p).and_then(|caller| s.cancel(&caller, req)),
         &headers,
     )
+}
+
+async fn grant(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataAgentGrant>,
+) -> Result<Json<DataChanged>, DeclaredApiError> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    reply(s.set_agent_grant(&caller, req), &headers)
+}
+
+async fn saved(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataConnectionRequest>,
+) -> Result<Json<DataSavedQueries>, DeclaredApiError> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    reply(s.saved_queries(&caller, &req.connection_id), &headers)
+}
+
+async fn save(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataConnectionRequest>,
+) -> Result<Json<DataSavedQuery>, DeclaredApiError> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    reply(s.save_weekly(&caller, &req.connection_id).await, &headers)
+}
+
+async fn reload_fixture(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataConnectionRequest>,
+) -> Result<Json<DataChanged>, DeclaredApiError> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    reply(
+        s.reload_fixture(&caller, &req.connection_id).await,
+        &headers,
+    )
+}
+
+async fn refresh(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataChartRefresh>,
+) -> PrivateReply<DataChart> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    private_reply(s.refresh_chart(&caller, req).await, &headers)
+}
+
+async fn check(
+    State(s): State<Workbench>,
+    Extension(p): Extension<RequestPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<DataChartCheck>,
+) -> Result<Json<DataChanged>, DeclaredApiError> {
+    let Json(caller) = reply(owner(&p), &headers)?;
+    reply(s.check_chart(&caller, req), &headers)
 }
 
 #[cfg(test)]

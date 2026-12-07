@@ -4830,6 +4830,32 @@
         ],
         "type": "object"
       },
+      "DataAgentGrant": {
+        "additionalProperties": false,
+        "description": "Two independent opt-ins for one Bot on the named workshop connection.",
+        "properties": {
+          "bot_id": {
+            "$ref": "#/components/schemas/BotId"
+          },
+          "connection_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "boolean"
+          },
+          "result_context": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bot_id",
+          "connection_id",
+          "query",
+          "result_context"
+        ],
+        "title": "DataAgentGrant",
+        "type": "object"
+      },
       "DataCancelRequest": {
         "additionalProperties": false,
         "properties": {
@@ -4859,6 +4885,92 @@
         "title": "DataChanged",
         "type": "object"
       },
+      "DataChart": {
+        "description": "The private chart payload. Not a feed, artifact or tool return value.",
+        "properties": {
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/DataChartPoint"
+            },
+            "type": "array"
+          },
+          "query": {
+            "$ref": "#/components/schemas/DataSavedQuery"
+          },
+          "refreshed_at_unix_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "points",
+          "query",
+          "refreshed_at_unix_ms",
+          "snapshot_id",
+          "truncated"
+        ],
+        "title": "DataChart",
+        "type": "object"
+      },
+      "DataChartCheck": {
+        "additionalProperties": false,
+        "description": "Check an already rendered chart without re-running its query or returning rows.",
+        "properties": {
+          "query": {
+            "$ref": "#/components/schemas/DataSavedQuery"
+          },
+          "snapshot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "snapshot_id"
+        ],
+        "title": "DataChartCheck",
+        "type": "object"
+      },
+      "DataChartPoint": {
+        "properties": {
+          "signups": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "week": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "signups",
+          "week"
+        ],
+        "type": "object"
+      },
+      "DataChartRefresh": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "$ref": "#/components/schemas/DataSavedQuery"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "run_id"
+        ],
+        "title": "DataChartRefresh",
+        "type": "object"
+      },
       "DataConnection": {
         "properties": {
           "dialect": {
@@ -4876,6 +4988,19 @@
           "id",
           "label"
         ],
+        "type": "object"
+      },
+      "DataConnectionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id"
+        ],
+        "title": "DataConnectionRequest",
         "type": "object"
       },
       "DataConnections": {
@@ -5044,6 +5169,44 @@
           "run_id"
         ],
         "title": "DataRunRequest",
+        "type": "object"
+      },
+      "DataSavedQueries": {
+        "properties": {
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/DataSavedQuery"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "queries"
+        ],
+        "title": "DataSavedQueries",
+        "type": "object"
+      },
+      "DataSavedQuery": {
+        "additionalProperties": false,
+        "description": "Immutable version pinned by a chart. No rows or creator authority.",
+        "properties": {
+          "connection_id": {
+            "type": "string"
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection_id",
+          "query_id",
+          "version"
+        ],
         "type": "object"
       },
       "DeleteExternalConversationResponse": {
@@ -26097,6 +26260,66 @@
         }
       }
     },
+    "/v1/data/agent-grant": {
+      "post": {
+        "operationId": "data.agent_grant.post",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataAgentGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataChanged"
+                }
+              }
+            },
+            "description": "data.agent_grant.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.agent_grant.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.agent_grant.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "administration"
+        }
+      }
+    },
     "/v1/data/cancel": {
       "post": {
         "operationId": "data.cancel.post",
@@ -26153,6 +26376,126 @@
           "credential_scheme": "bearer",
           "feature_profile": "core",
           "rate_limit_class": "administration",
+          "trust_group": "administration"
+        }
+      }
+    },
+    "/v1/data/chart/check": {
+      "post": {
+        "operationId": "data.chart.check.post",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataChartCheck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataChanged"
+                }
+              }
+            },
+            "description": "data.chart.check.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.chart.check.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.chart.check.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
+          "trust_group": "administration"
+        }
+      }
+    },
+    "/v1/data/chart/refresh": {
+      "post": {
+        "operationId": "data.chart.refresh.post",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataChartRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataChart"
+                }
+              }
+            },
+            "description": "data.chart.refresh.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.chart.refresh.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.chart.refresh.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
           "trust_group": "administration"
         }
       }
@@ -26324,6 +26667,66 @@
         }
       }
     },
+    "/v1/data/reload-fixture": {
+      "post": {
+        "operationId": "data.reload_fixture.post",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataChanged"
+                }
+              }
+            },
+            "description": "data.reload_fixture.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.reload_fixture.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.reload_fixture.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "administration"
+        }
+      }
+    },
     "/v1/data/run": {
       "post": {
         "operationId": "data.run.post",
@@ -26380,6 +26783,124 @@
           "credential_scheme": "bearer",
           "feature_profile": "core",
           "rate_limit_class": "read",
+          "trust_group": "administration"
+        }
+      }
+    },
+    "/v1/data/saved-queries": {
+      "post": {
+        "operationId": "data.saved_queries.post",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataSavedQueries"
+                }
+              }
+            },
+            "description": "data.saved_queries.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.saved_queries.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.saved_queries.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
+          "trust_group": "administration"
+        }
+      },
+      "put": {
+        "operationId": "data.saved_queries.put",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataSavedQuery"
+                }
+              }
+            },
+            "description": "data.saved_queries.put"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.saved_queries.put"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "data.saved_queries.put"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 2048,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
           "trust_group": "administration"
         }
       }

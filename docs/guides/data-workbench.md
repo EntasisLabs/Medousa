@@ -31,10 +31,36 @@ Native's **Data** destination is workshop-bound. It lets the workshop owner regi
    ```
 
    Expect `2026-48 / 2` and `2026-49 / 1`. Verify `DELETE FROM signups RETURNING at` is rejected and preview still shows all three rows.
-4. Run `WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n`. Click **Cancel** immediately. Expect cancellation (otherwise the short deadline wins). Run `SELECT 1` to verify the worker slot is available again. Click **Revoke** and verify the fixture disappears and reloading does not restore it.
+4. Run `WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n`. Click **Cancel** immediately. Expect cancellation (otherwise the short deadline wins). Run `SELECT 1` to verify the worker slot is available again. Leave the fixture registered for the chart test.
+
+5. Before revoking the fixture, copy the ID of a disposable Bot from this workshop. In Data, enter that ID and select **Grant query + status**. In a human-started turn with that Bot, ask it to use `cognition_data` to list the granted connection and save weekly signups. The saved-query receipt contains a version and IDs, not database rows. A regular chat without the admitted Bot cannot use the connection. Return to Data and click **Refresh chart**. Use the chart from the Bot's saved query; you do not need to click **Save weekly signups** yourself.
+6. Update the same disposable file in place and close SQLite before continuing:
+
+   ```sh
+   python3 - "$smoke/signups.sqlite" <<'PY'
+   import sqlite3, sys
+   db = sqlite3.connect(sys.argv[1])
+   db.execute("INSERT INTO signups VALUES ('2026-12-03')")
+   db.commit()
+   db.close()
+   PY
+   ```
+
+   Click **Reload fixture data**, then **Refresh chart**. The first bar should change from 2 to 3. This uses the same saved-query version against the new snapshot. Click **Clear Bot access** and ask the Bot to repeat the operation; expect denial. Click **Revoke** to remove the connection and saved query. If another owner view was already displaying the chart, its periodic authorization check should clear it without running a new SQL query.
 
 ## Integration notes
 
-The `medousa-sdk` client exposes `data().connections/register/revoke/run/cancel`, backed by the declared daemon contract (`data.*`). Only registration accepts a path. Run and cancel take the same connection and run IDs; clients generate a fresh UUID for each run. SQLite only opens a private read-only snapshot made from a confined regular-file handle. Every run revalidates the original file identity and metadata. Revoke and register again to use a changed fixture. The service caps output at 200 rows (20 for preview) and 256 KiB of serialized results, with one execution slot and a two-second SQLite execution deadline. BLOB values show their length, not their contents. Results stay in Native's Data view and are not published.
+- The Rust SDK's `data()` client uses the declared `data.*` routes. HTTP handlers resolve the authenticated workshop owner; clients cannot provide a caller identity. The Bot adapter uses the daemon-admitted Bot identity on a human-started owner turn, never the owner's connection access. The service requires a connection-scoped query grant and separately checks result-context permission. In this preview, the model receives completion status and opaque handles only—not rows, inferred chart values, or database paths. Granting a different Bot replaces the one existing Bot grant.
+- The chart binds to an exact saved query ID and version, reauthorizes the refresher, and never borrows the creator's identity. Native does not publish it. Native immediately clears the chart when leaving Data or losing its workshop binding; if a remote change is not already known to Native, the connected view detects it on its next authorization check, with a one-second request timeout. An in-place fixture reload invalidates the previous snapshot without deleting the saved query. A replacement file must be revoked and registered again.
+- SQLite opens only a private read-only snapshot made from a confined regular-file handle. Each run verifies the source; the service caps results at 200 rows (20 for preview) and 256 KiB, with one execution slot and a two-second SQLite execution deadline. BLOB values show only their lengths. Clients generate a fresh UUID per execution and send the same connection and run IDs when cancelling.
 
-**Agent and chart gap:** Agent tools are not registered. The service has an independent, default-deny agent-context grant exercised by `cargo test -p medousa-data agent_context_and_connection_revocations_are_independent`; this is a service test, not an agent smoke test. Do not give an agent an owner credential or use shell access as a workaround. The missing pieces are an admitted agent identity and context-only result channel, plus an exact saved-query binding and refresh-time authorization for the chart. There is no chart or refresh action in this increment.
+## Automated verification
+
+```sh
+cargo test --locked -p medousa-data
+cargo test --locked -p medousa --lib sdk_and_admitted_bot_share_the_disposable_workbench
+cargo test --locked -p medousa --lib checked_in_contract_artifacts_match_generation
+cargo test --locked --manifest-path apps/medousa-native/Cargo.toml invalidated_chart_drops_series_and_stops_monitor
+```
+
+The loopback test mounts the production Data routes, drives them through the Rust SDK, and invokes the same typed Bot adapter against the same disposable service. It supplies identities at the authenticated middleware and turn-admission seams; it doesn't exercise credential pairing, model inference, or the Native window compositor.

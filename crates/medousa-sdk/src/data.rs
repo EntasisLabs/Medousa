@@ -38,6 +38,40 @@ impl DataApi<'_> {
     pub async fn cancel(&self, request: &DataCancelRequest) -> Result<DataChanged, SdkError> {
         self.post(ops::DATA_CANCEL_POST.path, request).await
     }
+    pub async fn set_agent_grant(&self, req: &DataAgentGrant) -> Result<DataChanged, SdkError> {
+        self.post(ops::DATA_AGENT_GRANT_POST.path, req).await
+    }
+    pub async fn saved_queries(
+        &self,
+        req: &DataConnectionRequest,
+    ) -> Result<DataSavedQueries, SdkError> {
+        self.post(ops::DATA_SAVED_QUERIES_POST.path, req).await
+    }
+    pub async fn save_weekly(
+        &self,
+        req: &DataConnectionRequest,
+    ) -> Result<DataSavedQuery, SdkError> {
+        let body = serde_json::to_value(req).map_err(|e| SdkError::Serde(e.to_string()))?;
+        decode(
+            self.0
+                .transport()
+                .put_json(self.0.base_url(), ops::DATA_SAVED_QUERIES_PUT.path, body)
+                .await?,
+        )
+        .await
+    }
+    pub async fn reload_fixture(
+        &self,
+        req: &DataConnectionRequest,
+    ) -> Result<DataChanged, SdkError> {
+        self.post(ops::DATA_RELOAD_FIXTURE_POST.path, req).await
+    }
+    pub async fn refresh_chart(&self, req: &DataChartRefresh) -> Result<DataChart, SdkError> {
+        self.post(ops::DATA_CHART_REFRESH_POST.path, req).await
+    }
+    pub async fn check_chart(&self, req: &DataChartCheck) -> Result<DataChanged, SdkError> {
+        self.post(ops::DATA_CHART_CHECK_POST.path, req).await
+    }
     async fn post<T: DeserializeOwned>(
         &self,
         path: &str,

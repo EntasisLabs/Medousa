@@ -127,6 +127,12 @@ impl Auxiliary {
                     Command::Peers(c)=>Ok(Update::Peers(crate::peers::execute(&client,c).await)),
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
                     Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
+                    Command::Data(crate::data::Command::MonitorChart { run_id, check, stop }) => {
+                        if crate::data::monitor_chart(&client, check, stop).await {
+                            let _ = updates.send(Update::Data(crate::data::Update::ChartInvalidated(run_id)));
+                        }
+                        return;
+                    }
                     Command::Data(c)=>Ok(Update::Data(crate::data::execute(&client,c).await)),
                     Command::Calendar(c)=>Ok(Update::Calendar(crate::calendar::execute(&client,c).await)),
                     Command::Profile(c)=>Ok(Update::Profile(crate::profile::execute(&client,c).await)),
