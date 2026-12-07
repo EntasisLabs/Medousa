@@ -358,6 +358,7 @@ pub(super) fn resource_icon(resource: &Resource) -> Icon {
         }
         Resource::Create { .. } => Icon::PenTool,
         Resource::Review { .. } => Icon::CheckCheck,
+        Resource::Browser => Icon::Globe,
     }
 }
 
@@ -371,6 +372,7 @@ fn resource_name(resource: &Resource) -> &'static str {
         }
         Resource::Create { .. } => "Create",
         Resource::Review { .. } => "Review",
+        Resource::Browser => "Browser",
     }
 }
 

@@ -547,7 +547,9 @@ fn submit(world: &mut World, prompt: Prompt, value: String) {
             let title = value;
             dispatch(world, Command::Rename { session, title });
         }
-        Prompt::Web => crate::browser::open(world, &value),
+        Prompt::Web => {
+            crate::browser::open(world, &value);
+        }
     }
 }
 

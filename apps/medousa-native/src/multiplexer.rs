@@ -30,6 +30,7 @@ enum Local {
     Code(crate::code::Key),
     Create(String),
     Review(String),
+    Browser,
 }
 #[derive(Clone)]
 struct Item {
@@ -391,6 +392,15 @@ fn items(w: &World) -> Vec<Item> {
             dirty: false,
         });
     }
+    if let Some((title, entity)) = crate::browser::workspace_item(w) {
+        out.push(Item {
+            resource: Resource::Browser,
+            title,
+            entity,
+            local: Local::Browser,
+            dirty: false,
+        });
+    }
     out
 }
 #[cfg(test)]
@@ -441,6 +451,7 @@ fn surface(r: &Resource) -> SurfaceId {
         }
         Resource::Create { .. } => SurfaceId::Create,
         Resource::Review { .. } => SurfaceId::Reviews,
+        Resource::Browser => SurfaceId::Web,
     }
 }
 /// Pane header bars, polished with the titlebar's tab chips.
@@ -998,6 +1009,10 @@ fn restore_active(w: &mut World) {
     }
 }
 fn reopen(w: &mut World, r: &Resource) {
+    // The device browser is always here; it has no workshop to ask.
+    if *r == Resource::Browser {
+        return;
+    }
     let owner_id = match r {
         Resource::Chat { workshop_id, .. }
         | Resource::Terminal { workshop_id, .. }
@@ -1007,6 +1022,7 @@ fn reopen(w: &mut World, r: &Resource) {
         | Resource::UntitledCode { workshop_id, .. }
         | Resource::Create { workshop_id, .. }
         | Resource::Review { workshop_id, .. } => workshop_id,
+        Resource::Browser => return,
     };
     let target = surface(r);
     if target != SurfaceId::Chat && owner(w, target).as_deref() != Some(owner_id) {
@@ -1734,6 +1750,7 @@ fn kind_icon(r: &Resource) -> Icon {
         }
         Resource::Create { .. } => Icon::PenTool,
         Resource::Review { .. } => Icon::CheckCheck,
+        Resource::Browser => Icon::Globe,
     }
 }
 fn resource_owner(r: &Resource) -> &str {
@@ -1746,10 +1763,14 @@ fn resource_owner(r: &Resource) -> &str {
         | Resource::UntitledCode { workshop_id, .. }
         | Resource::Create { workshop_id, .. }
         | Resource::Review { workshop_id, .. } => workshop_id,
+        Resource::Browser => "",
     }
 }
 /// Where the pane runs, as Rex's host label: the owning workshop's name.
 fn owner_label(w: &World, r: &Resource) -> String {
+    if *r == Resource::Browser {
+        return "This device".into();
+    }
     crate::workshops::source_label(w, resource_owner(r))
 }
 /// An empty pane is a place to start, not a dead end.

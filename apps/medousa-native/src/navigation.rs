@@ -154,7 +154,7 @@ pub fn follow(world: &mut World, view: Entity, href: &str) {
         return;
     };
     if let Target::External(url) = target {
-        let _ = request_open_url(world, &url);
+        crate::browser::follow(world, &url);
         return;
     }
     let Some(owner) = owner else {

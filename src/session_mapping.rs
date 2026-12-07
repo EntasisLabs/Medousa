@@ -53,7 +53,10 @@ pub struct IngestSessionRuntimeConfig {
 impl IngestSessionRuntimeConfig {
     /// Load channel ingest defaults from wizard/TUI saved settings (`tui_defaults.json`).
     pub fn from_saved_defaults() -> Self {
-        let defaults = crate::session::load_tui_defaults();
+        Self::from_defaults(&crate::session::load_tui_defaults())
+    }
+
+    pub(crate) fn from_defaults(defaults: &crate::session::TuiDefaults) -> Self {
         let product = crate::load_product_config();
         let response_depth_mode = defaults
             .response_depth_mode
@@ -70,9 +73,10 @@ impl IngestSessionRuntimeConfig {
             .map(str::to_string)
             .unwrap_or_else(|| crate::reasoning_effort::REASONING_EFFORT_DEFAULT.to_string());
 
+        let main = crate::inference_profiles::main_target(defaults);
         Self {
-            draft_provider: crate::resolve_llm_provider(defaults.provider.as_deref()),
-            draft_model: crate::resolve_llm_model(defaults.model.as_deref()),
+            draft_provider: main.provider,
+            draft_model: main.model,
             response_depth_mode,
             reasoning_effort,
         }
@@ -631,6 +635,25 @@ pub fn load_session_context(session_id: &str, max_turns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_main_wins_over_legacy_model_and_changes_on_next_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for model in ["sol", "other"] {
+            let value = serde_json::json!({"provider":"medousa-local","model":"gemma","inference_profiles":{"main":{"provider":"openai-codex","model":model}}});
+            std::fs::write(&path, value.to_string()).unwrap();
+            let config = IngestSessionRuntimeConfig::from_defaults(
+                &crate::session::read_tui_defaults(&path).unwrap(),
+            );
+            assert_eq!(
+                (config.draft_provider.as_str(), config.draft_model.as_str()),
+                ("openai-codex", model)
+            );
+        }
+        std::fs::write(&path, "{").unwrap();
+        assert!(crate::session::read_tui_defaults(&path).is_err());
+    }
 
     #[test]
     fn test_parse_stop_regen_history_model_depth() {

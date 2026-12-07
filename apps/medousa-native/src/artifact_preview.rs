@@ -453,10 +453,7 @@ fn inline_occluded(world: &World) -> bool {
         .any(|e| !world.has::<Hidden>(*e))
 }
 
-#[cfg(any(
-    test,
-    all(target_os = "macos", feature = "macos-private-webkit-artifacts")
-))]
+#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
 fn popup_regions(world: &World, bounds: Rect) -> Vec<(Entity, Rect)> {
     layered_roots(world)
         .into_iter()
@@ -494,10 +491,7 @@ fn popup_regions(world: &World, bounds: Rect) -> Vec<(Entity, Rect)> {
         .collect()
 }
 
-#[cfg(any(
-    test,
-    all(target_os = "macos", feature = "macos-private-webkit-artifacts")
-))]
+#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
@@ -516,10 +510,7 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
             h: bottom - y,
         })
 }
-#[cfg(any(
-    test,
-    all(target_os = "macos", feature = "macos-private-webkit-artifacts")
-))]
+#[cfg(any(test, all(target_os = "macos", feature = "native-browser")))]
 fn transformed_rect(world: &World, e: Entity, rect: Rect) -> Rect {
     let Some(transform) = world.get::<Transform>(e) else {
         return rect;
@@ -555,9 +546,11 @@ fn inline_occlusions(world: &World, bounds: Rect) -> Vec<Rect> {
         .collect()
 }
 
-#[cfg(all(target_os = "macos", feature = "macos-private-webkit-artifacts"))]
+/// Popups painted as images above a native page: an artifact preview's, or
+/// the browser's.
+#[cfg(all(target_os = "macos", feature = "native-browser"))]
 #[path = "artifact_overlays.rs"]
-mod overlays;
+pub(crate) mod overlays;
 
 /// Never stored in ECS: platform views must stay on the event-loop thread.
 #[cfg(all(target_os = "macos", feature = "macos-private-webkit-artifacts"))]

@@ -53,9 +53,6 @@ pub struct DaemonDelegatedTaskExecutor {
     runtime: Arc<RuntimeComposition>,
     app_state: crate::daemon::state::AppState,
     local_device_id: String,
-    provider: String,
-    model: String,
-    response_depth_mode: String,
     max_tool_rounds: usize,
 }
 
@@ -64,9 +61,6 @@ impl DaemonDelegatedTaskExecutor {
         runtime: Arc<RuntimeComposition>,
         app_state: crate::daemon::state::AppState,
         local_device_id: impl Into<String>,
-        provider: impl Into<String>,
-        model: impl Into<String>,
-        response_depth_mode: impl Into<String>,
         max_tool_rounds: usize,
     ) -> Self {
         let local_device_id = local_device_id.into();
@@ -96,9 +90,6 @@ impl DaemonDelegatedTaskExecutor {
             runtime,
             app_state,
             local_device_id,
-            provider: provider.into(),
-            model: model.into(),
-            response_depth_mode: response_depth_mode.into(),
             max_tool_rounds: max_tool_rounds.max(1),
         }
     }
@@ -486,9 +477,13 @@ impl DelegatedTaskExecutor for DaemonDelegatedTaskExecutor {
             .worker
             .as_ref()
             .and_then(|worker| worker.model_hint.clone());
+        let config =
+            crate::daemon::ingest::workshop_runtime_config(&self.app_state.forge_execution)
+                .await
+                .map_err(|error| DelegatedTaskError::internal(error.to_string()))?;
         let (provider, model) = crate::agent_runtime::turn_worker::resolve_worker_llm_target(
-            &self.provider,
-            &self.model,
+            &config.draft_provider,
+            &config.draft_model,
             parsed_intent,
             stage_role.as_deref(),
             model_hint.as_deref(),
@@ -497,7 +492,7 @@ impl DelegatedTaskExecutor for DaemonDelegatedTaskExecutor {
             .worker
             .as_ref()
             .map(|worker| worker.parent.response_depth_mode.clone())
-            .unwrap_or_else(|| self.response_depth_mode.clone());
+            .unwrap_or(config.response_depth_mode);
         let max_tool_rounds = request
             .worker
             .as_ref()

@@ -22,7 +22,7 @@ fn last_session_path() -> PathBuf {
     medousa_data_dir().join("last_session")
 }
 
-fn tui_defaults_path() -> PathBuf {
+pub(crate) fn tui_defaults_path() -> PathBuf {
     medousa_data_dir().join("tui_defaults.json")
 }
 
@@ -83,13 +83,18 @@ pub fn save_last_session_id(session_id: &str) {
 }
 
 pub fn load_tui_defaults() -> TuiDefaults {
-    let path = tui_defaults_path();
-    let mut defaults = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<TuiDefaults>(&raw).ok())
-        .unwrap_or_default();
+    let mut defaults = read_tui_defaults(&tui_defaults_path()).unwrap_or_default();
     crate::inference_profiles::normalize_tui_defaults(&mut defaults);
     defaults
+}
+
+/// Admission distinguishes a fresh install from damaged or unreadable settings.
+pub(crate) fn read_tui_defaults(path: &std::path::Path) -> std::io::Result<TuiDefaults> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TuiDefaults::default()),
+        Err(error) => Err(error),
+    }
 }
 
 fn surreal_password_secret_path() -> PathBuf {
@@ -138,7 +143,12 @@ pub fn save_tui_defaults_merged(incoming: serde_json::Value) -> Result<TuiDefaul
         .map_err(|err| format!("invalid coding runtime preferences: {err}"))?
         .validate()?;
     }
-    let mut typed: TuiDefaults = serde_json::from_value(incoming.clone()).unwrap_or_default();
+    if !incoming.is_object() {
+        return Err("workshop settings must be a JSON object".into());
+    }
+    let mut typed: TuiDefaults = serde_json::from_value(incoming.clone()).map_err(|_| {
+        "invalid workshop settings; the existing settings were preserved".to_owned()
+    })?;
     crate::inference_profiles::normalize_tui_defaults(&mut typed);
     crate::inference_profiles::sync_top_level_from_main(&mut typed);
 

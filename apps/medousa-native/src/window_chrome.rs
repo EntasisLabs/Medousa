@@ -43,7 +43,8 @@ struct Chrome {
     tabs: Entity,
     fallback: Entity,
     destination: Entity,
-    documents: [Entity; 4],
+    /// Tab rows in the titlebar: Notes, Code, Artifacts, Terminal, Browser.
+    documents: [Entity; 5],
     caption: Entity,
 }
 
@@ -395,6 +396,29 @@ pub(crate) fn document_tabs(world: &mut World, strip: TabStripHandle, notes: boo
 pub(crate) fn terminal_tabs(world: &mut World, strip: TabStripHandle) {
     place_document_tabs(world, strip, 3);
 }
+/// The browser's tabs, up in the titlebar. False without a window host.
+pub(crate) fn browser_tabs(world: &mut World, strip: TabStripHandle) -> bool {
+    if world.resource::<Chrome>().is_none() {
+        return false;
+    }
+    place_document_tabs(world, strip, 4);
+    true
+}
+/// Gives the browser's tab row back to its own view, as a Workspace pane
+/// has no titlebar of its own. `row` is the height its strip had there.
+pub(crate) fn return_browser_tabs(world: &mut World, strip: TabStripHandle, row: f32) {
+    let bar = world.get::<Parent>(strip.scroll).unwrap().entity;
+    if world.get::<Parent>(bar).map(|p| p.entity) == Some(strip.root) {
+        return;
+    }
+    set_parent(world, bar, strip.root);
+    world.remove::<BandStrip>(bar);
+    world.remove::<WindowDrag>(bar);
+    world.remove::<Hidden>(strip.root);
+    if let Some(parent) = world.get::<Parent>(strip.root).map(|p| p.entity) {
+        world.get_mut::<Layout>(parent).unwrap().height = Size::Px(row);
+    }
+}
 /// The shrunken band's last layout while a rising pane tree is shown: what
 /// that tree's top-left header must leave clear.
 pub(crate) fn titlebar_overlay(world: &World) -> Option<Rect> {
@@ -648,10 +672,13 @@ pub fn polish(world: &mut World) {
         frame_wake(world).wake();
     }
     let active = crate::surfaces::active(world);
-    let destination_name = crate::surfaces::DESTINATIONS
-        .iter()
-        .find(|(id, _, _)| *id == active)
-        .map_or("Bot chat", |(_, _, name)| *name);
+    let destination_name = match active {
+        crate::surfaces::SurfaceId::Profile => "You",
+        _ => crate::surfaces::DESTINATIONS
+            .iter()
+            .find(|(id, _, _)| *id == active)
+            .map_or("Bot chat", |(_, _, name)| *name),
+    };
     let nav_name = match active {
         crate::surfaces::SurfaceId::Chat => "Chats",
         crate::surfaces::SurfaceId::Code => "Explorer",
@@ -704,7 +731,8 @@ pub fn polish(world: &mut World) {
                 0 => crate::surfaces::SurfaceId::Notes,
                 1 => crate::surfaces::SurfaceId::Code,
                 2 => crate::surfaces::SurfaceId::Artifacts,
-                _ => crate::surfaces::SurfaceId::Terminal,
+                3 => crate::surfaces::SurfaceId::Terminal,
+                _ => crate::surfaces::SurfaceId::Web,
             };
         let populated = children_of(world, host)
             .iter()
@@ -723,7 +751,7 @@ pub fn polish(world: &mut World) {
     );
     world.get_mut::<Label>(destination).unwrap().text =
         if expanded { "" } else { destination_name }.into();
-    let mut bars: Vec<_> = [tabs, documents[0], documents[1], documents[3]]
+    let mut bars: Vec<_> = [tabs, documents[0], documents[1], documents[3], documents[4]]
         .into_iter()
         .flat_map(|host| children_of(world, host))
         .collect();

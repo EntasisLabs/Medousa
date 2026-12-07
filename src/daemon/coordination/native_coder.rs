@@ -251,7 +251,7 @@ impl LocalPeerDispatcher {
         let saved_binding = binding.clone();
         let forge = self.state.forge.clone();
         let turn_id = binding.agent_session_id.clone();
-        let lease = self
+        let (lease, route) = self
             .state
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
@@ -269,11 +269,13 @@ impl LocalPeerDispatcher {
                     store.record_native_coder(&turn_id, &saved)?;
                     // Native custody is committed before a fast turn can finish.
                     store.record_peer(&saved_binding)?;
+                    let (handoff, route) = store
+                        .handoff_with_route(&saved.channel, &saved.assignment_id)?
+                        .unzip();
                     crate::session_catalog::ensure_named_session_for_profile(
                         saved.execution_session.session_id.as_str(),
                         Some(
-                            store
-                                .handoff(&saved.channel, &saved.assignment_id)?
+                            handoff
                                 .and_then(|handoff| handoff.session_title)
                                 .or_else(|| {
                                     crate::session_history::display_name(
@@ -285,7 +287,7 @@ impl LocalPeerDispatcher {
                         &saved.owner_principal_id,
                     )
                     .map_err(anyhow::Error::msg)?;
-                    Ok(lease)
+                    Ok((lease, route.flatten()))
                 })())
             })
             .await??;
@@ -294,11 +296,24 @@ impl LocalPeerDispatcher {
             .unwrap_or_else(|e| e.into_inner())
             .insert(binding.agent_session_id.clone(), lease);
         let launch = async {
-            let config = super::super::ingest::resolve_session_runtime_config(
-                &self.state,
-                request.owner_session.session_id.as_str(),
-            )
-            .await;
+            let (config, stages) = match route {
+                Some(route) => (
+                    crate::session_mapping::IngestSessionRuntimeConfig {
+                        draft_provider: route.provider,
+                        draft_model: route.model,
+                        response_depth_mode: route.response_depth_mode,
+                        reasoning_effort: route.reasoning_effort,
+                    },
+                    Some(route.stage_routing),
+                ),
+                None => (
+                    super::super::ingest::resolve_session_runtime_config(
+                        &self.state,
+                        request.owner_session.session_id.as_str(),
+                    ).await?,
+                    None,
+                ),
+            };
             prompt.push_str(concat!(
                 "\n\nNative assignment execution policy: complete this work in the current admitted Coder turn. ",
                 "Do not spawn child workers or use turn.begin_work; their assignment grant is not inherited. ",
@@ -325,6 +340,9 @@ impl LocalPeerDispatcher {
                     )
                 })
                 .await?;
+            if let Some(stages) = stages {
+                turn.stage_routing = stages;
+            }
             turn.persist_user_turn = false;
             turn.identity_user_id = Some(request.owner_principal_id.clone());
             turn.agent_mode = Some(medousa_types::AgentModeId::Coder);

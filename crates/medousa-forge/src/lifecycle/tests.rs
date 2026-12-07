@@ -563,6 +563,46 @@ fn wrong_owner_or_forged_review_coordinates_cannot_mutate_the_undertaking() {
 }
 
 #[test]
+fn returned_assignment_can_prepare_its_changes_for_owner_review() {
+    for mode in [WorkspaceMode::Isolated, WorkspaceMode::AttachedCheckout] {
+        let fx = fixture(mode);
+        let (item, lease) = fx
+            .forge
+            .begin_workspace_attempt(
+                &fx.item.id,
+                ExecutorDescriptor {
+                    kind: "acp-codex".into(),
+                    detail: json!({}),
+                },
+                None,
+                &actor(),
+            )
+            .unwrap();
+        let file = item
+            .workspace_environment()
+            .unwrap()
+            .worktree
+            .join("hello.txt");
+        std::fs::write(&file, "delivered change\n").unwrap();
+        let returned = fx.forge.return_attempt(&lease, &actor()).unwrap();
+        assert_eq!(returned.state, WorkState::Ready);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "delivered change\n");
+        let review = prepare_merge(
+            &fx.forge,
+            "owner",
+            &actor(),
+            ProjectPrepareMergeInput {
+                work_id: item.id.to_string(),
+                ack_risks: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(review.state, WorkState::AwaitingReview);
+        assert!(review.review_decisions.is_empty());
+    }
+}
+
+#[test]
 fn preparation_never_takes_a_running_coder_lease_and_can_complete_the_ui_lease() {
     for kind in ["medousa-coder", "codex", "human"] {
         let fx = fixture(WorkspaceMode::Isolated);

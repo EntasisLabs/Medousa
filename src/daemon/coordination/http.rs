@@ -105,15 +105,16 @@ async fn decide(
     approved: bool,
 ) -> Result<Json<PeerProposalActionResponse>, HttpError> {
     let (channel_id, proposal_id) = ids;
-    host()?
-        .decide_proposal(
-            &principal,
-            channel(channel_id)?,
-            proposal_id.clone(),
-            approved,
-        )
-        .await
-        .map_err(conflict)?;
+    let host = host()?;
+    let channel = channel(channel_id)?;
+    if approved {
+        host.decide_proposal(&principal, channel, proposal_id.clone(), true)
+            .await
+    } else {
+        host.refuse_proposal(&principal, channel, proposal_id.clone())
+            .await
+    }
+    .map_err(conflict)?;
     Ok(Json(PeerProposalActionResponse {
         proposal_id,
         binding: None,

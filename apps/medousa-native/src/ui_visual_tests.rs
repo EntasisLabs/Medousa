@@ -1326,7 +1326,7 @@ fn icon_buttons_are_one_square_shape_with_a_centred_glyph() {
             assert_eq!((l.w, l.h), (visual::ACTION_ICON, visual::ACTION_ICON));
             let name = w.get::<Semantics>(root).and_then(|s| s.name.as_deref());
             if r.w >= 24. && name != Some("Send message") {
-                let size = if name == Some("Customize navigation") {
+                let size = if matches!(name, Some("Customize navigation" | "Your profile")) {
                     crate::surfaces::NAV_TARGET
                 } else {
                     visual::ACTION_SIZE
@@ -1832,7 +1832,13 @@ pub(crate) fn render_dark(app: &mut App, name: &str) {
     render_sized(app, name, 1200, 800);
 }
 pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
-    app.world_mut().insert_resource(Viewport::new(width as f32, height as f32));
+    render_sized_as(app, name, width, height, true);
+}
+
+/// [`render_sized`] in a dark or light system appearance.
+pub(crate) fn render_sized_as(app: &mut App, name: &str, width: u32, height: u32, dark: bool) {
+    app.world_mut()
+        .insert_resource(Viewport::new(width as f32, height as f32));
     app.world_mut()
         .insert_resource(rndr_ui::InteractionMotion::snap());
     app.world_mut()
@@ -1840,7 +1846,7 @@ pub(crate) fn render_sized(app: &mut App, name: &str, width: u32, height: u32) {
     publish_system_appearance(
         app.world_mut(),
         SystemAppearance {
-            dark: Some(true),
+            dark: Some(dark),
             ..Default::default()
         },
     );
@@ -2083,7 +2089,13 @@ fn message_menu_visual_acceptance() {
     }
     assert_eq!(
         labels(app.world()),
-        ["Open link", "Copy link", "Copy message", "Fork from here"]
+        [
+            "Open link",
+            "Open in default browser",
+            "Copy link",
+            "Copy message",
+            "Fork from here"
+        ]
     );
     let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
         exporter
@@ -2103,4 +2115,67 @@ fn message_menu_visual_acceptance() {
     let sent = std::iter::from_fn(|| rx.try_recv().ok())
         .any(|r| matches!(r.command, Command::Fork(session, Some(2)) if session == "menu"));
     assert!(sent);
+}
+
+#[test]
+#[ignore = "GitHub pull requests in Reviews: Parley/GPU visual acceptance"]
+fn native_pull_request_visual_acceptance() {
+    use crate::reviews::tests as reviews;
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    for (width, lens, name, pushed) in [
+        (1200, None, "summary-wide", false),
+        (1200, Some("changes"), "changes-wide", false),
+        (1200, Some("checks"), "checks-wide", false),
+        (760, None, "summary-narrow", false),
+        (1200, Some("changes"), "since-changes-wide", true),
+        (1200, Some("viewed"), "viewed-changes-wide", false),
+        (1200, Some("tabs"), "tabs-wide", false),
+        (760, Some("tabs"), "tabs-narrow", false),
+        (1440, Some("beside"), "beside-wide", false),
+    ] {
+        let (mut app, _rx) = fixture();
+        let engine: Arc<dyn TextEngine> = Arc::new(rndr_render::ParleyText::new());
+        app.world_mut().insert_resource(engine);
+        app.world_mut()
+            .insert_resource(Viewport::new(width as f32, 850.));
+        publish_system_appearance(
+            app.world_mut(),
+            SystemAppearance {
+                dark: Some(true),
+                ..Default::default()
+            },
+        );
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Reviews);
+        crate::reviews::take_commands(app.world_mut());
+        reviews::seed_visual(app.world_mut(), false, false);
+        reviews::hosted_world(app.world_mut());
+        reviews::open_pull_request(app.world_mut());
+        if pushed {
+            reviews::push_again(app.world_mut());
+        }
+        if lens == Some("viewed") {
+            reviews::view_first_file(app.world_mut());
+        } else if lens == Some("tabs") || lens == Some("beside") {
+            reviews::open_second_tab(app.world_mut(), lens == Some("beside"));
+        } else if let Some(lens) = lens {
+            reviews::show_lens(app.world_mut(), lens);
+        }
+        for _ in 0..4 {
+            rndr_paint::frame(&mut app);
+        }
+        let (_, image) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+            exporter
+                .render_frame(Some(world), frame, width, 850, 1.)
+                .unwrap()
+        });
+        image::save_buffer(
+            format!("verification/native-pull-request-{name}.png"),
+            &image.rgba,
+            image.width,
+            image.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
 }

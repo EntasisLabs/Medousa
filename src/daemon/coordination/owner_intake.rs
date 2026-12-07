@@ -200,10 +200,13 @@ impl LocalPeerDispatcher {
         let profile = actor(principal)?;
         let saved_channel = channel.clone();
         let assignment_id = assignment_id.to_string();
+        let forge = self.state.forge.clone();
         let receipt = self
             .stored(move |store| {
                 store.require_owner(&saved_channel, &profile)?;
-                store.receipt(&saved_channel, &assignment_id)
+                let receipt = store.receipt(&saved_channel, &assignment_id)?;
+                super::settle_completed_peer(&forge, store, &receipt)?;
+                Ok(receipt)
             })
             .await?;
         let event_receipt = receipt.clone();

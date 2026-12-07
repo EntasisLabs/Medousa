@@ -488,8 +488,18 @@ async fn dispatch_daemon_wake(state: crate::daemon::state::AppState, wake: Proce
         }
         return;
     }
-    let config =
-        crate::daemon::ingest::resolve_session_runtime_config(&state, &wake.session_id).await;
+    let config = match crate::daemon::ingest::resolve_session_runtime_config(
+        &state,
+        &wake.session_id,
+    )
+    .await
+    {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, handle = %wake.handle, "process wake model settings unavailable");
+            return;
+        }
+    };
     let mut request = crate::session_mapping::build_interactive_turn_request_for_ingest(
         &wake.session_id,
         wake.prompt.clone(),

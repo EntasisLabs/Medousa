@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use locus_core_rs::{ContextQueryService, NodeStore, SemanticIndexStore, SttpNode};
+use locus_core_rs::{ContextQueryService, NodeQuery, NodeStore, SemanticIndexStore, SttpNode};
 use serde_json::{Value, json};
 use stasis::ports::outbound::memory::memory_context_reader::MemoryContextReader;
 use stasis::ports::outbound::memory::memory_models::{
@@ -152,11 +152,8 @@ impl LocusService {
                 "sync_key is required".to_string(),
             ));
         }
-        let node = self
-            .list_sttp_nodes(None, 200)
+        let node = find_node(self.locus_store.as_ref(), sync_key)
             .await?
-            .into_iter()
-            .find(|node| node.sync_key == sync_key)
             .ok_or_else(|| {
                 LocusServiceError::NotFound(format!("locus node not found: {sync_key}"))
             })?;
@@ -264,6 +261,49 @@ fn summary_from_node(node: &SttpNode) -> LocusNodeSummary {
     }
 }
 
+/// How many nodes each step back through the store reads.
+const FIND_PAGE: usize = 500;
+
+/// The node with `sync_key`, however old: the store has no lookup by key,
+/// so this reads back through it newest first, a page at a time.
+async fn find_node(
+    store: &dyn NodeStore,
+    sync_key: &str,
+) -> Result<Option<SttpNode>, LocusServiceError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut to_utc = None;
+    loop {
+        let page = store
+            .query_nodes_async(NodeQuery {
+                limit: FIND_PAGE,
+                to_utc,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| LocusServiceError::Internal(error.to_string()))?;
+        let full = page.len() >= FIND_PAGE;
+        // A page ends at its oldest moment, which the next one starts at
+        // again: count only what's new, so a page all from one moment ends.
+        let mut fresh = false;
+        let mut oldest = None;
+        for node in page {
+            if node.sync_key == sync_key {
+                return Ok(Some(node));
+            }
+            oldest = Some(
+                oldest.map_or(node.timestamp, |t: chrono::DateTime<chrono::Utc>| {
+                    t.min(node.timestamp)
+                }),
+            );
+            fresh |= seen.insert(node.sync_key);
+        }
+        if !full || !fresh {
+            return Ok(None);
+        }
+        to_utc = oldest;
+    }
+}
+
 fn summary_from_memory_node(
     node: &stasis::ports::outbound::memory::memory_models::MemoryNode,
 ) -> LocusNodeSummary {
@@ -315,4 +355,57 @@ pub fn sttp_node_to_json(node: &SttpNode) -> Value {
         "user_avec": avec_to_json(node.user_avec),
         "model_avec": avec_to_json(node.model_avec),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone, Utc};
+    use locus_core_rs::{AvecState, InMemoryNodeStore};
+
+    fn node(key: &str, minutes: i64) -> SttpNode {
+        let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap() + Duration::minutes(minutes);
+        SttpNode {
+            raw: format!("raw {key}"),
+            session_id: "s".into(),
+            tier: "raw".into(),
+            timestamp: at,
+            compression_depth: 0,
+            parent_node_id: None,
+            sync_key: key.into(),
+            updated_at: at,
+            source_metadata: None,
+            context_summary: None,
+            semantic_tags: None,
+            semantic_links: None,
+            embedding: None,
+            embedding_model: None,
+            embedding_dimensions: None,
+            embedded_at: None,
+            user_avec: AvecState::default(),
+            model_avec: AvecState::default(),
+            compression_avec: None,
+            rho: 0.,
+            kappa: 0.,
+            psi: 0.,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_is_found_however_old() {
+        let store = InMemoryNodeStore::new();
+        let total = FIND_PAGE * 2 + 30;
+        for k in 0..total {
+            // Pairs share a moment, so pages meet partway through one.
+            store
+                .upsert_node_async(node(&format!("k{k}"), (k / 2) as i64))
+                .await
+                .unwrap();
+        }
+        let oldest = find_node(&store, "k0").await.unwrap().expect("the oldest");
+        assert_eq!(oldest.raw, "raw k0");
+        let newest = find_node(&store, &format!("k{}", total - 1)).await.unwrap();
+        assert!(newest.is_some());
+        assert!(find_node(&store, "missing").await.unwrap().is_none());
+    }
 }

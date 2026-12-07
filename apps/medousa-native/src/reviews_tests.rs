@@ -1,5 +1,6 @@
 use super::*;
 use medousa_sdk::HttpTransport;
+use rndr_core::motion::Prop;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -645,9 +646,10 @@ pub(crate) fn seed_visual(w: &mut World, changes: bool, confirm: bool) {
         {"path":"tests/contracts.rs","lines_added":405,"lines_removed":0}
     ]);
     s.items = vec![
-        json!({"id":"work","title":"Terminal integration","human_phase":"review","state":"sealed"}),
-        json!({"id":"next","title":"Composer attachment handling","human_phase":"work","state":"running"}),
-        json!({"id":"done","title":"Chat navigation polish","human_phase":"complete","state":"applied"}),
+        json!({"id":"work","title":"Terminal integration","human_phase":"review","state":"sealed","updated_at":chrono::Utc::now().to_rfc3339()}),
+        json!({"id":"fix","title":"Daemon restart reconnect","human_phase":"needs_attention","state":"sealed","updated_at":chrono::Utc::now().to_rfc3339()}),
+        json!({"id":"next","title":"Composer attachment handling","human_phase":"work","state":"running","updated_at":(chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339()}),
+        json!({"id":"done","title":"Chat navigation polish","human_phase":"complete","state":"applied","updated_at":"2026-11-02T09:00:00Z"}),
     ];
     s.changes = changes;
     if changes {
@@ -1210,6 +1212,7 @@ fn reviews_and_files_have_their_own_menus() {
     let items = [
         "Collapse",
         "Open in Code",
+        "Ask Medousa about this file",
         "Copy path",
         "Restore before this change…",
     ];
@@ -1220,12 +1223,22 @@ fn reviews_and_files_have_their_own_menus() {
     for _ in 0..4 {
         a.update();
     }
+    // In progress is folded until opened.
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.toggled.insert("In progress".into());
+    s.redraw = true;
+    for _ in 0..4 {
+        a.update();
+    }
     let at = middle(
         a.world(),
         labelled(a.world(), "Composer attachment handling"),
     );
     right_click(&mut a, at);
-    assert_eq!(labels(a.world()), ["Open", "Copy title"]);
+    assert_eq!(
+        labels(a.world()),
+        ["Open", "Open in new tab", "Open beside", "Copy title"]
+    );
     pick(&mut a, "Open");
     let s = a.world().resource::<State>().unwrap();
     assert_eq!(s.work.as_deref(), Some("next"));
@@ -1260,4 +1273,868 @@ fn comments_can_be_copied_and_resolved() {
 fn file_menu_visual_acceptance() {
     let mut a = menu_app();
     crate::menus::tests::render(&mut a, "review-menu", |w| labelled(w, "main.rs"));
+}
+#[test]
+fn filter_and_approval_target_are_quiet_menus() {
+    use crate::menus::tests::{labels, pick};
+    let mut a = menu_app();
+    let open = |a: &mut App, action: Action| {
+        a.world_mut()
+            .resource_mut::<State>()
+            .unwrap()
+            .actions
+            .insert(7, action);
+        assert!(super::action(a.world_mut(), &HostIntent::Command(7)));
+        for _ in 0..4 {
+            a.update();
+        }
+    };
+    open(&mut a, Action::FilterMenu);
+    assert!(labels(a.world()).ends_with(&[
+        "All reviews".into(),
+        "Active".into(),
+        "Reviewed".into()
+    ]));
+    pick(&mut a, "Reviewed");
+    assert_eq!(a.world().resource::<State>().unwrap().filter, 2);
+    // Choosing where an approval lands asks nothing of Forge.
+    let s = a.world_mut().resource_mut::<State>().unwrap();
+    s.changes = false;
+    s.file = None;
+    s.redraw = true;
+    for _ in 0..4 {
+        a.update();
+    }
+    open(&mut a, Action::StrategyMenu);
+    pick(&mut a, "Apply to starting branch");
+    assert!(a.world().resource::<State>().unwrap().strategy);
+    open(&mut a, Action::StrategyMenu);
+    pick(&mut a, "Apply to starting branch");
+    assert!(
+        a.world().resource::<State>().unwrap().strategy,
+        "picking the current choice keeps it"
+    );
+    assert!(take_commands(a.world_mut()).is_empty());
+}
+
+pub(crate) fn pull_request(id: u64, title: &str) -> Value {
+    json!({
+        "reference": {"provider_id":"github","host":"github.com","repository":"entasis/medousa","native_id": id.to_string()},
+        "url": format!("https://github.com/entasis/medousa/pull/{id}"),
+        "title": title, "body": "Moves the review queue onto RNDR rows.\n\n## What changed\n\n- **Queue:** one line per review, with what's waiting on you first.\n- **Decisions:** a composer-shaped card with `Approve` at its edge.\n\nSee #40 for the earlier pass.",
+        "author": "octocat", "state": "open", "native_state": "OPEN",
+        "base_branch": "main", "head_branch": "native-reviews",
+        "base_revision": "base", "head_revision": format!("head{id}"),
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "additions": 120, "deletions": 14, "changed_files": 2,
+        "actions": ["comment","approve","request_changes","merge","close","draft"],
+        "requested_reviewers": ["theelevators"], "merge_methods": ["squash","merge"]
+    })
+}
+fn hosted_command(w: &mut World, pick: fn(&Kind) -> bool) -> Command {
+    take_commands(w)
+        .into_iter()
+        .find(|c| pick(&c.kind))
+        .expect("hosted command")
+}
+fn read_op(c: &Command) -> &'static str {
+    match &c.kind {
+        Kind::HostedRead { query } => query.request.name(),
+        _ => "",
+    }
+}
+fn answer(w: &mut World, command: Command, result: Value) {
+    apply(
+        w,
+        Update {
+            command,
+            result: Ok(result),
+        },
+    );
+}
+/// Reviews with GitHub found, signed in, and an inbox of two.
+pub(crate) fn hosted_world(w: &mut World) {
+    let s = w.resource_mut::<State>().unwrap();
+    s.loaded = true;
+    s.hosted.setup_pending = None;
+    hosted::setup(s);
+    let setup = hosted_command(w, |k| matches!(k, Kind::HostedSetup));
+    answer(
+        w,
+        setup,
+        json!({"provider":{"protocol_version":1,"id":"github","label":"GitHub","hosts":["github.com"],"operations":["inbox","get","files","diff","checks","discussion","comment","submit_review"]},"connection":"conn_a"}),
+    );
+    let inbox = hosted_command(w, |k| matches!(k, Kind::HostedRead { .. }));
+    assert_eq!(read_op(&inbox), "inbox");
+    let Kind::HostedRead { query } = &inbox.kind else {
+        unreachable!()
+    };
+    assert_eq!(query.connection_id.as_deref(), Some("conn_a"));
+    answer(
+        w,
+        inbox,
+        json!({"kind":"reviews","reviews":[pull_request(41, "Native reviews polish"), pull_request(42, "GitHub in Accounts")],"next_cursor":"page2"}),
+    );
+}
+/// Open #41 and answer its first reads.
+pub(crate) fn open_pull_request(w: &mut World) {
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    w.resource_mut::<State>()
+        .unwrap()
+        .actions
+        .insert(7, Action::HostedOpen(key));
+    assert!(action(w, &HostIntent::Command(7)));
+    // Reading the pull request comes first; its files and checks follow.
+    let first = take_commands(w);
+    assert!(
+        first.iter().all(|c| read_op(c) == "get"),
+        "files wait for the head revision"
+    );
+    for c in first {
+        let result = json!({"kind":"review","review":pull_request(41, "Native reviews polish")});
+        answer(w, c, result);
+    }
+    for c in take_commands(w) {
+        let result = match read_op(&c) {
+            "files" => json!({"kind":"files","files":[
+                {"path":"apps/medousa-native/src/reviews_view.rs","previous_path":null,"status":"modified","additions":110,"deletions":12},
+                {"path":"docs/guides/reviews.md","previous_path":null,"status":"modified","additions":10,"deletions":2}
+            ],"next_cursor":null}),
+            "checks" => json!({"kind":"checks","checks":[
+                {"id":"1","name":"clippy","status":"completed","conclusion":"success","url":"https://github.com/entasis/medousa/runs/1"},
+                {"id":"2","name":"native tests","status":"in_progress","conclusion":null,"url":null}
+            ],"next_cursor":null}),
+            _ => continue,
+        };
+        answer(w, c, result);
+    }
+}
+
+#[test]
+fn provider_patches_keep_their_line_numbers() {
+    let v = hosted::hunks("@@ -3,2 +3,3 @@ fn main\n keep\n-old\n+new\n+added\n\\ No newline");
+    let lines = v["hunks"][0]["lines"].as_array().unwrap();
+    assert_eq!(v["hunks"][0]["new_count"], 3);
+    let numbers: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            (
+                l["kind"].as_str().unwrap(),
+                l["old_line"].as_u64(),
+                l["new_line"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            ("context", Some(3), Some(3)),
+            ("deletion", Some(4), None),
+            ("addition", None, Some(4)),
+            ("addition", None, Some(5)),
+        ]
+    );
+}
+
+#[test]
+fn pull_requests_list_under_forge_and_links_open_them() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    let labels: Vec<_> = w
+        .query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect();
+    // Both ask for your review, so they lead the queue rather than its GitHub group.
+    assert!(labels.iter().any(|l| l == "Up next  2"), "{labels:?}");
+    assert!(labels.iter().any(|l| l.ends_with("GitHub  0")));
+    assert!(labels.iter().any(|l| l == "Native reviews polish"));
+    act(&mut w, Action::HostedMore);
+    let more = hosted_command(&mut w, |k| matches!(k, Kind::HostedRead { .. }));
+    let Kind::HostedRead { query } = &more.kind else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&query.request, medousa_types::ReviewProviderOperation::Inbox { cursor: Some(c), .. } if c == "page2")
+    );
+    // A pasted link resolves; owner/name lists that repository.
+    let s = w.resource::<State>().unwrap();
+    assert!(matches!(
+        hosted::lookup_kind(s, "https://github.com/entasis/medousa/pull/9"),
+        Some(hosted::Lookup::Url(_))
+    ));
+    assert!(matches!(
+        hosted::lookup_kind(s, "entasis/medousa"),
+        Some(hosted::Lookup::Repository(_))
+    ));
+    assert!(hosted::lookup_kind(s, "terminal lifecycle").is_none());
+    assert!(hosted::lookup_kind(s, "https://example.com/a/b").is_none());
+}
+
+#[test]
+fn opening_a_pull_request_reads_it_and_sets_forge_aside() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert!(s.work.is_none() && s.review.is_null());
+    assert_eq!(s.hosted.files.as_ref().unwrap().len(), 2);
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "1 running")
+    );
+    // A file's diff loads when it opens.
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    act(&mut w, Action::HostedFile("docs/guides/reviews.md".into()));
+    let diff = hosted_command(&mut w, |k| matches!(k, Kind::HostedRead { .. }));
+    assert_eq!(read_op(&diff), "diff");
+    answer(
+        &mut w,
+        diff,
+        json!({"kind":"diff","path":"docs/guides/reviews.md","patch":"@@ -1 +1 @@\n-old\n+new","message":null}),
+    );
+    assert!(
+        w.query::<Semantics>()
+            .iter()
+            .any(|(_, s)| s.name.as_deref() == Some("Changes to docs/guides/reviews.md"))
+    );
+    // Opening Forge work again closes the pull request.
+    act(&mut w, Action::Open("work".into()));
+    assert!(w.resource::<State>().unwrap().hosted.open.is_none());
+}
+
+#[test]
+fn answers_are_confirmed_sent_once_and_keep_their_words_on_failure() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    act(&mut w, Action::HostedAsk(hosted::Write::RequestChanges));
+    let s = w.resource::<State>().unwrap();
+    assert!(s.hosted.confirm.is_none(), "a change request needs words");
+    body(&mut w, "Split the view from the state.");
+    act(&mut w, Action::HostedAsk(hosted::Write::RequestChanges));
+    assert!(take_commands(&mut w).is_empty(), "asking writes nothing");
+    act(&mut w, Action::HostedSend);
+    let write = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    let Kind::HostedWrite { mutation, .. } = &write.kind else {
+        unreachable!()
+    };
+    let request = serde_json::to_value(&mutation.request).unwrap();
+    assert_eq!(request["operation"], "submit_review");
+    assert_eq!(request["decision"], "request_changes");
+    assert_eq!(request["revision"], "head41");
+    assert_eq!(request["body"], "Split the view from the state.");
+    // While it is out, nothing else is sent.
+    act(&mut w, Action::HostedAsk(hosted::Write::Approve));
+    act(&mut w, Action::HostedSend);
+    assert!(
+        take_commands(&mut w)
+            .iter()
+            .all(|c| !matches!(c.kind, Kind::HostedWrite { .. }))
+    );
+    apply(
+        &mut w,
+        Update {
+            command: write,
+            result: Err("Pull request head changed".into()),
+        },
+    );
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.hosted.message, "Pull request head changed");
+    assert_eq!(s.draft.body, "Split the view from the state.");
+    assert!(s.hosted.writing.is_none());
+}
+/// For pictures: switch the open pull request to a lens, with a diff open.
+pub(crate) fn show_lens(w: &mut World, lens: &str) {
+    let lens = match lens {
+        "changes" => hosted::Lens::Changes,
+        "checks" => hosted::Lens::Checks,
+        _ => hosted::Lens::Discussion,
+    };
+    act(w, Action::HostedLens(lens));
+    if lens == hosted::Lens::Changes {
+        act(
+            w,
+            Action::HostedFile("apps/medousa-native/src/reviews_view.rs".into()),
+        );
+        let diff = hosted_command(w, |k| matches!(k, Kind::HostedRead { .. }));
+        let patch = format!(
+            "@@ -10,3 +10,12 @@ fn render\n context();\n-old_row();\n{}",
+            (1..=10)
+                .map(|i| format!("+let row_{i} = nav(w, q, s, title, meta);\n"))
+                .collect::<String>()
+        );
+        answer(
+            w,
+            diff,
+            json!({"kind":"diff","path":"apps/medousa-native/src/reviews_view.rs","patch":patch,"message":null}),
+        );
+    }
+}
+
+#[test]
+fn merging_and_closing_are_confirmed_and_bound_to_the_read_revision() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    for (write, operation, field, value) in [
+        (hosted::Write::Merge("squash"), "merge", "method", "squash"),
+        (hosted::Write::State("close"), "set_state", "state", "close"),
+    ] {
+        act(&mut w, Action::HostedAsk(write));
+        assert!(take_commands(&mut w).is_empty());
+        act(&mut w, Action::HostedSend);
+        let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+        let Kind::HostedWrite { mutation, .. } = &sent.kind else {
+            unreachable!()
+        };
+        let request = serde_json::to_value(&mutation.request).unwrap();
+        assert_eq!(request["operation"], operation);
+        assert_eq!(request[field], value);
+        if operation == "merge" {
+            assert_eq!(request["revision"], "head41");
+        }
+        answer(&mut w, sent, json!({"kind":"updated","message":"Merged."}));
+        // Success reads the pull request again rather than guessing its state.
+        let reads: Vec<_> = take_commands(&mut w);
+        assert!(reads.iter().any(|c| read_op(c) == "get"));
+    }
+}
+
+#[test]
+fn a_list_that_fails_says_so_instead_of_loading() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    let key = "github|github.com|entasis/medousa|42".to_owned();
+    act(&mut w, Action::HostedOpen(key));
+    let get = take_commands(&mut w).pop().unwrap();
+    answer(
+        &mut w,
+        get,
+        json!({"kind":"review","review":pull_request(42, "GitHub in Accounts")}),
+    );
+    for c in take_commands(&mut w) {
+        let Kind::HostedRead { query } = &c.kind else {
+            continue;
+        };
+        // Asked at the head the pull request reported, not the listing's.
+        if let medousa_types::ReviewProviderOperation::Checks { revision, .. } = &query.request {
+            assert_eq!(revision, "head42");
+        }
+        apply(
+            &mut w,
+            Update {
+                command: c,
+                result: Err("Invalid review revision.".into()),
+            },
+        );
+    }
+    let labels: Vec<_> = w
+        .query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect();
+    assert!(labels.iter().any(|l| l == "Checks unavailable"));
+    assert!(!labels.iter().any(|l| l == "Loading checks…"));
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text.starts_with("Couldn't read the changed files."))
+    );
+}
+
+#[test]
+fn a_decision_opens_the_next_review_but_a_comment_stays() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let open = |w: &World| w.resource::<State>().unwrap().hosted.open_key();
+    body(&mut w, "Looks right.");
+    act(&mut w, Action::HostedAsk(hosted::Write::Comment));
+    act(&mut w, Action::HostedSend);
+    let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    answer(
+        &mut w,
+        sent,
+        json!({"kind":"updated","message":"Commented."}),
+    );
+    take_commands(&mut w);
+    assert!(
+        open(&w).unwrap().ends_with("|41"),
+        "a comment keeps you here"
+    );
+    act(&mut w, Action::HostedAsk(hosted::Write::Approve));
+    act(&mut w, Action::HostedSend);
+    let sent = hosted_command(&mut w, |k| matches!(k, Kind::HostedWrite { .. }));
+    answer(
+        &mut w,
+        sent,
+        json!({"kind":"updated","message":"Approved."}),
+    );
+    assert!(open(&w).unwrap().ends_with("|42"), "approving moves on");
+    assert!(w.resource::<State>().unwrap().advanced);
+    assert!(
+        w.query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "Sent. This is the next review waiting on you.")
+    );
+    // Choosing a review yourself clears the note.
+    act(
+        &mut w,
+        Action::HostedOpen("github|github.com|entasis/medousa|41".into()),
+    );
+    assert!(!w.resource::<State>().unwrap().advanced);
+}
+fn texts(w: &World) -> Vec<String> {
+    w.query::<Label>()
+        .iter()
+        .map(|(_, l)| l.text.clone())
+        .collect()
+}
+fn read_review(w: &mut World, v: Value) {
+    let serial = w.resource::<State>().unwrap().read_pending.unwrap();
+    apply(
+        w,
+        Update {
+            command: read_command(serial, "work"),
+            result: Ok(v),
+        },
+    );
+    sync(w);
+}
+#[test]
+fn a_new_revision_shows_what_changed_since_you_looked() {
+    let mut w = world();
+    let queued = |at: &str| {
+        vec![
+            json!({"id":"work","title":"Review terminal lifecycle","human_phase":"review","state":"sealed","updated_at":at}),
+        ]
+    };
+    w.resource_mut::<State>().unwrap().items = queued("2026-12-01T10:00:00Z");
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, review());
+    // A first read has nothing to compare with.
+    assert!(
+        !texts(&w)
+            .iter()
+            .any(|t| t.starts_with("Updated since you looked"))
+    );
+    let key = seen::forge("work");
+    let s = w.resource_mut::<State>().unwrap();
+    assert!(!s.seen.updated(&key, "2026-12-01T10:00:00Z"));
+    // While away, the agent seals another revision.
+    assert!(s.seen.updated(&key, "2026-12-02T10:00:00Z"));
+    s.items = queued("2026-12-02T10:00:00Z");
+    let mut next = review();
+    next["attempt_id"] = json!("attempt3");
+    next["evidence_id"] = json!("evidence3");
+    next["candidates"] =
+        json!([{"attempt_id":"attempt3","attempt_seq":3},{"attempt_id":"attempt","attempt_seq":2}]);
+    next["changed_files"] = json!([
+        {"path":"src/main.rs","lines_added":4,"lines_removed":1},
+        {"path":"src/lib.rs","lines_added":9,"lines_removed":0}
+    ]);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, next.clone());
+    assert!(
+        texts(&w)
+            .contains(&"Updated since you looked today: 1 file changed, 1 new file".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    act(&mut w, Action::Changes);
+    let shown = texts(&w);
+    assert!(shown.contains(&"Changed".to_owned()) && shown.contains(&"New".to_owned()));
+    // Reading it is what you have now seen: the queue no longer calls it new.
+    let s = w.resource::<State>().unwrap();
+    assert!(!s.seen.updated(&key, "2026-12-02T10:00:00Z"));
+    assert_eq!(s.seen.looks[&key].revision, "evidence3");
+    // An older candidate opened on purpose is not recorded as read.
+    let mut older = next;
+    older["attempt_id"] = json!("attempt");
+    older["evidence_id"] = json!("evidence");
+    let serial = 99;
+    w.resource_mut::<State>().unwrap().read_pending = Some(serial);
+    apply(
+        &mut w,
+        Update {
+            command: Command {
+                serial,
+                kind: Kind::Review {
+                    work: "work".into(),
+                    attempt: Some("attempt".into()),
+                },
+            },
+            result: Ok(older),
+        },
+    );
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "evidence3"
+    );
+}
+/// The open pull request is read again after another push: one file edited
+/// further, one new.
+pub(crate) fn push_again(w: &mut World) {
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    act(w, Action::HostedOpen(key));
+    let mut pushed = pull_request(41, "Native reviews polish");
+    pushed["head_revision"] = json!("head41b");
+    for c in take_commands(w) {
+        answer(w, c, json!({"kind":"review","review":pushed}));
+    }
+    for c in take_commands(w) {
+        let result = match read_op(&c) {
+            "files" => json!({"kind":"files","files":[
+                {"path":"apps/medousa-native/src/reviews_view.rs","previous_path":null,"status":"modified","additions":110,"deletions":12},
+                {"path":"docs/guides/reviews.md","previous_path":null,"status":"modified","additions":14,"deletions":2},
+                {"path":"docs/README.md","previous_path":null,"status":"modified","additions":1,"deletions":0}
+            ],"next_cursor":null}),
+            _ => json!({"kind":"checks","checks":[],"next_cursor":null}),
+        };
+        answer(w, c, result);
+    }
+}
+#[test]
+fn a_pull_request_pushed_to_again_shows_what_changed_since_you_looked() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    open_pull_request(&mut w);
+    let key = "github|github.com|entasis/medousa|41".to_owned();
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "head41"
+    );
+    push_again(&mut w);
+    sync(&mut w);
+    assert!(
+        texts(&w)
+            .contains(&"Updated since you looked today: 1 file changed, 1 new file".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    act(&mut w, Action::HostedLens(hosted::Lens::Changes));
+    let shown = texts(&w);
+    assert_eq!(shown.iter().filter(|t| *t == "Changed").count(), 1);
+    assert_eq!(shown.iter().filter(|t| *t == "New").count(), 1);
+    assert_eq!(
+        w.resource::<State>().unwrap().seen.looks[&key].revision,
+        "head41b"
+    );
+}
+fn press(w: &mut World, ch: char) {
+    w.resource_mut::<Input>().unwrap().keys = vec![KeyEvent::character(ch, Modifiers::default())];
+    keyboard(w);
+    sync(w);
+}
+#[test]
+fn files_are_marked_viewed_by_key_or_click_until_edited_again() {
+    let mut w = world();
+    let mut v = review();
+    v["changed_files"] = json!([
+        {"path":"src/main.rs","lines_added":1,"lines_removed":1},
+        {"path":"src/lib.rs","lines_added":5,"lines_removed":0},
+        {"path":"README.md","lines_added":2,"lines_removed":0}
+    ]);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, v.clone());
+    // j goes to the first file, in Changes.
+    press(&mut w, 'j');
+    let s = w.resource::<State>().unwrap();
+    assert!(s.changes);
+    assert_eq!(s.cursor.as_deref(), Some("src/main.rs"));
+    // v marks it and moves on to the next not yet viewed.
+    press(&mut w, 'v');
+    assert_eq!(
+        w.resource::<State>().unwrap().cursor.as_deref(),
+        Some("src/lib.rs")
+    );
+    assert!(
+        texts(&w).contains(&"3 changed files · 1 viewed".to_owned()),
+        "{:?}",
+        texts(&w)
+    );
+    // o opens the file under the cursor; marking it viewed folds it away.
+    press(&mut w, 'o');
+    assert!(
+        w.resource::<State>()
+            .unwrap()
+            .expanded
+            .contains("src/lib.rs")
+    );
+    act(&mut w, Action::Viewed("src/lib.rs".into()));
+    assert!(
+        !w.resource::<State>()
+            .unwrap()
+            .expanded
+            .contains("src/lib.rs")
+    );
+    assert!(texts(&w).contains(&"3 changed files · 2 viewed".to_owned()));
+    // Clicking it again unmarks it.
+    act(&mut w, Action::Viewed("src/lib.rs".into()));
+    assert!(texts(&w).contains(&"3 changed files · 1 viewed".to_owned()));
+    // A new revision that edits a viewed file again takes its mark away.
+    v["attempt_id"] = json!("attempt3");
+    v["evidence_id"] = json!("evidence3");
+    v["candidates"] = json!([{"attempt_id":"attempt3","attempt_seq":3}]);
+    v["changed_files"][0]["lines_added"] = json!(6);
+    act(&mut w, Action::Open("work".into()));
+    read_review(&mut w, v);
+    act(&mut w, Action::Changes);
+    assert!(texts(&w).contains(&"3 changed files".to_owned()));
+    // 1 goes back to Summary.
+    press(&mut w, '1');
+    assert!(!w.resource::<State>().unwrap().changes);
+}
+#[test]
+fn review_keys_wait_while_a_text_field_has_focus() {
+    let mut w = seeded();
+    let field = w.spawn((TextField, Label::new("")));
+    w.resource_mut::<Focus>().unwrap().entity = Some(field);
+    press(&mut w, 'j');
+    assert!(w.resource::<State>().unwrap().cursor.is_none());
+    assert_eq!(w.resource::<Input>().unwrap().keys.len(), 1);
+}
+/// One file of the open pull request viewed, the keyboard on the next.
+pub(crate) fn view_first_file(w: &mut World) {
+    act(w, Action::Step(1));
+    act(w, Action::ViewedCursor);
+}
+#[test]
+fn reviews_open_in_tabs_that_keep_their_reading_and_words() {
+    let mut w = seeded();
+    hosted_world(&mut w);
+    // Only one review: no row of tabs.
+    let strip = w.resource::<State>().unwrap().strip.unwrap();
+    assert!(w.has::<Hidden>(strip));
+    body(&mut w, "Check the reconnect path.");
+    sync(&mut w);
+    let pr = "github|github.com|entasis/medousa|41".to_owned();
+    act(&mut w, Action::OpenNew(Next::Hosted(pr.clone())));
+    for c in take_commands(&mut w) {
+        if read_op(&c) == "get" {
+            answer(
+                &mut w,
+                c,
+                json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
+            );
+        }
+    }
+    take_commands(&mut w);
+    sync(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.tabs.len(), s.active), (2, 1));
+    assert!(s.work.is_none() && s.hosted.open.is_some());
+    assert!(!w.has::<Hidden>(strip));
+    let shown = texts(&w);
+    assert!(
+        shown.contains(&"Review terminal lifecycle".to_owned()),
+        "{shown:?}"
+    );
+    assert!(shown.contains(&"Native reviews polish".to_owned()));
+    // Back to the first: what it showed and the words written come back,
+    // and it is read again at the revision it was showing.
+    act(&mut w, Action::ShowTab(0));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert_eq!(s.review["title"], "Review terminal lifecycle");
+    assert_eq!(s.draft.body, "Check the reconnect path.");
+    assert!(s.hosted.open.is_none());
+    let reread = take_commands(&mut w);
+    assert!(reread.iter().any(|c| matches!(
+        &c.kind,
+        Kind::Review { work, attempt: Some(a) } if work == "work" && a == "attempt"
+    )));
+    // Opening the pull request from the queue goes to its tab, not over this one.
+    act(&mut w, Action::HostedOpen(pr));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!(s.active, 1);
+    assert_eq!(s.tabs[0].id, Some(Next::Forge("work".into())));
+    // Nothing moves while an answer is out.
+    w.resource_mut::<State>().unwrap().hosted.writing = Some(5);
+    act(&mut w, Action::ShowTab(0));
+    assert_eq!(w.resource::<State>().unwrap().active, 1);
+    w.resource_mut::<State>().unwrap().hosted.writing = None;
+    // Closing the front tab shows the other; one left hides the row.
+    act(&mut w, Action::CloseTab(1));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.tabs.len(), s.active), (1, 0));
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert!(w.has::<Hidden>(strip));
+}
+/// A second pull request open in its own tab, in front; `beside` keeps
+/// the first in view next to it.
+pub(crate) fn open_second_tab(w: &mut World, beside: bool) {
+    let second = Next::Hosted("github|github.com|entasis/medousa|42".into());
+    act(
+        w,
+        if beside {
+            Action::OpenBeside(second)
+        } else {
+            Action::OpenNew(second)
+        },
+    );
+    for _ in 0..2 {
+        for c in take_commands(w) {
+            let result = match read_op(&c) {
+                "get" => json!({"kind":"review","review":pull_request(42, "GitHub in Accounts")}),
+                "files" => json!({"kind":"files","files":[
+                    {"path":"apps/medousa-native/src/settings.rs","previous_path":null,"status":"modified","additions":40,"deletions":3}
+                ],"next_cursor":null}),
+                _ => json!({"kind":"checks","checks":[],"next_cursor":null}),
+            };
+            answer(w, c, result);
+        }
+    }
+}
+/// Runs the first action drawn for the pane beside whose inner action matches.
+fn act_beside(w: &mut World, pick: fn(&Action) -> bool) {
+    let id = w
+        .resource::<State>()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Beside(inner) if pick(inner)))
+        .map(|(id, _)| *id)
+        .expect("an action beside");
+    assert!(action(w, &HostIntent::Command(id)));
+    sync(w);
+}
+#[test]
+fn a_review_opens_beside_another_and_each_pane_acts_for_its_own() {
+    let mut w = seeded();
+    // Two panes need a wide window.
+    w.insert_resource(Viewport::new(1300., 850.));
+    hosted_world(&mut w);
+    let pr = "github|github.com|entasis/medousa|41".to_owned();
+    act(&mut w, Action::OpenBeside(Next::Hosted(pr.clone())));
+    for c in take_commands(&mut w) {
+        if read_op(&c) == "get" {
+            answer(
+                &mut w,
+                c,
+                json!({"kind":"review","review":pull_request(41, "Native reviews polish")}),
+            );
+        }
+    }
+    take_commands(&mut w);
+    sync(&mut w);
+    let s = w.resource::<State>().unwrap();
+    assert!(s.split, "both reviews are on screen");
+    assert_eq!((s.active, s.beside), (1, Some(0)));
+    assert!(!w.has::<Hidden>(s.right.unwrap()));
+    let shown = texts(&w);
+    assert!(
+        shown.contains(&"Review terminal lifecycle".to_owned()),
+        "{shown:?}"
+    );
+    assert!(shown.contains(&"Native reviews polish".to_owned()));
+    // The Forge review sits beside; its Changes tab brings it forward first.
+    act_beside(&mut w, |a| matches!(a, Action::Changes));
+    let s = w.resource::<State>().unwrap();
+    assert_eq!((s.active, s.beside), (0, Some(1)));
+    assert_eq!(s.work.as_deref(), Some("work"));
+    assert!(s.changes && s.split);
+    // Words typed in the pull request's pane, now beside, stay with it.
+    let field = w.resource::<State>().unwrap().beside_body.unwrap();
+    w.get_mut::<Label>(field).unwrap().text = "Looks right to me.".into();
+    sync(&mut w);
+    act_beside(&mut w, |a| matches!(a, Action::HostedLens(_)));
+    let s = w.resource::<State>().unwrap();
+    assert!(s.hosted.open.is_some());
+    assert_eq!(s.draft.body, "Looks right to me.");
+    // Show alone: one pane again, both tabs kept.
+    act(&mut w, Action::Alone);
+    let s = w.resource::<State>().unwrap();
+    assert!(!s.split && s.tabs.len() == 2);
+    assert!(w.has::<Hidden>(s.right.unwrap()));
+}
+#[test]
+fn asking_medousa_starts_a_chat_about_the_file_with_the_review_attached() {
+    use crate::menus::tests::{middle, pick, right_click};
+    let mut a = menu_app();
+    let at = middle(a.world(), labelled(a.world(), "main.rs"));
+    right_click(&mut a, at);
+    pick(&mut a, "Ask Medousa about this file");
+    for _ in 0..2 {
+        a.update();
+    }
+    assert_eq!(
+        crate::surfaces::active(a.world()),
+        crate::surfaces::SurfaceId::Chat
+    );
+    // Written, not sent: the question is the person's to finish.
+    let (text, refs) = crate::ui::composer_draft(a.world());
+    assert!(
+        text.starts_with("About `src/main.rs` in the Forge review “"),
+        "{text:?}"
+    );
+    assert!(matches!(
+        refs.as_slice(),
+        [medousa_types::TurnResourceReference::CodeProject { work_id, .. }] if work_id == "work"
+    ));
+}
+#[test]
+fn the_underline_glides_and_a_confirmation_fades_in() {
+    let mut w = seeded();
+    let keyed = |w: &World, prefix: &str| {
+        w.query::<super::flip::Keyed>()
+            .into_iter()
+            .find(|(_, k)| k.0.starts_with(prefix))
+            .map(|(e, _)| e)
+    };
+    // As if laid out: things are somewhere before the next redraw.
+    let all: Vec<_> = w
+        .query::<super::flip::Keyed>()
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    for e in all {
+        w.insert(
+            e,
+            Rect {
+                x: 10.,
+                y: 10.,
+                w: 60.,
+                h: 20.,
+            },
+        );
+    }
+    act(&mut w, Action::Changes);
+    let underline = keyed(&w, "underline:forge:").unwrap();
+    assert!(rndr_core::motion::is_animating(&w, underline));
+    let card = keyed(&w, "card:forge:").unwrap();
+    assert_ne!(rndr_core::motion::value(&w, card, Prop::Opacity), Some(0.));
+    w.insert(
+        card,
+        Rect {
+            x: 10.,
+            y: 400.,
+            w: 600.,
+            h: 120.,
+        },
+    );
+    body(&mut w, "Looks good");
+    act(&mut w, Action::Approve);
+    let card = keyed(&w, "card:forge:work:true").unwrap();
+    assert_eq!(rndr_core::motion::value(&w, card, Prop::Opacity), Some(0.));
+    assert_eq!(rndr_core::motion::target(&w, card, Prop::Opacity), Some(1.));
+}
+#[test]
+fn a_review_still_loading_shows_a_named_placeholder() {
+    let mut w = world();
+    let s = w.resource_mut::<State>().unwrap();
+    s.work = Some("work".into());
+    s.read_pending = Some(1);
+    s.redraw = true;
+    sync(&mut w);
+    assert!(!texts(&w).iter().any(|t| t == "Loading sealed review…"));
+    let (bars, _) = w
+        .query::<Semantics>()
+        .into_iter()
+        .find(|(_, m)| m.name.as_deref() == Some("Loading sealed review…"))
+        .unwrap();
+    assert!(rndr_core::motion::is_playing(&w, bars, Prop::Opacity));
 }

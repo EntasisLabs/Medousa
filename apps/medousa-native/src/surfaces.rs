@@ -26,7 +26,7 @@ const WORKSPACE: u64 = 0x5355_000b;
 // Bot conversations have a retained view, but no extra rail destination.
 const WEB: u64 = 0x5355_000c;
 const SURFACE_COUNT: usize = 12;
-const VIEW_COUNT: usize = 13;
+const VIEW_COUNT: usize = 14;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceId {
     Chat,
@@ -42,6 +42,8 @@ pub enum SurfaceId {
     Workspace,
     Web,
     Bots,
+    /// The person's own profile; opened from the avatar at the rail's foot.
+    Profile,
 }
 impl SurfaceId {
     pub(crate) fn index(self) -> usize {
@@ -59,6 +61,7 @@ impl SurfaceId {
             Self::Workspace => 10,
             Self::Web => 11,
             Self::Bots => 12,
+            Self::Profile => 13,
         }
     }
 }
@@ -384,6 +387,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         "Workspace",
         "Browser",
         "Bots",
+        "Profile",
     ]
     .map(|name| {
         let entity = panel(
@@ -603,7 +607,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Peers => !crate::peers::can_deactivate(world),
         SurfaceId::Settings => !crate::settings::can_deactivate(world),
         SurfaceId::Artifacts => crate::artifacts::composing(world),
-        SurfaceId::Terminal | SurfaceId::Web => false,
+        SurfaceId::Terminal | SurfaceId::Web | SurfaceId::Profile => false,
         SurfaceId::Workspace => !crate::multiplexer::can_deactivate(world),
     };
     if composing {
@@ -640,6 +644,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Artifacts => crate::artifacts::activate(world),
         SurfaceId::Terminal => crate::terminal::activate(world),
         SurfaceId::Workspace => crate::multiplexer::activate(world),
+        SurfaceId::Profile => crate::profile::activate(world),
         SurfaceId::Bots | SurfaceId::Web => {}
     }
     frame_wake(world).wake();
@@ -658,6 +663,7 @@ pub fn action(world: &mut World, intent: &HostIntent) -> bool {
         HostIntent::Command(TERMINAL) => SurfaceId::Terminal,
         HostIntent::Command(WORKSPACE) => SurfaceId::Workspace,
         HostIntent::Command(WEB) => SurfaceId::Web,
+        HostIntent::Command(crate::profile::OPEN) => SurfaceId::Profile,
         _ => return false,
     };
     select(world, target);

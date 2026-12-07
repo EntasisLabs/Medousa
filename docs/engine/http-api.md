@@ -882,7 +882,7 @@ Custody of intentional work episodes over a git target (vault or any repo). Dist
 | GET | `/v1/forge/items/{id}/workspace-state` | Restore editor tabs, drafts, and groups |
 | PUT | `/v1/forge/items/{id}/workspace-state` | Persist lease-bound editor recovery state |
 | GET | `/v1/forge/items/{id}/review` | Structured review synthesis, attribution, timeline, and comments |
-| GET | `/v1/forge/items/{id}/review/file?path=…` | Compare one file between exact baseline and reviewed revisions |
+| GET | `/v1/forge/items/{id}/review/file?path=…` | Compare one file between exact baseline and reviewed revisions; hunks carry optional `provenance` (turn, tool call, or `unknown`) — see [Forge](forge.md#why-this-change-per-hunk-edit-provenance) |
 | POST | `/v1/forge/items/{id}/review/file` | Reopen and restore one baseline text file while preserving reviewed evidence |
 | GET, POST | `/v1/forge/items/{id}/review/comments` | List or add line-anchored review comments |
 | PATCH, DELETE | `/v1/forge/items/{id}/review/comments/{comment_id}` | Resolve/edit or delete a review comment |

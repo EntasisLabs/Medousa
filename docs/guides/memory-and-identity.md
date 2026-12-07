@@ -63,6 +63,7 @@ Power users can also use CLI identity helpers — see
 
 ## Related
 
+- [Your profile in the native app](profile.md)
 - [Getting started](getting-started.md)
 - [Workshop & Automations](workshop-and-automations.md) — specialties with their own voice
 - Screenshots in the [product README](../../README.md) (chat identity / memory)

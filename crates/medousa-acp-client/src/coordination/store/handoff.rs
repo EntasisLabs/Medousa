@@ -5,10 +5,21 @@ use super::{
     object_path,
 };
 use anyhow::{Result, bail};
-use medousa_types::{SessionRef, coordination::*, work_handoff::*};
-use sha2::{Digest, Sha256};
 use medousa_store::StorePath;
 use medousa_types::work_unit::WorkAssignmentRef;
+use medousa_types::{SessionRef, coordination::*, work_handoff::*};
+use sha2::{Digest, Sha256};
+
+/// Routing admitted by the host for a local native child. Kept out of peer
+/// requests and model-facing handoff views.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeCoderRoute {
+    pub provider: String,
+    pub model: String,
+    pub response_depth_mode: String,
+    pub reasoning_effort: String,
+    pub stage_routing: medousa_types::StageRoutingMatrix,
+}
 
 const PENDING_REVIEWS: &str = "pending-review-projections";
 
@@ -41,42 +52,58 @@ impl CoordinationStore {
         channel: &CoordinationChannelRef,
         id: &str,
     ) -> Result<Option<PeerHandoffRecord>> {
+        Ok(self
+            .handoff_with_route(channel, id)?
+            .map(|(record, _)| record))
+    }
+
+    pub fn handoff_with_route(
+        &self,
+        channel: &CoordinationChannelRef,
+        id: &str,
+    ) -> Result<Option<(PeerHandoffRecord, Option<NativeCoderRoute>)>> {
         let path = object_path(channel, "handoff", id)?;
         match self.root.metadata(&path) {
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e.into()),
             Ok(_) => {
-                let record: PeerHandoffRecord = self.read(&path)?;
+                let stored = self.read_record::<PeerHandoffRecord>(&path)?;
+                let record = stored.value;
                 if record.request.channel != *channel || record.request.assignment_id != id {
                     bail!("handoff identity mismatch");
                 }
                 self.require_owner(channel, &record.request.owner_principal_id)?;
-                Ok(Some(record))
+                Ok(Some((
+                    record,
+                    stored.native_coder_route.map(|route| *route),
+                )))
             }
         }
     }
     pub fn record_handoff(&self, record: &PeerHandoffRecord) -> Result<bool> {
-        self.record_handoff_snapshot(record, false)
+        self.record_handoff_snapshot(record, false, None)
     }
 
     /// The daemon has verified the original human entry in the same chat.
     /// A revision can send a later context window to its worker.
     pub fn record_continued_handoff(&self, record: &PeerHandoffRecord) -> Result<bool> {
-        if record
-            .origin_turn
-            .as_ref()
-            .is_none_or(|origin| origin.is_empty())
-        {
-            bail!("continued handoff requires its original turn");
-        }
-        self.record_handoff_snapshot(record, true)
+        self.record_handoff_snapshot(record, true, None)
     }
 
-    fn record_handoff_snapshot(
+    pub fn record_handoff_snapshot(
         &self,
         record: &PeerHandoffRecord,
         continuing: bool,
+        native_coder_route: Option<NativeCoderRoute>,
     ) -> Result<bool> {
+        if continuing
+            && record
+                .origin_turn
+                .as_ref()
+                .is_none_or(|origin| origin.is_empty())
+        {
+            bail!("continued handoff requires its original turn");
+        }
         let r = &record.request;
         self.require_owner(&r.channel, &r.owner_principal_id)?;
         let proposal = self
@@ -96,9 +123,10 @@ impl CoordinationStore {
         {
             bail!("handoff source or assignment differs from the native snapshot");
         }
-        self.create(
+        self.create_with_route(
             &object_path(&r.channel, "handoff", &r.assignment_id)?,
             record,
+            native_coder_route.map(Box::new),
         )
     }
     pub fn handoff_view(

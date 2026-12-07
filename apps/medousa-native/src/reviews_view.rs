@@ -6,6 +6,9 @@ use rndr_ui::{
     text,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "reviews_hosted_view.rs"]
+mod hosted;
+use super::hosted as data;
 #[derive(Clone)]
 struct FileDiff(String, Revision, bool);
 impl Component for FileDiff {}
@@ -29,20 +32,6 @@ fn column(w: &mut World, p: Entity) -> Entity {
             ..Layout::column()
         },
     )
-}
-fn row(w: &mut World, p: Entity) -> Entity {
-    let e = panel(
-        w,
-        p,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 6.,
-            ..Layout::row()
-        },
-    );
-    w.insert(e, Wrap { line_gap: 6. });
-    e
 }
 fn caption(w: &mut World, p: Entity, s: &str) {
     let e = text(w, p, s, Typography::Secondary).unwrap();
@@ -201,6 +190,303 @@ fn attach_review(w: &mut World, row: Entity, item: &Value) {
     let (id, title) = (string(item, "id"), string(item, "title"));
     menus::attach(w, row, move |_| review_menu(id.clone(), title.clone()));
 }
+/// The open reviews, once there is more than one: each a name to bring it to
+/// the front and a cross to close it.
+fn strip(w: &mut World, s: &mut State) {
+    let Some(row) = s.strip else {
+        return;
+    };
+    clear(w, row);
+    if s.tabs.len() < 2 {
+        w.insert(row, Hidden);
+        return;
+    }
+    w.remove::<Hidden>(row);
+    let movable = super::tabs::can_switch(s);
+    let names: Vec<_> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            if t.title.is_empty() {
+                "New tab".to_owned()
+            } else {
+                t.title.clone()
+            }
+        })
+        .collect();
+    // Tabs keep their names across redraws, so closing one slides the rest.
+    let keys: Vec<_> = s
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match &t.id {
+            Some(id) => format!("chip:{id:?}"),
+            None => format!("chip:new:{i}"),
+        })
+        .collect();
+    let beside = s.beside.filter(|_| s.split);
+    for (i, name) in names.into_iter().enumerate() {
+        let front = i == s.active;
+        let shown = front || beside == Some(i);
+        let chip = panel(
+            w,
+            row,
+            Layout {
+                width: Size::Hug,
+                height: Size::Hug,
+                gap: 0.,
+                ..Layout::row()
+            },
+        );
+        w.insert(
+            chip,
+            Align {
+                justify: Justify::Start,
+                items: Items::Center,
+            },
+        );
+        w.insert(chip, Radius(visual::CONTROL_RADIUS));
+        // Both reviews on screen stand out; the one keys act on is brighter.
+        if shown {
+            visual::plane(w, chip, visual::raised());
+        }
+        super::flip::key(w, chip, keys[i].clone());
+        let alone = beside.is_none();
+        let split = s.tabs.len() > 1 && !front;
+        menus::attach(w, chip, move |_| {
+            let mut m = Menu::default();
+            if split && beside != Some(i) {
+                m = m.item("Show beside", move |w| run(w, Action::ShowBeside(i)));
+            }
+            if !alone && (front || beside == Some(i)) {
+                m = m.item("Show alone", |w| run(w, Action::Alone));
+            }
+            m.item("Close", move |w| run(w, Action::CloseTab(i)))
+        });
+        let id = next();
+        let mut props = ButtonProps::new(&name, HostIntent::Command(id));
+        props.variant = controls::ButtonVariant::Quiet;
+        props.enabled = movable || front;
+        props.name = Some(format!("{name}, review tab {} of {}", i + 1, s.tabs.len()));
+        let h = controls::Button::mount(w, chip, UiId(id), props).unwrap();
+        w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(28.);
+        w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+        w.insert(
+            h.root,
+            visual::FitLabel {
+                label: h.label,
+                extra: 0.,
+                min: 40.,
+                max: 220.,
+            },
+        );
+        w.insert(
+            h.label,
+            rndr_ui::UiStyle {
+                typography: Some(Typography::Secondary),
+                foreground: Some(if front { Token::Text } else { Token::Secondary }.into()),
+                ..Default::default()
+            },
+        );
+        s.actions.insert(id, Action::ShowTab(i));
+        let id = next();
+        visual::icon_action(w, chip, id, Icon::X, &format!("Close {name}"), movable);
+        s.actions.insert(id, Action::CloseTab(i));
+    }
+}
+/// The queue: what waits on you first, everything else folded beneath it.
+fn queue(w: &mut World, q: Entity, s: &mut State, items: &[Value]) {
+    let query = s.query.to_lowercase();
+    let searching = !query.is_empty();
+    let matching = |phases: &[&str]| -> Vec<Value> {
+        items
+            .iter()
+            .filter(|i| {
+                phases.contains(&i["human_phase"].as_str().unwrap_or("prepare"))
+                    && format!("{} {}", string(i, "title"), string(i, "id"))
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect()
+    };
+    if s.filter != 2 {
+        let next = up_next(s);
+        let e = styled(
+            w,
+            q,
+            &format!("Up next  {}", next.len()),
+            Typography::Caption,
+            Token::Tertiary,
+        );
+        visual::section_heading(w, e);
+        // The heading's text starts where the rows' titles do.
+        w.insert(
+            e,
+            LabelBox {
+                inset_x: 8.,
+                inset_y: 6.,
+                min_height: visual::SECTION_HEIGHT,
+            },
+        );
+        s.shelf = "next:";
+        for (entry, ..) in &next {
+            match entry {
+                Next::Forge(id) => {
+                    if let Some(item) = items.iter().find(|i| string(i, "id") == *id) {
+                        forge_row(w, q, s, item);
+                    }
+                }
+                Next::Hosted(key) => {
+                    if let Some(review) = s
+                        .hosted
+                        .rows
+                        .iter()
+                        .find(|r| data::key(&r.reference) == *key)
+                        .cloned()
+                    {
+                        hosted::row(w, q, s, &review);
+                    }
+                }
+            }
+        }
+        s.shelf = "";
+        if next.is_empty() {
+            let e = styled(
+                w,
+                q,
+                if searching {
+                    "Nothing waiting matches."
+                } else {
+                    "Nothing is waiting on you."
+                },
+                Typography::Secondary,
+                Token::Secondary,
+            );
+            w.insert(
+                e,
+                LabelBox {
+                    inset_x: 8.,
+                    inset_y: 6.,
+                    min_height: 0.,
+                },
+            );
+        }
+        let working = matching(&["prepare", "work"]);
+        if !working.is_empty() {
+            let (open, _) = group(w, q, s, "In progress", working.len(), false);
+            if open || searching {
+                for item in &working {
+                    forge_row(w, q, s, item);
+                }
+            }
+        }
+    }
+    hosted::queue(w, q, s);
+    if s.filter != 1 {
+        let done = matching(&["complete"]);
+        if !done.is_empty() {
+            let (open, _) = group(w, q, s, "Reviewed", done.len(), s.filter == 2);
+            if open || searching {
+                for item in &done {
+                    forge_row(w, q, s, item);
+                }
+            }
+        }
+    }
+    if items.is_empty() && s.hosted.provider.is_none() && s.hosted.checked {
+        caption(w, q, "No Forge undertakings yet.");
+    }
+}
+/// A foldable group heading: chevron, name and count. `open_by_default`
+/// is flipped by the reader's own toggle. Returns whether it is open.
+pub(super) fn group(
+    w: &mut World,
+    q: Entity,
+    s: &mut State,
+    name: &str,
+    count: usize,
+    open_by_default: bool,
+) -> (bool, Entity) {
+    let open = open_by_default ^ s.toggled.contains(name);
+    let head = line(w, q, 4.);
+    w.get_mut::<Layout>(head).unwrap().min_height = visual::SECTION_HEIGHT;
+    // The button's own chrome indents its text; pull it back so the
+    // chevron sits where the rows' titles start.
+    w.insert(
+        head,
+        Padding {
+            top: 0.,
+            right: 0.,
+            bottom: 0.,
+            left: -5.,
+        },
+    );
+    let id = next();
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let mut props = ButtonProps::new(
+        format!("{}  {name}  {count}", chevron.scalar()),
+        HostIntent::Command(id),
+    );
+    props.variant = controls::ButtonVariant::Quiet;
+    props.name = Some(format!("{name}, {count}"));
+    let h = controls::Button::mount(w, head, UiId(id), props).unwrap();
+    w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(24.);
+
+    w.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 0.,
+            min: 24.,
+            max: 200.,
+        },
+    );
+    w.insert(
+        h.label,
+        rndr_ui::UiStyle {
+            typography: Some(Typography::Caption),
+            foreground: Some(Token::Tertiary.into()),
+            ..Default::default()
+        },
+    );
+    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+        sem.description = if open { "Expanded" } else { "Collapsed" }.into();
+    }
+    s.actions.insert(id, Action::Fold(name.to_owned()));
+    (open, head)
+}
+fn forge_row(w: &mut World, q: Entity, s: &mut State, item: &Value) {
+    let id = string(item, "id");
+    // The group already says where it stands; a row adds what differs:
+    // something to look at, or when it last moved.
+    let open = s.work.as_ref() == Some(&id);
+    let meta = match string(item, "human_phase").as_str() {
+        "needs_attention" => "Needs attention".to_owned(),
+        _ if !open
+            && s.seen
+                .updated(&super::seen::forge(&id), &string(item, "updated_at")) =>
+        {
+            "Updated".to_owned()
+        }
+        _ => visual::relative_day_str(&string(item, "updated_at")),
+    };
+    let row = nav(
+        w,
+        q,
+        s,
+        &string(item, "title"),
+        Action::Open(id.clone()),
+        s.work.as_ref() == Some(&id),
+        Some(meta).filter(|m| !m.is_empty()),
+    );
+    attach_review(w, row, item);
+    super::flip::key(w, row, format!("row:{}forge:{id}", s.shelf));
+}
 /// Nothing open: what's waiting for you, one click from reading it.
 fn landing(w: &mut World, p: Entity, s: &mut State, items: &[Value], busy: bool) {
     let l = visual::landing(
@@ -293,7 +579,15 @@ fn button(w: &mut World, p: Entity, s: &mut State, label: &str, a: Action, enabl
     }
     s.actions.insert(id, a);
 }
-fn nav(w: &mut World, p: Entity, s: &mut State, label: &str, a: Action, selected: bool) {
+fn nav(
+    w: &mut World,
+    p: Entity,
+    s: &mut State,
+    label: &str,
+    a: Action,
+    selected: bool,
+    secondary: Option<String>,
+) -> Entity {
     let id = next();
     let mut props = ButtonProps::new(label, HostIntent::Command(id));
     props.enabled = s.mutation_pending.is_none();
@@ -304,29 +598,40 @@ fn nav(w: &mut World, p: Entity, s: &mut State, label: &str, a: Action, selected
         props,
         NavigationMeta {
             selected,
+            secondary,
             ..Default::default()
         },
     )
     .unwrap();
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
         width: Size::Fill,
-        height: Size::Px(38.),
+        height: Size::Px(visual::ROW_HEIGHT),
+        padding: 0.,
         ..Layout::column()
     };
+    w.insert(h.root, Radius(visual::CONTROL_RADIUS));
     w.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+    visual::trailing_meta(w, h);
     s.actions.insert(id, a);
+    h.root
 }
 /// medousa-home's file row: chevron, file glyph, bold name, quiet folder,
 /// then coloured line counts. One navigation control toggles the diff.
-fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool) {
+fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool, toggle: Action) {
     let path = string(file, "path");
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
     let id = next();
     let mut props = ButtonProps::new(name, HostIntent::Command(id));
     props.enabled = s.mutation_pending.is_none();
-    let h =
-        controls::NavigationRow::mount(w, p, UiId(id), props, NavigationMeta::default()).unwrap();
-    s.actions.insert(id, Action::ToggleFile(path.clone()));
+    let meta = NavigationMeta {
+        selected: file["cursor"] == true,
+        ..Default::default()
+    };
+    let h = controls::NavigationRow::mount(w, p, UiId(id), props, meta).unwrap();
+    s.actions.insert(id, toggle);
+    if file["cursor"] == true && std::mem::take(&mut s.follow) {
+        s.reveal = Some(h.root);
+    }
     *w.get_mut::<Layout>(h.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Px(36.),
@@ -356,11 +661,20 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
             items: Items::Center,
         },
     );
+    // A viewed file steps back.
+    let viewed = file["viewed"] == true;
     w.insert(
         h.label,
         rndr_ui::UiStyle {
             typography: Some(Typography::Emphasis),
-            foreground: Some(Token::Text.into()),
+            foreground: Some(
+                if viewed {
+                    Token::Secondary
+                } else {
+                    Token::Text
+                }
+                .into(),
+            ),
             ..Default::default()
         },
     );
@@ -384,6 +698,15 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
     let folder = styled(w, face, dir, Typography::Caption, Token::Secondary);
     w.get_mut::<Layout>(folder).unwrap().width = Size::Fill;
     w.get_mut::<Label>(folder).unwrap().overflow = TextOverflow::Ellipsis;
+    // What differs from your last read of this review.
+    if let Some(mark) = file["since"].as_str() {
+        let text = if mark == "new" { "New" } else { "Changed" };
+        let e = styled(w, face, text, Typography::Caption, Token::InfoText);
+        fitted(w, e, 80.);
+        if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+            sem.description = format!("{text} since you looked");
+        }
+    }
     let added = file["lines_added"].as_u64().unwrap_or(0);
     let removed = file["lines_removed"].as_u64().unwrap_or(0);
     if added > 0 || removed > 0 {
@@ -394,6 +717,72 @@ fn file_header(w: &mut World, p: Entity, s: &mut State, file: &Value, open: bool
             let e = styled(w, face, &value, Typography::Caption, tone);
             fitted(w, e, 80.);
         }
+    }
+}
+/// The open review's per-file state for its header: the keyboard's cursor,
+/// whether you've viewed it, and what changed since you looked.
+pub(super) fn decorate(s: &State, key: &str, revision: &str, file: &mut Value, shape: &str) {
+    let path = string(file, "path");
+    if let Some(mark) = s.seen.mark(key, revision, &path, shape) {
+        file["since"] = json!(mark);
+    }
+    file["viewed"] = json!(s.seen.is_viewed(key, &path, shape));
+    file["cursor"] = json!(s.cursor.as_deref() == Some(path.as_str()));
+}
+/// Sparkles beside a review's tabs: start a chat about it.
+pub(super) fn ask_button(w: &mut World, p: Entity, s: &mut State, label: &str) {
+    let id = next();
+    visual::icon_action(w, p, id, Icon::Sparkles, label, true);
+    s.actions.insert(id, Action::Ask(None));
+}
+/// The check at a file header's end: viewed, or not yet.
+pub(super) fn viewed_toggle(w: &mut World, p: Entity, s: &mut State, path: &str, viewed: bool) {
+    let id = next();
+    let (icon, label) = if viewed {
+        (Icon::CircleCheck, "Viewed · V")
+    } else {
+        (Icon::Circle, "Mark as viewed · V")
+    };
+    let h = visual::icon_action(w, p, id, icon, label, true);
+    if viewed {
+        w.insert(
+            h.label,
+            rndr_ui::UiStyle {
+                foreground: Some(Token::SuccessText.into()),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(sem) = w.get_mut::<Semantics>(h.root) {
+        sem.name = Some(format!(
+            "{} {path}",
+            if viewed { "Viewed:" } else { "Mark as viewed:" }
+        ));
+    }
+    s.actions.insert(id, Action::Viewed(path.to_owned()));
+}
+/// "18 changed files · 3 viewed".
+pub(super) fn file_count(s: &State, files: usize) -> String {
+    let mut text = format!("{files} changed file{}", if files == 1 { "" } else { "s" });
+    let (viewed, _) = super::viewed_count(s);
+    if viewed > 0 {
+        text.push_str(&format!(" · {viewed} viewed"));
+    }
+    text
+}
+/// What moved since you last read this review, in one line.
+pub(super) fn since_line(
+    w: &mut World,
+    p: Entity,
+    s: &State,
+    key: &str,
+    revision: &str,
+    files: &[(String, String)],
+) {
+    if let Some(text) = s.seen.summary(key, revision, files) {
+        let e = styled(w, p, &text, Typography::Caption, Token::InfoText);
+        fitted(w, e, 520.);
+        w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
     }
 }
 /// "No checks ran" is already the Checks panel's state, not an issue.
@@ -531,8 +920,97 @@ fn tab(w: &mut World, p: Entity, s: &mut State, label: &str, action: Action, sel
         );
         let rule = visual::rule(w, holder);
         visual::plane(w, rule, visual::text());
+        // One underline per review, so it glides to the tab chosen.
+        super::flip::key(w, rule, format!("underline:{}", here(s)));
     }
     s.actions.insert(id, action);
+}
+/// Where something is still on its way: quiet bars the shape of text,
+/// breathing slowly, named for screen readers by what is coming.
+pub(super) fn placeholder(w: &mut World, p: Entity, name: &str, lines: usize) {
+    let col = panel(
+        w,
+        p,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            padding: 4.,
+            ..Layout::column()
+        },
+    );
+    w.insert(
+        col,
+        Semantics {
+            name: Some(name.to_owned()),
+            ..Default::default()
+        },
+    );
+    for i in 0..lines.max(1) {
+        // Ragged widths read as words; the last line is shortest.
+        let width = match (i + 1 == lines.max(1), i % 3) {
+            (true, _) => Size::Px(140.),
+            (_, 0) => Size::Fill,
+            (_, 1) => Size::Px(320.),
+            _ => Size::Px(240.),
+        };
+        let bar = panel(
+            w,
+            col,
+            Layout {
+                width,
+                height: Size::Px(10.),
+                ..Layout::row()
+            },
+        );
+        visual::plane(w, bar, visual::stroke());
+        w.insert(bar, Radius(5.));
+    }
+    if !rndr_core::motion::reduced_motion(w) {
+        use rndr_core::motion::{Easing, Keyframes, Prop};
+        let breathe = Keyframes::new()
+            .eased(0.45, 0.9, Easing::EaseInOut)
+            .eased(1., 0.9, Easing::EaseInOut)
+            .forever();
+        rndr_core::motion::play(w, col, Prop::Opacity, &breathe);
+    }
+}
+/// The answer card. Asking to confirm is a new card, so it fades in.
+fn decision_card(w: &mut World, p: Entity, s: &State, confirming: bool) -> Entity {
+    let card = panel(
+        w,
+        p,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            padding: 8.,
+            gap: 4.,
+            ..Layout::column()
+        },
+    );
+    visual::plane(w, card, visual::raised());
+    w.insert(card, Radius(visual::COMPOSER_RADIUS));
+    w.insert(card, visual::SemanticBorder(visual::stroke()));
+    let color = visual::color(w, visual::stroke());
+    w.insert(card, Border { color, width: 1. });
+    super::flip::key(w, card, format!("card:{}:{confirming}", here(s)));
+    card
+}
+fn controls_line(w: &mut World, p: Entity) -> Entity {
+    let bar = line(w, p, 6.);
+    w.get_mut::<Layout>(bar).unwrap().min_height = 32.;
+    bar
+}
+fn spacer(w: &mut World, p: Entity) {
+    panel(
+        w,
+        p,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(1.),
+            ..Layout::row()
+        },
+    );
 }
 fn prompt(w: &mut World, p: Entity, name: &str, value: &str, height: f32) -> Entity {
     let e = w.spawn((
@@ -580,8 +1058,19 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
         },
     );
     visual::navigation_frame(w, sidebar);
-    let search = prompt(w, sidebar, "Search reviews", "", 38.);
-    let queue_tools = column(w, sidebar);
+    let top = line(w, sidebar, 4.);
+    let search = prompt(w, top, "Search reviews", "", 36.);
+    w.insert(search, Radius(visual::CONTROL_RADIUS));
+    let queue_tools = panel(
+        w,
+        top,
+        Layout {
+            width: Size::Hug,
+            height: Size::Hug,
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
     let queue_panel = panel(
         w,
         sidebar,
@@ -605,23 +1094,67 @@ pub(super) fn mount(w: &mut World, parent: Entity) {
         },
     );
     crate::ui::chrome::frame_body(w, main);
-    let detail = panel(
+    let strip = panel(
+        w,
+        main,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 4.,
+            ..Layout::row()
+        },
+    );
+    // Many tabs wrap onto another line rather than run off the edge.
+    w.insert(strip, Wrap { line_gap: 4. });
+    w.insert(strip, Hidden);
+    // One pane, or two side by side; each a review above its answer card.
+    let panes = panel(
         w,
         main,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
-            gap: 18.,
-            ..Layout::column()
+            gap: 24.,
+            ..Layout::row()
         },
     );
-    w.insert(detail, Scroll::default());
-    let form = column(w, main);
+    let pane = |w: &mut World| {
+        let col = panel(
+            w,
+            panes,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                gap: 16.,
+                ..Layout::column()
+            },
+        );
+        let detail = panel(
+            w,
+            col,
+            Layout {
+                width: Size::Fill,
+                height: Size::Fill,
+                gap: 18.,
+                ..Layout::column()
+            },
+        );
+        w.insert(detail, Scroll::default());
+        let form = column(w, col);
+        (col, detail, form)
+    };
+    let (_, detail, form) = pane(w);
+    let (right, beside_detail, beside_form) = pane(w);
+    w.insert(right, Hidden);
     w.insert_resource(State {
         queue_panel: Some(queue_panel),
         queue_tools: Some(queue_tools),
+        strip: Some(strip),
         detail: Some(detail),
         form: Some(form),
+        right: Some(right),
+        beside_detail: Some(beside_detail),
+        beside_form: Some(beside_form),
         search: Some(search),
         redraw: true,
         ..Default::default()
@@ -631,6 +1164,8 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     let (Some(q), Some(p), Some(form)) = (s.queue_panel, s.detail, s.form) else {
         return;
     };
+    // Where things were, so what moves can glide there from it.
+    let before = super::flip::places(w);
     for (root, file) in w.query::<FileDiff>() {
         if revision(&s.review).as_ref() != Some(&file.1) || s.context.contains(&file.0) != file.2 {
             continue;
@@ -646,89 +1181,155 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         clear(w, tools);
     }
     clear(w, q);
+    s.filter_button = None;
+    s.hosted.folder_button = None;
+    s.hosted.more_button = None;
     clear(w, p);
     clear(w, form);
     s.actions.clear();
+    super::tabs::settle(s);
     s.body = None;
     s.line = None;
     let busy = s.mutation_pending.is_some();
-    button(
-        w,
-        tools,
-        s,
-        if s.queue_pending.is_some() {
-            "Refreshing…"
-        } else {
-            "Refresh"
-        },
-        Action::Refresh,
-        !busy && s.queue_pending.is_none(),
-    );
-    let filters = row(w, tools);
-    for (value, label) in [(0, "All"), (1, "Active"), (2, "Reviewed")] {
-        tab(
-            w,
-            filters,
-            s,
-            label,
-            Action::Filter(value),
-            s.filter == value,
-        );
-    }
+    // Beside the search: which reviews to list, and a refresh.
+    let id = next();
+    let label = match s.filter {
+        1 => "Showing active reviews",
+        2 => "Showing reviewed",
+        _ => "Show all, active or reviewed",
+    };
+    let h = visual::icon_action(w, tools, id, Icon::Filter, label, !busy);
+    s.filter_button = Some(h.root);
+    s.actions.insert(id, Action::FilterMenu);
+    let id = next();
+    let refreshing = s.queue_pending.is_some();
+    let label = if refreshing {
+        "Refreshing…"
+    } else {
+        "Refresh"
+    };
+    visual::icon_action(w, tools, id, Icon::RefreshCw, label, !busy && !refreshing);
+    s.actions.insert(id, Action::Refresh);
     let items = s.items.clone();
-    let query = s.query.to_lowercase();
-    for (name, phases) in [
-        ("Ready for review", vec!["review", "needs_attention"]),
-        ("In progress", vec!["prepare", "work"]),
-        ("Reviewed", vec!["complete"]),
-    ] {
-        if (s.filter == 1 && name == "Reviewed") || (s.filter == 2 && name != "Reviewed") {
-            continue;
-        }
-        let rows: Vec<_> = items
-            .iter()
-            .filter(|i| {
-                phases.contains(&i["human_phase"].as_str().unwrap_or("prepare"))
-                    && format!("{} {}", string(i, "title"), string(i, "id"))
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        caption(w, q, &format!("{name} · {}", rows.len()));
-        for item in rows {
-            let id = string(item, "id");
-            let entry = column(w, q);
-            attach_review(w, entry, item);
-            w.get_mut::<Layout>(entry).unwrap().gap = 2.;
-            nav(
-                w,
-                entry,
-                s,
-                &string(item, "title"),
-                Action::Open(id.clone()),
-                s.work.as_ref() == Some(&id),
-            );
-            caption(
-                w,
-                entry,
-                &format!("Forge · {}", phase_label(&string(item, "human_phase"))),
-            );
-        }
+    queue(w, q, s, &items);
+    panes(w, s, p, form, &items, busy);
+    // After the panes: the row marks both reviews on screen.
+    strip(w, s);
+    super::flip::settle(w, &before);
+}
+/// The review a pane is drawing, as a name that holds across redraws.
+pub(super) fn here(s: &State) -> String {
+    match super::tabs::current(s) {
+        Some(Next::Forge(work)) => format!("forge:{work}"),
+        Some(Next::Hosted(key)) => format!("hosted:{key}"),
+        None => String::new(),
     }
-    if items.is_empty() {
-        caption(w, q, "No Forge undertakings yet.");
+}
+/// The review in front, and on a wide window the one beside it, each in
+/// the pane that matches its tab's place.
+fn panes(
+    w: &mut World,
+    s: &mut State,
+    left: Entity,
+    left_form: Entity,
+    items: &[Value],
+    busy: bool,
+) {
+    let (Some(right), Some(right_detail), Some(right_form)) =
+        (s.right, s.beside_detail, s.beside_form)
+    else {
+        pane_review(w, left, left_form, s, items, busy);
+        return;
+    };
+    clear(w, right_detail);
+    clear(w, right_form);
+    s.beside_body = None;
+    s.beside_line = None;
+    let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100.;
+    let beside = s
+        .beside
+        .filter(|b| wide && *b < s.tabs.len() && *b != s.active);
+    s.split = beside.is_some();
+    let Some(b) = beside else {
+        w.insert(right, Hidden);
+        pane_review(w, left, left_form, s, items, busy);
+        return;
+    };
+    w.remove::<Hidden>(right);
+    let ((front, front_form), (side, side_form)) = if s.active < b {
+        ((left, left_form), (right_detail, right_form))
+    } else {
+        ((right_detail, right_form), (left, left_form))
+    };
+    pane_review(w, front, front_form, s, items, busy);
+    // The review beside is drawn from its tab, as if it were in front, with
+    // nothing of the front's in flight. Its controls bring it forward first.
+    let held = (
+        s.read_pending.take(),
+        s.file_pending.take(),
+        s.loading_path.take(),
+        s.confirmation.take(),
+        s.hosted.confirm.take(),
+        std::mem::take(&mut s.advanced),
+        std::mem::take(&mut s.follow),
+        s.reveal.take(),
+        s.body.take(),
+        s.line.take(),
+    );
+    let actions = std::mem::take(&mut s.actions);
+    let mut t = std::mem::take(&mut s.tabs[b]);
+    super::tabs::exchange(s, &mut t);
+    if s.work.is_some() && s.review.is_null() {
+        caption(w, side, "This review comes back when you click here.");
+        button(w, side, s, "Show it", Action::Summary, true);
+    } else {
+        pane_review(w, side, side_form, s, items, busy);
+    }
+    super::tabs::exchange(s, &mut t);
+    s.tabs[b] = t;
+    let drawn = std::mem::replace(&mut s.actions, actions);
+    for (id, a) in drawn {
+        s.actions.insert(id, Action::Beside(Box::new(a)));
+    }
+    s.beside_body = s.body.take();
+    s.beside_line = s.line.take();
+    (
+        s.read_pending,
+        s.file_pending,
+        s.loading_path,
+        s.confirmation,
+        s.hosted.confirm,
+        s.advanced,
+        s.follow,
+        s.reveal,
+        s.body,
+        s.line,
+    ) = held;
+}
+/// One review and its answer card, drawn into `p` and `form`.
+fn pane_review(w: &mut World, p: Entity, form: Entity, s: &mut State, items: &[Value], busy: bool) {
+    if s.advanced && (s.work.is_some() || s.hosted.open.is_some()) {
+        let e = styled(
+            w,
+            p,
+            "Sent. This is the next review waiting on you.",
+            Typography::Caption,
+            Token::SuccessText,
+        );
+        w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    }
+    if s.hosted.open.is_some() {
+        hosted::detail(w, p, form, s);
+        return;
     }
     if !s.message.is_empty() {
         caption(w, p, &s.message);
     }
     if s.read_pending.is_some() {
-        caption(w, p, "Loading sealed review…");
+        placeholder(w, p, "Loading sealed review…", 4);
     }
     if s.review.is_null() {
-        landing(w, p, s, &items, busy);
+        landing(w, p, s, items, busy);
         return;
     }
     let review = s.review.clone();
@@ -767,19 +1368,23 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         .and_then(|a| a.iter().find(|c| c["attempt_id"] == review["attempt_id"]))
         .map(|c| string(c, "executor"))
         .unwrap_or_default();
-    let e = styled(
-        w,
-        tabs,
-        &format!(
-            "Revision {}{}{}",
-            review["attempt_seq"],
-            if executor.is_empty() { "" } else { " · " },
-            executor
-        ),
-        Typography::Caption,
-        Token::Secondary,
-    );
-    fitted(w, e, 320.);
+    // The summary's byline already names the revision and who made it.
+    if s.changes {
+        let e = styled(
+            w,
+            tabs,
+            &format!(
+                "Revision {}{}{}",
+                review["attempt_seq"],
+                if executor.is_empty() { "" } else { " · " },
+                executor
+            ),
+            Typography::Caption,
+            Token::Secondary,
+        );
+        fitted(w, e, 320.);
+    }
+    ask_button(w, tabs, s, "Ask Medousa about this review · A");
     gutter(w, tabs);
     visual::rule(w, p);
     if s.changes {
@@ -787,15 +1392,19 @@ pub(super) fn render(w: &mut World, s: &mut State) {
         let count = styled(
             w,
             tools,
-            &format!(
-                "{} changed file{}",
-                files.len(),
-                if files.len() == 1 { "" } else { "s" }
-            ),
+            &file_count(s, files.len()),
             Typography::Caption,
             Token::Tertiary,
         );
         w.get_mut::<Layout>(count).unwrap().width = Size::Fill;
+        since_line(
+            w,
+            tools,
+            s,
+            &super::seen::forge(&string(&review, "work_id")),
+            &string(&review, "evidence_id"),
+            &super::forge_shapes(&review),
+        );
         button(
             w,
             tools,
@@ -819,7 +1428,21 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             let header = line(w, section, 2.);
             let named = path.clone();
             menus::attach(w, header, move |w| file_menu(w, &named));
-            file_header(w, header, s, file, open);
+            let mut file = file.clone();
+            let shape = super::seen::shape(
+                &string(&file, "status"),
+                file["lines_added"].as_u64().unwrap_or(0),
+                file["lines_removed"].as_u64().unwrap_or(0),
+            );
+            decorate(
+                s,
+                &super::seen::forge(&string(&review, "work_id")),
+                &string(&review, "evidence_id"),
+                &mut file,
+                &shape,
+            );
+            let viewed = file["viewed"] == true;
+            file_header(w, header, s, &file, open, Action::ToggleFile(path.clone()));
             for (icon, label, action, enabled) in [
                 (
                     Icon::FileCode,
@@ -838,6 +1461,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 visual::icon_action(w, header, id, icon, label, enabled);
                 s.actions.insert(id, action);
             }
+            viewed_toggle(w, header, s, &path, viewed);
             gutter(w, header);
             if !open {
                 continue;
@@ -874,7 +1498,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                             "Truncated diff · only part of this file is shown.",
                         );
                     }
-                    symbols(w, section, s, file, &path);
+                    symbols(w, section, s, &file, &path);
                     // Build the bounded sealed context once per revision/file,
                     // not on every form edit or accordion redraw.
                     let available = s
@@ -960,7 +1584,7 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                     !busy && !selected,
                 );
             } else {
-                caption(
+                placeholder(
                     w,
                     section,
                     if s.loading_path.as_deref() == Some(&path) {
@@ -968,12 +1592,13 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                     } else {
                         "Waiting to load exact sealed diff…"
                     },
+                    3,
                 );
             }
         }
     } else {
         let synthesis = &review["synthesis"];
-        let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100.;
+        let wide = w.resource::<Viewport>().map_or(1200., |v| v.width) >= 1100. && !s.split;
         let content = panel(
             w,
             p,
@@ -1031,6 +1656,14 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             fitted(w, e, 320.);
             w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
         }
+        since_line(
+            w,
+            article,
+            s,
+            &super::seen::forge(&string(&review, "work_id")),
+            &string(&review, "evidence_id"),
+            &super::forge_shapes(&review),
+        );
         let outcome = string(synthesis, "outcome");
         if !outcome.trim().is_empty() && outcome.trim() != string(&review, "title").trim() {
             let section = column(w, article);
@@ -1430,11 +2063,13 @@ pub(super) fn render(w: &mut World, s: &mut State) {
     {
         return;
     }
-    visual::rule(w, form);
+    // The decision is written in a card shaped like the chat composer: the
+    // words on top, then one line of controls with the answer at its edge.
+    let card = decision_card(w, form, s, s.confirmation.is_some());
     if let Some(m) = s.confirmation.clone() {
         heading(
             w,
-            form,
+            card,
             match m {
                 Mutation::Approve { .. } => "Confirm approval of this evidence?",
                 Mutation::Apply(_) => "Apply this approved decision?",
@@ -1448,42 +2083,95 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             Mutation::Approve {
                 strategy,
                 rationale,
-            } => caption(w, form, &format!("Strategy: {strategy}. {rationale}")),
+            } => caption(
+                w,
+                card,
+                &format!(
+                    "{}{}",
+                    if strategy == "fast_forward_only" {
+                        "Applies to the starting branch."
+                    } else {
+                        "Keeps the reviewed branch."
+                    },
+                    if rationale.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {rationale}")
+                    }
+                ),
+            ),
             Mutation::Comment {
                 path,
                 side,
                 line,
                 body,
                 ..
-            } => caption(w, form, &format!("{path} · {side}:{line} · {body}")),
-            Mutation::Request(body) => caption(w, form, body),
+            } => caption(w, card, &format!("{path} · {side}:{line} · {body}")),
+            Mutation::Request(body) => caption(w, card, body),
             Mutation::Restore { path, .. } => caption(
                 w,
-                form,
+                card,
                 &format!(
                     "{path} goes back to its starting version in the reviewed branch, then opens in Code."
                 ),
             ),
             _ => {}
         }
-        let bar = row(w, form);
-        button(w, bar, s, "Confirm", Action::Confirm, usable);
+        let bar = controls_line(w, card);
+        spacer(w, bar);
         button(w, bar, s, "Cancel", Action::Cancel, !busy);
+        button(w, bar, s, "Confirm", Action::Confirm, usable);
     } else {
         if let Some((path, _)) = &s.file {
-            caption(w, form, &format!("Comment on {path}"));
+            let e = styled(
+                w,
+                card,
+                &format!("Comment on {path}"),
+                Typography::Caption,
+                Token::Secondary,
+            );
+            w.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+            w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
+            // In line with the text written under it.
+            w.insert(
+                e,
+                LabelBox {
+                    inset_x: 6.,
+                    inset_y: 2.,
+                    min_height: 0.,
+                },
+            );
         }
-        s.body = Some(prompt(
+        let body = prompt(
             w,
-            form,
-            "Rationale or review comment",
+            card,
+            if s.file.is_some() {
+                "Write a comment"
+            } else {
+                "Add a rationale or what to change"
+            },
             &s.draft.body,
-            54.,
-        ));
-        let bar = row(w, form);
+            48.,
+        );
+        visual::transparent_plane(w, body);
+        s.body = Some(body);
+        let bar = controls_line(w, card);
         if s.file.is_some() {
-            s.line = Some(prompt(w, bar, "Line number", &s.draft.line, 32.));
-            w.get_mut::<Layout>(s.line.unwrap()).unwrap().width = Size::Px(100.);
+            let line = prompt(w, bar, "Line", &s.draft.line, 32.);
+            w.get_mut::<Layout>(line).unwrap().width = Size::Px(72.);
+            w.insert(line, Radius(visual::CONTROL_RADIUS));
+            // One line, centred in its field.
+            w.get_mut::<Layout>(line).unwrap().padding = 0.;
+            w.insert(line, RetainLabelBox);
+            w.insert(
+                line,
+                LabelBox {
+                    inset_x: 8.,
+                    inset_y: 6.,
+                    min_height: 32.,
+                },
+            );
+            s.line = Some(line);
             button(
                 w,
                 bar,
@@ -1500,18 +2188,52 @@ pub(super) fn render(w: &mut World, s: &mut State) {
                 Action::Comment,
                 usable && s.file.as_ref().is_some_and(|(_, v)| !v.is_null()),
             );
+        } else if allowed(&review, "review") {
+            // Where an approval lands is a setting of the answer, not a
+            // third answer: a quiet menu, like the chat's pickers.
+            let id = next();
+            let label = format!(
+                "{}  ⌄",
+                if s.strategy {
+                    "Apply to starting branch"
+                } else {
+                    "Keep reviewed branch"
+                }
+            );
+            let mut props = ButtonProps::new(&label, HostIntent::Command(id));
+            props.variant = controls::ButtonVariant::Quiet;
+            props.enabled = !busy;
+            props.name = Some("When approved".into());
+            let h = controls::Button::mount(w, bar, UiId(id), props).unwrap();
+            w.get_mut::<Layout>(h.root).unwrap().height = Size::Px(28.);
+            w.insert(
+                h.root,
+                visual::FitLabel {
+                    label: h.label,
+                    extra: 2.,
+                    min: 24.,
+                    max: 240.,
+                },
+            );
+            w.insert(
+                h.label,
+                rndr_ui::UiStyle {
+                    typography: Some(Typography::Secondary),
+                    foreground: Some(Token::Secondary.into()),
+                    ..Default::default()
+                },
+            );
+            s.strategy_button = Some(h.root);
+            s.actions.insert(id, Action::StrategyMenu);
         }
+        spacer(w, bar);
         button(
             w,
             bar,
             s,
-            if s.strategy {
-                "Apply to starting branch"
-            } else {
-                "Keep reviewed branch"
-            },
-            Action::Strategy,
-            !busy,
+            "Request changes",
+            Action::Request,
+            usable && allowed(&review, "review"),
         );
         button(
             w,
@@ -1520,14 +2242,6 @@ pub(super) fn render(w: &mut World, s: &mut State) {
             "Approve",
             Action::Approve,
             usable && approvable(&review),
-        );
-        button(
-            w,
-            bar,
-            s,
-            "Request changes",
-            Action::Request,
-            usable && allowed(&review, "review"),
         );
         if allowed(&review, "apply") {
             button(

@@ -9,7 +9,7 @@ use rndr_ui::{Token, Typography, UiColor, UiStyle, text};
 mod accounts_view;
 #[path = "settings_kit.rs"]
 pub(crate) mod kit;
-use accounts_view::{chatgpt_account, review_account};
+use accounts_view::{chatgpt_account, review_account, review_setup};
 pub(super) use kit::SwitchAction;
 use kit::*;
 
@@ -1557,12 +1557,9 @@ fn accounts(w: &mut World, s: &mut State, body: Entity) {
         );
         return;
     };
-    if accounts.providers.is_empty() {
-        quiet(
-            w,
-            body,
-            "Install a review provider in Packages to connect an account.",
-        );
+    // GitHub keeps its card whether or not its package is here yet.
+    if !accounts.providers.iter().any(|p| p.id == "github") {
+        review_setup(w, s, body);
     }
     for provider in &accounts.providers {
         review_account(w, s, body, provider, &accounts.connections);

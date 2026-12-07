@@ -998,8 +998,10 @@ fn the_editor_closes_unless_something_was_typed() {
         .months
         .unwrap()
         .view;
-    let bar = labelled(app.world(), "Changed");
-    assert!(crate::surfaces::descendant(app.world(), bar, month.root));
+    // The editor's own field reads the same; the bar is the one in the month.
+    assert!(app.world().query::<Label>().iter().any(|(e, l)| {
+        l.text.contains("Changed") && crate::surfaces::descendant(app.world(), *e, month.root)
+    }));
     act(app.world_mut(), Action::Cancel);
     assert_eq!(title(&app), None);
 }

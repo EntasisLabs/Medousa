@@ -125,6 +125,8 @@ impl fmt::Display for TurnHandle {
 pub struct ProviderRoute {
     provider: Arc<str>,
     model: Arc<str>,
+    stage_routing: Option<Arc<medousa_types::StageRoutingMatrix>>,
+    reasoning_effort: Arc<str>,
 }
 
 impl ProviderRoute {
@@ -132,6 +134,33 @@ impl ProviderRoute {
         Self {
             provider: provider.into(),
             model: model.into(),
+            stage_routing: None,
+            reasoning_effort: crate::reasoning_effort::REASONING_EFFORT_DEFAULT.into(),
+        }
+    }
+
+    pub fn with_settings(
+        mut self,
+        stages: medousa_types::StageRoutingMatrix,
+        effort: &str,
+    ) -> Self {
+        self.stage_routing = Some(Arc::new(stages));
+        self.reasoning_effort = effort.into();
+        self
+    }
+
+    pub fn native_coder_route(
+        &self,
+        depth: &str,
+    ) -> medousa_acp_client::coordination::store::handoff::NativeCoderRoute {
+        medousa_acp_client::coordination::store::handoff::NativeCoderRoute {
+            provider: self.provider().into(),
+            model: self.model().into(),
+            response_depth_mode: depth.into(),
+            reasoning_effort: self.reasoning_effort.to_string(),
+            stage_routing: self.stage_routing.as_deref().cloned().unwrap_or_else(|| {
+                medousa_types::StageRoutingMatrix::default_for(self.provider(), self.model())
+            }),
         }
     }
 

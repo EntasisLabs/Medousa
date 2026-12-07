@@ -256,11 +256,36 @@ fn assert_pending_layout(app: &App) {
         "actual conversation must stay visible"
     );
     assert_eq!(w.query::<OpenRequest>().iter().count(), 4);
-    // Actions are exposed only after explicitly selecting a request thread.
-    assert_eq!(
-        w.resource::<Approvals>().unwrap().actions.is_empty(),
-        crate::ui::collaboration::selected(w).is_none()
-    );
+    // Each card answers in place: Start (or Approve) and Deny, nothing more.
+    let cards: Vec<_> = w.query::<InlineCard>().iter().map(|(e, _)| *e).collect();
+    assert_eq!(cards.len(), 4);
+    let state = w.resource::<Approvals>().unwrap();
+    for card in cards {
+        let answers = children_of(w, card)
+            .into_iter()
+            .filter(|e| state.actions.contains_key(e))
+            .count();
+        assert_eq!(answers, 2);
+        // Cards scrolled out of the inbox may go unlaid.
+        if let Some(rect) = w.get::<Rect>(card) {
+            assert_eq!(rect.h, CARD_HEIGHT);
+        }
+    }
+}
+/// The arrow on a request's card that opens its thread.
+fn open_button(w: &World, card: Entity) -> Entity {
+    children_of(w, card)
+        .into_iter()
+        .find(|e| {
+            w.get::<Button>(*e).is_some_and(|b| {
+                let intent = ActionIntent {
+                    entity: *e,
+                    name: b.action.clone(),
+                };
+                controls::host_intent(w, &intent) == Some(HostIntent::Command(OPEN_THREAD))
+            })
+        })
+        .expect("open thread button")
 }
 #[test]
 fn pending_historical_requests_never_take_over_chat_even_when_expanded() {
@@ -271,7 +296,8 @@ fn pending_historical_requests_never_take_over_chat_even_when_expanded() {
             .iter()
             .all(|(_, d)| d.view.is_none())
     );
-    let button = app.world().query::<OpenRequest>().iter().next().unwrap().0;
+    let card = app.world().query::<OpenRequest>().iter().next().unwrap().0;
+    let button = open_button(app.world(), card);
     assert!(activate(app.world_mut(), button));
     for _ in 0..8 {
         app.update();
@@ -284,6 +310,167 @@ fn pending_historical_requests_never_take_over_chat_even_when_expanded() {
     for _ in 0..8 {
         app.update();
     }
+}
+
+#[test]
+fn answering_a_card_sends_it_away_and_a_failure_brings_it_back() {
+    let mut app = pending_history_app();
+    let answer = |w: &World, verb: fn(&ProposalVerb) -> bool| {
+        let state = w.resource::<Approvals>().unwrap();
+        state
+            .actions
+            .iter()
+            .find(|(_, c)| {
+                matches!(&c.operation, Operation::Proposal { id, verb: v, .. }
+                    if id == "proposal-3" && verb(v))
+            })
+            .map(|(e, _)| *e)
+            .unwrap()
+    };
+    let cards = |w: &World| w.query::<InlineCard>().len();
+    // Approving keeps the card: the explicit Start is still to come.
+    let approve = answer(app.world(), |v| matches!(v, ProposalVerb::Approve));
+    assert!(activate(app.world_mut(), approve));
+    let approving = drain_commands(app.world_mut()).pop().unwrap();
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(cards(app.world()), 4);
+    apply(
+        app.world_mut(),
+        ApprovalUpdate {
+            command: approving,
+            result: Err("offline".into()),
+        },
+    );
+    for _ in 0..4 {
+        app.update();
+    }
+    // Denying settles it, so the card goes at once.
+    let deny = answer(app.world(), |v| matches!(v, ProposalVerb::Deny));
+    let card = app.world().get::<Parent>(deny).unwrap().entity;
+    assert!(activate(app.world_mut(), deny));
+    let command = drain_commands(app.world_mut()).pop().unwrap();
+    // It fades where it stood, then goes.
+    app.update();
+    assert!(app.world().has::<Leaving>(card));
+    for _ in 0..60 {
+        app.update();
+    }
+    assert!(app.world().get::<InlineCard>(card).is_none());
+    assert_eq!(cards(app.world()), 3);
+    assert!(
+        !app.world()
+            .resource::<Approvals>()
+            .unwrap()
+            .actions
+            .values()
+            .any(|c| c.operation.key().ends_with("proposal-3"))
+    );
+    // A failed answer brings it back, saying why.
+    apply(
+        app.world_mut(),
+        ApprovalUpdate {
+            command,
+            result: Err("The daemon refused the decision".into()),
+        },
+    );
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(cards(app.world()), 4);
+    assert!(
+        app.world()
+            .query::<Label>()
+            .iter()
+            .any(|(_, l)| l.text == "The daemon refused the decision")
+    );
+}
+
+#[test]
+fn an_approved_card_withdraws_and_a_refused_one_can_be_put_away() {
+    let mut app = pending_history_app();
+    let labels = |w: &World, text: &str| {
+        w.query::<Label>()
+            .iter()
+            .filter(|(_, l)| l.text == text)
+            .count()
+    };
+    // Three approvals wait for Start; refusing them now takes the approval back.
+    assert_eq!(labels(app.world(), "Withdraw"), 3);
+    assert_eq!(labels(app.world(), "Deny"), 1);
+    assert_eq!(labels(app.world(), "Dismiss"), 0);
+    let withdraw = app
+        .world()
+        .resource::<Approvals>()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|(_, c)| {
+            matches!(&c.operation, Operation::Proposal { id, verb: ProposalVerb::Deny, .. }
+                if id == "proposal-0")
+        })
+        .map(|(e, _)| *e)
+        .unwrap();
+    assert!(activate(app.world_mut(), withdraw));
+    let command = drain_commands(app.world_mut()).pop().unwrap();
+    apply(
+        app.world_mut(),
+        ApprovalUpdate {
+            command,
+            result: Err("this work has already started; stop it from its thread".into()),
+        },
+    );
+    for _ in 0..4 {
+        app.update();
+    }
+    // The refused card comes back, and can be put away on this device.
+    let dismiss = *app
+        .world()
+        .resource::<Approvals>()
+        .unwrap()
+        .dismiss
+        .keys()
+        .next()
+        .unwrap();
+    assert_eq!(
+        app.world().resource::<Approvals>().unwrap().dismiss.len(),
+        1
+    );
+    let card = app.world().get::<Parent>(dismiss).unwrap().entity;
+    assert!(activate(app.world_mut(), dismiss));
+    assert!(
+        drain_commands(app.world_mut()).is_empty(),
+        "dismissing asks nothing of the daemon"
+    );
+    for _ in 0..60 {
+        app.update();
+    }
+    assert!(app.world().get::<InlineCard>(card).is_none());
+    assert_eq!(app.world().query::<InlineCard>().len(), 3);
+    // A later refresh that still lists it keeps it away.
+    let mut rows = vec![];
+    for index in 0..4 {
+        let mut row = proposal();
+        row.proposal.proposal_id = format!("proposal-{index}");
+        row.binding = None;
+        row.decision = None;
+        decision(&mut row, true);
+        rows.push(row);
+    }
+    apply(app.world_mut(), inbox(rows));
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(app.world().query::<InlineCard>().len(), 3);
+}
+
+#[test]
+#[ignore = "Synthetic pending-inbox Parley/GPU visual acceptance"]
+fn pending_inbox_dark_visual_acceptance() {
+    let mut app = pending_history_app();
+    crate::ui::visual_tests::render_sized(&mut app, "native-pending-inbox-dark", 1200, 850);
+    assert_pending_layout(&app);
 }
 
 #[test]
@@ -308,6 +495,7 @@ fn pending_inbox_visual_acceptance() {
                     .find(|(_, request)| request.0.ends_with("proposal-0"))
                     .expect("pending request 0")
                     .0;
+                let request = open_button(app.world(), request);
                 assert!(activate(app.world_mut(), request));
                 for _ in 0..8 {
                     rndr_paint::frame(&mut app);

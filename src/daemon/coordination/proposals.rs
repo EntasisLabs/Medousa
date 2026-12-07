@@ -193,6 +193,51 @@ impl LocalPeerDispatcher {
         Ok(())
     }
 
+    /// The operator's No. Before approval it records the denial; after
+    /// approval, while the work has not started, it withdraws the approval by
+    /// revoking its execution grant (a decision is never rewritten). Refusing
+    /// grants nothing, so unlike approval it does not re-review the request:
+    /// a request that no longer passes review can still be refused.
+    pub async fn refuse_proposal(
+        &self,
+        principal: &RequestPrincipal,
+        channel: CoordinationChannelRef,
+        proposal_id: String,
+    ) -> Result<()> {
+        if !principal.capabilities().contains(Capability::AdminExecute) {
+            bail!("proposal decision requires an operator");
+        }
+        let owner = actor(principal)?;
+        let store = self.store.clone();
+        self.state
+            .forge_execution
+            .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
+                Ok((|| -> Result<_> {
+                    store.require_owner(&channel, &owner)?;
+                    let proposal = store.proposal(&channel, &proposal_id)?;
+                    if store
+                        .proposal_decision(&proposal)?
+                        .is_some_and(|decision| decision.approved)
+                    {
+                        store.withdraw_approved_proposal(&channel, &proposal_id, &owner)?;
+                    } else {
+                        store.decide_proposal(
+                            &channel,
+                            &PeerProposalDecision {
+                                proposal_id,
+                                owner_principal_id: owner,
+                                approved: false,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })())
+            })
+            .await??;
+        self.wake.notify_one();
+        Ok(())
+    }
+
     pub async fn dispatch_approved_proposal(
         &self,
         principal: &RequestPrincipal,

@@ -3225,3 +3225,87 @@ fn looks_visual_acceptance() {
     scroll_into_view(app.world_mut(), framer);
     crate::ui::visual_tests::render_dark(&mut app, "looks-framing");
 }
+
+#[test]
+fn github_keeps_its_card_and_sets_up_before_signing_in() {
+    let mut app = app();
+    click(&mut app, "Accounts");
+    let w = app.world_mut();
+    let read = state(w).unwrap().accounts_reading.unwrap();
+    apply(
+        w,
+        Update {
+            serial: read,
+            result: Ok(Reply::Accounts(Box::default())),
+        },
+    );
+    app.update();
+    let t = texts(app.world());
+    assert!(t.iter().any(|t| t == "GitHub") && t.iter().any(|t| t == "Not set up"));
+    // A local workshop, settled: packages install beside this app.
+    let s = state_mut(app.world_mut()).unwrap();
+    s.started = true;
+    s.reading.clear();
+    s.workshop = None;
+    s.redraw = true;
+    app.update();
+    click(&mut app, "GitHub");
+    click(&mut app, "Set up GitHub");
+    let s = state(app.world_mut()).unwrap();
+    assert_eq!(
+        s.busy.as_ref().map(|(_, id)| id.as_str()),
+        Some("review-github")
+    );
+}
+
+#[test]
+#[ignore = "Parley/GPU picture of GitHub before its package is installed"]
+fn github_setup_visual_acceptance() {
+    let mut exporter = rndr_render::Exporter::new().unwrap();
+    std::fs::create_dir_all("verification").unwrap();
+    let mut app = app();
+    click(&mut app, "Accounts");
+    let w = app.world_mut();
+    let parley: std::sync::Arc<dyn TextEngine> =
+        std::sync::Arc::new(rndr_render::ParleyText::new());
+    w.insert_resource(parley);
+    w.insert_resource(rndr_ui::InteractionMotion::snap());
+    publish_system_appearance(
+        w,
+        SystemAppearance {
+            dark: Some(true),
+            ..Default::default()
+        },
+    );
+    let read = state(w).unwrap().accounts_reading.unwrap();
+    apply(
+        w,
+        Update {
+            serial: read,
+            result: Ok(Reply::Accounts(Box::default())),
+        },
+    );
+    let s = state_mut(w).unwrap();
+    s.started = true;
+    s.reading.clear();
+    s.workshop = None;
+    s.redraw = true;
+    app.update();
+    click(&mut app, "GitHub");
+    for _ in 0..4 {
+        rndr_paint::frame(&mut app);
+    }
+    let (_, img) = rndr_paint::frame_with_snapshot_frame(&mut app, |world, frame| {
+        exporter
+            .render_frame(Some(world), frame, 1200, 850, 1.)
+            .unwrap()
+    });
+    image::save_buffer(
+        "verification/native-accounts-github-setup.png",
+        &img.rgba,
+        img.width,
+        img.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}

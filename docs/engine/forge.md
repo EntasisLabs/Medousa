@@ -90,7 +90,7 @@ Base path: `/v1/forge`. Types are `medousa-forge` serde models (`WorkItem`,
 | POST | `/v1/forge/items/{id}/task-runs/{run_id}/preview` | Mint a tokenized private preview path for a ready run |
 | ANY | `/v1/forge/preview/{token}/…` | Reverse-proxy to workshop `127.0.0.1:{port}` (token-gated; no public app bind) |
 | GET | `/v1/forge/items/{id}/tests?attempt_id=…` | Discover addressable project tests, optionally pinned to one exact attempt |
-| GET | `/v1/forge/items/{id}/review/file?path=…` | Exact baseline-to-reviewed file comparison with bounded structured hunks |
+| GET | `/v1/forge/items/{id}/review/file?path=…` | Exact baseline-to-reviewed file comparison with bounded structured hunks and per-hunk edit provenance |
 | POST | `/v1/forge/items/{id}/review/file` | Reopen work and restore one text file to its baseline while retaining the reviewed checkpoint |
 | GET, POST | `/v1/forge/items/{id}/review/comments` | List or add line-anchored review comments bound to sealed evidence |
 | PATCH, DELETE | `/v1/forge/items/{id}/review/comments/{comment_id}` | Resolve/edit or delete a review comment |
@@ -426,6 +426,55 @@ and byte-size metadata instead of pretending to provide a meaningful text
 diff. The structured review projection derives its timeline from Forge's
 append-only event log and its attribution from governed attempts and recorded
 verification.
+
+### Why this change? (per-hunk edit provenance)
+
+Each hunk returned by `GET …/review/file` may carry an optional `provenance`
+object naming the agent turn and tool call that produced it:
+
+```json
+"provenance": {
+  "status": "attributed",
+  "method": "replay",
+  "session_id": "…", "turn_id": "7", "tool_call_id": "call-…",
+  "tool": "cognition_store_write", "attempt_id": "…", "recorded_at": "…",
+  "contributors": [{ "session_id": "…", "turn_id": "7", "tool_call_id": "call-…", "tool": "…", "attempt_id": "…", "recorded_at": "…" }],
+  "unknown_lines": 0
+}
+```
+
+- `status` is `attributed` (every changed line traces to a recorded edit),
+  `partial` (some lines do, `unknown_lines` do not), or `unknown`. The flattened
+  source fields name the **last** recorded edit that touched the hunk;
+  `contributors` lists every one in edit order.
+- `method` is `replay` (exact), `range_overlap` (a content snapshot was over
+  budget, so recorded line ranges were matched against the sealed file —
+  approximate), or `none` (binary or oversize file).
+- The field is absent when the evidence was sealed before provenance capture.
+  Lines changed by people, formatters, the shell, or executors that do not
+  report edits are `unknown` — Forge never guesses.
+
+**Capture.** When a Medousa Coder `code.write` changes a file in the governed
+workspace, the runtime reads the file before and after (admitted off the async
+worker) and calls `Forge::record_edit_provenance`. Forge fences the lease,
+hashes both versions, computes the changed line ranges of the result, and
+appends one record to the attempt's `edits.jsonl`. Text up to 512 KiB is kept
+as content-addressed snapshots under the item's `provenance-objects/` (64 MiB
+per item). `tool_call_id` is the Coder activity call id, which also appears on
+the matching `medousa_coder_tool` receipt in `commands.jsonl`. Capture never
+fails the edit.
+
+**Seal.** Forge gathers records from every attempt that wrote into the sealed
+environment, replays them in order from the baseline to the sealed head, and
+marks any change between recorded states as unknown. The per-line result is
+written to `provenance.json` in the evidence bundle and bound by
+`edit_provenance_digest` in `manifest.json`; reads verify that digest.
+
+**History rewrites.** Attribution is keyed to sealed *content*, not commit ids.
+After a squash the tree is identical, so line numbers still apply. After a
+rebase that shifts content, sealed line numbers no longer address the rebased
+file; clients must re-anchor by diffing the sealed file against the current
+one (unchanged lines map back exactly; lines new since the seal are unknown).
 
 Restoring from Review is an explicit recovery transition. Forge returns the
 item to Ready, invalidates any approval bound to the superseded review, begins

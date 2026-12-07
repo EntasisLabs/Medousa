@@ -173,7 +173,7 @@ conversation, note, file, review, canvas, or shell.
   appear under **Recently opened**.
 - Use **Split right** / **Split down** to add groups, or drag a tab to a group's
   edge to split. Drag tabs within or between groups to reorder or move them.
-  Groups can mix chat, shell, note, code, review, and Create tabs. Split sashes
+  Groups can mix chat, shell, note, code, review, Create, and Browser tabs. Split sashes
   resize nested groups. **Zoom / restore pane** temporarily expands the focused
   group without changing the arrangement. The pane glides between its place and
   the whole desktop, unless the system's reduced-motion setting is on.
@@ -201,6 +201,12 @@ new-chat/new-shell draft remains explicit rather than creating a replacement or
 opening a same-named file elsewhere. **Open resource** retries. If that content
 kind is bound to another workshop, first choose the owning workshop in its focused
 view and return; existing unsaved-edit guards still apply.
+
+The device browser can sit in a pane too: choose **Browser** in **Open or
+create…**, for example beside a chat or a review. It is the same browser as the
+**Browser** destination, with its tabs, and it belongs to this device rather
+than a workshop, so its pane reads **This device**. See
+[Browser surfaces](browser.md#browse-beside-a-chat-or-review).
 
 Create and Reviews currently expose their canonical open document/review, rather
 than multiple independent simultaneous editors of that kind. Switching that
@@ -256,6 +262,25 @@ use **Previous page** / **Next page** beyond the menu's bounded capacity.
 press Enter (or **Choose provider…**) to browse matching providers and models.
 Clear the filter to see the full catalog again. Escape or clicking outside
 closes the menu without changing the model or draft.
+
+### Choose the project and workshop
+
+The line under the composer shows where this chat's tools work. Its first picker
+is the chat's **project**: choose one of your projects (most recent first, the
+rest under **All projects**) or **No project**. The choice is saved with the
+conversation on the workshop, so it follows the chat to Tauri and other devices.
+Choosing a project also runs the chat's tools on the workshop that holds it.
+
+The second picker, shown only when there's more than one place to run, is the
+**workshop**: **Auto**, **This workshop**, or a specific connected workshop. It's
+remembered on this device for this chat and sent with each message; it decides
+where workers created during the turn run. A choice the workshop can no longer
+honour is shown in the warning colour.
+
+In **Coder** mode a chat needs a project. Without one the picker reads **Choose
+project**, and sending opens it instead of sending. Pick a project, or **Let
+Medousa set one up** to send your message with permission for Medousa to choose
+or create the project for that one turn.
 
 ## Open note and code references
 
@@ -392,13 +417,21 @@ work IDs and parent-turn bindings after reloading history or relaunching, subjec
 to daemon retention. Parent drafts and the currently open reading view remain
 window-lifetime state.
 
-Pending decisions are compact **work-item announcements** beside the conversation.
-Select one to open its thread; purpose, permissions and approval controls live there,
-not in a wall of instructions over the chat. Request details are collapsed by default.
-**Approve** and **Start** remain separate explicit actions. Opening, closing or replying
-to a thread never starts work. Historical pending requests remain reviewable and do
-not automatically open the side panel. Completed requests retain their collaboration
-history rather than showing obsolete action controls.
+Pending decisions are slim cards just above the composer, at most two in view
+with the rest scrolling. Each shows what the request asks, a badge for its kind
+(work request, permission, more tool rounds) and its answers: **Deny** and
+**Approve**, the permission's own choices, or **Start**. Select the request's text
+to open its thread with the whole request. Answering sends the card away; if the
+answer can't be delivered, the card returns with the reason. **Approve** and
+**Start** remain separate explicit actions: an approved request keeps its card,
+marked approved, until you start it or **Withdraw** the approval. Withdrawing
+works only before the work starts; started work is stopped from its thread. An
+approval that is withdrawn, or that was never started within 24 hours, leaves the
+list on its own. A card whose answer was refused also offers **Dismiss**, which
+puts it away on this device only (until the app restarts) without telling the
+daemon anything. Opening, closing or replying to a thread never starts work. Historical pending requests remain reviewable and do
+not automatically open the side panel. Completed requests retain their
+collaboration history rather than showing obsolete action controls.
 
 ### Linked execution chats
 
@@ -598,9 +631,77 @@ CPU fixture timings are not a guarantee of GPU/display or end-to-end input laten
 ## Review sealed Forge work
 
 Choose **Reviews** in the left rail for the connected workshop's Forge queue.
-Search the queue by title or work ID. It is grouped into **Ready for review**,
-**In progress**, and **Reviewed**, with **All**, **Active**, and **Reviewed** filters.
-**Refresh** reads the latest evidence; it never seals, approves, or applies work.
+Search the queue by title or work ID. **Up next** comes first: Forge work ready
+for your review and GitHub pull requests waiting on you, those needing attention
+first, then the most recently moved. **In progress**, **Reviewed** and the GitHub
+section are folded below it; click a heading to open or close it, and searching
+opens them all. Each row shows when the work last moved, or **Needs attention**.
+After you request changes on or apply Forge work, or approve, request changes
+on, merge or close a pull request, the next review in **Up next** opens on its
+own. A comment, or a Forge approval that still awaits **Apply**, leaves you
+where you are.
+
+When the queue changes, rows slide to their new place, and the underline under
+**Summary**, **Changes** and the other tabs glides to the one you choose.
+Asking you to confirm a decision fades its card in. While a review, a file or a
+list is on its way, quiet placeholder bars stand where it will appear. With the
+system's reduced-motion setting on, nothing slides and the placeholders stay
+still.
+
+Reviews remembers, on this device only, which revision of each review you last
+read. A review that has moved since shows **Updated** in the queue. When you
+open a newer revision, a line such as "Updated since you looked today: 1 file
+changed, 1 new file" appears on **Summary** and **Changes**, and in **Changes** each file that is new or differs
+from your last read is marked **New** or **Changed**. A file counts as
+changed when its status or line counts differ, so an edit that keeps both the
+same is not marked. Opening an older Forge candidate on purpose does not
+count as reading the review.
+
+Each file in **Changes** ends with a circle: click it to mark the file
+**Viewed**. A viewed file folds away and steps back, and the count above the
+files says how many you have viewed. Like what you last read, viewed marks are
+kept on this device, and a file edited again in a later revision is no longer
+viewed. Click the check to unmark it.
+
+While Reviews is in front and you are not typing in a field, keys move you
+through a review:
+
+| Key | Does |
+|-----|------|
+| **j** / **k** | Next or previous file, in **Changes** |
+| **o** | Open or close that file's diff |
+| **v** | Mark that file viewed (or not) and move to the next you haven't viewed |
+| **]** / **[** | Next or previous review in **Up next** |
+| **1** – **4** | **Summary**, **Changes**, then **Discussion** and **Checks** for a pull request |
+| **a** | Ask Medousa about that file, or the review |
+| **c** | Go to the reply box |
+
+To keep several reviews open, right-click one in the queue and choose **Open in
+new tab**. Once two are open, a row of tabs sits above the review: click a name
+to bring it to the front, or its **×** to close it. A tab in the back keeps what
+you were reading, the files you had open and your unsent words, and is read
+again when it returns to the front. Opening a review that already has a tab
+goes to that tab. Tabs do not move while an answer or decision is being sent.
+Tabs last until you quit; they are not restored after a restart.
+
+To read two reviews side by side, choose **Open beside** from a review's menu
+in the queue, or right-click a tab and choose **Show beside**. On a wide window
+the two share the space, each with its own tabs and answer card, and both
+stay in the order of their tabs. Anything you click in a pane applies to that
+review and brings it to the front, where keys act. Words typed in either pane stay
+with its review. Right-click either tab and choose **Show alone** to go back to
+one pane; both tabs stay open. On a narrow window only the review in front is
+shown.
+
+To ask Medousa about a review, click the sparkles beside its tabs, press
+**a**, or right-click a file and choose **Ask Medousa about this file**. A new
+chat opens on the same workshop with the start of a question written, naming
+the review (and the file), for you to finish and send; nothing is sent until
+you do. A Forge review is attached by its work ID, so Medousa knows exactly
+which work you mean; a pull request is named by its link. The chat's footer shows what is attached,
+and **Remove attachments** takes it off. The filter button beside the search shows **All reviews**,
+**Active** or **Reviewed**, and the refresh button beside it reads the latest
+evidence; it never seals, approves, or applies work.
 The queue follows daemon pages with a defensive bound; an incomplete read is an
 error, not proof of an empty queue.
 
@@ -642,7 +743,9 @@ resolved explicitly when the daemon permits review. **Request changes** requires
 a rationale. Rationale/comment drafts survive file and surface changes and are
 isolated by work and evidence for this window only, not recovered after quitting.
 
-Choose an integration strategy before **Approve**. Approval opens a separate
+Decisions are written in a card shaped like the chat composer, below the
+review. Its menu chooses what happens when approved — **Keep reviewed branch**
+or **Apply to starting branch** — before **Approve**. Approval opens a separate
 confirmation showing the candidate identity and does not apply it. **Apply** is
 another explicit confirmation using the recorded decision ID. Daemon allowed-actions
 govern all controls; stale evidence, blocking checks, policy findings and changed
@@ -654,8 +757,28 @@ reads cannot replace a newer selection.
 After an error or uncertain write, inspect and **Refresh** before deciding again.
 Writes are single-flight and are never replayed automatically. Opening Reviews
 does not acquire an editing lease, start work, prepare/seal an attempt, or restart
-the daemon. Hosted provider PR inboxes, reviewer requests and provider merge
-actions remain separate follow-up work; this workspace is Forge Reviews.
+the daemon.
+
+### Review GitHub pull requests
+
+With GitHub connected in **Settings → Accounts**, pull requests waiting on your
+review join **Up next**, and the folded **GitHub** section lists the rest. The menu beside **GitHub** switches between **Needs
+your review**, **Your pull requests** and **Participating**; **Load more**
+reads the next page. Paste a pull-request link or `owner/name` into the search
+to open it or list that repository. Without GitHub, the section offers **Set up
+in Accounts**. Requests use the newest connected account for that host.
+
+An open pull request has **Summary** (the description, shown as formatted
+Markdown with no images or links fetched, branches, change totals,
+checks and requested reviewers), **Changes** (file diffs load as each opens),
+**Discussion** and **Checks**. The same composer-shaped card offers
+**Comment**, **Request changes** and **Approve**, as the account allows. The
+**⋯** menu holds **Merge** (with the repository's merge methods), ready/draft,
+close/reopen, **Open on GitHub** and **Copy link**. Every answer and action asks
+for confirmation first; reviews and merges are tied to the revision being read,
+are sent once, and a failure keeps the written words. Editing the title,
+requesting reviewers, labels, inline line comments and re-running checks are
+still in the Tauri app only.
 
 
 ## Draw and compose in Create

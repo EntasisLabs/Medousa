@@ -202,7 +202,10 @@ fn configured_remote_launch_restores_history_settings_and_new_chat_without_selec
     );
     let recorded = requests.lock().unwrap().clone();
     assert!(
-        recorded.iter().all(|r| r.starts_with("GET ")),
+        // The identity context is a read the daemon takes as a POST body.
+        recorded
+            .iter()
+            .all(|r| r.starts_with("GET ") || r.starts_with("POST /v1/identity/context ")),
         "restoring settings must not write defaults or pairing state: {recorded:?}"
     );
     assert_eq!(std::fs::read(registry_path).unwrap(), saved_bytes);

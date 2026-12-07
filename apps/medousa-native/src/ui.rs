@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 #[path = "activity_tree.rs"]
 mod activity_tree;
+#[path = "chat_context.rs"]
+pub(crate) mod chat_context;
 #[path = "chat_sidebar.rs"]
 mod chat_sidebar;
 pub(crate) use chat_sidebar::receive_family as receive_session_family;
@@ -172,6 +174,8 @@ impl Model {
 #[derive(Clone, Copy)]
 struct Ui {
     content: Entity,
+    /// The line under this view's composer: its project and workshop.
+    context_line: Entity,
     sidebar: Entity,
     details: Entity,
     filter_row: Entity,
@@ -256,6 +260,7 @@ pub fn app() -> App {
     app.add_system(Schedule::Startup, setup);
     // Before layout's scroll pass, so the canvas pans and zooms with the wheel.
     app.add_system_front(Schedule::Input, crate::create::take_wheel);
+    app.add_system_front(Schedule::Input, crate::profile::take_wheel);
     app.add_system(Schedule::Update, visual::reading_zoom);
     app.add_system(Schedule::Update, visual::sync_appearance);
     app.add_system(Schedule::Update, update);
@@ -381,6 +386,7 @@ fn setup(world: &mut World) {
     workshop_status::mount(world, crate::surfaces::rail(world).expect("rail"));
     crate::surfaces::settings_to_foot(world);
     crate::bots::mount(world, root);
+    crate::profile::mount(world);
     command_palette::mount(world, root);
     let (navigation_split, details_split) = workspace::mount(world, chat_root);
     let prefs = world.resource::<workspace::Workspace>().unwrap().prefs;
@@ -644,8 +650,10 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     let compose = Surface::Raised
         .mount(world, composer_shell, UiId(3))
         .unwrap();
-    // Earlier collaborations: a right-aligned chip under the card.
-    collaboration::place_chip(world, &exchange, composer_shell);
+    // Under the card: where this chat's tools work, and its collaborations
+    // at the trailing end.
+    let context_line = chat_context::mount(world, composer_shell);
+    collaboration::place_chip(world, &exchange, context_line);
     *world.get_mut::<Layout>(compose.root).unwrap() = Layout {
         width: Size::Fill,
         height: Size::Hug,
@@ -925,6 +933,7 @@ fn mount_view(world: &mut World, parent: Entity, shared: Shared) -> Ui {
     world.insert(presence_tail, Hidden);
     Ui {
         content: parent,
+        context_line,
         presence_tail,
         sidebar,
         details,
@@ -1462,6 +1471,8 @@ fn update(world: &mut World) {
         match crate::surfaces::effective(world) {
             crate::surfaces::SurfaceId::Code => crate::code::keyboard(world),
             crate::surfaces::SurfaceId::Notes => crate::notes::keyboard(world),
+            crate::surfaces::SurfaceId::Reviews => crate::reviews::keyboard(world),
+            crate::surfaces::SurfaceId::Web => crate::browser::keyboard(world),
             _ => {}
         }
     }
@@ -1474,6 +1485,7 @@ fn update(world: &mut World) {
                 || crate::workshops::action(world, h)
                 || crate::surfaces::action(world, h)
                 || workshop_status::action(world, h)
+                || chat_context::action(world, h)
                 || command_palette::action(world, h)
                 || crate::multiplexer::action(world, h)
         }) {
@@ -1540,6 +1552,12 @@ fn update(world: &mut World) {
                 }
                 continue;
             }
+            crate::surfaces::SurfaceId::Profile => {
+                if let Some(host) = host {
+                    crate::profile::action(world, &host);
+                }
+                continue;
+            }
             crate::surfaces::SurfaceId::Workspace | crate::surfaces::SurfaceId::Web => continue,
             crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots => {}
         }
@@ -1599,6 +1617,7 @@ fn update(world: &mut World) {
     crate::artifacts::sync(world);
     crate::reviews::sync(world);
     crate::calendar::sync(world);
+    crate::profile::sync(world);
     crate::create::sync(world);
     crate::settings::sync(world);
     crate::peers::sync(world);
@@ -1892,6 +1911,84 @@ pub(crate) fn append_folder_reference(world: &mut World, folder_id: &str, path: 
     true
 }
 
+/// Starts a new chat on `surface`'s workshop with `text` written and
+/// `reference` attached, for the person to finish and send. Nothing is sent.
+pub(crate) fn ask_about(
+    world: &mut World,
+    surface: crate::surfaces::SurfaceId,
+    text: &str,
+    reference: Option<medousa_types::TurnResourceReference>,
+) -> bool {
+    use crate::surfaces::SurfaceId;
+    if let Some(owner) = crate::workshops::binding(world, surface)
+        && !crate::workshops::navigate_binding(world, SurfaceId::Chat, &owner.authority)
+    {
+        return false;
+    }
+    crate::surfaces::select(world, SurfaceId::Chat);
+    if crate::surfaces::active(world) != SurfaceId::Chat {
+        return false;
+    }
+    let fresh = |world: &World| {
+        let m = world.resource::<Model>().unwrap();
+        m.chat.session().is_none()
+            && world
+                .resource::<SourceDocuments>()
+                .and_then(|d| d.get(m.document))
+                .is_some_and(|d| d.text().trim().is_empty())
+    };
+    if !fresh(world) {
+        conversations::workspace_new(world);
+        if !fresh(world) {
+            return false;
+        }
+    }
+    let m = world.resource::<Model>().unwrap();
+    if m.loading || m.chat.busy() {
+        return false;
+    }
+    let document = m.document;
+    let Some(d) = world
+        .resource_mut::<SourceDocuments>()
+        .unwrap()
+        .get_mut(document)
+    else {
+        return false;
+    };
+    let end = d.text().len();
+    let written = d
+        .commit(rndr_core::editing::SourceBatch {
+            document,
+            base: d.revision(),
+            origin: rndr_core::editing::EditOrigin::Host(0x5256),
+            changes: vec![rndr_core::editing::SourceChange {
+                range: 0..end,
+                replacement: text.into(),
+            }],
+        })
+        .is_ok();
+    if let Some(reference) = reference {
+        let m = world.resource_mut::<Model>().unwrap();
+        let refs = m.folder_refs.entry(document).or_default();
+        if !refs.contains(&reference) && refs.len() < 4 {
+            refs.push(reference);
+        }
+    }
+    written
+}
+
+/// The chat composer's text and what is attached to it.
+#[cfg(test)]
+pub(crate) fn composer_draft(world: &World) -> (String, Vec<medousa_types::TurnResourceReference>) {
+    let m = world.resource::<Model>().unwrap();
+    let text = world
+        .resource::<SourceDocuments>()
+        .and_then(|d| d.get(m.document))
+        .map(|d| d.text().to_owned())
+        .unwrap_or_default();
+    (text, m.folder_refs.get(&m.document).cloned().unwrap_or_default())
+}
+
 fn send_native(world: &mut World) {
     let m = world.resource::<Model>().unwrap();
     if m.defaults_pending {
@@ -1963,6 +2060,12 @@ fn send_native(world: &mut World) {
     }
     request.media_refs = refs.clone();
     request.response_depth_mode = ["concise", "standard", "deep"][m.depth].into();
+    let session = session.to_owned();
+    let Some((target, setup)) = chat_context::before_send(world, &session) else {
+        return;
+    };
+    request.worker_execution_target = target;
+    request.code_project_setup_authorized = setup;
     let m = world.resource_mut::<Model>().unwrap();
     m.loading = true;
     m.pending_draft = Some(pending);
@@ -2484,6 +2587,9 @@ fn sync(world: &mut World) {
                     medousa_types::TurnResourceReference::FolderFile { path, .. } => {
                         Some(path.as_str())
                     }
+                    medousa_types::TurnResourceReference::CodeProject { title, .. } => {
+                        Some(title.as_str())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -2491,7 +2597,7 @@ fn sync(world: &mut World) {
         });
     world.get_mut::<Label>(ui.status).unwrap().text =
         if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
-            format!("{} · Saved file references: {refs}", m.chat.status)
+            format!("{} · Attached: {refs}", m.chat.status)
         } else {
             m.chat.status.clone()
         };
@@ -2508,7 +2614,7 @@ fn sync(world: &mut World) {
             world,
             ui.controls,
             CLEAR_FOLDER_REFS,
-            "Remove file references",
+            "Remove attachments",
             !m.loading && !m.chat.busy(),
         );
     }
@@ -2793,6 +2899,7 @@ fn sync(world: &mut World) {
         world.resource::<Model>().unwrap().document,
     );
     world.resource_mut::<Model>().unwrap().chat = m.chat;
+    chat_context::sync(world);
     model_picker::sync(world, available);
     if let Some(error) = workspace::error(world) {
         world.resource_mut::<Model>().unwrap().chat.status = error;

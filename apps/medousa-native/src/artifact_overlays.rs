@@ -1,10 +1,10 @@
 //! Trusted RNDR popup pixels above a native guest; never a screenshot of HTML.
 use super::*;
-use rndr_browser::{ClientRect, OverlayBitmap};
+use rndr_browser::{ClientRect, OverlayBackdrop, OverlayBitmap};
 use rndr_paint::{Frame, Op};
 
 #[derive(Default)]
-pub(super) struct Cache {
+pub(crate) struct Cache {
     exporter: Option<rndr_render::Exporter>,
     entries: Vec<Entry>,
     overlays: Vec<OverlayBitmap>,
@@ -18,12 +18,12 @@ struct Entry {
 }
 
 impl Cache {
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.overlays.clear();
     }
 
-    pub(super) fn sync(
+    pub(crate) fn sync(
         &mut self,
         world: &World,
         guest: Rect,
@@ -64,7 +64,9 @@ impl Cache {
             }
             let bounds = ClientRect::try_new(x, y, width as f32 / scale, height as f32 / scale)
                 .map_err(|e| format!("Invalid native popup bounds: {e:?}"))?;
-            let pointer_bounds = if world.has::<PassivePopup>(entity) {
+            // Tooltips let clicks through to the page; a passive popup with
+            // rows to pick, such as suggestions under a field, takes them.
+            let pointer_bounds = if world.has::<IgnorePointer>(entity) {
                 None
             } else {
                 world.get::<Rect>(entity).copied().and_then(|r| {
@@ -72,6 +74,7 @@ impl Cache {
                     intersect(r, guest).and_then(|r| ClientRect::try_new(r.x, r.y, r.w, r.h).ok())
                 })
             };
+            let backdrop = frost(world, entity, guest);
             let (quads, draws) = rndr_paint::paint_subtree(world, entity);
             let frame = Frame {
                 quads,
@@ -84,7 +87,7 @@ impl Cache {
             let atlas_id = atlas.as_ref().map(|a| a.r8.as_ptr());
             let color_id = color.as_ref().map(|a| a.rgba.as_ptr());
             let mut paint = format!(
-                "{bounds:?}:{pointer_bounds:?}:{scale}:{viewport:?}:{atlas_id:?}:{color_id:?}:{frame:?}"
+                "{bounds:?}:{pointer_bounds:?}:{backdrop:?}:{scale}:{viewport:?}:{atlas_id:?}:{color_id:?}:{frame:?}"
             );
             // These sources can change pixels without changing their draw IDs.
             if frame.draws.iter().any(|d| {
@@ -131,6 +134,7 @@ impl Cache {
                     height,
                     rgba,
                     pointer_bounds,
+                    backdrop,
                 }
             };
             entries.push(Entry {
@@ -145,6 +149,40 @@ impl Cache {
         self.entries = entries;
         Ok(&self.overlays)
     }
+}
+
+/// The frost a popup wears, as the theme decided it: the first surface in
+/// it that blurs what is behind it. Over the page that blur has nothing of
+/// RNDR's to sample, so the browser blurs the page under it instead.
+fn frost(world: &World, popup: Entity, guest: Rect) -> Option<OverlayBackdrop> {
+    let mut stack = vec![popup];
+    let mut seen = 0;
+    while let Some(e) = stack.pop() {
+        seen += 1;
+        if seen > 256 {
+            return None;
+        }
+        if let Some(blur) = world.get::<BackdropBlur>(e).map(|b| b.0)
+            && blur.is_finite()
+            && blur > 0.
+        {
+            let rect = world.get::<Rect>(e).copied()?;
+            let rect = intersect(transformed_rect(world, e, rect), guest)?;
+            let dark = world
+                .resource::<rndr_ui::UiTheme>()
+                .is_some_and(|t| t.appearance == rndr_ui::Appearance::Dark);
+            return Some(OverlayBackdrop {
+                bounds: ClientRect::try_new(rect.x, rect.y, rect.w, rect.h).ok()?,
+                radius: world.get::<Radius>(e).map_or(0., |r| r.0.max(0.)),
+                blur,
+                dark,
+            });
+        }
+        let mut children = children_of(world, e);
+        children.reverse();
+        stack.extend(children);
+    }
+    None
 }
 
 /// Screen-space UI quads are rendered in window coordinates, then only the
@@ -228,8 +266,27 @@ mod tests {
         assert!(
             cache.sync(&world, guest, 2., [2000, 1600]).unwrap()[0]
                 .pointer_bounds
+                .is_some(),
+            "a passive popup with rows to pick still takes the pointer"
+        );
+        world.insert(popup, IgnorePointer);
+        assert!(
+            cache.sync(&world, guest, 2., [2000, 1600]).unwrap()[0]
+                .pointer_bounds
                 .is_none()
         );
+        assert!(
+            cache.sync(&world, guest, 2., [2000, 1600]).unwrap()[0]
+                .backdrop
+                .is_none()
+        );
+        world.insert(popup, BackdropBlur(24.));
+        world.insert(popup, Radius(10.));
+        let frosted = cache.sync(&world, guest, 2., [2000, 1600]).unwrap()[0].backdrop;
+        let frosted = frosted.expect("a frosted popup asks for a backdrop");
+        assert_eq!((frosted.blur, frosted.radius), (24., 10.));
+        assert_eq!((frosted.bounds.y, frosted.bounds.height), (100., 40.));
+        world.remove::<BackdropBlur>(popup);
         world.insert(popup, Hidden);
         assert!(
             cache

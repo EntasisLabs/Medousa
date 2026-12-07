@@ -792,6 +792,33 @@ impl TurnWorkerStore {
             .cloned()
     }
 
+    /// A mesh worker records its return in the durable worker store instead of
+    /// the peer receipt inbox. Match the exact adapter, workspace and session.
+    pub(crate) fn completed_external_execution(
+        &self,
+        agent: &str,
+        chat: &str,
+        project: &str,
+        executor: &str,
+    ) -> bool {
+        self.records
+            .lock()
+            .expect("turn worker records")
+            .values()
+            .any(|r| {
+                r.status == TurnWorkStatus::Completed
+                    && r.session_id == chat
+                    && r.external_agent_session_id.as_deref() == Some(agent)
+                    && r.worker_spawn_spec
+                        .as_ref()
+                        .and_then(|spec| spec.external_agent.as_ref())
+                        .is_some_and(|external| {
+                            external.forge_work_id == project
+                                && executor.strip_prefix("acp-") == Some(external.runtime.as_str())
+                        })
+            })
+    }
+
     pub fn list_for_session(&self, session_id: &str) -> Vec<TurnWorkRecord> {
         self.records
             .lock()

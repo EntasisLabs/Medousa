@@ -47,6 +47,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Peers & Nearby](guides/peers-and-nearby.md) | LAN / tunnel workshops and paired-worker session renewal |
 | [SSH targets](guides/ssh-targets.md) | Connect named servers and open workshop or SSH terminals from Spotlight |
 | [Memory & identity](guides/memory-and-identity.md) | Teach who you are |
+| [Your profile in the native app](guides/profile.md) | Open your profile from the rail avatar, tell Medousa about you, and browse recent memories |
 | [Notes and vaults](guides/notes-and-vaults.md) | Switch linked vaults, search across them, and discuss notes with separate context |
 | [Files](guides/files.md) | Open and edit files; preview images, PDFs, and spreadsheets |
 | [Context](guides/context.md) | Browse saved session memory and see how long runs continue under context pressure |

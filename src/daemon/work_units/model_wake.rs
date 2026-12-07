@@ -51,7 +51,7 @@ pub(crate) async fn admit(
     let session = coordinator_session(&domain, &request.conversation_id, &request.request_id)?;
     let config =
         crate::daemon::ingest::resolve_session_runtime_config(state, session.session_id.as_str())
-            .await;
+            .await?;
     let wake = WorkCoordinatorWake {
         conversation_id: request.conversation_id.clone(),
         request_id: request.request_id.clone(),

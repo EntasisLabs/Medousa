@@ -94,6 +94,11 @@ struct Session {
     pending: HashSet<String>,
     errors: HashMap<String, String>,
     latest: HashMap<String, u64>,
+    /// Decided requests on their way out: hidden while their answer is in
+    /// flight, and back with the error if it fails.
+    leaving: HashSet<String>,
+    /// Requests put away on this device after their answer was refused.
+    dismissed: HashSet<String>,
     revision: u64,
 }
 #[derive(Default)]
@@ -101,6 +106,8 @@ struct Approvals {
     sessions: HashMap<String, Session>,
     queue: Vec<ApprovalCommand>,
     actions: HashMap<Entity, ApprovalCommand>,
+    /// Dismiss buttons and the request each puts away.
+    dismiss: HashMap<Entity, String>,
     visible: Option<String>,
     rendered: u64,
     selected: Option<String>,
@@ -130,24 +137,209 @@ struct RequestDetails {
 }
 impl Component for RequestDetails {}
 const DETAILS: u64 = 0x617070726f76616c;
+/// One request in Chat: a slim card above the composer, in its measure.
+struct InlineCard;
+impl Component for InlineCard {}
+/// A card whose request was just answered, fading before it goes.
+struct Leaving;
+impl Component for Leaving {}
+const CARD_HEIGHT: f32 = 52.;
+/// The composer's corners, less the card's smaller height.
+const CARD_RADIUS: f32 = 12.;
+const INBOX_PAD: f32 = 4.;
 
 // An inbox is a bounded accessory to the transcript, never a second transcript.
 fn size_inbox(world: &mut World, root: Entity) {
-    let available = world
+    let parent = world
         .get::<Parent>(root)
-        .and_then(|p| world.get::<Rect>(p.entity))
-        .map_or(800., |r| r.h);
-    let has_content = !children_of(world, root).is_empty();
+        .and_then(|p| world.get::<Rect>(p.entity));
+    let (available, width) = parent.map_or((800., 800.), |r| (r.h, r.w));
+    let children = children_of(world, root);
     let compact = world.has::<ThreadHost>(root);
-    world.get_mut::<Layout>(root).unwrap().height = Size::Px(if has_content {
-        if compact {
-            (available * 0.12).clamp(44., 88.)
-        } else {
-            (available * 0.22).clamp(64., 176.)
-        }
-    } else {
+    let height = if children.is_empty() {
         0.
-    });
+    } else if compact {
+        // Up to two cards show; the rest scroll.
+        let column = crate::native_style::column_width(width);
+        let mut content = 2. * INBOX_PAD - 6.;
+        for &child in &children {
+            if world.has::<InlineCard>(child) {
+                world.get_mut::<Layout>(child).unwrap().width = Size::Px(column);
+                content += CARD_HEIGHT + 6.;
+            } else {
+                content += 30.;
+            }
+        }
+        let most = (available * 0.24).clamp(CARD_HEIGHT, 2. * CARD_HEIGHT + 6.);
+        content.min(most + 2. * INBOX_PAD)
+    } else {
+        (available * 0.22).clamp(64., 176.)
+    };
+    world.get_mut::<Layout>(root).unwrap().height = Size::Px(height);
+}
+
+/// A pending request: its key, its whole text, its card summary and answers.
+type Card = (String, String, Inline, Vec<(String, Operation)>);
+/// Card summary for a request: what it asks, and a short line of context.
+struct Inline {
+    summary: String,
+    meta: String,
+    icon: Icon,
+    tone: Tone,
+}
+/// How a card's badge reads: waiting on you, ready to go, or in trouble.
+#[derive(Clone, Copy)]
+enum Tone {
+    Ask,
+    Ready,
+    Problem,
+}
+impl Tone {
+    fn tokens(self) -> (rndr_ui::Token, rndr_ui::Token) {
+        use rndr_ui::Token;
+        match self {
+            Tone::Ask => (Token::Selected, Token::Accent),
+            Tone::Ready => (Token::SuccessFill, Token::SuccessText),
+            Tone::Problem => (Token::DangerFill, Token::DangerText),
+        }
+    }
+}
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A request as one row, dressed like the composer it sits on: a badge for
+/// its kind, what it asks (which opens its thread), and its answers.
+fn inline_card(world: &mut World, root: Entity, inline: &Inline, open: OpenRequest) -> Entity {
+    use crate::native_style as visual;
+    use rndr_ui::controls::{NavigationMeta, NavigationRow};
+    let card = world.spawn((
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(CARD_HEIGHT),
+            padding: 6.,
+            gap: 6.,
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+        InlineCard,
+        open,
+        Semantics {
+            name: Some(format!("Approval request: {}", inline.summary)),
+            ..Default::default()
+        },
+    ));
+    set_parent(world, card, root);
+    // The composer's own material: raised fill and a hairline, no lift.
+    visual::plane(world, card, visual::raised());
+    world.insert(card, Radius(CARD_RADIUS));
+    let line = visual::color(world, visual::stroke());
+    world.insert(
+        card,
+        Border {
+            color: line,
+            width: 1.,
+        },
+    );
+    world.insert(card, visual::SemanticBorder(visual::stroke()));
+    let (fill, ink) = inline.tone.tokens();
+    let badge = world.spawn((
+        Layout {
+            width: Size::Px(32.),
+            height: Size::Px(32.),
+            ..Layout::row()
+        },
+        Align {
+            items: Items::Center,
+            justify: Justify::Center,
+        },
+    ));
+    set_parent(world, badge, card);
+    visual::plane(world, badge, fill);
+    world.insert(badge, Radius(CARD_RADIUS - 6.));
+    // The icon recipe centres a glyph in its parent, so it gets a face.
+    let face = world.spawn((Layout {
+        width: Size::Px(visual::ACTION_ICON),
+        height: Size::Px(visual::ACTION_ICON),
+        ..Layout::row()
+    },));
+    set_parent(world, face, badge);
+    let glyph = text(
+        world,
+        face,
+        &inline.icon.scalar().to_string(),
+        Typography::Label,
+    )
+    .unwrap();
+    world.insert(
+        glyph,
+        rndr_ui::UiStyle {
+            typography: Some(Typography::Label),
+            foreground: Some(ink.into()),
+            ..Default::default()
+        },
+    );
+    let mut props = ButtonProps::new(inline.summary.clone(), HostIntent::Command(OPEN_THREAD));
+    props.variant = controls::ButtonVariant::Quiet;
+    let meta = NavigationMeta {
+        secondary: Some(inline.meta.clone()),
+        ..Default::default()
+    };
+    let row = NavigationRow::mount(world, card, UiId(OPEN_THREAD), props, meta).unwrap();
+    world.insert(
+        row.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(CARD_HEIGHT - 12.),
+            min_width: 0.,
+            padding: 0.,
+            ..Layout::column()
+        },
+    );
+    world.insert(row.root, Radius(CARD_RADIUS - 6.));
+    world.get_mut::<Label>(row.label).unwrap().overflow = TextOverflow::Ellipsis;
+    visual::action_hint(world, row.root, "Open the whole request");
+    card
+}
+fn inline_button(
+    world: &mut World,
+    card: Entity,
+    id: u64,
+    label: &str,
+    variant: controls::ButtonVariant,
+    enabled: bool,
+) -> Entity {
+    let mut props = ButtonProps::new(label, HostIntent::Command(id));
+    props.variant = variant;
+    props.enabled = enabled;
+    let h = controls::Button::mount(world, card, UiId(id), props).unwrap();
+    *world.get_mut::<Layout>(h.root).unwrap() = Layout {
+        height: Size::Px(28.),
+        ..Layout::row()
+    };
+    world.insert(
+        h.root,
+        crate::native_style::FitLabel {
+            label: h.label,
+            extra: 6.,
+            min: 56.,
+            max: 180.,
+        },
+    );
+    world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+    h.root
+}
+
+/// Fade out answered cards, then let them go.
+fn retire(world: &mut World, root: Entity) {
+    for child in children_of(world, root) {
+        if world.has::<Leaving>(child) && world.get::<Opacity>(child).is_some_and(|o| o.0 <= 0.01) {
+            despawn(world, child);
+        }
+    }
 }
 
 fn details(world: &mut World, parent: Entity, body: String) {
@@ -180,7 +372,12 @@ pub fn setup(world: &mut World, parent: Entity) -> Entity {
             width: Size::Fill,
             height: Size::Hug,
             gap: 6.,
+            padding: INBOX_PAD,
             ..Layout::column()
+        },
+        Align {
+            items: Items::Center,
+            ..Default::default()
         },
         Root,
         Scroll::default(),
@@ -200,6 +397,7 @@ pub fn sync(
     session: Option<&str>,
     _snapshot: Option<&ChatSnapshot>,
 ) {
+    retire(world, root);
     size_inbox(world, root);
     let host = world.get::<ThreadHost>(root).map(|h| h.0);
     let selected = host
@@ -217,8 +415,14 @@ pub fn sync(
         *world.resource_mut::<Approvals>().unwrap() = state;
         return;
     }
-    for child in children_of(world, root) {
-        despawn(world, child);
+    // Answered cards finish fading where they stood.
+    let mut leaving = vec![];
+    for (index, child) in children_of(world, root).into_iter().enumerate() {
+        if world.has::<Leaving>(child) {
+            leaving.push((index, child));
+        } else {
+            despawn(world, child);
+        }
     }
     if let Some(detail) = host {
         for child in children_of(world, detail) {
@@ -227,11 +431,12 @@ pub fn sync(
     }
     state.selected = selected.clone();
     state.actions.clear();
+    state.dismiss.clear();
     state.visible = session.map(str::to_owned);
     state.rendered = revision;
     if let Some(session) = session {
         let s = state.sessions.entry(session.into()).or_default();
-        let mut cards: Vec<(String, String, Vec<(String, Operation)>)> = vec![];
+        let mut cards: Vec<Card> = vec![];
         for row in &s.budgets {
             if row.status != "pending" {
                 continue;
@@ -244,6 +449,12 @@ pub fn sync(
                     "Needs approval: {}\nRequesting +{} tool rounds",
                     row.reason, row.requested_rounds
                 ),
+                Inline {
+                    summary: one_line(&row.reason),
+                    meta: format!("More tool rounds · +{}", row.requested_rounds),
+                    icon: Icon::RefreshCw,
+                    tone: Tone::Ask,
+                },
                 vec![
                     (
                         "Approve".into(),
@@ -308,6 +519,12 @@ pub fn sync(
             cards.push((
                 format!("permission:{}", row.request_id),
                 format!("Agent permission · {}\n{}", row.runtime, row.summary),
+                Inline {
+                    summary: one_line(&row.summary),
+                    meta: format!("Permission · {}", row.runtime),
+                    icon: Icon::Shield,
+                    tone: Tone::Ask,
+                },
                 choices,
             ));
         }
@@ -336,7 +553,8 @@ pub fn sync(
                     },
                 ),
                 (
-                    "Deny".into(),
+                    // Once approved, refusing takes the approval back.
+                    if approved { "Withdraw" } else { "Deny" }.into(),
                     Operation::Proposal {
                         channel: p.request.channel.channel_id.clone(),
                         id: p.proposal_id.clone(),
@@ -349,6 +567,7 @@ pub fn sync(
             } else {
                 "Review requested"
             };
+            let summary = one_line(&p.request.instructions);
             cards.push((
                 format!(
                     "proposal:{}:{}",
@@ -356,16 +575,23 @@ pub fn sync(
                 ),
                 format!(
                     "{status} · {}\n{}",
-                    p.request
-                        .instructions
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(48)
-                        .collect::<String>(),
+                    summary.chars().take(48).collect::<String>(),
                     p.request.instructions
                 ),
+                Inline {
+                    summary,
+                    meta: if approved {
+                        "Approved · Start when you're ready".into()
+                    } else {
+                        "Work request".into()
+                    },
+                    icon: if approved {
+                        Icon::CircleCheck
+                    } else {
+                        Icon::Users
+                    },
+                    tone: if approved { Tone::Ready } else { Tone::Ask },
+                },
                 choices,
             ));
         }
@@ -379,23 +605,49 @@ pub fn sync(
             .unwrap();
         }
         let mut selected_found = false;
-        for (key, title, choices) in cards {
+        for (key, title, mut inline, choices) in cards {
+            let pending = s.pending.contains(&key);
+            if (pending && s.leaving.contains(&key)) || s.dismissed.contains(&key) {
+                continue;
+            }
             let destination = if let Some(detail) = host {
                 let heading = title.lines().next().unwrap_or("Work request");
-                let mut props = ButtonProps::new(
-                    format!(
-                        "{}  ·  Open thread ›",
-                        heading.chars().take(88).collect::<String>()
-                    ),
-                    HostIntent::Command(OPEN_THREAD),
-                );
-                props.variant = controls::ButtonVariant::Quiet;
-                let button = controls::Button::mount(world, root, UiId(serial()), props).unwrap();
-                world.get_mut::<Label>(button.label).unwrap().overflow = TextOverflow::Wrap;
-                world.insert(
-                    button.root,
-                    OpenRequest(format!("approval:{key}"), heading.to_owned()),
-                );
+                if let Some(error) = s.errors.get(&key) {
+                    inline.meta = one_line(error);
+                    inline.icon = Icon::CircleAlert;
+                    inline.tone = Tone::Problem;
+                } else if pending {
+                    inline.meta = "Sending…".into();
+                }
+                let open = OpenRequest(format!("approval:{key}"), heading.to_owned());
+                let card = inline_card(world, root, &inline, open);
+                // A refused answer can leave a request nobody can settle;
+                // it can at least be put away here.
+                if s.errors.contains_key(&key) && !pending {
+                    let id = serial();
+                    let quiet = controls::ButtonVariant::Quiet;
+                    let button = inline_button(world, card, id, "Dismiss", quiet, true);
+                    state.dismiss.insert(button, key.clone());
+                }
+                // The decision reads right to left: the answer that moves the
+                // request along sits at the edge.
+                for (index, (label, operation)) in choices.iter().enumerate().rev() {
+                    let id = serial();
+                    let variant = if index == 0 {
+                        controls::ButtonVariant::Primary
+                    } else {
+                        controls::ButtonVariant::Quiet
+                    };
+                    let button = inline_button(world, card, id, label, variant, !pending);
+                    state.actions.insert(
+                        button,
+                        ApprovalCommand {
+                            session: session.into(),
+                            serial: id,
+                            operation: operation.clone(),
+                        },
+                    );
+                }
                 if selected.as_deref() != Some(key.as_str()) {
                     continue;
                 }
@@ -427,7 +679,7 @@ pub fn sync(
             for (label, operation) in choices {
                 let id = serial();
                 let mut props = ButtonProps::new(label, HostIntent::Command(id));
-                props.enabled = !s.pending.contains(&key);
+                props.enabled = !pending;
                 let h = controls::Button::mount(world, buttons, UiId(id), props).unwrap();
                 state.actions.insert(
                     h.root,
@@ -457,13 +709,26 @@ pub fn sync(
             state.actions.insert(h.root, refresh(session));
         }
     }
+    if !leaving.is_empty() {
+        let mut list = children_of(world, root);
+        for (index, card) in leaving {
+            list.insert(index.min(list.len()), card);
+        }
+        world.insert(root, Children { list });
+    }
     size_inbox(world, root);
     *world.resource_mut::<Approvals>().unwrap() = state;
 }
 
 pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
     if controls::host_intent(world, intent) == Some(HostIntent::Command(OPEN_THREAD)) {
-        if let Some(id) = world.get::<OpenRequest>(intent.entity).map(|r| r.0.clone()) {
+        // The request lives on the card the button sits in.
+        let card = world.get::<Parent>(intent.entity).map(|p| p.entity);
+        if let Some(id) = [Some(intent.entity), card]
+            .into_iter()
+            .flatten()
+            .find_map(|e| world.get::<OpenRequest>(e).map(|r| r.0.clone()))
+        {
             crate::ui::collaboration::open(world, id, intent.entity);
         }
         return true;
@@ -510,6 +775,25 @@ pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
     let Some(state) = world.resource_mut::<Approvals>() else {
         return false;
     };
+    if let Some(key) = state.dismiss.get(&intent.entity).cloned() {
+        if let Some(s) = state
+            .visible
+            .clone()
+            .and_then(|v| state.sessions.get_mut(&v))
+        {
+            s.dismissed.insert(key);
+            s.revision += 1;
+        }
+        let card = world
+            .get::<Parent>(intent.entity)
+            .map(|p| p.entity)
+            .filter(|card| world.has::<InlineCard>(*card));
+        if let Some(card) = card {
+            world.insert(card, Leaving);
+            crate::native_style::ease(world, card, motion::Prop::Opacity, 0.);
+        }
+        return true;
+    }
     let Some(mut command) = state.actions.get(&intent.entity).cloned() else {
         return false;
     };
@@ -518,11 +802,32 @@ pub fn action(world: &mut World, intent: &ActionIntent) -> bool {
     }
     let s = state.sessions.entry(command.session.clone()).or_default();
     let key = command.operation.key();
-    if s.pending.insert(key.clone()) {
-        command.serial = serial();
-        s.latest.insert(key, command.serial);
-        s.revision += 1;
-        state.queue.push(command);
+    if !s.pending.insert(key.clone()) {
+        return true;
+    }
+    // Approving a proposal still leaves its explicit Start; every other
+    // answer settles the request, so its card goes.
+    let settles = !matches!(
+        command.operation,
+        Operation::Proposal {
+            verb: ProposalVerb::Approve,
+            ..
+        }
+    );
+    if settles {
+        s.leaving.insert(key.clone());
+    }
+    command.serial = serial();
+    s.latest.insert(key, command.serial);
+    s.revision += 1;
+    state.queue.push(command);
+    let card = world
+        .get::<Parent>(intent.entity)
+        .map(|p| p.entity)
+        .filter(|card| world.has::<InlineCard>(*card));
+    if let (true, Some(card)) = (settles, card) {
+        world.insert(card, Leaving);
+        crate::native_style::ease(world, card, motion::Prop::Opacity, 0.);
     }
     true
 }
@@ -693,6 +998,7 @@ pub fn apply(world: &mut World, update: ApprovalUpdate) {
     }
     s.latest.insert(key.clone(), command.serial);
     s.pending.remove(&key);
+    s.leaving.remove(&key);
     s.revision += 1;
     match update.result {
         Err(error) => {

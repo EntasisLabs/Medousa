@@ -438,7 +438,10 @@ pub(super) fn focus_entity(world: &mut World, mut entity: Entity) {
 /// Resolve only visible composer cards, never an offscreen retained tab.
 /// Path-only native drops intentionally target the currently focused chat.
 pub(super) fn drop_target(world: &World, point: Option<[f32; 2]>) -> Option<Entity> {
-    if !matches!(crate::surfaces::effective(world), crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots) {
+    if !matches!(
+        crate::surfaces::effective(world),
+        crate::surfaces::SurfaceId::Chat | crate::surfaces::SurfaceId::Bots
+    ) {
         return None;
     }
     let current = world.resource::<Ui>()?;
@@ -508,12 +511,18 @@ pub(super) fn navigate(world: &mut World, action: u64) {
 }
 pub(super) fn open(world: &mut World, session: Option<String>) {
     if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Bots
-        && !session.as_deref().is_some_and(|s| crate::bots::is_bot_session(world, s))
+        && !session
+            .as_deref()
+            .is_some_and(|s| crate::bots::is_bot_session(world, s))
     {
         crate::surfaces::select(world, crate::surfaces::SurfaceId::Chat);
-        if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Chat { return; }
+        if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Chat {
+            return;
+        }
     }
-    if session.as_deref().is_some_and(|s| crate::bots::is_bot_session(world, s))
+    if session
+        .as_deref()
+        .is_some_and(|s| crate::bots::is_bot_session(world, s))
         && crate::surfaces::active(world) != crate::surfaces::SurfaceId::Bots
     {
         open_bot(world, session.unwrap());
@@ -693,32 +702,55 @@ pub(super) fn catalog(
     }
 }
 pub(super) fn remember_bot_session(world: &mut World, session: String) {
-    world.resource_mut::<Deck>().unwrap().bot_sessions.insert(session.clone());
-    let tabs: Vec<_> = snapshot(world).layout.tabs.iter().filter_map(|tab| match tab {
-        ShellTab::Chat { id, session_id, .. } if session_id == &session => Some(id.clone()),
-        _ => None,
-    }).collect();
-    for tab_id in tabs { command(world, ShellCommand::CloseTab { tab_id }); }
+    world
+        .resource_mut::<Deck>()
+        .unwrap()
+        .bot_sessions
+        .insert(session.clone());
+    let tabs: Vec<_> = snapshot(world)
+        .layout
+        .tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            ShellTab::Chat { id, session_id, .. } if session_id == &session => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for tab_id in tabs {
+        command(world, ShellCommand::CloseTab { tab_id });
+    }
 }
 pub(super) fn known_bot_session(world: &World, session: &str) -> bool {
-    world.resource::<Deck>().is_some_and(|d| d.bot_sessions.contains(session))
+    world
+        .resource::<Deck>()
+        .is_some_and(|d| d.bot_sessions.contains(session))
 }
 fn model_is_bot(world: &World, m: &Model) -> bool {
-    m.chat.session().or(m.requested_session.as_deref())
+    m.chat
+        .session()
+        .or(m.requested_session.as_deref())
         .is_some_and(|s| crate::bots::is_bot_session(world, s))
 }
 pub(super) fn open_bot(world: &mut World, session: String) {
-    if composing(world) { return; }
+    if composing(world) {
+        return;
+    }
     let normal = (!model_is_bot(world, world.resource::<Model>().unwrap())).then(|| current(world));
     crate::surfaces::select(world, crate::surfaces::SurfaceId::Bots);
-    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Bots { return; }
+    if crate::surfaces::active(world) != crate::surfaces::SurfaceId::Bots {
+        return;
+    }
     let deck = world.resource_mut::<Deck>().unwrap();
-    if let Some(route) = normal { deck.normal_route = route; }
+    if let Some(route) = normal {
+        deck.normal_route = route;
+    }
     deck.bot_sessions.insert(session.clone());
     open(world, Some(session));
 }
 pub(super) fn activate_normal(world: &mut World) {
-    let Some(deck) = world.resource::<Deck>() else { return; };
+    let Some(deck) = world.resource::<Deck>() else {
+        return;
+    };
     if model_is_bot(world, world.resource::<Model>().unwrap()) {
         let route = deck.normal_route;
         let root = world.resource::<Ui>().unwrap().content;
@@ -730,7 +762,9 @@ pub(super) fn activate_normal(world: &mut World) {
     }
 }
 fn register(world: &mut World) {
-    if model_is_bot(world, world.resource::<Model>().unwrap()) { return; }
+    if model_is_bot(world, world.resource::<Model>().unwrap()) {
+        return;
+    }
     if world
         .resource::<Deck>()
         .unwrap()
@@ -1089,8 +1123,18 @@ pub(super) fn sync_all(world: &mut World) {
     if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Chat
         && model_is_bot(world, world.resource::<Model>().unwrap())
     {
-        let session = world.resource::<Model>().unwrap().chat.session()
-            .or(world.resource::<Model>().unwrap().requested_session.as_deref()).unwrap().to_owned();
+        let session = world
+            .resource::<Model>()
+            .unwrap()
+            .chat
+            .session()
+            .or(world
+                .resource::<Model>()
+                .unwrap()
+                .requested_session
+                .as_deref())
+            .unwrap()
+            .to_owned();
         open_bot(world, session);
     }
     if crate::surfaces::active(world) == crate::surfaces::SurfaceId::Bots {
@@ -1098,8 +1142,16 @@ pub(super) fn sync_all(world: &mut World) {
         chrome::begin_tabs(world);
         chrome::pane_commands(world, false, false);
         let root = world.resource::<Ui>().unwrap().content;
-        let others: Vec<_> = world.resource::<Deck>().unwrap().parked.values().map(|p| p.ui.content).collect();
-        for entity in others { world.insert(entity, Hidden); }
+        let others: Vec<_> = world
+            .resource::<Deck>()
+            .unwrap()
+            .parked
+            .values()
+            .map(|p| p.ui.content)
+            .collect();
+        for entity in others {
+            world.insert(entity, Hidden);
+        }
         let host = crate::surfaces::bot_chat_host(world);
         set_parent(world, root, host);
         world.remove::<Hidden>(root);
@@ -1418,24 +1470,39 @@ mod tests {
         let before = snapshot(app.world());
         open_bot(app.world_mut(), "bot-primary".into());
         let bot_route = current(app.world());
-        reply(app.world_mut(), Reply { generation: bot_route, update: Update::History("bot-primary".into(), "a".into(), vec![], None) });
+        reply(
+            app.world_mut(),
+            Reply {
+                generation: bot_route,
+                update: Update::History("bot-primary".into(), "a".into(), vec![], None),
+            },
+        );
         text(app.world_mut(), "bot draft");
-        for _ in 0..6 { app.update(); }
+        for _ in 0..6 {
+            app.update();
+        }
         let bot_root = app.world().resource::<Ui>().unwrap().content;
         let host = surfaces::root(app.world(), SurfaceId::Bots).unwrap();
         assert_eq!(surfaces::active(app.world()), SurfaceId::Bots);
         assert!(surfaces::descendant(app.world(), bot_root, host));
         assert!(!app.world().has::<Hidden>(bot_root));
-        assert!(app.world().has::<Hidden>(surfaces::root(app.world(), SurfaceId::Chat).unwrap()));
+        assert!(
+            app.world()
+                .has::<Hidden>(surfaces::root(app.world(), SurfaceId::Chat).unwrap())
+        );
         assert_eq!(snapshot(app.world()).layout.tabs, before.layout.tabs);
         surfaces::select(app.world_mut(), SurfaceId::Chat);
-        for _ in 0..6 { app.update(); }
+        for _ in 0..6 {
+            app.update();
+        }
         assert_eq!(current(app.world()), normal);
         assert_eq!(draft(app.world()), "normal draft");
         assert_eq!(app.world().resource::<Ui>().unwrap().content, normal_root);
         assert!(app.world().has::<Hidden>(bot_root));
         open_bot(app.world_mut(), "bot-primary".into());
-        for _ in 0..6 { app.update(); }
+        for _ in 0..6 {
+            app.update();
+        }
         assert_eq!(current(app.world()), bot_route);
         assert_eq!(draft(app.world()), "bot draft");
         assert_eq!(app.world().resource::<Ui>().unwrap().content, bot_root);
@@ -1866,6 +1933,44 @@ mod tests {
                 .closed
                 .contains(&route)
         );
+    }
+    #[test]
+    fn closing_the_newest_tab_leaves_the_line_under_the_composer_working() {
+        let mut app = fixture();
+        loaded(&mut app, "a");
+        let b = loaded(&mut app, "b");
+        let line_b = app.world().resource::<Ui>().unwrap().context_line;
+        let strip = app.world().resource::<Deck>().unwrap().strips[0].unwrap();
+        send(
+            app.world_mut(),
+            TabStripEvent {
+                strip,
+                kind: TabStripEventKind::CloseRequested(TabId(b)),
+            },
+        );
+        // Each tab keeps its own line; the closed one's went with it, and
+        // the one in front still redraws when its chat's project arrives.
+        for _ in 0..6 {
+            app.update();
+        }
+        let session = app
+            .world()
+            .resource::<Model>()
+            .unwrap()
+            .chat
+            .session()
+            .map(str::to_owned);
+        super::super::chat_context::loaded_for_test(
+            app.world_mut(),
+            session.as_deref().unwrap_or("a"),
+            Some("w1"),
+        );
+        for _ in 0..6 {
+            app.update();
+        }
+        let ui = *app.world().resource::<Ui>().unwrap();
+        assert!(!app.world().is_alive(line_b));
+        assert!(app.world().is_alive(ui.context_line));
     }
     #[test]
     fn close_is_not_delete_and_reopening_restores_draft() {
