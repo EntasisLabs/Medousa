@@ -78,7 +78,9 @@ Only memories have colour. Everything else is grey, so colour in the space
 always means how something felt. Everything is lit by one light from the
 upper left: people, sessions and other things are small lit pearls, each
 area's hub is a piece of glass, and each memory is a small turning crystal
-in the colours of how it felt. Notes are small pages. When you zoom out far
+in the colours of how it felt. The glass over the space, and the names
+beside things, catch the same light along their upper left edge. Notes are
+small pages. When you zoom out far
 enough that they'd be specks, they become plain dots. Older things look
 faded and sit farther back, a little smaller and softer, and things Medousa
 isn't sure of yet have a dashed edge. What you point at or open is always
@@ -161,7 +163,8 @@ frosted glass over the space. **×** closes the
 card. In the list, clicking the same row again also closes it. For a person you see how much Medousa trusts the
 relationship and how sure it is. For a memory you see its full summary, its
 tags, and how it felt then: stability, friction, logic and autonomy, each
-as a bar in its own colour, and ψ as a number.
+as a bar in its own colour, running along a faint wash of that colour, and
+ψ as a number.
 
 ## Tell Medousa something
 

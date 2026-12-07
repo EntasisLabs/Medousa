@@ -656,8 +656,7 @@ pub(super) fn command_bar(w: &mut World, s: &mut State, dock: Entity, width: f32
             ..Layout::column()
         },
     );
-    style::plane(w, glass, rndr_ui::Token::Glass);
-    style::frosted_sheet(w, glass);
+    space::glass_sheet(w, glass);
     let said = if s.asking {
         s.space.said.clone()
     } else {
@@ -1043,8 +1042,7 @@ fn side(w: &mut World, s: &mut State, parent: Entity, floating: bool) {
                 ..Default::default()
             },
         );
-        style::plane(w, card, rndr_ui::Token::Glass);
-        style::frosted_sheet(w, card);
+        space::glass_sheet(w, card);
     } else {
         style::navigation_frame(w, card);
     }

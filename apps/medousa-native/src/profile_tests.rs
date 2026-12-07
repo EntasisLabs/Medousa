@@ -1368,6 +1368,33 @@ fn the_breadcrumb_and_the_bar_float_as_glass() {
             .all(|a| !matches!(a, Action::Visit(_))),
         "at everything, the breadcrumb has nowhere further out to go"
     );
+
+    // Each glass edge is lit from the upper left, faintly by night; once
+    // the appearance changes it's built again in the new one's light.
+    fn lit(w: &World, e: Entity) -> f32 {
+        match w.get::<rndr_core::BorderGradient>(e).map(|b| &b.gradient) {
+            Some(rndr_core::Gradient::Linear { stops, .. }) => stops[0].color.a,
+            _ => panic!("a lit edge"),
+        }
+    }
+    assert!(w.has::<rndr_core::BorderGradient>(bar));
+    let edge = |app: &mut App, dark: bool| {
+        rndr_core::publish_system_appearance(
+            app.world_mut(),
+            rndr_core::SystemAppearance {
+                dark: Some(dark),
+                ..Default::default()
+            },
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+        let w = app.world();
+        lit(w, glass_over(w, state(w).ask.unwrap()).unwrap())
+    };
+    let night = edge(&mut app, true);
+    assert!(night > 0. && night < 0.5, "faint by night: {night}");
+    assert_eq!(edge(&mut app, false), 1., "by day, a full white edge");
 }
 
 #[test]

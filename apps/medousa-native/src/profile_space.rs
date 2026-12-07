@@ -340,6 +340,8 @@ pub(super) struct Space {
     pub(super) touched: bool,
     /// The text revision the glass's words were measured at.
     measured: u64,
+    /// The appearance the glass's lit edges and colours were built in.
+    built_in: Option<rndr_ui::Appearance>,
     /// Medousa knows nothing yet: you, and suggestions round you, instead
     /// of six empty areas.
     pub(super) fresh: bool,
@@ -381,6 +383,7 @@ impl Default for Space {
             said: None,
             touched: false,
             measured: 0,
+            built_in: None,
             fresh: false,
             prefill: None,
             lifted: None,
@@ -1716,6 +1719,31 @@ fn caption(s: &State) -> String {
     }
 }
 
+/// Glass over the space: frosted, with its edge lit from the upper left,
+/// the light everything in the space is lit by.
+pub(super) fn glass_sheet(w: &mut World, e: Entity) {
+    style::plane(w, e, Token::Glass);
+    style::frosted_sheet(w, e);
+    let Some(ui) = w.resource::<UiTheme>() else {
+        return;
+    };
+    let light = ui.appearance == rndr_ui::Appearance::Light;
+    let line = ui.color(Token::SubtleStroke);
+    let white = Color::rgba(1., 1., 1., 1.);
+    w.insert(
+        e,
+        rndr_core::BorderGradient::new(rndr_core::Gradient::Linear {
+            // From the upper left corner down to the lower right.
+            angle: -std::f32::consts::FRAC_PI_4,
+            stops: vec![
+                rndr_core::GradientStop::new(0., alpha(white, if light { 1. } else { 0.2 })),
+                rndr_core::GradientStop::new(0.4, line),
+                rndr_core::GradientStop::new(1., alpha(line, 0.6)),
+            ],
+        }),
+    );
+}
+
 /// The breadcrumb, as glass at the space's top left, with its caption.
 fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
     let glass = w.spawn((
@@ -1731,8 +1759,7 @@ fn whereabouts(w: &mut World, s: &mut State, well: Entity) {
         },
     ));
     set_parent(w, glass, well);
-    style::plane(w, glass, Token::Glass);
-    style::frosted_sheet(w, glass);
+    glass_sheet(w, glass);
     let row = w.spawn((
         Layout {
             gap: 2.,
@@ -1841,8 +1868,7 @@ fn feelings(w: &mut World, s: &mut State, well: Entity) {
         },
     ));
     set_parent(w, glass, well);
-    style::plane(w, glass, Token::Glass);
-    style::frosted_sheet(w, glass);
+    glass_sheet(w, glass);
     let label = rndr_ui::text(w, glass, "Felt", Typography::Caption).unwrap();
     w.get_mut::<Layout>(label).unwrap().width = Size::Hug;
     view::quiet(w, label);
@@ -1902,6 +1928,11 @@ fn feelings(w: &mut World, s: &mut State, well: Entity) {
 /// assistive technology.
 pub(super) fn update(w: &mut World, s: &mut State) {
     if s.space.measured != rndr_core::text_revision(w) {
+        s.redraw = true;
+    }
+    let appearance = w.resource::<UiTheme>().map(|ui| ui.appearance);
+    if s.space.built_in != appearance {
+        s.space.built_in = appearance;
         s.redraw = true;
     }
     if s.space.stale {
@@ -2277,7 +2308,13 @@ pub(super) fn settle(w: &mut World) {
     };
     s.space.surface = PanZoom::new(SLOT);
     s.space.camera = s.space.frame(&s.space.level);
-    let (opened, shut) = (s.space.opened.clone(), s.space.shut.clone());
+    // What the level opens, whether or not a frame has seen it yet.
+    let opened = s
+        .space
+        .reading()
+        .map(|i| s.space.scene.chips[i].thing.clone());
+    s.space.opened = opened.clone();
+    let shut = s.space.shut.clone().filter(|t| Some(t) != opened.as_ref());
     for (t, to) in [(opened, 1.), (shut, 0.)] {
         if let Some(t) = t {
             motion::set_value(w, (OPENED, Target::Chip(t)), to);
@@ -3615,7 +3652,8 @@ impl CanvasPainter for Painter {
         // sits on a soft backing, and takes the first side of its node
         // that's clear of other nodes and of the labels placed before it:
         // you first, then areas, groups, and items last.
-        let shade = if ui.appearance == rndr_ui::Appearance::Light {
+        let light_ui = ui.appearance == rndr_ui::Appearance::Light;
+        let shade = if light_ui {
             ui.color(Token::Canvas)
         } else {
             mix(ui.color(Token::Canvas), Color::rgba(0., 0., 0., 1.), 0.35)
@@ -3874,17 +3912,33 @@ impl CanvasPainter for Painter {
                 },
                 px(if tag.card { 8. } else { bh / 2. }) as f32,
             );
-            if tag.card {
-                canvas.fill_stroke(
-                    backing,
-                    alpha(mix(shade, text, 0.08), 0.95 * tag.fade),
-                    FillRule::NonZero,
-                    alpha(text, 0.12 * tag.fade),
-                    line(1.),
-                );
+            let body = if tag.card {
+                alpha(mix(shade, text, 0.08), 0.95 * tag.fade)
             } else {
-                canvas.fill(backing, alpha(shade, 0.62 * tag.fade), FillRule::NonZero);
-            }
+                alpha(shade, 0.62 * tag.fade)
+            };
+            canvas.fill(backing.clone(), body, FillRule::NonZero);
+            // Its edge catches the light at the upper left, as the glass
+            // over the space does.
+            let white = Color::rgba(1., 1., 1., 1.);
+            // Blended in linear light, a faint white still shows plainly:
+            // a name's edge is lit only there, a card's outlined faintly.
+            let lit = if light_ui { 1. } else { 0.25 };
+            let tail = alpha(text, if tag.card { 0.06 } else { 0. } * tag.fade);
+            canvas.stroke_gradient(
+                backing,
+                PathGradient::linear(
+                    // Across its upper left corner only, however long it is.
+                    at32(o),
+                    at32([o[0] + px(bh), o[1] + px(bh)]),
+                    vec![
+                        GradientStop::new(0., alpha(white, lit * tag.fade)),
+                        GradientStop::new(0.7, tail),
+                        GradientStop::new(1., tail),
+                    ],
+                ),
+                line(1.),
+            );
             let [px_, py_] = pad(tag.card);
             let mut y = by + py_;
             for (line, sizes) in tag.lines.iter().zip(runs) {
