@@ -65,9 +65,13 @@ const MOST_ITEM: f64 = 16.;
 const LIFT: f64 = 0.08;
 const LIFT_TIME: f64 = 0.14;
 const FOCUS_TIME: f64 = 0.3;
-/// The keys rndr eases what lifts, and the fade round an open area, by.
+/// How long a memory takes to grow into its crystal, or back, in seconds.
+const OPEN_TIME: f64 = 0.6;
+/// The keys rndr eases what lifts, the fade round an open area, and a
+/// memory opening, by.
 const LIFTED: &str = "profile.lifted";
 const FOCUSED: &str = "profile.focused";
+const OPENED: &str = "profile.opened";
 /// How far the areas sit from the person, at least.
 const AREA_RING: f64 = 320.;
 const MEMORY_ZOOM: f64 = 6.;
@@ -279,9 +283,18 @@ impl Scene {
         let a = t * (0.18 + c.seed * 0.12) + c.seed * TAU;
         let sway = 2.5;
         let k = (self.depth(i) - 0.5) * 2. * PARALLAX;
+        // Its group swings slowly round, a little either way, and never so
+        // far as to cross the thread in.
+        let hub = self.clusters[c.cluster].at;
+        let (s, cos) = (SWING * (t * 0.11 + c.cluster as f64 * 1.7).sin()).sin_cos();
+        let d = [c.at[0] - hub[0], c.at[1] - hub[1]];
+        let at = [
+            hub[0] + d[0] * cos - d[1] * s,
+            hub[1] + d[0] * s + d[1] * cos,
+        ];
         [
-            c.at[0] + a.cos() * sway + self.lag[0] * k,
-            c.at[1] + (a * 1.3).sin() * sway + self.lag[1] * k,
+            at[0] + a.cos() * sway + self.lag[0] * k,
+            at[1] + (a * 1.3).sin() * sway + self.lag[1] * k,
         ]
     }
     /// How far back chip `i` sits, 0 nearest to 1 farthest: older things
@@ -342,6 +355,10 @@ pub(super) struct Space {
     /// Where the middle of the view was last frame, and where it was a
     /// moment ago, following the camera a little behind; in space units.
     trail: Option<[[f64; 2]; 2]>,
+    /// The memory open as a crystal, and the one last closed, which may
+    /// still be shrinking back.
+    opened: Option<Thing>,
+    shut: Option<Thing>,
 }
 impl Default for Space {
     fn default() -> Self {
@@ -370,6 +387,8 @@ impl Default for Space {
             focused: None,
             focus: 0.,
             trail: None,
+            opened: None,
+            shut: None,
         }
     }
 }
@@ -379,6 +398,10 @@ impl Default for Space {
 /// How much of the camera's lag the farthest things trail by, and the
 /// nearest lead by.
 const PARALLAX: f64 = 0.12;
+/// How far, in radians, items swing either way round their group, and how
+/// much larger and smaller they breathe.
+const SWING: f64 = 0.07;
+const BREATH: f64 = 0.04;
 
 fn seed(s: &str) -> f64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1139,6 +1162,10 @@ impl Space {
             _ => None,
         }
         .filter(|_| self.region_of(&self.level).is_none())
+    }
+    /// How far memory `t` has grown into its crystal, 0 to 1, eased.
+    fn opening(w: &World, t: &Thing) -> f64 {
+        motion::value_of(w, (OPENED, Target::Chip(t.clone()))).map_or(0., f64::from)
     }
     /// The memory being read up close.
     fn reading(&self) -> Option<usize> {
@@ -2035,6 +2062,23 @@ pub(super) fn update(w: &mut World, s: &mut State) {
     let focus = if open.is_some() { 1. } else { 0. };
     motion::animate_value(w, FOCUSED, focus, tween(FOCUS_TIME));
     sp.focus = motion::value_of(w, FOCUSED).map_or(f64::from(focus), f64::from);
+    // A memory grows from its small crystal into the large one as it opens,
+    // and shrinks back as it closes.
+    let opened = sp.reading().map(|i| sp.scene.chips[i].thing.clone());
+    if opened != sp.opened {
+        if let Some(was) = sp.opened.take() {
+            motion::animate_value(w, (OPENED, Target::Chip(was.clone())), 0., tween(OPEN_TIME));
+            sp.shut = Some(was);
+        }
+        if let Some(now) = &opened {
+            let key = (OPENED, Target::Chip(now.clone()));
+            if motion::value_of(w, &key).is_none() {
+                motion::set_value(w, &key, 0.);
+            }
+            motion::animate_value(w, &key, 1., tween(OPEN_TIME));
+        }
+        sp.opened = opened;
+    }
     let cursor = match (&sp.press, &over) {
         (Some(p), _) if p.moved => Some(CursorStyle::Grabbing),
         (_, Some(_)) => Some(CursorStyle::Hand),
@@ -2062,7 +2106,6 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
     let cam = sp.camera;
     let z = cam.zoom;
     let scene = &sp.scene;
-    let reading = sp.reading();
     let rgb = |c: Color| [c.r, c.g, c.b];
     let [width, height] = sp.size.map(f64::from);
     let open = sp.region_of(&sp.level);
@@ -2108,16 +2151,16 @@ fn sky(w: &mut World, sp: &Space, drifting: bool, felt: Option<usize>) {
             continue;
         }
         let shows = if felt_shows(scene, i, felt) { 1. } else { 0.15 };
-        let lit = if reading == Some(i) {
-            1. / quiet(c.region)
+        // A memory opening glows out with its crystal, and back as it
+        // closes.
+        let grown = if [&sp.opened, &sp.shut].contains(&&Some(c.thing.clone())) {
+            Space::opening(w, &c.thing)
         } else {
-            1.
+            0.
         };
-        let r = if reading == Some(i) {
-            c.r
-        } else {
-            drawn(c.r, z, MOST_ITEM)
-        };
+        let lit = 1. + (1. / quiet(c.region) - 1.) * grown;
+        let small = drawn(c.r, z, MOST_ITEM);
+        let r = small + (c.r - small) * grown;
         add(
             scene.pos(i, sp.time),
             r * 2.6,
@@ -2226,11 +2269,26 @@ pub(super) fn key(s: &mut State, e: &KeyEvent) -> bool {
 
 // ---------------------------------------------------------------- tests
 
-/// Land the camera on its level at once.
+/// Land the camera on its level, and a memory opening or closing, at once.
 #[cfg(test)]
-pub(super) fn settle(s: &mut State) {
+pub(super) fn settle(w: &mut World) {
+    let Some(s) = w.resource_mut::<Slot>().and_then(|s| s.0.as_mut()) else {
+        return;
+    };
     s.space.surface = PanZoom::new(SLOT);
     s.space.camera = s.space.frame(&s.space.level);
+    let (opened, shut) = (s.space.opened.clone(), s.space.shut.clone());
+    for (t, to) in [(opened, 1.), (shut, 0.)] {
+        if let Some(t) = t {
+            motion::set_value(w, (OPENED, Target::Chip(t)), to);
+        }
+    }
+}
+
+/// How far memory `t` has grown into its crystal, 0 to 1.
+#[cfg(test)]
+pub(super) fn opening_of(w: &World, t: &Thing) -> f64 {
+    Space::opening(w, t)
 }
 
 /// How far back `t` sits, 0 nearest to 1 farthest.
@@ -2444,7 +2502,10 @@ const ICOSA_FACES: [[usize; 3]; 20] = [
 /// An opened memory as an icosahedron of `scale` space units about `at`:
 /// its faces tinted by stability, friction, logic and autonomy as strongly
 /// as each was felt, streams of each running in from either side, and a
-/// pearl at its heart. `spin` seconds turn it.
+/// pearl at its heart. `spin` seconds turn it. `open`, 0 to 1, is how far
+/// it has grown from a small crystal turned by `from`: its light, streams
+/// and heart fade in as it does.
+#[allow(clippy::too_many_arguments)]
 fn crystal(
     canvas: &mut Canvas,
     ui: &UiTheme,
@@ -2453,6 +2514,8 @@ fn crystal(
     weights: [f64; 5],
     spin: f64,
     z: f64,
+    open: f64,
+    from: [f64; 3],
 ) {
     let hue = |k: usize| ui.color(HUES[k]);
     let w = |k: usize| weights[k];
@@ -2470,7 +2533,9 @@ fn crystal(
     let scale = scale * (1. + (t * 0.28).sin() * 0.03);
     let unit = scale / 78.;
 
-    let stop = |offset: f64, c: Color, a: f64| GradientStop::new(offset as f32, alpha(c, a as f32));
+    let stop = |offset: f64, c: Color, a: f64| {
+        GradientStop::new(offset as f32, alpha(c, (a * open) as f32))
+    };
     let glow = |r: f64, stops: [(f64, f64); 3]| {
         PathGradient::radial(
             [at[0] as f32, at[1] as f32],
@@ -2531,7 +2596,13 @@ fn crystal(
     );
 
     // Its faces, the far ones first.
-    let seen = turned(&ICOSA_VERTS, at, scale, [t * 0.17, t * 0.23, t * 0.07]);
+    let own = [t * 0.17, t * 0.23, t * 0.07];
+    let seen = turned(
+        &ICOSA_VERTS,
+        at,
+        scale,
+        [0, 1, 2].map(|k| from[k] + (own[k] - from[k]) * open),
+    );
     let mut faces: Vec<(usize, f64)> = ICOSA_FACES
         .iter()
         .enumerate()
@@ -2554,7 +2625,10 @@ fn crystal(
             h.b + (1. - h.b) * shine,
             1.,
         );
-        alpha(c, (bright * w(k) * 0.65 + bright * 0.28).min(0.82) as f32)
+        alpha(
+            c,
+            ((bright * w(k) * 0.65 + bright * 0.28).min(0.82) * open) as f32,
+        )
     };
     for (i, depth) in faces {
         let near = (depth + 1.) / 2.;
@@ -2566,7 +2640,7 @@ fn crystal(
         path.move_to(a).line_to(b).line_to(c).close();
         canvas.stroke(
             path.build(),
-            alpha(white, (0.07 + near * 0.11) as f32),
+            alpha(white, ((0.07 + near * 0.11) * open) as f32),
             Stroke::solid(px(0.5) as f32),
         );
     }
@@ -2587,6 +2661,12 @@ fn crystal(
         ),
         FillRule::NonZero,
     );
+}
+
+/// How memory `seed`'s small crystal is turned after `t` seconds.
+fn gem_turn(seed: usize, t: f64) -> [f64; 3] {
+    let spin = seed as f64 * 2.399 + t * 0.06;
+    [spin * 0.7 + 0.4, spin, seed as f64 * 0.9]
 }
 
 /// `verts`, turned by `[rx, ry, rz]` and seen from in front: where each
@@ -2781,13 +2861,7 @@ fn gem(
         let light = ui.appearance == rndr_ui::Appearance::Light;
         shadow(canvas, at, r * 0.9, if light { 0.1 } else { 0.35 } * f);
     }
-    let spin = seed as f64 * 2.399 + t * 0.06;
-    let seen = turned(
-        &ICOSA_VERTS,
-        at,
-        r * 1.08,
-        [spin * 0.7 + 0.4, spin, seed as f64 * 0.9],
-    );
+    let seen = turned(&ICOSA_VERTS, at, r * 1.08, gem_turn(seed, t));
     let white = Color::rgba(1., 1., 1., 1.);
     facets(
         canvas,
@@ -3107,17 +3181,31 @@ impl CanvasPainter for Painter {
             drawn(r, z, MOST_HUB) * Space::lifted(world, &Target::Zone(zone.region))
         };
         let sub_r = drawn(SUB, z, MOST_SUB);
-        let chip_r = |i: usize| {
+        // An item as it sits among the others: farther back, a little
+        // smaller, and each breathing slowly in its own time.
+        let small_r = |i: usize| {
             let c = &scene.chips[i];
+            drawn(c.r, z, MOST_ITEM)
+                * Space::lifted(world, &Target::Chip(c.thing.clone()))
+                * (1. - 0.2 * scene.depth(i))
+                * (1. + BREATH * (t * 0.9 + c.seed * TAU).sin())
+        };
+        let chip_r = |i: usize| {
             if reading == Some(i) {
-                c.r
+                scene.chips[i].r
             } else {
-                // Farther back, a little smaller.
-                drawn(c.r, z, MOST_ITEM)
-                    * Space::lifted(world, &Target::Chip(c.thing.clone()))
-                    * (1. - 0.2 * scene.depth(i))
+                small_r(i)
             }
         };
+        // Memories open as crystals, or growing into or out of one, and
+        // how far.
+        let growing: Vec<(usize, f64)> = [&sp.opened, &sp.shut]
+            .into_iter()
+            .flatten()
+            .filter_map(|t| scene.chip(t).map(|i| (i, Space::opening(world, t))))
+            .filter(|&(_, o)| o > 0.001)
+            .collect();
+        let open_of = |i: usize| growing.iter().find(|g| g.0 == i).map_or(0., |g| g.1);
 
         // While Medousa knows nothing yet, the areas wait: you, and the
         // suggestions round you, instead.
@@ -3241,11 +3329,28 @@ impl CanvasPainter for Painter {
             }
         }
 
-        // The memory being read opens into a crystal, turning slowly.
-        if let Some(i) = reading
-            && let Tint::Posture(p) = scene.chips[i].tint
-        {
-            crystal(canvas, ui, scene.pos(i, t), scene.chips[i].r * CRYSTAL, weights(p), sp.spin, z);
+        // The memory being read opens into a crystal, turning slowly: it
+        // grows out of its small one, and back into it as it closes.
+        for (k, &(i, o)) in growing.iter().enumerate() {
+            if growing[..k].iter().any(|g| g.0 == i) {
+                continue;
+            }
+            if let Tint::Posture(p) = scene.chips[i].tint {
+                let from = small_r(i) * 1.08;
+                let scale = from + (scene.chips[i].r * CRYSTAL - from) * o;
+                let turn = gem_turn(i, t);
+                crystal(
+                    canvas,
+                    ui,
+                    scene.pos(i, t),
+                    scale,
+                    weights(p),
+                    sp.spin,
+                    z,
+                    o,
+                    turn,
+                );
+            }
         }
 
         // You, inside two tilted orbits that turn slowly.
@@ -3444,8 +3549,10 @@ impl CanvasPainter for Painter {
                 ),
                 _ => circle(at, cr),
             };
-            // The memory being read is its crystal.
-            if reading != Some(i) {
+            // The memory being read is its crystal, and its small one fades
+            // as that grows.
+            let grown = open_of(i);
+            if grown < 0.999 {
                 let mut edge = line(1.);
                 // What Medousa isn't sure of yet has a broken edge.
                 if c.sure < 0.6 {
@@ -3455,7 +3562,8 @@ impl CanvasPainter for Painter {
                 // page, anything else a pearl.
                 match (&c.thing, c.tint) {
                     (_, Tint::Posture(p)) => {
-                        gem(canvas, ui, at, cr, p, i, t, dim, z);
+                        let dim = dim * (1. - grown) as f32;
+                        gem(canvas, ui, at, small_r(i), p, i, t, dim, z);
                         if c.sure < 0.6 {
                             canvas.stroke(circle(at, cr), alpha(tint, 0.6 * dim), edge);
                         }

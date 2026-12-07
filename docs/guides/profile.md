@@ -98,7 +98,7 @@ The camera glides between three levels:
 |-------|---------------|
 | **Everything** | You and the six areas, named, each with up to twelve of its things. Until you move, the line under **Everything** says how to get around |
 | **An area** | Everything in it, its groups named and each item named beside it where there's room. Its sentence shows under where you are |
-| **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a crystal, as large as the room beside its card allows. Its faces take the colours of stability, friction, logic and autonomy, each as strong as the memory felt that way, and streams of them run in from either side. It turns slowly while it's open. Opening a memory reads all of its session's memories, not just the newest ones |
+| **One thing** | Its card, floating as frosted glass over the right of the space. A memory opens up close as a crystal, as large as the room beside its card allows: its small crystal grows into the large one, and shrinks back when you close it. Its faces take the colours of stability, friction, logic and autonomy, each as strong as the memory felt that way, and streams of them run in from either side. It turns slowly while it's open. Opening a memory reads all of its session's memories, not just the newest ones |
 
 A card for a person lists **Also shows up in**: the work, memories and notes
 that mention them by name, joined to it by a dashed line while it's open
@@ -138,10 +138,12 @@ What you point at lifts a little and settles back once you move on, and
 while you're in an area the others fade back, easing in and out. Zooming in spreads things apart rather than
 making them larger, so nothing swells to fill the space.
 
-Orbs and the glints on threads drift slowly, except while you read a memory
-or the window is in the background. With **Reduce motion** on in your system
-settings, they and an open memory's crystal hold still, nothing trails as
-you move, and the camera moves and things lift and fade without easing.
+Orbs and the glints on threads drift slowly, and things breathe and swing a
+little round their group, except while you read a memory or the window is
+in the background. With **Reduce motion** on in your system settings, they
+and an open memory's crystal hold still, nothing trails as you move, a
+memory opens and closes at once, and the camera moves and things lift and
+fade without easing.
 
 ## Your profile as a list
 

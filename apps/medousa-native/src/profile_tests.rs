@@ -316,7 +316,7 @@ fn open_space_from(
 /// Land the camera where it's going, and draw.
 fn land(app: &mut App) {
     app.update();
-    space::settle(state_mut(app.world_mut()));
+    space::settle(app.world_mut());
     app.update();
 }
 
@@ -1215,6 +1215,57 @@ fn clicking_an_orb_goes_there_and_dragging_the_space_moves_it() {
         state(app.world()).space.level,
         space::Level::Item(space::Thing::Memory("b1".into()))
     );
+}
+
+#[test]
+fn a_memory_grows_into_its_crystal_and_back() {
+    let (mut app, _dir) = open_space();
+    let clock = rndr_core::ManualClock::handle();
+    app.set_clock(clock.clone());
+    let step = |app: &mut App, secs: f64| {
+        clock.advance(std::time::Duration::from_secs_f64(secs));
+        app.update();
+    };
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Lately),
+    );
+    land(&mut app);
+    let a2 = space::Thing::Memory("a2".into());
+    let grown = |app: &App| space::opening_of(app.world(), &a2);
+    assert_eq!(grown(&app), 0.);
+
+    // Opening it, its small crystal grows into the large one over a
+    // moment rather than at once.
+    space::go(state_mut(app.world_mut()), space::Level::Item(a2.clone()));
+    step(&mut app, 0.);
+    step(&mut app, 0.25);
+    let part = grown(&app);
+    assert!(part > 0.05 && part < 0.95, "partway open: {part}");
+    step(&mut app, 0.5);
+    assert_eq!(grown(&app), 1.);
+
+    // Closing, it shrinks back the same way.
+    space::go(
+        state_mut(app.world_mut()),
+        space::Level::Region(space::Region::Lately),
+    );
+    step(&mut app, 0.);
+    step(&mut app, 0.25);
+    let part = grown(&app);
+    assert!(part > 0.05 && part < 0.95, "partway closed: {part}");
+    step(&mut app, 0.5);
+    assert_eq!(grown(&app), 0.);
+
+    // Under reduced motion it opens at once.
+    app.world_mut()
+        .insert_resource(rndr_core::motion::MotionSettings {
+            reduced_motion: true,
+            ..Default::default()
+        });
+    space::go(state_mut(app.world_mut()), space::Level::Item(a2.clone()));
+    step(&mut app, 0.);
+    assert_eq!(grown(&app), 1.);
 }
 
 #[test]
