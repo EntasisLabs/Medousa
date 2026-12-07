@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use medousa_types::folders::*;
+use medousa_types::{data::*, folders::*};
 use medousa_types::*;
 use schemars::schema::RootSchema;
 use schemars::schema_for;
@@ -662,6 +662,13 @@ fn main() {
     export_type!(schemas, FolderRoot, "FolderRoot");
     export_type!(schemas, FolderRootsResponse, "FolderRootsResponse");
     export_type!(schemas, FolderRegisterRequest, "FolderRegisterRequest");
+    export_type!(schemas, DataConnection, "DataConnection");
+    export_type!(schemas, DataConnections, "DataConnections");
+    export_type!(schemas, DataRegisterRequest, "DataRegisterRequest");
+    export_type!(schemas, DataRunRequest, "DataRunRequest");
+    export_type!(schemas, DataCancelRequest, "DataCancelRequest");
+    export_type!(schemas, DataResult, "DataResult");
+    export_type!(schemas, DataChanged, "DataChanged");
     export_type!(schemas, FolderBrowseResponse, "FolderBrowseResponse");
     export_type!(schemas, FolderIndexResponse, "FolderIndexResponse");
     export_type!(schemas, FolderSearchResponse, "FolderSearchResponse");

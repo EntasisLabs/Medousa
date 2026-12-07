@@ -18,6 +18,7 @@ macos-private-webkit-artifacts = ["native-browser", "rndr_browser/macos-private-
 
 [dependencies]
 regex = "1"
+uuid = { version = "1", features = ["v4"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = { version = "0.15", default-features = false, features = ["tokio", "xdg-portal"] }
 rndr_core = { path = "../../../../rndr/crates/rndr_core" }

@@ -20,6 +20,7 @@ pub enum Command {
     Code(crate::code::CodeCommand),
     Review(crate::reviews::Command),
     Calendar(crate::calendar::Command),
+    Data(crate::data::Command),
     Create(crate::create::Command),
     Settings(crate::settings::Command),
     Peers(crate::peers::Command),
@@ -40,6 +41,7 @@ enum Update {
     Code(crate::code::CodeUpdate),
     Review(crate::reviews::Update),
     Calendar(crate::calendar::Update),
+    Data(crate::data::Update),
     Create(crate::create::Update),
     Settings(crate::settings::Update),
     Peers(crate::peers::Update),
@@ -125,6 +127,7 @@ impl Auxiliary {
                     Command::Peers(c)=>Ok(Update::Peers(crate::peers::execute(&client,c).await)),
                     Command::Workshop(c)=>Ok(Update::Workshop(crate::ui::workshop_status::execute(&client,c).await)),
                     Command::ChatContext(c)=>Ok(Update::ChatContext(crate::ui::chat_context::execute(&client,c).await)),
+                    Command::Data(c)=>Ok(Update::Data(crate::data::execute(&client,c).await)),
                     Command::Calendar(c)=>Ok(Update::Calendar(crate::calendar::execute(&client,c).await)),
                     Command::Profile(c)=>Ok(Update::Profile(crate::profile::execute(&client,c).await)),
                     Command::Create(c)=>Ok(Update::Create(crate::create::execute(&client,c).await)),
@@ -177,6 +180,7 @@ pub fn tick(world: &mut World) {
             Update::Peers(u) => crate::peers::apply(world, u),
             Update::Workshop(u) => crate::ui::workshop_status::apply(world, u),
             Update::ChatContext(u) => crate::ui::chat_context::apply(world, u),
+            Update::Data(u) => crate::data::apply(world, u),
             Update::Calendar(u) => crate::calendar::apply(world, u),
             Update::Profile(u) => crate::profile::apply(world, u),
             Update::Create(u) => crate::create::apply(world, u),
@@ -220,7 +224,7 @@ pub fn tick(world: &mut World) {
 
 // Run after UI reconciliation: newly mounted previews and button actions must
 // dispatch before the event-driven window parks, not on a future user event.
-fn available(world: &World, view: crate::surfaces::SurfaceId) -> bool {
+pub(crate) fn available(world: &World, view: crate::surfaces::SurfaceId) -> bool {
     world
         .resource::<crate::workshops::Workshops>()
         .is_none_or(|s| {
@@ -439,6 +443,7 @@ pub(crate) fn send(world: &World, mut command: Command) {
             Command::Code(_) => Some(V::Code),
             Command::Review(_) => Some(V::Reviews),
             Command::Calendar(_) => Some(V::Calendar),
+            Command::Data(_) => Some(V::Data),
             Command::Settings(_) | Command::Workshop(_) | Command::Profile(_) => Some(V::Settings),
             Command::Peers(_) | Command::PeerManagement(_) => Some(V::Peers),
             _ => None,

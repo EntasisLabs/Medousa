@@ -835,6 +835,41 @@ pub const CREATE_PROJECTS_POST: Operation = Operation {
     streaming: false,
 };
 
+pub const DATA_CANCEL_POST: Operation = Operation {
+    id: "data.cancel.post",
+    method: "POST",
+    path: "/v1/data/cancel",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_BY_ID_DELETE: Operation = Operation {
+    id: "data.connections.by_id.delete",
+    method: "DELETE",
+    path: "/v1/data/connections/{id}",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_GET: Operation = Operation {
+    id: "data.connections.get",
+    method: "GET",
+    path: "/v1/data/connections",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_POST: Operation = Operation {
+    id: "data.connections.post",
+    method: "POST",
+    path: "/v1/data/connections",
+    streaming: false,
+};
+
+pub const DATA_RUN_POST: Operation = Operation {
+    id: "data.run.post",
+    method: "POST",
+    path: "/v1/data/run",
+    streaming: false,
+};
+
 pub const DELIVER_OUTBOX_POST: Operation = Operation {
     id: "deliver.outbox.post",
     method: "POST",
@@ -3943,6 +3978,11 @@ pub static ALL: &[Operation] = &[
     CREATE_PROJECTS_BY_ID_TRANSACTIONS_POST,
     CREATE_PROJECTS_GET,
     CREATE_PROJECTS_POST,
+    DATA_CANCEL_POST,
+    DATA_CONNECTIONS_BY_ID_DELETE,
+    DATA_CONNECTIONS_GET,
+    DATA_CONNECTIONS_POST,
+    DATA_RUN_POST,
     DELIVER_OUTBOX_POST,
     DELIVER_POLL_BY_JOB_ID_GET,
     DELIVERY_STATUS_GET,

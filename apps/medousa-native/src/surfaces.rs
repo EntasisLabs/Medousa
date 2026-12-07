@@ -25,8 +25,9 @@ const TERMINAL: u64 = 0x5355_000a;
 const WORKSPACE: u64 = 0x5355_000b;
 // Bot conversations have a retained view, but no extra rail destination.
 const WEB: u64 = 0x5355_000c;
-const SURFACE_COUNT: usize = 12;
-const VIEW_COUNT: usize = 14;
+const DATA: u64 = 0x5355_000d;
+const SURFACE_COUNT: usize = 13;
+const VIEW_COUNT: usize = 15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceId {
     Chat,
@@ -41,6 +42,7 @@ pub enum SurfaceId {
     Terminal,
     Workspace,
     Web,
+    Data,
     Bots,
     /// The person's own profile; opened from the avatar at the rail's foot.
     Profile,
@@ -60,8 +62,9 @@ impl SurfaceId {
             Self::Terminal => 9,
             Self::Workspace => 10,
             Self::Web => 11,
-            Self::Bots => 12,
-            Self::Profile => 13,
+            Self::Data => 12,
+            Self::Bots => 13,
+            Self::Profile => 14,
         }
     }
 }
@@ -77,6 +80,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             SurfaceId::Code => crate::code::can_rebind(world),
             SurfaceId::Artifacts => crate::artifacts::can_rebind(world),
             SurfaceId::Terminal => crate::terminal::can_rebind(world),
+            SurfaceId::Data => crate::data::can_rebind(world),
             _ => false,
         };
     if !safe {
@@ -90,6 +94,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
             | SurfaceId::Code
             | SurfaceId::Artifacts
             | SurfaceId::Terminal
+            | SurfaceId::Data
     ) {
         return initial;
     }
@@ -98,6 +103,7 @@ pub(crate) fn rebind(world: &mut World, target: SurfaceId) -> bool {
         despawn(world, child);
     }
     match target {
+        SurfaceId::Data => crate::data::mount(world, root),
         SurfaceId::Notes => {
             crate::notes::mount(world, root);
             crate::notes::activate(world);
@@ -275,6 +281,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         (TERMINAL, Icon::Code, "Terminal"),
         (WORKSPACE, Icon::Code, "Workspace"),
         (WEB, Icon::Globe, "Browser"),
+        (DATA, Icon::Code, "Data"),
     ] {
         let tile = panel(
             world,
@@ -386,6 +393,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
         "Terminal",
         "Workspace",
         "Browser",
+        "Data",
         "Bots",
         "Profile",
     ]
@@ -423,6 +431,7 @@ pub fn mount(world: &mut World, root: Entity) -> Entity {
     crate::terminal::mount_view(world, roots[9]);
     crate::multiplexer::mount(world, roots[10]);
     crate::browser::mount(world, roots[11]);
+    crate::data::mount(world, roots[12]);
     for root in &roots[1..] {
         world.insert(*root, Hidden);
     }
@@ -457,7 +466,7 @@ pub fn settings_to_foot(world: &mut World) {
     }
 }
 /// Native-supported destinations; persisted IDs match the shared environment.
-pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 12] = [
+pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 13] = [
     (SurfaceId::Workspace, "home", "Workspace"),
     (SurfaceId::Chat, "chat", "Chat"),
     (SurfaceId::Notes, "notes", "Notes"),
@@ -470,6 +479,7 @@ pub(crate) const DESTINATIONS: [(SurfaceId, &str, &str); 12] = [
     (SurfaceId::Artifacts, "artifacts", "Artifacts"),
     (SurfaceId::Settings, "settings", "Settings"),
     (SurfaceId::Web, "web", "Browser"),
+    (SurfaceId::Data, "data", "Data"),
 ];
 pub(crate) fn configure_rail(world: &mut World, ordered: &[(String, bool)]) {
     let Some(host) = world.resource::<SurfaceHost>() else {
@@ -607,7 +617,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Peers => !crate::peers::can_deactivate(world),
         SurfaceId::Settings => !crate::settings::can_deactivate(world),
         SurfaceId::Artifacts => crate::artifacts::composing(world),
-        SurfaceId::Terminal | SurfaceId::Web | SurfaceId::Profile => false,
+        SurfaceId::Terminal | SurfaceId::Web | SurfaceId::Profile | SurfaceId::Data => false,
         SurfaceId::Workspace => !crate::multiplexer::can_deactivate(world),
     };
     if composing {
@@ -645,6 +655,7 @@ pub fn select(world: &mut World, target: SurfaceId) {
         SurfaceId::Terminal => crate::terminal::activate(world),
         SurfaceId::Workspace => crate::multiplexer::activate(world),
         SurfaceId::Profile => crate::profile::activate(world),
+        SurfaceId::Data => crate::data::activate(world),
         SurfaceId::Bots | SurfaceId::Web => {}
     }
     frame_wake(world).wake();
@@ -663,6 +674,7 @@ pub fn action(world: &mut World, intent: &HostIntent) -> bool {
         HostIntent::Command(TERMINAL) => SurfaceId::Terminal,
         HostIntent::Command(WORKSPACE) => SurfaceId::Workspace,
         HostIntent::Command(WEB) => SurfaceId::Web,
+        HostIntent::Command(DATA) => SurfaceId::Data,
         HostIntent::Command(crate::profile::OPEN) => SurfaceId::Profile,
         _ => return false,
     };
@@ -875,6 +887,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/terminal-filled.svg"),
             include_str!("nav_icons/workspace-filled.svg"),
             include_str!("nav_icons/globe-filled.svg"),
+            include_str!("nav_icons/artifacts-filled.svg"),
         ][index]
     } else {
         [
@@ -890,6 +903,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/terminal.svg"),
             include_str!("nav_icons/workspace.svg"),
             include_str!("nav_icons/globe.svg"),
+            include_str!("nav_icons/artifacts.svg"),
         ][index]
     };
     let color = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);

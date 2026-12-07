@@ -1110,6 +1110,7 @@ async fn start_daemon() -> Result<()> {
         ))
         .merge(medousa::daemon::agents::permission_surface())
         .merge(medousa::vault_handlers::vault_surface())
+        .merge(medousa::data_handlers::surface().with_state(medousa_data::Workbench::default()))
         .merge(medousa::folders_handlers::surface().with_state(
             medousa::folders_handlers::FolderState::for_daemon(
                 medousa::paths::medousa_data_dir(),

@@ -287,6 +287,26 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
             request: Some("CreateTurnTicketRequest"),
             response: "TurnTicketResponse",
         },
+        "data.connections.get" => WireBinding {
+            request: None,
+            response: "DataConnections",
+        },
+        "data.connections.post" => WireBinding {
+            request: Some("DataRegisterRequest"),
+            response: "DataConnection",
+        },
+        "data.connections.by_id.delete" => WireBinding {
+            request: None,
+            response: "DataChanged",
+        },
+        "data.run.post" => WireBinding {
+            request: Some("DataRunRequest"),
+            response: "DataResult",
+        },
+        "data.cancel.post" => WireBinding {
+            request: Some("DataCancelRequest"),
+            response: "DataChanged",
+        },
         "folders.get" => WireBinding {
             request: None,
             response: "FolderRootsResponse",

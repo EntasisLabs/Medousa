@@ -151,6 +151,7 @@ pub mod feed_store;
 pub mod feed_tools;
 mod folders_fs;
 pub mod folders_handlers;
+pub mod data_handlers;
 mod folders_registry;
 mod folders_text;
 mod folders_trash;

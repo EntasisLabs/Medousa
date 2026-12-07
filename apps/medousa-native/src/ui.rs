@@ -1516,6 +1516,12 @@ fn update(world: &mut World) {
                 }
                 continue;
             }
+            crate::surfaces::SurfaceId::Data => {
+                if let Some(host) = host {
+                    crate::data::action(world, &host);
+                }
+                continue;
+            }
             crate::surfaces::SurfaceId::Calendar => {
                 if let Some(host) = host {
                     crate::calendar::action(world, &host);

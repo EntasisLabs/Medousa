@@ -1,0 +1,55 @@
+use medousa_types::data::*;
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{MedousaClient, SdkError, generated::ops, op::op_path, transport::decode};
+
+/// Owner-facing Data Workbench operations using the daemon's typed contract.
+pub struct DataApi<'a>(pub(crate) &'a MedousaClient);
+
+impl DataApi<'_> {
+    pub async fn connections(&self) -> Result<DataConnections, SdkError> {
+        decode(
+            self.0
+                .transport()
+                .get_json(self.0.base_url(), ops::DATA_CONNECTIONS_GET.path)
+                .await?,
+        )
+        .await
+    }
+    pub async fn register(
+        &self,
+        request: &DataRegisterRequest,
+    ) -> Result<DataConnection, SdkError> {
+        self.post(ops::DATA_CONNECTIONS_POST.path, request).await
+    }
+    pub async fn revoke(&self, id: &str) -> Result<DataChanged, SdkError> {
+        let path = op_path(&ops::DATA_CONNECTIONS_BY_ID_DELETE, &[("id", id)])?;
+        decode(
+            self.0
+                .transport()
+                .delete_json(self.0.base_url(), &path)
+                .await?,
+        )
+        .await
+    }
+    pub async fn run(&self, request: &DataRunRequest) -> Result<DataResult, SdkError> {
+        self.post(ops::DATA_RUN_POST.path, request).await
+    }
+    pub async fn cancel(&self, request: &DataCancelRequest) -> Result<DataChanged, SdkError> {
+        self.post(ops::DATA_CANCEL_POST.path, request).await
+    }
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, SdkError> {
+        let body = serde_json::to_value(body).map_err(|e| SdkError::Serde(e.to_string()))?;
+        decode(
+            self.0
+                .transport()
+                .post_json(self.0.base_url(), path, body)
+                .await?,
+        )
+        .await
+    }
+}

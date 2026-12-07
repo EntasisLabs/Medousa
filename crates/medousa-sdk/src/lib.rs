@@ -16,6 +16,8 @@ mod budget;
 #[cfg(feature = "async")]
 mod calendar;
 #[cfg(feature = "async")]
+pub mod data;
+#[cfg(feature = "async")]
 mod capabilities;
 #[cfg(feature = "async")]
 mod components;

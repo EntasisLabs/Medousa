@@ -240,6 +240,16 @@ pub enum DaemonOperation {
     CreateProjectsGet,
     #[serde(rename = "create.projects.post")]
     CreateProjectsPost,
+    #[serde(rename = "data.cancel.post")]
+    DataCancelPost,
+    #[serde(rename = "data.connections.by_id.delete")]
+    DataConnectionsByIdDelete,
+    #[serde(rename = "data.connections.get")]
+    DataConnectionsGet,
+    #[serde(rename = "data.connections.post")]
+    DataConnectionsPost,
+    #[serde(rename = "data.run.post")]
+    DataRunPost,
     #[serde(rename = "deliver.outbox.post")]
     DeliverOutboxPost,
     #[serde(rename = "deliver.poll.by_job_id.get")]
@@ -1217,6 +1227,11 @@ impl DaemonOperation {
             Self::CreateProjectsByIdTransactionsPost => "create.projects.by_id.transactions.post",
             Self::CreateProjectsGet => "create.projects.get",
             Self::CreateProjectsPost => "create.projects.post",
+            Self::DataCancelPost => "data.cancel.post",
+            Self::DataConnectionsByIdDelete => "data.connections.by_id.delete",
+            Self::DataConnectionsGet => "data.connections.get",
+            Self::DataConnectionsPost => "data.connections.post",
+            Self::DataRunPost => "data.run.post",
             Self::DeliverOutboxPost => "deliver.outbox.post",
             Self::DeliverPollByJobIdGet => "deliver.poll.by_job_id.get",
             Self::DeliveryStatusGet => "delivery.status.get",

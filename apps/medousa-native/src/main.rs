@@ -10,6 +10,7 @@ mod attachments;
 mod auxiliary;
 mod backend;
 mod calendar;
+mod data;
 mod chat;
 mod code;
 mod context;

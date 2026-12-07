@@ -22,7 +22,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
 
 const VIEW: u64 = 0x5753_4000;
-const VIEWS: [SurfaceId; 10] = [
+const VIEWS: [SurfaceId; 11] = [
     SurfaceId::Chat,
     SurfaceId::Notes,
     SurfaceId::Code,
@@ -33,6 +33,7 @@ const VIEWS: [SurfaceId; 10] = [
     SurfaceId::Settings,
     SurfaceId::Artifacts,
     SurfaceId::Terminal,
+    SurfaceId::Data,
 ];
 /// Opens the menu of workshops for a view.
 const OPEN: u64 = 0x5753_5000;
@@ -283,6 +284,7 @@ fn restore(w: &mut World, path: std::path::PathBuf, registry: Result<WorkshopReg
         SurfaceId::Settings,
         SurfaceId::Artifacts,
         SurfaceId::Terminal,
+        SurfaceId::Data,
     ] {
         if let Some(owner) = prefs.views.get(&format!("{surface:?}")) {
             bindings.insert(surface, Binding::new(owner.clone()));

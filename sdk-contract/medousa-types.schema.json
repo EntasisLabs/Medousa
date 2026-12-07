@@ -20058,6 +20058,261 @@
       }
     }
   },
+  "DataCancelRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataCancelRequest",
+    "type": "object",
+    "required": [
+      "connection_id",
+      "run_id"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "DataChanged": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChanged",
+    "type": "object",
+    "required": [
+      "changed"
+    ],
+    "properties": {
+      "changed": {
+        "type": "boolean"
+      }
+    }
+  },
+  "DataConnection": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataConnection",
+    "type": "object",
+    "required": [
+      "dialect",
+      "id",
+      "label"
+    ],
+    "properties": {
+      "dialect": {
+        "$ref": "#/definitions/DataDialect"
+      },
+      "id": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      }
+    },
+    "definitions": {
+      "DataDialect": {
+        "type": "string",
+        "enum": [
+          "sqlite"
+        ]
+      }
+    }
+  },
+  "DataConnections": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataConnections",
+    "type": "object",
+    "required": [
+      "connections"
+    ],
+    "properties": {
+      "connections": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/DataConnection"
+        }
+      }
+    },
+    "definitions": {
+      "DataConnection": {
+        "type": "object",
+        "required": [
+          "dialect",
+          "id",
+          "label"
+        ],
+        "properties": {
+          "dialect": {
+            "$ref": "#/definitions/DataDialect"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "DataDialect": {
+        "type": "string",
+        "enum": [
+          "sqlite"
+        ]
+      }
+    }
+  },
+  "DataRegisterRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataRegisterRequest",
+    "type": "object",
+    "required": [
+      "label",
+      "path"
+    ],
+    "properties": {
+      "label": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "DataResult": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataResult",
+    "type": "object",
+    "required": [
+      "columns",
+      "elapsed_ms",
+      "rows",
+      "truncated"
+    ],
+    "properties": {
+      "columns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "elapsed_ms": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0.0
+      },
+      "rows": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": true
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    }
+  },
+  "DataRunRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataRunRequest",
+    "type": "object",
+    "required": [
+      "connection_id",
+      "operation",
+      "run_id"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      },
+      "operation": {
+        "$ref": "#/definitions/DataOperation"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "DataOperation": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "objects"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "object"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "columns"
+                ]
+              },
+              "object": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "object"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "preview"
+                ]
+              },
+              "object": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "sql"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "query"
+                ]
+              },
+              "sql": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
   "DecideAgentModeProposalRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "DecideAgentModeProposalRequest",
