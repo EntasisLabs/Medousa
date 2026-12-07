@@ -250,6 +250,8 @@ pub struct Scene {
     pub scroll: f32,
     pub max_scroll: f32,
     pub body: Rect,
+    #[cfg(test)]
+    opaque_transcript: bool,
 }
 impl Scene {
     fn clear(&mut self, w: &mut World) {
@@ -278,6 +280,14 @@ impl Scene {
         );
         self.hits.push((r, action));
     }
+    fn clips_transcript(&self) -> bool {
+        #[cfg(test)]
+        if self.opaque_transcript {
+            return false;
+        }
+        true
+    }
+
     pub fn draw(
         &mut self,
         w: &mut World,
@@ -454,22 +464,25 @@ impl Scene {
             }
             return;
         }
-        // The header and composer masks keep partial bubbles inside the viewport.
-        self.panel(
-            w,
-            rect(0., 0., width + left + right, body_top),
-            PAPER,
-            0.,
-            3,
-        );
         let stop = bottom - 8.;
-        self.panel(
-            w,
-            rect(0., stop, width + left + right, (height - stop).max(0.)),
-            PAPER,
-            0.,
-            3,
-        );
+        // Build 3 control for the simulator CPU/geometry comparison.
+        #[cfg(test)]
+        if !self.clips_transcript() {
+            self.panel(
+                w,
+                rect(0., 0., width + left + right, body_top),
+                PAPER,
+                0.,
+                3,
+            );
+            self.panel(
+                w,
+                rect(0., stop, width + left + right, (height - stop).max(0.)),
+                PAPER,
+                0.,
+                3,
+            );
+        }
         self.body = rect(x, body_top, inner, (stop - body_top).max(0.));
         self.transcript.sync(w, m, inner - 58., scale);
         self.scroll_transcript(w);
@@ -483,12 +496,13 @@ impl Scene {
             .or_else(|| {
                 self.transcript
                     .earlier_button
-                    .filter(|(_, r)| r.contains(x, y))
+                    .filter(|(_, r)| self.body.contains(x, y) && r.contains(x, y))
                     .map(|_| Action::Older)
             })
     }
 
     pub fn scroll_transcript(&mut self, w: &mut World) {
+        let viewport = self.clips_transcript().then(|| Clip::from_rect(self.body));
         let t = &mut self.transcript;
         let Rect {
             x,
@@ -503,22 +517,21 @@ impl Scene {
             let surface = rect(x, y, inner, 44.);
             let text = rect(x + 14., y + 12., inner - 22., 32.);
             if let Some((entities, hit)) = &mut t.earlier_button {
-                move_entities(w, *entities, [surface, text]);
+                move_entities(w, *entities, [surface, text], viewport);
                 *hit = surface;
             } else {
-                t.earlier_button = Some((
-                    [
-                        w.spawn((surface, GREEN, Radius(12.), Layer(4))),
-                        w.spawn((
-                            text,
-                            label("Earlier messages", WHITE),
-                            LabelBox::CONTENT,
-                            style(17., true),
-                            Layer(5),
-                        )),
-                    ],
-                    surface,
-                ));
+                let entities = [
+                    w.spawn((surface, GREEN, Radius(12.), Layer(4))),
+                    w.spawn((
+                        text,
+                        label("Earlier messages", WHITE),
+                        LabelBox::CONTENT,
+                        style(17., true),
+                        Layer(5),
+                    )),
+                ];
+                move_entities(w, entities, [surface, text], viewport);
+                t.earlier_button = Some((entities, surface));
             }
         } else if let Some((entities, _)) = t.earlier_button.take() {
             despawn(w, entities);
@@ -552,47 +565,60 @@ impl Scene {
                 rect(bx + 14., y + 26., bubble_w - 28., h - 26.),
             ];
             if let Some(&entities) = t.rows.get(&i) {
-                move_entities(w, entities, [surface, byline, content]);
+                move_entities(w, entities, [surface, byline, content], viewport);
             } else {
                 let who = match role {
                     "user" => "You",
                     "reply" => "Medousa - streaming",
                     _ => "Medousa",
                 };
-                // Same layer order: partial bubbles remain behind the masks.
-                t.rows.insert(
-                    i,
-                    [
-                        w.spawn((
-                            surface,
-                            if user { TINT } else { WHITE },
-                            Radius(12.),
-                            Layer(1),
-                        )),
-                        w.spawn((
-                            byline,
-                            label(who, GREEN),
-                            LabelBox::CONTENT,
-                            style(13., true),
-                            Layer(2),
-                        )),
-                        w.spawn((
-                            content,
-                            label(text, INK),
-                            LabelBox::CONTENT,
-                            style(17., false),
-                            Layer(2),
-                        )),
-                    ],
-                );
+                let entities = [
+                    w.spawn((
+                        surface,
+                        if user { TINT } else { WHITE },
+                        Radius(12.),
+                        Layer(1),
+                    )),
+                    w.spawn((
+                        byline,
+                        label(who, GREEN),
+                        LabelBox::CONTENT,
+                        style(13., true),
+                        Layer(2),
+                    )),
+                    w.spawn((
+                        content,
+                        label(text, INK),
+                        LabelBox::CONTENT,
+                        style(17., false),
+                        Layer(2),
+                    )),
+                ];
+                move_entities(w, entities, [surface, byline, content], viewport);
+                t.rows.insert(i, entities);
             }
         }
     }
 }
 
-fn move_entities<const N: usize>(w: &mut World, entities: [Entity; N], rects: [Rect; N]) {
+// These are host-positioned roots, not managed by RNDR layout. Keep the
+// original geometry for shaping and scroll anchors; constrain paint separately.
+fn move_entities<const N: usize>(
+    w: &mut World,
+    entities: [Entity; N],
+    rects: [Rect; N],
+    viewport: Option<Clip>,
+) {
     for (entity, rect) in entities.into_iter().zip(rects) {
         *w.get_mut::<Rect>(entity).unwrap() = rect;
+        if let Some(viewport) = viewport {
+            let clip = viewport.intersect(Clip::from_rect(rect));
+            if let Some(existing) = w.get_mut::<Clip>(entity) {
+                *existing = clip;
+            } else {
+                w.insert(entity, clip);
+            }
+        }
     }
 }
 
@@ -617,6 +643,145 @@ mod tests {
     }
 
     const METRICS: [f32; 6] = [402., 874., 0., 62., 0., 780.];
+
+    #[test]
+    fn viewport_clip_bounds_tall_transcript_geometry() {
+        // Same fixture rows, app, engine, and coordinates for both arms.
+        // Simulator CPU wall time only: no surface, input queue, or GPU here.
+        let scenarios = [
+            ("steady", Scenario::TallMessage),
+            ("edges/reverse", Scenario::TallMessage),
+            ("short control", Scenario::LongTranscript),
+        ];
+        for (phase, scenario) in scenarios {
+            let (_dir, chat) = fixture(scenario);
+            let i = chat
+                .history
+                .iter()
+                .position(|e| {
+                    if scenario == Scenario::TallMessage {
+                        e.turn.content.starts_with("Tall message start")
+                    } else {
+                        e.turn.content.starts_with("Fixture message 251\n")
+                    }
+                })
+                .unwrap();
+            let sample = |opaque_transcript| {
+                let mut app = App::new();
+                let engine: Arc<dyn TextEngine> = Arc::new(ParleyText::bundled());
+                app.world_mut().insert_resource(engine.clone());
+                app.add_system(Schedule::PostUpdate, NearbyText::keep_hot);
+                rndr::window::publish_metrics(app.world_mut(), 1206, 2622, 3.);
+                let mut scene = Scene {
+                    opaque_transcript,
+                    ..Scene::default()
+                };
+                scene.draw(app.world_mut(), &chat, METRICS, 3.);
+                let top = scene.body.y;
+                let bottom = top + scene.body.h;
+                let index = &scene.transcript.index;
+                let (y, h) = index.row(i, &index.window(false, top, bottom, 0.));
+                let offsets: Vec<_> = match phase {
+                    "steady" => {
+                        assert!(h > scene.body.h + 2000.);
+                        let start = top - y - 1250.;
+                        (0..96).map(|n| start + n as f32 * 9.).collect()
+                    }
+                    "edges/reverse" => [bottom - y, top - y - h]
+                        .into_iter()
+                        .flat_map(|edge| {
+                            (-32..32)
+                                .chain((-32..32).rev())
+                                .map(move |n| edge + n as f32 * 7.)
+                        })
+                        .collect(),
+                    _ => (0..96).map(|n| bottom - y - 200. + n as f32 * 9.).collect(),
+                };
+                scene.scroll = offsets[0];
+                scene.scroll_transcript(app.world_mut());
+                for _ in 0..3 {
+                    rndr::frame(&mut app);
+                }
+                app.world_mut()
+                    .insert_resource(FrameTimings::new(offsets.len()));
+                let shapes = engine.shape_count();
+                let mut emitted = 0;
+                let mut laid_out = 0;
+                let mut quad_max = 0;
+                let mut presence = Vec::new();
+                let mut cpu = Vec::new();
+                for offset in offsets {
+                    assert!((0. ..=scene.max_scroll).contains(&offset));
+                    let start = std::time::Instant::now();
+                    scene.scroll = offset;
+                    scene.scroll_transcript(app.world_mut());
+                    let frame = rndr::frame(&mut app);
+                    cpu.push(start.elapsed());
+                    emitted += frame.quads.len();
+                    quad_max = quad_max.max(frame.quads.len());
+                    assert!(frame.draws.is_empty()); // standard quad upload path
+                    let world = app.world();
+                    let row = scene.transcript.rows.get(&i);
+                    presence.push(row.is_some());
+                    if let Some(row) = row {
+                        let body = world.get::<Rect>(row[2]).copied().unwrap();
+                        let clip = Clip::from_rect(scene.body).intersect(Clip::from_rect(body));
+                        if !opaque_transcript {
+                            assert_eq!(world.get::<Clip>(row[2]), Some(&clip));
+                            // The viewport is still applied after RNDR Layout and before upload.
+                            for q in frame
+                                .quads
+                                .iter()
+                                .filter(|q| q.color == INK && q.rect.y >= top)
+                            {
+                                assert_eq!(q.clip.intersect(Clip::from_rect(scene.body)), q.clip);
+                            }
+                        }
+                        let layout = world.get::<TextLayout>(row[2]).unwrap();
+                        assert_eq!(
+                            world.get::<Label>(row[2]).unwrap().text,
+                            chat.history[i].turn.content
+                        );
+                        laid_out += layout.glyphs.len();
+                    }
+                }
+                let timings = app.world().resource::<FrameTimings>().unwrap();
+                let summary = |stage| {
+                    let t = timings.summary(stage).unwrap();
+                    [t.p50, t.p95, t.p99].map(|d| d.as_micros())
+                };
+                let shapes = engine.shape_count() - shapes;
+                cpu.sort_unstable();
+                let tail = |p| cpu[(cpu.len() * p as usize).div_ceil(100) - 1].as_micros();
+                println!(
+                    "{phase} {} n={} shapes={shapes} target layout glyphs={laid_out} quads={emitted} peak={quad_max} CPU us p50/p95/p99: total={:?} update={:?} text={:?} paint={:?}",
+                    if opaque_transcript { "opaque" } else { "clip" },
+                    presence.len(),
+                    [tail(50), tail(95), tail(99)],
+                    summary(FrameStage::Update),
+                    summary(FrameStage::Text),
+                    summary(FrameStage::Paint)
+                );
+                (emitted, laid_out, shapes, presence)
+            };
+            let opaque = sample(true);
+            let clipped = sample(false);
+            assert_eq!(opaque.1, clipped.1);
+            assert_eq!(opaque.3, clipped.3);
+            assert!(clipped.0 < opaque.0);
+            if phase == "steady" {
+                assert_eq!((opaque.2, clipped.2), (0, 0));
+                assert!(clipped.3.iter().all(|&visible| visible));
+                assert!(2 * clipped.0 < opaque.0);
+            } else if phase == "edges/reverse" {
+                // Ignore the synthetic jump between the two edge sweeps.
+                for edge in clipped.3.chunks_exact(128) {
+                    assert!(edge.windows(2).any(|v| v == [false, true]));
+                    assert!(edge.windows(2).any(|v| v == [true, false]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn nearby_warming_moves_cold_shapes_off_message_entry() {
@@ -754,7 +919,19 @@ mod tests {
         scene.draw(&mut world, &chat, METRICS, 1.);
         scene.scroll = f32::MAX;
         scene.scroll_transcript(&mut world);
-        let (_, hit) = scene.transcript.earlier_button.unwrap();
+        let (entities, hit) = scene.transcript.earlier_button.unwrap();
+        assert_eq!(
+            world.get::<Clip>(entities[0]),
+            Some(&Clip::from_rect(hit).intersect(Clip::from_rect(scene.body)))
+        );
+        // A partially covered pagination button cannot steal a chrome tap.
+        let outside_x = scene.body.x - 1.;
+        scene.transcript.earlier_button.as_mut().unwrap().1 = rect(outside_x, hit.y, 10., hit.h);
+        assert!(!matches!(
+            scene.hit(outside_x + 0.5, hit.y + 4.),
+            Some(Action::Older)
+        ));
+        scene.transcript.earlier_button.as_mut().unwrap().1 = hit;
         assert!(matches!(
             scene.hit(hit.x + 4., hit.y + 4.),
             Some(Action::Older)

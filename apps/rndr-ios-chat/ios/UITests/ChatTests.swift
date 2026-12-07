@@ -91,6 +91,34 @@ final class ChatTests: RNDRChatTestCase {
         try find("Send a message below.")
     }
 
+    func testTallMessageScrollReversesAndKeepsChromeInteractive() throws {
+        try start("tall-message")
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.28))
+        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.82))
+        var inside = false
+        for _ in 0..<10 {
+            top.press(forDuration: 0.05, thenDragTo: bottom)
+            if try labels().contains(where: { $0.0.hasPrefix("Section ") }) {
+                inside = true
+                break
+            }
+        }
+        XCTAssertTrue(inside, "The drag should enter the tall message from its recent end")
+        top.press(forDuration: 0.05, thenDragTo: bottom)
+        let deeper = try labels().map { $0.0 }.filter { $0.hasPrefix("Section ") }
+        XCTAssertFalse(deeper.isEmpty)
+        shot("tall-message-partially-visible")
+        bottom.press(forDuration: 0.05, thenDragTo: top)
+        let reversed = try labels().map { $0.0 }.filter { $0.hasPrefix("Section ") }
+        XCTAssertFalse(reversed.isEmpty)
+        XCTAssertNotEqual(deeper, reversed)
+        // Link markup is literal text in this app; it must not take over taps.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52)).tap()
+        try find("Workshop chat")
+        try tap("Chats")
+        try find("More chats")
+    }
+
     func testReplayScrollAndResume() throws {
         try start("replay")
         let recent = try labels().map { $0.0 }
