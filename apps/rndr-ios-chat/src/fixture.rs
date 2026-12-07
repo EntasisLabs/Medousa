@@ -14,6 +14,7 @@ pub enum Scenario {
     LostAck,
     Pages,
     LongTranscript,
+    TallMessage,
     Expired,
     Revoked,
     Denied,
@@ -31,6 +32,7 @@ impl Scenario {
             "lost-ack" => Self::LostAck,
             "pages" => Self::Pages,
             "long-transcript" => Self::LongTranscript,
+            "tall-message" => Self::TallMessage,
             "expired" => Self::Expired,
             "revoked" => Self::Revoked,
             "denied" => Self::Denied,
@@ -117,6 +119,25 @@ const SEED: &[(&str, &str)] = &[
     ("assistant", "Send a message below."),
 ];
 const LONG_ROWS: usize = 256;
+// The chat currently displays markdown literally. Exercise mixed scripts,
+// emoji/color atlas, links as text, line breaks and wrapping in one body.
+const TALL_ROW: usize = 250;
+fn tall_message() -> String {
+    let mut text = String::from("Tall message start\n\n");
+    for i in 1..=72 {
+        text.push_str(&format!(
+            "Section {i:02} • **notes** — café Ελληνικά العربية 👩‍💻\n[Reference](https://example.org/chat/{i}) and a line that wraps on an iPhone.\n\n"
+        ));
+    }
+    text.push_str("Tall message end");
+    text
+}
+
+impl Scenario {
+    fn has_long_history(self) -> bool {
+        matches!(self, Self::LongTranscript | Self::TallMessage)
+    }
+}
 
 impl Fixture {
     pub fn open(store: Store, scenario: Scenario) -> Result<Self> {
@@ -154,7 +175,7 @@ impl Fixture {
     }
     fn seed_len(&self) -> usize {
         SEED.len()
-            + if self.scenario == Scenario::LongTranscript {
+            + if self.scenario.has_long_history() {
                 LONG_ROWS
             } else {
                 0
@@ -281,11 +302,15 @@ impl ChatClient for Fixture {
         let extra = self.seed_len() - SEED.len();
         let mut rows: Vec<_> = (0..extra)
             .map(|i| {
-                let text = format!(
-                    "Fixture message {}\n{}",
-                    i + 1,
-                    "A line of history that wraps on a phone. ".repeat(i % 9)
-                );
+                let text = if self.scenario == Scenario::TallMessage && i == TALL_ROW {
+                    tall_message()
+                } else {
+                    format!(
+                        "Fixture message {}\n{}",
+                        i + 1,
+                        "A line of history that wraps on a phone. ".repeat(i % 9)
+                    )
+                };
                 entry(
                     i as u64 + 1,
                     if i % 2 == 0 { "assistant" } else { "user" },
@@ -312,7 +337,7 @@ impl ChatClient for Fixture {
         if end == 0 || end > rows.len() {
             return Err(ChatError::InvalidInput);
         }
-        let start = if self.scenario == Scenario::LongTranscript {
+        let start = if self.scenario.has_long_history() {
             0
         } else {
             end.saturating_sub(12)
