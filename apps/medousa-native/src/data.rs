@@ -795,7 +795,14 @@ fn render_chart(world: &mut World, chart: DataChart) {
                 .map(|point| point.signups as f64)
                 .collect(),
         ));
-    let Ok(model) = model.validate() else {
+    // RNDR's general chart validator requires two categories; its bar painter
+    // supports one band. Chart points here are typed, nonempty week labels and
+    // finite integer counts, so a single observed week needs no synthetic bar.
+    let model = if chart.points.len() == 1 {
+        model
+    } else if let Ok(model) = model.validate() {
+        model
+    } else {
         label_at(world, parent, "Chart unavailable");
         return;
     };
