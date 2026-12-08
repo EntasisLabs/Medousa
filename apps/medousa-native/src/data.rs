@@ -152,6 +152,10 @@ const MAX_COLUMNS: usize = 31;
 const MAX_ROWS: usize = 256;
 const EDITOR_HEIGHT: f32 = 168.;
 const EDITOR: u64 = BASE + 0x700;
+/// Explorer column rows: their height, and their text's inset, past the
+/// object's chevron.
+const COLUMN_ROW: f32 = 24.;
+const COLUMN_INSET: f32 = 44.;
 const BAND: f32 = 40.;
 
 /// A result row tagged with its arrival order, which keys it in the grid.
@@ -186,6 +190,12 @@ struct State {
     connection: Option<DataConnection>,
     objects: Vec<(String, String)>,
     selected: Option<usize>,
+    /// Tables and views opened in the explorer, by name.
+    expanded: std::collections::HashSet<String>,
+    /// Each opened object's columns as (name, declared type), or why not.
+    described: std::collections::HashMap<String, Result<Vec<(String, String)>, String>>,
+    /// The background column lookup in flight: (run id, object).
+    describing: Option<(String, String)>,
     pending: bool,
     active: Option<String>,
     cancelling: bool,
@@ -215,9 +225,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         registry.remove(GRID_SLOT);
     }
     let previous = world.resource::<State>().map(|s| s.document);
-    if let (Some(document), Some(documents)) =
-        (previous, world.resource_mut::<SourceDocuments>())
-    {
+    if let (Some(document), Some(documents)) = (previous, world.resource_mut::<SourceDocuments>()) {
         documents.close(document);
     }
     // Explorer: the connection, its tables and views, then what acts on it.
@@ -548,6 +556,9 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         connection: None,
         objects: vec![],
         selected: None,
+        expanded: Default::default(),
+        described: Default::default(),
+        describing: None,
         pending: false,
         active: None,
         cancelling: false,
@@ -604,8 +615,19 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     if (*id >= SELECT) && (*id < SELECT + s.objects.len() as u64) {
         if !s.pending && s.active.is_none() {
             let index = (*id - SELECT) as usize;
-            let name = s.objects[index].0.clone();
-            world.resource_mut::<State>().unwrap().selected = Some(index);
+            let (name, kind) = s.objects[index].clone();
+            let again = s.selected == Some(index);
+            let s = world.resource_mut::<State>().unwrap();
+            s.selected = Some(index);
+            if matches!(kind.as_str(), "table" | "view") {
+                // A new pick opens its columns; picking it again folds them.
+                if again && s.expanded.remove(&name) {
+                    s.described.remove(&name);
+                    redraw_explorer(world);
+                    return;
+                }
+                s.expanded.insert(name.clone());
+            }
             redraw_explorer(world);
             // An empty editor takes the table's query, ready to adapt.
             if sql_text(world).trim().is_empty() {
@@ -892,10 +914,31 @@ pub(crate) fn apply(world: &mut World, update: Update) {
             s.active = None;
             s.pending = false;
             s.cancelling = false;
+            if let Some((_, object)) = s.describing.take_if(|(run, _)| *run == id) {
+                let columns = value.map(|result| {
+                    result
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let text = |i: usize| {
+                                row.get(i)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string()
+                            };
+                            (text(0), text(1))
+                        })
+                        .collect()
+                });
+                s.described.insert(object, columns);
+                redraw_explorer(world);
+                return;
+            }
             match value {
                 Ok(result) => {
                     if objects {
                         s.selected = None;
+                        s.described.clear();
                         s.objects = result
                             .rows
                             .iter()
@@ -903,6 +946,9 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                                 Some((r.first()?.as_str()?.into(), r.get(1)?.as_str()?.into()))
                             })
                             .collect();
+                        let names: std::collections::HashSet<String> =
+                            s.objects.iter().map(|(name, _)| name.clone()).collect();
+                        s.expanded.retain(|name| names.contains(name));
                         redraw_explorer(world);
                         let n = world.resource::<State>().unwrap().objects.len();
                         status(
@@ -1124,7 +1170,7 @@ fn sync_controls(world: &mut World) {
     }
     let connected = s.connection.is_some();
     let idle = !s.pending && s.active.is_none();
-    let running = s.active.is_some() && !s.cancelling;
+    let running = s.active.is_some() && !s.cancelling && s.describing.is_none();
     let s_active = s.active.is_some();
     let picked = s.selected.is_some();
     let (toolbar, landing, workbench, tools, status, list, heading_row) = (
@@ -1233,12 +1279,15 @@ fn sync_controls(world: &mut World) {
 fn redraw_explorer(world: &mut World) {
     let s = world.resource_mut::<State>().unwrap();
     s.dirty = true;
-    let (root, connection, objects, selected) = (
+    let (root, connection, objects, selected, expanded, described) = (
         s.explorer,
         s.connection.clone(),
         s.objects.clone(),
         s.selected,
+        s.expanded.clone(),
+        s.described.clone(),
     );
+    let turns = presented_turns(world);
     for e in children_of(world, root) {
         despawn(world, e);
     }
@@ -1272,7 +1321,12 @@ fn redraw_explorer(world: &mut World) {
         }
         section(world, root, group);
         for (i, (name, _)) in members {
-            object_row(world, root, i, name, selected == Some(i));
+            let open = expanded.contains(name);
+            let row = object_row(world, root, i, name, selected == Some(i));
+            chevron(world, row, name, open, &turns);
+            if open {
+                column_rows(world, root, described.get(name));
+            }
         }
     }
     let others: Vec<_> = objects
@@ -1288,7 +1342,198 @@ fn redraw_explorer(world: &mut World) {
         }
     }
 }
-fn object_row(world: &mut World, parent: Entity, i: usize, name: &str, selected: bool) {
+/// Explorer rows are rebuilt on redraw. A chevron records which object it
+/// shows, so the rebuilt chevron starts at the angle on screen.
+struct ObjectChevron(String);
+impl Component for ObjectChevron {}
+fn presented_turns(world: &World) -> std::collections::HashMap<String, f32> {
+    world
+        .query::<ObjectChevron>()
+        .iter()
+        .map(|(e, c)| {
+            (
+                c.0.clone(),
+                world.get::<Transform>(*e).map_or(0., |t| t.rotate),
+            )
+        })
+        .collect()
+}
+/// A right-pointing chevron before the name, turned a quarter when open,
+/// as on the Code explorer's folders.
+fn chevron(
+    world: &mut World,
+    row: controls::ControlHandle,
+    name: &str,
+    open: bool,
+    turns: &std::collections::HashMap<String, f32>,
+) {
+    let Some(face) = world.get::<Parent>(row.label).map(|p| p.entity) else {
+        return;
+    };
+    if let Some(l) = world.get_mut::<Layout>(face) {
+        l.axis = Axis::Row;
+        l.gap = 0.;
+    }
+    world.insert(
+        face,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let angle = if open {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.
+    };
+    let glyph = world.spawn((
+        Layout::column(),
+        Label::new(Icon::ChevronRight.scalar().to_string()),
+        LabelBox::CONTENT,
+        UiStyle {
+            typography: Some(Typography::Label),
+            foreground: Some(rndr_ui::Token::Tertiary.into()),
+            ..Default::default()
+        },
+        Transform {
+            rotate: turns.get(name).copied().unwrap_or(angle),
+            ..Default::default()
+        },
+        ObjectChevron(name.to_string()),
+    ));
+    set_parent(world, glyph, face);
+    if let Some(children) = world.get_mut::<Children>(face) {
+        children.list.retain(|e| *e != glyph);
+        children.list.insert(0, glyph);
+    }
+    if let Some(b) = world.get_mut::<LabelBox>(row.label) {
+        b.inset_x = 1.;
+    }
+    crate::native_style::ease(world, glyph, motion::Prop::Rotate, angle);
+}
+/// An open object's columns: name, then its declared type, indented under
+/// the object's name. Read-only, so plain text rather than controls.
+fn column_rows(
+    world: &mut World,
+    parent: Entity,
+    columns: Option<&Result<Vec<(String, String)>, String>>,
+) {
+    let note = |world: &mut World, text: &str| {
+        let e = caption(world, parent, text, Typography::Caption);
+        world.insert(
+            e,
+            LabelBox {
+                inset_x: COLUMN_INSET,
+                inset_y: 0.,
+                min_height: COLUMN_ROW,
+            },
+        );
+        tertiary(world, e);
+    };
+    match columns {
+        None => note(world, "Loading columns…"),
+        Some(Err(message)) => note(world, message),
+        Some(Ok(columns)) if columns.is_empty() => note(world, "No columns"),
+        Some(Ok(columns)) => {
+            for (name, kind) in columns {
+                let line = world.spawn((Layout {
+                    width: Size::Fill,
+                    height: Size::Px(COLUMN_ROW),
+                    gap: 8.,
+                    padding: 0.,
+                    ..Layout::row()
+                },));
+                world.insert(
+                    line,
+                    Align {
+                        items: Items::Center,
+                        ..Default::default()
+                    },
+                );
+                set_parent(world, line, parent);
+                let label = caption(world, line, &visible(name), Typography::Label);
+                world.insert(
+                    label,
+                    LabelBox {
+                        inset_x: COLUMN_INSET,
+                        inset_y: 0.,
+                        min_height: 0.,
+                    },
+                );
+                let kind = if kind.is_empty() { "any" } else { kind };
+                // Types line up at the row's end, as in a schema browser.
+                let e = caption(
+                    world,
+                    line,
+                    &visible(&kind.to_lowercase()),
+                    Typography::Caption,
+                );
+                world.get_mut::<Layout>(e).unwrap().width = Size::Hug;
+                world.insert(
+                    e,
+                    LabelBox {
+                        inset_x: 8.,
+                        inset_y: 0.,
+                        min_height: 0.,
+                    },
+                );
+                tertiary(world, e);
+            }
+        }
+    }
+    let gap = world.spawn((Layout {
+        width: Size::Fill,
+        height: Size::Px(6.),
+        ..Layout::column()
+    },));
+    set_parent(world, gap, parent);
+}
+/// Look up the columns of the first opened object that lacks them, while
+/// the daemon's one execution slot is free.
+fn describe_next(world: &mut World) {
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    if s.pending || s.active.is_some() || s.describing.is_some() {
+        return;
+    }
+    let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
+        return;
+    };
+    let Some(object) = s
+        .objects
+        .iter()
+        .map(|(name, _)| name)
+        .find(|name| s.expanded.contains(*name) && !s.described.contains_key(*name))
+        .cloned()
+    else {
+        return;
+    };
+    if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
+        return;
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let s = world.resource_mut::<State>().unwrap();
+    s.active = Some(run_id.clone());
+    s.pending = true;
+    s.dirty = true;
+    s.describing = Some((run_id.clone(), object.clone()));
+    crate::auxiliary::send(
+        world,
+        crate::auxiliary::Command::Data(Command::Run(DataRunRequest {
+            connection_id,
+            run_id,
+            operation: DataOperation::Columns { object },
+        })),
+    );
+}
+fn object_row(
+    world: &mut World,
+    parent: Entity,
+    i: usize,
+    name: &str,
+    selected: bool,
+) -> controls::ControlHandle {
     let id = SELECT + i as u64;
     let h = controls::NavigationRow::mount(
         world,
@@ -1311,6 +1556,7 @@ fn object_row(world: &mut World, parent: Entity, i: usize, name: &str, selected:
         },
     );
     world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
+    h
 }
 fn visible(text: &str) -> String {
     let mut shortened: String = text
@@ -1854,6 +2100,7 @@ pub(crate) fn tick(world: &mut World) {
         status(world, "Chart to view");
     }
     highlight_sql(world);
+    describe_next(world);
     sync_results(world);
     sync_controls(world);
 }
@@ -2276,7 +2523,10 @@ mod tests {
         frame(&mut app);
         let editor = app.world().resource::<State>().unwrap().sql;
         click(&mut app, editor);
-        assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(editor));
+        assert_eq!(
+            app.world().resource::<Focus>().unwrap().entity,
+            Some(editor)
+        );
         let w = app.world();
         let s = w.resource::<State>().unwrap();
         assert!(w.get::<Spans>(s.sql).is_some_and(|s| !s.runs.is_empty()));
@@ -2291,7 +2541,11 @@ mod tests {
         )];
         frame(&mut app);
         let w = app.world();
-        assert_eq!(sql_text(w), "SELECT * FROM signups", "Enter reached the editor");
+        assert_eq!(
+            sql_text(w),
+            "SELECT * FROM signups",
+            "Enter reached the editor"
+        );
         let s = w.resource::<State>().unwrap();
         assert!(s.pending, "Primary+Enter did not start a run");
         assert_eq!(edit_value(w, s.status), "Working…");
@@ -2299,18 +2553,112 @@ mod tests {
         let w = app.world_mut();
         set_sql(w, "SELECT 1;\nSELECT 2;");
         let document = w.resource::<State>().unwrap().document;
-        let session = w.resource_mut::<SourceDocuments>().unwrap().get_mut(document);
+        let session = w
+            .resource_mut::<SourceDocuments>()
+            .unwrap()
+            .get_mut(document);
         let session = session.unwrap();
         session
-            .set_selection(SourceSelection { anchor: 19, head: 10 })
+            .set_selection(SourceSelection {
+                anchor: 19,
+                head: 10,
+            })
             .unwrap();
         assert_eq!(query_text(w), "SELECT 2;");
-        let session = w.resource_mut::<SourceDocuments>().unwrap().get_mut(document);
+        let session = w
+            .resource_mut::<SourceDocuments>()
+            .unwrap()
+            .get_mut(document);
         let session = session.unwrap();
         session
             .set_selection(SourceSelection { anchor: 3, head: 3 })
             .unwrap();
         assert_eq!(query_text(w), "SELECT 1;\nSELECT 2;");
+    }
+
+    #[test]
+    fn picking_a_table_opens_its_columns_and_picking_it_again_folds_them() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.objects = vec![("signups".into(), "table".into())];
+        // Opening Data lists connections; that request is not under test.
+        (s.pending, s.active) = (false, None);
+        redraw_explorer(w);
+        action(w, &HostIntent::Command(SELECT));
+        let s = w.resource::<State>().unwrap();
+        assert!(s.expanded.contains("signups"));
+        let preview = s.active.clone().expect("picking previews");
+        assert!(s.describing.is_none(), "lookup waits for the free slot");
+        // The preview finishes; the next tick looks the columns up.
+        apply(
+            w,
+            Update::Result {
+                id: preview,
+                objects: false,
+                value: Ok(DataResult {
+                    columns: vec!["id".into()],
+                    rows: vec![vec![serde_json::json!(1)]],
+                    truncated: false,
+                    elapsed_ms: 1,
+                }),
+            },
+        );
+        frame(&mut app);
+        let w = app.world_mut();
+        let s = w.resource::<State>().unwrap();
+        let (run, object) = s.describing.clone().expect("columns lookup");
+        assert_eq!(object, "signups");
+        let status = edit_value(w, s.status);
+        apply(
+            w,
+            Update::Result {
+                id: run,
+                objects: false,
+                value: Ok(DataResult {
+                    columns: vec!["name".into(), "declared_type".into()],
+                    rows: vec![
+                        vec![serde_json::json!("id"), serde_json::json!("INTEGER")],
+                        vec![serde_json::json!("v"), serde_json::Value::Null],
+                    ],
+                    truncated: false,
+                    elapsed_ms: 1,
+                }),
+            },
+        );
+        let s = w.resource::<State>().unwrap();
+        // The grid and status still show the preview, not the lookup.
+        assert_eq!(edit_value(w, s.status), status);
+        assert_eq!(
+            s.data.as_ref().map(|d| d.0.clone()),
+            Some(vec!["id".into()])
+        );
+        let explorer = s.explorer;
+        let mut texts = vec![];
+        let mut stack = vec![explorer];
+        while let Some(e) = stack.pop() {
+            if let Some(label) = w.get::<Label>(e) {
+                texts.push(label.text.to_string());
+            }
+            stack.extend(children_of(w, e));
+        }
+        for want in ["id", "integer", "v", "any"] {
+            assert!(texts.iter().any(|t| t == want), "no {want} in {texts:?}");
+        }
+        // Picking it again folds it and forgets the lookup.
+        action(w, &HostIntent::Command(SELECT));
+        let s = w.resource::<State>().unwrap();
+        assert!(!s.expanded.contains("signups") && s.described.is_empty());
+        assert!(s.active.is_none(), "folding does not preview");
     }
 
     fn find(w: &World, parent: Entity, name: &str) -> Entity {
@@ -2391,6 +2739,19 @@ mod visual {
         ];
         s.selected = Some(2);
         s.active = Some("run".into());
+        s.expanded.insert("signups".into());
+        s.described.insert(
+            "signups".into(),
+            Ok([
+                ("id", "INTEGER"),
+                ("email", "TEXT"),
+                ("source", "TEXT"),
+                ("created_at", "TEXT"),
+                ("score", "INTEGER"),
+            ]
+            .map(|(n, t)| (n.into(), t.into()))
+            .to_vec()),
+        );
         redraw_explorer(w);
         let rows = (1..=24)
             .map(|i| {
