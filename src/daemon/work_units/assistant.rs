@@ -343,23 +343,58 @@ impl WorkUnitHost {
         // The inbox persists bounded messages. Put decisions first and leave all
         // exact assignment IDs available through work.get on very large units.
         assignments.sort_by_key(|a| matches!(a["state"].as_str(), Some("accepted" | "working")));
-        let mut snapshot = serde_json::json!({"work_unit_id":id, "intent":unit.intent, "completion_condition":unit.completion_condition,
+        let snapshot = serde_json::json!({"work_unit_id":id, "intent":unit.intent, "completion_condition":unit.completion_condition,
             "state":unit.state, "reason":unit.state_reason, "blocker_audit":unit.blocker_audit, "revision":unit.revision,
             "evidence":unit.state_evidence.iter().take(12).collect::<Vec<_>>(),
             "total_assignments":assignments.len(), "assignment_digest":states_digest,
-            "assignments":assignments});
-        while snapshot.to_string().len() > 24 * 1024 {
-            if snapshot["assignments"]
-                .as_array_mut()
-                .and_then(|a| a.pop())
-                .is_none()
-            {
-                break;
-            }
-        }
-        let body = snapshot.to_string();
+            "assignments":[]});
+        let body = decision_message_body(snapshot, assignments);
         Ok(Some((origin.session_id.to_string(), turn.clone(), body)))
     }
+}
+
+fn decision_message_body(
+    mut snapshot: serde_json::Value,
+    mut assignments: Vec<serde_json::Value>,
+) -> String {
+    use crate::agent_messaging::MAX_MESSAGE_BODY_BYTES;
+    let mut used = snapshot.to_string().len();
+    let rows_size: usize = assignments.iter().map(|row| row.to_string().len()).sum();
+    if used + rows_size + assignments.len().saturating_sub(1) <= MAX_MESSAGE_BODY_BYTES {
+        snapshot["assignments"] = assignments.into();
+        return snapshot.to_string();
+    }
+
+    // Keep the full-state digest for change detection even when details need
+    // to be fetched. Bound the serialized JSON (including escaping and commas).
+    snapshot["details"] = "Use work.get for the full work unit and assignment IDs.".into();
+    used = snapshot.to_string().len();
+    if used > MAX_MESSAGE_BODY_BYTES / 2 {
+        snapshot = serde_json::json!({
+            "work_unit_id": snapshot["work_unit_id"], "state": snapshot["state"],
+            "revision": snapshot["revision"], "assignment_digest": snapshot["assignment_digest"],
+            "total_assignments": snapshot["total_assignments"], "details": snapshot["details"],
+            "assignments": [],
+        });
+        used = snapshot.to_string().len();
+    }
+    // Prefer the newest returns that still need a decision when space is tight.
+    assignments.reverse();
+    assignments.sort_by_key(|row| match row["state"].as_str() {
+        Some("awaiting_sender_review" | "failed") => 0,
+        Some("changes_requested") => 1,
+        _ => 2,
+    });
+    let mut included = Vec::new();
+    for row in assignments {
+        let bytes = row.to_string().len() + usize::from(!included.is_empty());
+        if used + bytes <= MAX_MESSAGE_BODY_BYTES {
+            used += bytes;
+            included.push(row);
+        }
+    }
+    snapshot["assignments"] = included.into();
+    snapshot.to_string()
 }
 
 #[cfg(test)]
@@ -381,6 +416,49 @@ mod loop_tests {
     }
 
     const UNIT: &str = "ship-feature";
+
+    #[test]
+    fn decision_at_inbox_limit_keeps_its_original_body() {
+        use serde_json::json;
+        let snapshot = json!({"work_unit_id": UNIT, "assignments": []});
+        let mut rows = vec![json!({"report": "完成"}), json!({"report": ""})];
+        let mut expected = snapshot.clone();
+        expected["assignments"] = json!(rows);
+        let remaining = crate::agent_messaging::MAX_MESSAGE_BODY_BYTES - expected.to_string().len();
+        rows[1]["report"] = "x".repeat(remaining).into();
+        expected["assignments"] = json!(rows);
+        let body = decision_message_body(snapshot, rows);
+        assert_eq!(body.len(), crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
+        assert_eq!(body, expected.to_string());
+    }
+
+    #[test]
+    fn large_decisions_fit_inbox_and_keep_pending_reviews() {
+        use serde_json::json;
+        let report = "检查\n\"".repeat(100);
+        let mut rows: Vec<_> = (0..18)
+            .map(|id| {
+                json!({
+                    "assignment_id":id, "state":"accepted", "report":report,
+                })
+            })
+            .collect();
+        rows.push(json!({"assignment_id":18,"state":"awaiting_sender_review","report":report}));
+        for intent in ["ordinary work".to_owned(), "\u{0001}".repeat(4000)] {
+            let snapshot = json!({"work_unit_id":UNIT, "revision":7, "state":"active",
+                "assignment_digest":"full-state-digest", "total_assignments":rows.len(),
+                "intent":intent, "assignments":[]});
+            let body = decision_message_body(snapshot.clone(), rows.clone());
+            assert!(body.len() <= crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
+            assert_eq!(body, decision_message_body(snapshot, rows.clone()));
+            let wake: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(wake["assignments"][0]["assignment_id"], 18);
+            assert!(wake["assignments"].as_array().unwrap().len() < rows.len());
+            assert_eq!(wake["total_assignments"], rows.len());
+            assert_eq!(wake["assignment_digest"], "full-state-digest");
+            assert_eq!(wake["work_unit_id"], UNIT);
+        }
+    }
 
     fn outcome() -> Outcome {
         let dir = tempfile::tempdir().unwrap();

@@ -322,7 +322,7 @@ impl MessageStore {
                 "an agent cannot message its own chat. Allowed path: reply to the other chat, or return the result to the user in this chat."
             );
         }
-        if message.body.trim().is_empty() || message.body.len() > 8000 {
+        if message.body.trim().is_empty() || message.body.len() > super::MAX_MESSAGE_BODY_BYTES {
             bail!("message must contain 1–8000 UTF-8 bytes");
         }
         if request_key.is_empty() || request_key.len() > 160 {

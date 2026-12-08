@@ -24,6 +24,7 @@ pub const COGNITION_AGENT_MESSAGE: &str = "cognition_agent_message";
 const TOOL_ID: ToolId = ToolId::new(COGNITION_AGENT_MESSAGE);
 static HOST: OnceLock<Arc<MessageHost>> = OnceLock::new();
 const IO_BUDGET: usize = 1024 * 1024;
+pub(crate) const MAX_MESSAGE_BODY_BYTES: usize = 8_000;
 
 struct MessageHost {
     state: AppState,
@@ -467,7 +468,7 @@ impl AgentMessageTool {
                     && previous.is_none()
                     && selector.starts_with("work-delegation-")
                 {
-                    if body.len() > 8000 || key.len() > 160 {
+                    if body.len() > MAX_MESSAGE_BODY_BYTES || key.len() > 160 {
                         return Err(error(
                             "message or request key exceeds the agent inbox limit",
                         ));

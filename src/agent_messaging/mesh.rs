@@ -157,7 +157,7 @@ impl WireMessage {
             || self.source_name.len() > 1024
             || self.target_name.len() > 1024
             || self.body.trim().is_empty()
-            || self.body.len() > 8000
+            || self.body.len() > super::MAX_MESSAGE_BODY_BYTES
             || (self.hop == 0 && self.root_id != self.id)
         {
             bail!("message exceeds the native exchange limits");
