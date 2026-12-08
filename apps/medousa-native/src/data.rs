@@ -194,7 +194,9 @@ const ROW_NUMBER: u64 = COLUMN + 0x100;
 const MAX_COLUMNS: usize = 31;
 /// RNDR tables mount at most 256 rows; the daemon returns at most 200.
 const MAX_ROWS: usize = 256;
-const EDITOR_HEIGHT: f32 = 168.;
+/// The editor's share of the workbench's height, and the sash's id.
+const SPLIT_DEFAULT: f64 = 0.28;
+const SPLIT: u64 = BASE + 0x710;
 const EDITOR: u64 = BASE + 0x700;
 /// Explorer column rows: their height, and their text's inset, past the
 /// object's chevron.
@@ -237,6 +239,8 @@ struct State {
     workbench: Entity,
     heading: Entity,
     heading_row: Entity,
+    split: rndr_ui::split::SplitSashHandle,
+    split_ratio: f64,
     /// Holds the status between the heading and Export.
     status_slot: Entity,
     tabs: Entity,
@@ -300,6 +304,9 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         registry.remove(GRID_SLOT);
     }
     let previous = world.resource::<State>().map(|s| s.document);
+    let split_ratio = world
+        .resource::<State>()
+        .map_or(SPLIT_DEFAULT, |s| s.split_ratio);
     if let (Some(document), Some(documents)) = (previous, world.resource_mut::<SourceDocuments>()) {
         documents.close(document);
     }
@@ -503,12 +510,23 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         .resource_mut::<SourceDocuments>()
         .unwrap()
         .open("SELECT * FROM signups");
+    // Editor above, results below, with a sash between them to drag.
+    let mut props = rndr_ui::split::SplitSashProps::new("Editor and results");
+    props.description =
+        "Drag, or use the arrow keys, to share height between the query and its results".into();
+    props.axis = Axis::Column;
+    (props.min_leading, props.min_trailing) = (72., 160.);
+    props.default_ratio = SPLIT_DEFAULT;
+    props.leading_fill = rndr_ui::split::PaneFill::Transparent;
+    props.trailing_fill = rndr_ui::split::PaneFill::Transparent;
+    let split = rndr_ui::split::SplitSash::mount(world, workbench, UiId(SPLIT), props, split_ratio)
+        .expect("editor and results split");
     let host = panel(
         world,
-        workbench,
+        split.leading,
         Layout {
             width: Size::Fill,
-            height: Size::Px(EDITOR_HEIGHT),
+            height: Size::Fill,
             ..Layout::row()
         },
     );
@@ -524,8 +542,6 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     let mut props = rndr_ui::editing::EditorSurfaceProps::new(document, "Read-only SQLite query");
     props.description =
         "Primary+Enter runs the query, or only the selected text when there is a selection".into();
-    // A query box this short rarely overflows; the wheel and caret still scroll it.
-    props.scrollbar = false;
     let editor = rndr_ui::editing::EditorSurface::mount(world, host, UiId(EDITOR), props)
         .expect("SQL document");
     crate::code::style_editor(world, editor);
@@ -538,10 +554,10 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         },
     );
     let sql = editor.editor;
-    visual::rule(world, workbench);
+    let lower = split.trailing;
     let heading_row = panel(
         world,
-        workbench,
+        lower,
         Layout {
             width: Size::Fill,
             height: Size::Px(34.),
@@ -606,7 +622,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     tertiary(world, status);
     let result = panel(
         world,
-        workbench,
+        lower,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
@@ -624,7 +640,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     );
     let messages = panel(
         world,
-        workbench,
+        lower,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
@@ -668,6 +684,8 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         workbench,
         heading,
         heading_row,
+        split,
+        split_ratio,
         status_slot,
         tabs,
         messages,
@@ -2458,7 +2476,15 @@ fn sync_results(world: &mut World) {
     let Some(s) = world.resource::<State>() else {
         return;
     };
-    let (result, table) = (s.result, s.table);
+    let (result, table, sash) = (s.result, s.table, s.split.sash);
+    if let Some(change) = events::<rndr_ui::split::SplitSashChange>(world)
+        .iter()
+        .rev()
+        .find(|c| c.sash == sash)
+        .copied()
+    {
+        world.resource_mut::<State>().unwrap().split_ratio = change.ratio;
+    }
     if let Some(table) = table {
         // Primary+C copies the selected rows while the grid has focus;
         // Shift adds the header line.
@@ -2495,9 +2521,12 @@ fn sync_results(world: &mut World) {
             }
             mount_table(world);
         }
+        // A drag remounts the grid once, when the sash is let go.
+        let dragging = world.resource::<Drag>().and_then(|d| d.entity) == Some(sash);
         if let Some(height) = world.get::<Rect>(result).map(|r| r.h)
             && height > 0.
             && !world.has::<Hidden>(result)
+            && !dragging
         {
             // The table's header band takes 60pt of its declared height.
             let body = (height - 64.).clamp(80., 2000.);
@@ -3211,6 +3240,64 @@ mod tests {
         assert!(w.resource::<State>().unwrap().showing_messages);
     }
 
+    #[test]
+    fn the_sash_shares_height_between_editor_and_results() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        (s.pending, s.active) = (false, Some("r".into()));
+        s.dirty = true;
+        apply(
+            w,
+            Update::Result {
+                id: "r".into(),
+                objects: false,
+                value: Ok(DataResult {
+                    columns: vec!["n".into()],
+                    rows: (0..40).map(|i| vec![serde_json::json!(i)]).collect(),
+                    truncated: false,
+                    elapsed_ms: 1,
+                }),
+            },
+        );
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let height = |app: &App, e| app.world().get::<Rect>(e).unwrap().h;
+        let s = app.world().resource::<State>().unwrap();
+        let (split, body) = (s.split, s.body_height);
+        let editor = height(&app, split.leading);
+        assert!((s.split_ratio - SPLIT_DEFAULT).abs() < 0.02, "ratio {}", s.split_ratio);
+        // Arrow keys move a focused sash, as a drag does.
+        app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(split.sash);
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<Input>().unwrap().keys =
+                vec![KeyEvent::named(NamedKey::ArrowDown, Modifiers::default())];
+            frame(&mut app);
+        }
+        frame(&mut app);
+        let s = app.world().resource::<State>().unwrap();
+        assert!(
+            s.split_ratio > SPLIT_DEFAULT + 0.05,
+            "ratio {}",
+            s.split_ratio
+        );
+        assert!(height(&app, split.leading) > editor + 40.);
+        assert!(
+            s.body_height < body - 40.,
+            "grid kept {} of {body}",
+            s.body_height
+        );
+    }
+
     fn find(w: &World, parent: Entity, name: &str) -> Entity {
         children_of(w, parent)
             .into_iter()
@@ -3356,6 +3443,15 @@ mod visual {
         );
     }
 
+    /// Let resting chrome, such as the editor's idle scrollbar, finish fading.
+    fn settle(app: &mut App) {
+        for _ in 0..3 {
+            app.update();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        app.update();
+    }
+
     #[test]
     #[ignore = "Data Workbench GPU acceptance"]
     fn data_workbench_visual_acceptance() {
@@ -3366,6 +3462,7 @@ mod visual {
         ] {
             let mut app = crate::ui::app();
             populated(&mut app);
+            settle(&mut app);
             let (w, h) = if wide { (1280, 860) } else { (900, 700) };
             crate::ui::visual_tests::render_sized_as(
                 &mut app,
