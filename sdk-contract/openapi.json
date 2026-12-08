@@ -5022,9 +5022,59 @@
       "DataDialect": {
         "enum": [
           "sqlite",
-          "sql_server"
+          "sql_server",
+          "postgresql"
         ],
         "type": "string"
+      },
+      "DataNetworkRegistration": {
+        "description": "Explicit dialect discriminator for newer network backends.",
+        "oneOf": [
+          {
+            "properties": {
+              "database": {
+                "type": "string"
+              },
+              "dialect": {
+                "enum": [
+                  "postgresql"
+                ],
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "password": {
+                "type": "string"
+              },
+              "port": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "trust_server_certificate": {
+                "description": "Skip server certificate verification for this connection. Encryption is still required.",
+                "type": "boolean"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "database",
+              "dialect",
+              "host",
+              "label",
+              "password",
+              "port",
+              "username"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "DataOperation": {
         "oneOf": [
@@ -5109,6 +5159,9 @@
           },
           {
             "$ref": "#/components/schemas/DataSqlServerRegisterRequest"
+          },
+          {
+            "$ref": "#/components/schemas/DataNetworkRegistration"
           }
         ],
         "description": "Request body accepted by the existing connection registration operation.",

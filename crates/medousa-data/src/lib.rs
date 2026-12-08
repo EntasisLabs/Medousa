@@ -1,5 +1,7 @@
 //! Workshop-owned connections and bounded read-only database operations.
 mod analytics;
+mod postgres;
+mod sql;
 mod sql_server;
 mod sqlite;
 
@@ -32,6 +34,8 @@ pub enum Error {
     SqlServerConnect,
     SqlServerTls,
     SqlServerRejected,
+    PostgresConnect,
+    PostgresRejected,
     Unsupported,
     Unavailable,
 }
@@ -65,6 +69,7 @@ struct Profile {
 enum Backend {
     Sqlite(sqlite::Fixture),
     SqlServer(sql_server::Connection),
+    Postgres(postgres::Connection),
 }
 
 struct Active {
@@ -159,6 +164,21 @@ impl Workbench {
         self.add_profile(label, Backend::SqlServer(connection))
     }
 
+    pub async fn register_postgres(
+        &self,
+        caller: &Caller,
+        request: DataPostgresRegisterRequest,
+    ) -> Result<DataConnection, Error> {
+        if caller != &Caller::Owner {
+            return Err(Error::Denied);
+        }
+        let label = validate_label(&request.label)?;
+        let connection = postgres::Connection::new(request)?;
+        let _reservation = self.reserve_registration(None)?;
+        connection.probe().await?;
+        self.add_profile(label, Backend::Postgres(connection))
+    }
+
     fn reserve_registration(&self, unique: Option<DataDialect>) -> Result<Registration, Error> {
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         if state.registering
@@ -177,6 +197,7 @@ impl Workbench {
         let dialect = match &backend {
             Backend::Sqlite(_) => DataDialect::Sqlite,
             Backend::SqlServer(_) => DataDialect::SqlServer,
+            Backend::Postgres(_) => DataDialect::Postgresql,
         };
         let public = DataConnection {
             id: Uuid::new_v4().to_string(),
@@ -360,7 +381,7 @@ impl Profile {
     fn fixture(&self) -> Result<&sqlite::Fixture, Error> {
         match &self.backend {
             Backend::Sqlite(fixture) => Ok(fixture),
-            Backend::SqlServer(_) => Err(Error::Unsupported),
+            Backend::SqlServer(_) | Backend::Postgres(_) => Err(Error::Unsupported),
         }
     }
 
@@ -379,6 +400,7 @@ impl Profile {
                 .map_err(|_| Error::Unavailable)?
             }
             Backend::SqlServer(connection) => connection.run_read_only(operation, stop).await,
+            Backend::Postgres(connection) => connection.run_read_only(operation, stop).await,
         }
     }
 }

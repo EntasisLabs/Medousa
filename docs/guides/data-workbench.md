@@ -1,6 +1,6 @@
 # Data Workbench in Medousa Native
 
-Native's **Data** destination is workshop-bound. A workshop owner can browse tables and views, inspect column types, preview rows, and run or cancel a read-only query. Data supports disposable SQLite fixtures and SQL Server connections. Connections live in the daemon's memory and expire when it restarts.
+Native's **Data** destination is workshop-bound. A workshop owner can browse tables and views, inspect column types, preview rows, and run or cancel a read-only query. Data supports disposable SQLite fixtures, SQL Server, and PostgreSQL. Connections live in the daemon's memory and expire when it restarts.
 
 ## Connect to SQL Server
 
@@ -30,6 +30,43 @@ Open the two tables in Native and check that each preview shows its own row. Try
 
 ```sh
 cargo test --locked -p medousa-data live_sql_server_browses_runs_truncates_and_cancels -- --ignored
+```
+
+## Connect to PostgreSQL
+
+1. From a local workshop connection, open **Data**, then choose **PostgreSQL**. If a connection is already selected, choose **Add a data connection** in the sidebar first.
+2. Enter the host, port (5432 by default), database, and a dedicated login with schema `USAGE` and table or view `SELECT` permissions. Use **Trust server certificate** for a self-signed development server you control. The connection requires TLS.
+3. Select **Connect**. Select a schema-qualified table or view to see its columns and preview rows. Use **Run** for one PostgreSQL SELECT or CTE, **Cancel** to stop it, and **Export** for CSV or JSON. Each connection keeps its own query draft while the view is open.
+
+The daemon runs queries in read-only transactions with a five-second command deadline. The preview limit is 20 rows. A query returns up to 200 rows and 256 KiB. Exact `numeric` values are represented as strings. Cast unsupported column types, such as arrays, to text before returning them from a query.
+
+### PostgreSQL smoke test
+
+Use two disposable TLS-enabled PostgreSQL servers on different ports. In both databases, create a login with permission to read the fixture. The following `psql` script assumes that login is named `medousa_reader`. Set `marker` to 101 on the first server and 201 on the second.
+
+```sql
+CREATE SCHEMA reporting;
+CREATE SCHEMA sales;
+CREATE TABLE reporting.orders(id integer NOT NULL);
+CREATE TABLE sales.orders(id integer NOT NULL);
+CREATE VIEW sales.visible_orders AS SELECT id FROM sales.orders;
+CREATE TABLE public.hidden_orders(id integer NOT NULL);
+INSERT INTO reporting.orders VALUES (:marker);
+INSERT INTO sales.orders VALUES (:marker + 1);
+GRANT USAGE ON SCHEMA reporting, sales TO medousa_reader;
+GRANT SELECT ON reporting.orders, sales.orders, sales.visible_orders TO medousa_reader;
+```
+
+Set `MEDOUSA_TEST_POSTGRES_HOST`, `MEDOUSA_TEST_POSTGRES_PORT`, `MEDOUSA_TEST_POSTGRES_SECOND_PORT`, `MEDOUSA_TEST_POSTGRES_DATABASE`, `MEDOUSA_TEST_POSTGRES_USERNAME`, and `MEDOUSA_TEST_POSTGRES_PASSWORD` in the test environment. For a self-signed fixture, also set `MEDOUSA_TEST_POSTGRES_TRUST_SERVER_CERTIFICATE=1`.
+
+```sh
+cargo test --locked -p medousa-data live_postgres_browse_switch_and_cancel -- --ignored
+```
+
+To test the Native controls, point `MEDOUSA_DATA_SMOKE_ADDR` and `MEDOUSA_DATA_SMOKE_TOKEN_FILE` at a disposable local daemon with an empty Data View. Use the same PostgreSQL fixture environment.
+
+```sh
+cargo test --locked --manifest-path apps/medousa-native/Cargo.toml headless_postgres_browses_switches_and_cancels -- --ignored
 ```
 
 ## Disposable SQLite fixture

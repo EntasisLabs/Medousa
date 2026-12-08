@@ -1,5 +1,4 @@
-//! Headless Data UI smoke. Supply a fresh, local-only daemon with one disposable
-//! SQLite fixture already registered and its temporary home-local.secret path.
+//! Headless Data UI smoke against an isolated local workshop.
 use super::*;
 use std::{
     sync::Arc,
@@ -33,6 +32,8 @@ fn click(app: &mut App, entity: Entity) {
 }
 
 fn click_button(app: &mut App, title: &str) {
+    // Control updates can change visibility after the preceding frame's layout.
+    frame(app);
     let world = app.world();
     let root = crate::surfaces::root(world, crate::surfaces::SurfaceId::Data).unwrap();
     let entity = world
@@ -43,7 +44,9 @@ fn click_button(app: &mut App, title: &str) {
         })
         .unwrap_or_else(|| panic!("missing Data button {title}"))
         .0;
-    let r = world.get::<Rect>(entity).unwrap();
+    let r = world
+        .get::<Rect>(entity)
+        .unwrap_or_else(|| panic!("{title} has no layout"));
     let hit = hit_test(world, r.x + r.w / 2., r.y + r.h / 2.);
     assert!(
         hit.is_some_and(|e| crate::surfaces::descendant(world, e, entity)),
@@ -94,9 +97,7 @@ fn wait_idle(app: &mut App) -> String {
     }
 }
 
-#[test]
-#[ignore = "requires a fresh disposable daemon and registered SQLite fixture"]
-fn headless_data_cancel_and_reuse() {
+fn client() -> Arc<MedousaClient> {
     let addr: std::net::SocketAddr = std::env::var("MEDOUSA_DATA_SMOKE_ADDR")
         .unwrap()
         .parse()
@@ -114,26 +115,22 @@ fn headless_data_cancel_and_reuse() {
     .unwrap();
     authorization.set_sensitive(true);
     headers.insert(reqwest::header::AUTHORIZATION, authorization);
-    let make_client = || {
-        let transport = medousa_sdk::HttpTransport::with_client(
-            reqwest::Client::builder()
-                .default_headers(headers.clone())
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(4))
-                .build()
-                .unwrap(),
-        );
-        Arc::new(MedousaClient::with_transport(
-            Arc::new(transport),
-            format!("http://{addr}"),
-        ))
-    };
-    // The probe's current-thread runtime parks outside block_on. Keep its
-    // pooled HTTP connections separate from the Native Auxiliary runtime.
-    let probe = make_client();
-    let client = make_client();
+    let transport = medousa_sdk::HttpTransport::with_client(
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap(),
+    );
+    Arc::new(MedousaClient::with_transport(
+        Arc::new(transport),
+        format!("http://{addr}"),
+    ))
+}
 
+fn open_data(client: Arc<MedousaClient>) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = crate::ui::app();
     let world = app.world_mut();
@@ -143,7 +140,7 @@ fn headless_data_cancel_and_reuse() {
         dir.path().join("sources.json"),
         &[(owner, "Data smoke")],
     );
-    let auxiliary = crate::auxiliary::Auxiliary::start(client.clone(), world);
+    let auxiliary = crate::auxiliary::Auxiliary::start(client, world);
     let workshops = world.resource_mut::<crate::workshops::Workshops>().unwrap();
     let surface = crate::surfaces::SurfaceId::Data;
     workshops.auxiliaries.insert(owner.into(), auxiliary);
@@ -153,6 +150,16 @@ fn headless_data_cancel_and_reuse() {
     world.insert_resource(Viewport::new(1280., 900.));
     frame(&mut app);
     crate::surfaces::select(app.world_mut(), surface);
+    (app, dir)
+}
+
+#[test]
+#[ignore = "requires a fresh disposable daemon and registered SQLite fixture"]
+fn headless_data_cancel_and_reuse() {
+    // The probe runtime parks outside block_on. Keep its pooled connections
+    // separate from the Native Auxiliary runtime.
+    let probe = client();
+    let (mut app, _dir) = open_data(client());
     let status = wait_idle(&mut app);
     let s = state(app.world());
     assert!(
@@ -253,4 +260,106 @@ fn headless_data_cancel_and_reuse() {
     let rect = world.get::<Rect>(cell).expect("result cell laid out");
     assert!(rect.w > 0. && rect.h > 0.);
     eprintln!("Same Data view rendered SELECT 1 → one row, cell 1 at {rect:?}");
+}
+
+#[test]
+#[ignore = "requires a disposable local workshop and two TLS-enabled PostgreSQL endpoints"]
+fn headless_postgres_browses_switches_and_cancels() {
+    let (mut app, _dir) = open_data(client());
+    wait_idle(&mut app);
+    click_button(&mut app, "PostgreSQL");
+    assert_eq!(state(app.world()).form_dialect, DataDialect::Postgresql);
+    assert_eq!(
+        edit_value(app.world(), state(app.world()).server_port),
+        "5432"
+    );
+
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let register = |app: &mut App, label: &str, port_variable: &str| {
+        let world = app.world_mut();
+        let s = state(world);
+        let trust = s.trust_server_certificate;
+        for (field, value) in [
+            (s.label, label.into()),
+            (s.server_host, var("MEDOUSA_TEST_POSTGRES_HOST")),
+            (s.server_port, var(port_variable)),
+            (s.server_database, var("MEDOUSA_TEST_POSTGRES_DATABASE")),
+            (s.server_username, var("MEDOUSA_TEST_POSTGRES_USERNAME")),
+            (s.server_password, var("MEDOUSA_TEST_POSTGRES_PASSWORD")),
+        ] {
+            set_text(world, field, &value);
+        }
+        trust
+            .set_checked(
+                world,
+                std::env::var("MEDOUSA_TEST_POSTGRES_TRUST_SERVER_CERTIFICATE").as_deref()
+                    == Ok("1"),
+            )
+            .unwrap();
+        click_button(app, "Connect");
+        let status = wait_idle(app);
+        assert_eq!(
+            state(app.world())
+                .connection
+                .as_ref()
+                .map(|c| (c.label.as_str(), c.dialect)),
+            Some((label, DataDialect::Postgresql)),
+            "{status}",
+        );
+        assert!(
+            state(app.world())
+                .objects
+                .iter()
+                .any(|(name, _)| name == "reporting.orders")
+        );
+    };
+    let preview = |app: &mut App, object: &str, expected: i32| {
+        click_button(app, object);
+        let status = wait_idle(app);
+        let s = state(app.world());
+        let (columns, rows) = s.data.as_ref().unwrap_or_else(|| panic!("{status}"));
+        assert_eq!(columns, &["id"]);
+        assert_eq!(rows[0].1, vec![serde_json::json!(expected)]);
+        assert_eq!(
+            s.described[object].as_ref().unwrap(),
+            &[("id".into(), "integer".into())]
+        );
+    };
+
+    register(&mut app, "Primary fixture", "MEDOUSA_TEST_POSTGRES_PORT");
+    preview(&mut app, "reporting.orders", 101);
+    preview(&mut app, "sales.orders", 102);
+    let field = state(app.world()).sql;
+    enter_sql(&mut app, field, "SELECT 'primary draft'");
+    click_button(&mut app, "Add a data connection");
+    register(
+        &mut app,
+        "Secondary fixture",
+        "MEDOUSA_TEST_POSTGRES_SECOND_PORT",
+    );
+    preview(&mut app, "reporting.orders", 201);
+    click_button(&mut app, "Primary fixture · PostgreSQL");
+    wait_idle(&mut app);
+    assert_eq!(sql_text(app.world()), "SELECT 'primary draft'");
+    preview(&mut app, "reporting.orders", 101);
+
+    let field = state(app.world()).sql;
+    enter_sql(
+        &mut app,
+        field,
+        "SELECT 1 FROM (SELECT pg_sleep(30)) AS pause",
+    );
+    click_button(&mut app, "Run SQL");
+    assert!(state(app.world()).active.is_some());
+    std::thread::sleep(Duration::from_millis(150));
+    click_button(&mut app, "Cancel");
+    assert_eq!(wait_idle(&mut app), "Query cancelled");
+    enter_sql(&mut app, field, "SELECT 1");
+    click_button(&mut app, "Run SQL");
+    let status = wait_idle(&mut app);
+    let (_, rows) = state(app.world())
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(rows[0].1, vec![serde_json::json!(1)]);
 }

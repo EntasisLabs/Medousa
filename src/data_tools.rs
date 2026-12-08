@@ -85,6 +85,8 @@ fn safe_error(error: Error) -> StasisError {
             | Error::SqlServerTls
             | Error::SqlServerConnect
             | Error::SqlServerRejected
+            | Error::PostgresConnect
+            | Error::PostgresRejected
             | Error::Unavailable => "Data Workbench unavailable",
         }
         .into(),

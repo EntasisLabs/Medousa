@@ -16,10 +16,8 @@ use mssql_tds::{
 };
 use serde_json::{Value, json};
 use sqlparser::{
-    ast::{ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor},
+    ast::{ObjectName, TableFactor, Visit, Visitor},
     dialect::MsSqlDialect,
-    parser::Parser,
-    tokenizer::Token,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
@@ -187,22 +185,10 @@ fn statement(operation: DataOperation) -> Result<(String, usize), Error> {
 }
 
 fn qualified_name(name: &str) -> Result<String, Error> {
-    if name.len() > 2048 || name.contains('\0') {
-        return Err(Error::InvalidRequest);
-    }
-    let mut parser = Parser::new(&MsSqlDialect {})
-        .try_with_sql(name)
-        .map_err(|_| Error::InvalidRequest)?;
-    let parsed = parser
-        .parse_object_name(false)
-        .map_err(|_| Error::InvalidRequest)?;
-    let [schema, object] = parsed.0.as_slice() else {
-        return Err(Error::InvalidRequest);
-    };
-    if parser.peek_token().token != Token::EOF
-        || [schema, object]
-            .iter()
-            .any(|part| part.value.is_empty() || part.value.encode_utf16().count() > 128)
+    let [schema, object] = super::sql::qualified_name(name, &MsSqlDialect {})?;
+    if [&schema, &object]
+        .iter()
+        .any(|part| part.value.encode_utf16().count() > 128)
     {
         return Err(Error::InvalidRequest);
     }
@@ -211,43 +197,17 @@ fn qualified_name(name: &str) -> Result<String, Error> {
 }
 
 fn validate_query(sql: &str) -> Result<(), Error> {
-    if sql.trim().is_empty() || sql.len() > super::SQL_BYTES || sql.contains('\0') {
-        return Err(Error::InvalidRequest);
-    }
-    let statements = Parser::new(&MsSqlDialect {})
-        .with_recursion_limit(48)
-        .try_with_sql(sql)
-        .and_then(|mut parser| parser.parse_statements())
-        .map_err(|_| Error::SqlServerRejected)?;
-    let [Statement::Query(query)] = statements.as_slice() else {
+    let query = super::sql::validate_select(sql, &MsSqlDialect {}, Error::SqlServerRejected)?;
+    if query.visit(&mut ReadOnly).is_break() {
         return Err(Error::SqlServerRejected);
-    };
-    match query.visit(&mut ReadOnly) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(()) => Err(Error::SqlServerRejected),
     }
+    Ok(())
 }
 
 struct ReadOnly;
 
 impl Visitor for ReadOnly {
     type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        fn is_select(body: &SetExpr) -> bool {
-            match body {
-                SetExpr::Select(select) => select.into.is_none(),
-                SetExpr::SetOperation { left, right, .. } => is_select(left) && is_select(right),
-                SetExpr::Query(_) => true, // The visitor checks the inner query.
-                _ => false,
-            }
-        }
-        if query.locks.is_empty() && query.for_clause.is_none() && is_select(&query.body) {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
         match factor {

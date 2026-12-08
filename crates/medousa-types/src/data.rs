@@ -15,6 +15,7 @@ pub struct DataConnection {
 pub enum DataDialect {
     Sqlite,
     SqlServer,
+    Postgresql,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +45,29 @@ pub struct DataSqlServerRegisterRequest {
     pub trust_server_certificate: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DataPostgresRegisterRequest {
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+    /// Skip server certificate verification for this connection. Encryption is still required.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_server_certificate: bool,
+}
+
+/// Explicit dialect discriminator for newer network backends.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(tag = "dialect", rename_all = "snake_case")]
+pub enum DataNetworkRegistration {
+    Postgresql(DataPostgresRegisterRequest),
+}
+
 /// Request body accepted by the existing connection registration operation.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -52,6 +76,7 @@ pub struct DataSqlServerRegisterRequest {
 pub enum DataRegistration {
     Sqlite(DataRegisterRequest),
     SqlServer(DataSqlServerRegisterRequest),
+    Network(DataNetworkRegistration),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -18,6 +18,7 @@ pub(crate) enum Command {
     List,
     Register(DataRegisterRequest),
     RegisterSqlServer(DataSqlServerRegisterRequest),
+    RegisterPostgres(DataPostgresRegisterRequest),
     Revoke(String),
     Run(DataRunRequest),
     Cancel(DataCancelRequest),
@@ -91,6 +92,9 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             "SQL Server could not return a supported result for a single read-only query",
             "This operation is unavailable for this connection type",
             "Add SQL Server from a local workshop connection",
+            "Add PostgreSQL from a local workshop connection",
+            "PostgreSQL connection failed. Check network reachability, the server certificate, and the database login.",
+            "PostgreSQL could not return a supported result for a single read-only query",
         ] {
             if error.contains(message) {
                 return message.into();
@@ -107,6 +111,9 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
         }
         Command::RegisterSqlServer(request) => {
             Update::Registered(api.register_sql_server(&request).await.map_err(safe))
+        }
+        Command::RegisterPostgres(request) => {
+            Update::Registered(api.register_postgres(request).await.map_err(safe))
         }
         Command::Revoke(id) => {
             let value = api.revoke(&id).await.map_err(safe);
@@ -276,7 +283,7 @@ struct State {
     path: Entity,
     label: Entity,
     sqlite_fields: Entity,
-    sql_server_fields: Entity,
+    network_fields: Entity,
     server_host: Entity,
     server_port: Entity,
     server_database: Entity,
@@ -504,26 +511,19 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         "/absolute/path/to/fixture.sqlite",
         false,
     );
-    let sql_server_fields = panel(world, landing.list, fields);
-    let address = actions_row(world, sql_server_fields);
+    let network_fields = panel(world, landing.list, fields);
+    let address = actions_row(world, network_fields);
     let server_host = connection_field(world, address, "Server host", "", "Server host", false);
     let server_port = connection_field(world, address, "TCP port", "1433", "1433", false);
     world.get_mut::<Layout>(server_port).unwrap().width = Size::Px(78.);
     let server_database =
-        connection_field(world, sql_server_fields, "Database", "", "Database", false);
-    let server_username = connection_field(
-        world,
-        sql_server_fields,
-        "SQL login",
-        "",
-        "SQL login",
-        false,
-    );
-    let server_password =
-        connection_field(world, sql_server_fields, "Password", "", "Password", true);
+        connection_field(world, network_fields, "Database", "", "Database", false);
+    let server_username =
+        connection_field(world, network_fields, "SQL login", "", "SQL login", false);
+    let server_password = connection_field(world, network_fields, "Password", "", "Password", true);
     let trust_row = panel(
         world,
-        sql_server_fields,
+        network_fields,
         Layout {
             width: Size::Fill,
             height: Size::Hug,
@@ -546,7 +546,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     let trust_server_certificate = Switch::mount(
         world,
         trust_row,
-        UiId(BASE + 24),
+        UiId(BASE + 25),
         "Trust server certificate",
         false,
         true,
@@ -556,10 +556,10 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     if let Some(semantics) = world.get_mut::<Semantics>(trust_server_certificate.root) {
         semantics.description = trust_help.into();
     }
-    let hint = caption(world, sql_server_fields, trust_help, Typography::Caption);
+    let hint = caption(world, network_fields, trust_help, Typography::Caption);
     world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
     tertiary(world, hint);
-    world.insert(sql_server_fields, Hidden);
+    world.insert(network_fields, Hidden);
     let register = actions_row(world, landing.list);
     let mut props = ButtonProps::new("Register fixture", HostIntent::Command(BASE + 1));
     props.variant = controls::ButtonVariant::Primary;
@@ -803,7 +803,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         path,
         label,
         sqlite_fields,
-        sql_server_fields,
+        network_fields,
         server_host,
         server_port,
         server_database,
@@ -970,15 +970,27 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             status(world, "");
             return;
         }
-        22 | 23 => {
-            let s = world.resource_mut::<State>().unwrap();
-            s.form_dialect = if offset == 22 {
-                DataDialect::Sqlite
-            } else {
-                DataDialect::SqlServer
+        22..=24 => {
+            let dialect = match offset {
+                22 => DataDialect::Sqlite,
+                23 => DataDialect::SqlServer,
+                _ => DataDialect::Postgresql,
             };
-            s.dirty = true;
-            status(world, "");
+            let s = world.resource_mut::<State>().unwrap();
+            if s.form_dialect != dialect {
+                s.form_dialect = dialect;
+                s.dirty = true;
+                let (port, password, trust) =
+                    (s.server_port, s.server_password, s.trust_server_certificate);
+                match dialect {
+                    DataDialect::Sqlite => {}
+                    DataDialect::SqlServer => set_text(world, port, "1433"),
+                    DataDialect::Postgresql => set_text(world, port, "5432"),
+                }
+                set_text(world, password, "");
+                let _ = trust.set_checked(world, false);
+                status(world, "");
+            }
             return;
         }
         2..=12 if s.configuring => return,
@@ -1007,7 +1019,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                 },
             })
         }
-        15 if s.form_dialect == DataDialect::SqlServer => {
+        15 if s.form_dialect != DataDialect::Sqlite => {
             let host = edit_value(world, s.server_host).trim().to_owned();
             let database = edit_value(world, s.server_database).trim().to_owned();
             let username = edit_value(world, s.server_username).trim().to_owned();
@@ -1030,23 +1042,39 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                 return;
             }
             let label = edit_value(world, s.label);
+            let label = if label.trim().is_empty() {
+                format!("{database} @ {host}")
+            } else {
+                label
+            };
             let field = s.server_password;
+            let dialect = s.form_dialect;
             let trust_server_certificate =
                 s.trust_server_certificate.checked(world).unwrap_or(false);
             set_text(world, field, "");
-            Command::RegisterSqlServer(DataSqlServerRegisterRequest {
-                label: if label.trim().is_empty() {
-                    format!("{database} @ {host}")
-                } else {
-                    label
-                },
-                host,
-                port,
-                database,
-                username,
-                password,
-                trust_server_certificate,
-            })
+            match dialect {
+                DataDialect::Postgresql => Command::RegisterPostgres(DataPostgresRegisterRequest {
+                    label,
+                    host,
+                    port,
+                    database,
+                    username,
+                    password,
+                    trust_server_certificate,
+                }),
+                DataDialect::SqlServer => {
+                    Command::RegisterSqlServer(DataSqlServerRegisterRequest {
+                        label,
+                        host,
+                        port,
+                        database,
+                        username,
+                        password,
+                        trust_server_certificate,
+                    })
+                }
+                DataDialect::Sqlite => unreachable!("network form"),
+            }
         }
         11 | 12 => {
             let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
@@ -1719,7 +1747,7 @@ fn select_connection(world: &mut World, next: Option<DataConnection>) -> bool {
     let document = existing.unwrap_or_else(|| {
         store.open(match next.as_ref().map(|c| c.dialect) {
             Some(DataDialect::Sqlite) => "SELECT * FROM signups",
-            Some(DataDialect::SqlServer) => "SELECT 1 AS value",
+            Some(DataDialect::SqlServer | DataDialect::Postgresql) => "SELECT 1 AS value",
             None => "",
         })
     });
@@ -1946,6 +1974,7 @@ fn dialect_name(dialect: DataDialect) -> &'static str {
     match dialect {
         DataDialect::Sqlite => "SQLite",
         DataDialect::SqlServer => "SQL Server",
+        DataDialect::Postgresql => "PostgreSQL",
     }
 }
 
@@ -1963,11 +1992,12 @@ fn sync_controls(world: &mut World) {
         .connection
         .as_ref()
         .is_some_and(|c| c.dialect == DataDialect::Sqlite);
-    let sql_server_form = s.form_dialect == DataDialect::SqlServer;
-    let (form_tabs, sqlite_fields, sql_server_fields, register_button, connect_button) = (
+    let form_dialect = s.form_dialect;
+    let sqlite_form = form_dialect == DataDialect::Sqlite;
+    let (form_tabs, sqlite_fields, network_fields, register_button, connect_button) = (
         s.form_tabs,
         s.sqlite_fields,
-        s.sql_server_fields,
+        s.network_fields,
         s.register_button,
         s.connect_button,
     );
@@ -2001,10 +2031,10 @@ fn sync_controls(world: &mut World) {
         (landing, showing_form),
         (workbench, !showing_form),
         (tools, !showing_form && sqlite),
-        (sqlite_fields, !sql_server_form),
-        (sql_server_fields, sql_server_form),
-        (register_button, !sql_server_form),
-        (connect_button, sql_server_form),
+        (sqlite_fields, sqlite_form),
+        (network_fields, !sqlite_form),
+        (register_button, sqlite_form),
+        (connect_button, !sqlite_form),
     ] {
         if show {
             world.remove::<Hidden>(e);
@@ -2046,10 +2076,11 @@ fn sync_controls(world: &mut World) {
         form_tabs,
         BASE + 22,
         &[
-            ("SQLite", !sql_server_form),
-            ("SQL Server", sql_server_form),
+            ("SQLite", sqlite_form),
+            ("SQL Server", form_dialect == DataDialect::SqlServer),
+            ("PostgreSQL", form_dialect == DataDialect::Postgresql),
         ],
-        112.,
+        108.,
     );
     let add = visual::icon_action(
         world,
@@ -3218,6 +3249,11 @@ mod tests {
             label: "Reporting".into(),
             dialect: DataDialect::SqlServer,
         };
+        let postgres = DataConnection {
+            id: "postgres".into(),
+            label: "Analytics".into(),
+            dialect: DataDialect::Postgresql,
+        };
         apply(w, Update::Registered(Ok(sqlite.clone())));
         set_sql(w, "SELECT 'sqlite draft'");
         let sqlite_document = w.resource::<State>().unwrap().document;
@@ -3237,9 +3273,15 @@ mod tests {
         assert_ne!(sqlite_document, server_document);
         assert!(select_connection(w, Some(sqlite)));
         assert_eq!(sql_text(w), "SELECT 'sqlite draft'");
+        assert!(select_connection(w, Some(sql_server.clone())));
+        assert_eq!(query_text(w), "SELECT TOP (1) * FROM [sales].[orders]");
+        apply(w, Update::Registered(Ok(postgres.clone())));
+        set_sql(w, "SELECT * FROM sales.orders LIMIT 1");
         assert!(select_connection(w, Some(sql_server)));
         assert_eq!(query_text(w), "SELECT TOP (1) * FROM [sales].[orders]");
-        assert_eq!(w.resource::<State>().unwrap().connections.len(), 2);
+        assert!(select_connection(w, Some(postgres)));
+        assert_eq!(query_text(w), "SELECT * FROM sales.orders LIMIT 1");
+        assert_eq!(w.resource::<State>().unwrap().connections.len(), 3);
     }
 
     #[test]

@@ -131,6 +131,14 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "SQL Server could not return a supported result for a single read-only query",
             ),
+            Error::PostgresConnect => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "PostgreSQL connection failed. Check network reachability, the server certificate, and the database login.",
+            ),
+            Error::PostgresRejected => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "PostgreSQL could not return a supported result for a single read-only query",
+            ),
             Error::Unsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "This operation is unavailable for this connection type",
@@ -163,7 +171,12 @@ async fn register(
         DataRegistration::SqlServer(req) if p.transport() == TransportClass::Loopback => {
             s.register_sql_server(&caller, req).await
         }
-        DataRegistration::SqlServer(_) => Err(Error::Denied),
+        DataRegistration::Network(DataNetworkRegistration::Postgresql(req))
+            if p.transport() == TransportClass::Loopback =>
+        {
+            s.register_postgres(&caller, req).await
+        }
+        DataRegistration::SqlServer(_) | DataRegistration::Network(_) => Err(Error::Denied),
     };
     reply(result, &headers)
 }

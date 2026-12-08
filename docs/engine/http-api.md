@@ -26,13 +26,14 @@ undertaking or vault indexing.
 Workshop owners can list and register connections with `GET /v1/data/connections` and
 `POST /v1/data/connections`. The registration body uses `path` and `label` for a
 SQLite fixture, or `host`, `port`, `database`, `username`, `password`, and `label`
-for SQL Server. Use the local workshop connection to submit SQL Server credentials.
+for SQL Server. PostgreSQL uses the same network fields plus `"dialect": "postgresql"`.
+Use the local workshop connection to submit network database credentials.
 The optional `trust_server_certificate` defaults to `false`. Setting it to `true`
 keeps encryption required and skips certificate verification for that connection.
 Responses identify the connection with an opaque ID, label, and dialect.
 
 Use `POST /v1/data/run` for objects, columns, preview, or a read-only query. For
-SQL Server, use the schema-qualified name returned by the objects operation when
+SQL Server and PostgreSQL, use the schema-qualified name returned by the objects operation when
 requesting columns or preview. Use `POST /v1/data/cancel` with the same connection
 and run IDs, or `DELETE /v1/data/connections/{id}` to remove a connection.
 
