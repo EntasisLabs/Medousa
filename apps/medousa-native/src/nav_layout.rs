@@ -75,10 +75,11 @@ fn profile(value: Option<&str>) -> &str {
         .filter(|s| !s.is_empty())
         .unwrap_or(medousa_types::environment_default::DEFAULT_PROFILE_ID)
 }
-const NATIVE_ONLY: [(&str, &str, &str); 3] = [
+const NATIVE_ONLY: [(&str, &str, &str); 4] = [
     ("create", "Create", "pen-tool"),
     ("reviews", "Reviews", "reviews"),
     ("terminal", "Terminal", "terminal"),
+    ("data", "Data", "database"),
 ];
 fn native_only(id: &str) -> bool {
     NATIVE_ONLY.iter().any(|(key, _, _)| *key == id)
@@ -576,7 +577,7 @@ mod tests {
         assert_eq!(
             snap.visible_ids(),
             vec![
-                "notes", "create", "reviews", "terminal", "settings", "runtime"
+                "notes", "create", "reviews", "terminal", "data", "settings", "runtime"
             ]
         );
         assert_eq!(
@@ -589,6 +590,7 @@ mod tests {
                 ("create", true),
                 ("reviews", true),
                 ("terminal", true),
+                ("data", true),
                 ("settings", true),
                 ("runtime", true),
                 ("home", false),
@@ -607,7 +609,7 @@ mod tests {
             }
             .visible_ids()
             .len(),
-            8
+            9
         );
         assert!(mutate(&mut v, &show("chat", false)).is_err());
     }
@@ -616,7 +618,7 @@ mod tests {
         let mut v = spec();
         let surfaces = v["surfaces"].clone();
         let presets = v["layoutPresets"].clone();
-        for id in ["create", "reviews", "terminal"] {
+        for id in ["create", "reviews", "terminal", "data"] {
             assert!(
                 Snapshot {
                     spec: v.clone(),
@@ -662,7 +664,7 @@ mod tests {
             }
             .visible_ids(),
             vec![
-                "home", "terminal", "chat", "create", "reviews", "settings", "runtime"
+                "home", "terminal", "chat", "create", "reviews", "data", "settings", "runtime"
             ]
         );
         assert_eq!(
@@ -684,7 +686,8 @@ mod tests {
             }
             .visible_ids(),
             vec![
-                "home", "notes", "terminal", "chat", "create", "reviews", "settings", "runtime"
+                "home", "notes", "terminal", "chat", "create", "reviews", "data", "settings",
+                "runtime"
             ]
         );
         assert_eq!(

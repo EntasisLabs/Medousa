@@ -29,6 +29,24 @@ enum Command {
     RefreshChart { request: DataChartRefresh },
 }
 
+// The tagged enum already describes object variants, but Schemars omits the
+// root type. The first-party tool registry requires an explicit object.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct CommandInput(Command);
+
+impl JsonSchema for CommandInput {
+    fn schema_name() -> String {
+        Command::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = Command::json_schema(generator).into_object();
+        schema.instance_type = Some(schemars::schema::InstanceType::Object.into());
+        schema.into()
+    }
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Receipt {
@@ -71,12 +89,12 @@ fn safe_error(error: Error) -> StasisError {
 #[medousa_tool(id = TOOL)]
 impl DataTool {
     /// Run bounded read-only SQLite work or save weekly signups for the private Native Data chart. Requires an explicit workshop Bot grant. Only status and opaque references are returned; inspect rows in Native.
-    async fn invoke_typed(&self, input: Command) -> Result<Receipt> {
+    async fn invoke_typed(&self, input: CommandInput) -> Result<Receipt> {
         let caller = active_turn_execution_context()
             .as_deref()
             .and_then(admitted_bot)
             .ok_or_else(|| safe_error(Error::Denied))?;
-        self.dispatch(&caller, input).await.map_err(safe_error)
+        self.dispatch(&caller, input.0).await.map_err(safe_error)
     }
 }
 
@@ -126,8 +144,10 @@ mod tests {
     use crate::request_principal::{RequestPrincipal, TransportClass};
     use crate::session_storage::SessionId;
     use crate::turn_scope::TurnContinuationScope;
+    use crate::typed_tools::{__private::StasisTool, TypedTool};
     use axum::Extension;
     use medousa_sdk::{MedousaClient, SdkError};
+    use serde_json::json;
     use std::{sync::Arc, time::Duration};
 
     async fn client(service: Workbench, principal: RequestPrincipal) -> MedousaClient {
@@ -182,6 +202,20 @@ mod tests {
 
     fn http_error<T>(result: std::result::Result<T, SdkError>, code: &str) {
         assert!(matches!(result, Err(SdkError::Http(msg)) if msg.starts_with(code)));
+    }
+
+    #[test]
+    fn data_tool_advertises_an_object_without_changing_its_wire_format() {
+        let schema = &DataTool::contract().input_schema;
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 6);
+        assert!(serde_json::from_value::<CommandInput>(json!({"action": "save_weekly"})).is_err());
+        assert!(
+            serde_json::from_value::<CommandInput>(
+                json!({"action": "save_weekly", "connection_id": "fixture", "extra": true})
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -298,11 +332,10 @@ mod tests {
             query,
             result_context,
         };
-        let run = || Command::Run {
-            request: sql("SELECT at FROM signups"),
-        };
-        let save = || Command::SaveWeekly {
-            connection_id: connection_id.clone(),
+        let run = || {
+            CommandInput(Command::Run {
+                request: sql("SELECT at FROM signups"),
+            })
         };
         let admitted = turn(owner.clone(), Some(&bot));
         assert!(
@@ -332,13 +365,14 @@ mod tests {
             serde_json::to_value(result).unwrap(),
             serde_json::json!({"kind": "complete"})
         );
-        let Receipt::Saved { query } =
-            with_turn_execution_context(admitted.clone(), tool.invoke_typed(save()))
-                .await
-                .unwrap()
-        else {
-            panic!("expected an opaque saved-query receipt");
-        };
+        let saved = with_turn_execution_context(
+            admitted.clone(),
+            tool.invoke(json!({"action": "save_weekly", "connection_id": connection_id})),
+        )
+        .await
+        .unwrap();
+        let query: DataSavedQuery = serde_json::from_value(saved["query"].clone()).unwrap();
+        assert_eq!(saved, json!({"kind": "saved", "query": query}));
         assert_eq!(query.version, 1);
         assert_eq!(
             api.saved_queries(&connection).await.unwrap().queries,
@@ -366,7 +400,7 @@ mod tests {
         let updated = api.refresh_chart(&refresh()).await.unwrap();
         assert_eq!(updated.points[0].signups, 2);
         api.set_agent_grant(&grant(false, false)).await.unwrap();
-        let agent_refresh = || Command::RefreshChart { request: refresh() };
+        let agent_refresh = || CommandInput(Command::RefreshChart { request: refresh() });
         assert!(
             with_turn_execution_context(admitted.clone(), tool.invoke_typed(run()))
                 .await
