@@ -119,6 +119,37 @@ final class ChatTests: RNDRChatTestCase {
         try find("More chats")
     }
 
+    func testDraftAndKeyboardDuringTallStreamRecovery() throws {
+        try start("tall-transient")
+        try send("One explicit submission")
+        let field = app.textFields["Message"]
+        field.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        field.typeText("Keep this draft")
+        let barY = field.frame.minY
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.23))
+        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.57))
+        top.press(forDuration: 0.05, thenDragTo: bottom)
+        try find("Offline")
+        XCTAssertTrue(field.isEnabled)
+        XCTAssertFalse(app.buttons["send-message"].isEnabled)
+        XCTAssertEqual(field.frame.minY, barY, accuracy: 1)
+        try tap("Reconnect")
+        try find("Online")
+        XCTAssertTrue(keyboard.exists)
+        XCTAssertEqual(field.value as? String, "Keep this draft")
+        field.typeText(" intact")
+        XCTAssertEqual(field.value as? String, "Keep this draft intact")
+        try find("Offline", timeout: 18)
+        try tap("Reconnect")
+        try find("Chats", timeout: 18)
+        XCTAssertEqual(field.value as? String, "Keep this draft intact")
+        for _ in 0..<5 { bottom.press(forDuration: 0.05, thenDragTo: top) }
+        try find("hello")
+        XCTAssertEqual(try labels().filter { $0.0 == "One explicit submission" }.count, 1)
+    }
+
     func testReplayScrollAndResume() throws {
         try start("replay")
         let recent = try labels().map { $0.0 }

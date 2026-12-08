@@ -175,14 +175,33 @@ impl Transcript {
         let font = style(17., false);
         let measure = |s: &str| engine.measure(s, &font, &[], width).height.ceil() + 46.;
         if history_changed || reflow {
-            // History indices may shift on prepend or replacement. Never reuse
-            // their labels by index across snapshots.
-            for (_, row) in self.rows.drain() {
-                despawn(w, row);
-            }
+            // Recovery often appends a settled row. Preserve measurements and
+            // mounted labels for the unchanged prefix; invalidate shifted rows
+            // on prepend and all rows on width/scale reflow.
+            let prefix = if reflow {
+                0
+            } else {
+                self.history
+                    .iter()
+                    .zip(m.history.iter())
+                    .take_while(|(a, b)| {
+                        a.entry_id == b.entry_id
+                            && a.turn.role == b.turn.role
+                            && a.turn.content == b.turn.content
+                    })
+                    .count()
+            };
+            self.rows.retain(|&index, row| {
+                if index < prefix {
+                    true
+                } else {
+                    despawn(w, *row);
+                    false
+                }
+            });
             self.history = Arc::clone(&m.history);
-            self.index.truncate(0);
-            for entry in self.history.iter() {
+            self.index.truncate(prefix);
+            for entry in self.history.iter().skip(prefix) {
                 self.index.push(measure(&entry.turn.content));
             }
             self.measure_at = Some((width, scale));
@@ -288,12 +307,18 @@ impl Scene {
         true
     }
 
-    pub fn draw(
+    #[cfg(test)]
+    pub fn draw(&mut self, w: &mut World, m: &ChatView, metrics: [f32; 6], scale: f64) {
+        self.draw_changed(w, m, metrics, scale, true);
+    }
+
+    pub fn draw_changed(
         &mut self,
         w: &mut World,
         m: &ChatView,
         [width, height, left, top, right, bottom]: [f32; 6],
         scale: f64,
+        transcript_changed: bool,
     ) {
         self.clear(w);
         let x = left + 16.;
@@ -484,7 +509,9 @@ impl Scene {
             );
         }
         self.body = rect(x, body_top, inner, (stop - body_top).max(0.));
-        self.transcript.sync(w, m, inner - 58., scale);
+        if transcript_changed || self.transcript.measure_at != Some((inner - 58., scale)) {
+            self.transcript.sync(w, m, inner - 58., scale);
+        }
         self.scroll_transcript(w);
     }
 
@@ -646,6 +673,7 @@ mod tests {
 
     #[test]
     fn chat_state_scroll_cpu_probe() {
+        use crate::mobile_worker::send_enabled;
         use medousa_fixture_chat::chat::State;
         use std::time::Instant;
         for (phase, scenario) in [
@@ -696,10 +724,12 @@ mod tests {
             let (mut draws, mut send_changes, mut jobs, mut follows, mut recoveries) =
                 (0, 0, 0, 0, 0);
             let mut enabled = chat.can_send();
+            let mut syncs = 0;
+            let mut view = (*chat).clone();
             for n in 0..120 {
                 let mut completed = false;
                 if n % 3 == 0 && matches!(phase, "draft" | "empty" | "transient") {
-                    let busy_enabled = false;
+                    let busy_enabled = send_enabled(&chat, false);
                     send_changes += usize::from(enabled != busy_enabled);
                     enabled = busy_enabled;
                     chat.set_draft(format!("Fixture draft {n}")).unwrap();
@@ -729,24 +759,41 @@ mod tests {
                 // scene and RNDR CPU work, with the same drag in each arm.
                 let start = Instant::now();
                 scene.scroll = base + (n % 31) as f32 * 8.;
-                if completed || phase == "titles" {
+                let changed = completed && !view.same_scene(&chat);
+                let transcript_changed = changed && !view.same_transcript(&chat);
+                if changed || phase == "titles" {
                     draws += 1;
-                    scene.draw(app.world_mut(), &chat, METRICS, 3.);
+                    syncs += usize::from(transcript_changed);
+                    scene.draw_changed(app.world_mut(), &chat, METRICS, 3., transcript_changed);
                 } else {
                     scene.scroll_transcript(app.world_mut());
                 }
                 rndr::frame(&mut app);
                 samples.push(start.elapsed().as_micros());
+                if completed {
+                    view = (*chat).clone();
+                }
             }
             samples.sort_unstable();
             let tails = [50usize, 95, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1]);
             println!(
-                "{phase}: samples={} jobs={jobs} follow={follows} recover={recoveries} full_draws={draws} send_enabled_changes={send_changes} CPU_us p50/p95/p99={tails:?}",
+                "{phase}: samples={} jobs={jobs} follow={follows} recover={recoveries} full_draws={draws} transcript_syncs={syncs} send_enabled_changes={send_changes} CPU_us p50/p95/p99={tails:?}",
                 samples.len()
             );
             assert_eq!(
                 chat.client.post_count(),
                 usize::from(matches!(phase, "empty" | "transient"))
+            );
+            let (expected_draws, expected_syncs, expected_send_changes) = match phase {
+                "quiet" | "draft" => (0, 0, 0),
+                "empty" => (3, 3, 1),
+                "transient" => (9, 4, 1),
+                "titles" => (120, 0, 0),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                (draws, syncs, send_changes),
+                (expected_draws, expected_syncs, expected_send_changes)
             );
             if matches!(phase, "empty" | "transient") {
                 assert_eq!(follows, 40);

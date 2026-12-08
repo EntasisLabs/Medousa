@@ -19,7 +19,7 @@ unsafe extern "C" {
     fn composer_take_submit(bar: *mut c_void) -> bool;
     fn composer_detach(bar: *mut c_void);
 }
-use crate::mobile_worker::Model;
+use crate::mobile_worker::{Model, send_enabled};
 #[cfg(not(feature = "live"))]
 use medousa_fixture_chat::fixture::Scenario;
 #[cfg(feature = "live")]
@@ -74,10 +74,39 @@ unsafe extern "C" fn chat_edited(raw: *const c_char) {
         .into_owned();
     MODEL.with(|slot| {
         if let Some(model) = slot.borrow().upgrade() {
-            model.borrow_mut().queue(move |chat| chat.set_draft(value));
+            model.borrow_mut().edit(value);
         }
     })
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn chat_submit(raw: *const c_char) -> bool {
+    let text = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    if text.trim().is_empty() {
+        return false;
+    }
+    MODEL.with(|slot| {
+        let Some(model) = slot.borrow().upgrade() else {
+            return false;
+        };
+        let mut m = model.borrow_mut();
+        if !send_enabled(&m, m.busy()) {
+            return false;
+        }
+        // Queue at the explicit UIKit action, in FIFO order with edits. The
+        // captured text cannot be replaced by a later edit before a frame.
+        m.queue(move |chat| {
+            chat.send(text)?;
+            #[cfg(feature = "live")]
+            if chat.error == Some(ChatError::DeliveryUnknown) {
+                chat.reconcile()?;
+            }
+            Ok(())
+        })
+    })
+}
+
 #[derive(Default)]
 struct Touches(Vec<Contact>);
 fn collect_touches(w: &mut World) {
@@ -102,7 +131,6 @@ struct Host {
     gesture: Option<(u64, f32, f32, bool)>,
     tick: Instant,
     stream_step: Duration,
-    last_state: Option<State>,
 }
 impl Host {
     fn action(&mut self, a: Action) {
@@ -177,49 +205,39 @@ impl NativeHost for Host {
             };
             self.bar = unsafe { composer_attach(handle.ui_view.as_ptr()) };
         }
-        let updated = self.model.borrow_mut().poll();
+        let changes = self.model.borrow_mut().poll();
         let touches = std::mem::take(&mut w.resource_mut::<Touches>().unwrap().0);
         let scroll_before = self.scene.scroll;
-        let mut dirty = updated;
         for c in touches {
             self.touch(c)
         }
-        let submitted = unsafe { composer_take_submit(self.bar) };
+        if unsafe { composer_take_submit(self.bar) } {
+            self.scene.scroll = 0.;
+            self.tick = Instant::now() + Duration::from_millis(600);
+        }
         let (visible, enabled, draft, state) = {
             let mut m = self.model.borrow_mut();
-            if submitted && m.can_send() {
-                // Read the draft on the worker after all UIKit editing callbacks.
-                m.queue(|chat| {
-                    chat.send(chat.draft().to_owned())?;
-                    #[cfg(feature = "live")]
-                    if chat.error == Some(ChatError::DeliveryUnknown) {
-                        chat.reconcile()?;
-                    }
-                    Ok(())
-                });
-                self.scene.scroll = 0.;
-                dirty = true;
-                self.tick = Instant::now() + Duration::from_millis(600);
-            }
             if !m.busy()
                 && Instant::now() >= self.tick
                 && (matches!(m.state, State::Connecting | State::Pairing)
                     || (m.state == State::Online && m.pending().is_some() && m.error.is_none()))
             {
                 #[cfg(feature = "live")]
-                m.queue(|chat| chat.live_tick());
+                let _ = m.queue(|chat| chat.live_tick());
                 #[cfg(not(feature = "live"))]
-                m.queue(|chat| chat.tick());
+                let _ = m.queue(|chat| chat.tick());
                 self.tick = Instant::now() + self.stream_step;
             }
             (
                 m.selected().is_some(),
-                m.can_send() && !m.busy(),
-                CString::new(m.draft().replace('\0', "")).unwrap(),
+                send_enabled(&m, m.busy()),
+                (!m.draft_pending() && !m.busy())
+                    .then(|| CString::new(m.draft().replace('\0', "")).unwrap()),
                 m.state,
             )
         };
-        let bar_y = unsafe { composer_update(self.bar, visible, enabled, draft.as_ptr()) };
+        let draft = draft.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let bar_y = unsafe { composer_update(self.bar, visible, enabled, draft) };
         let insets = ctx.window.safe_area().to_logical::<f32>(ctx.scale_factor);
         let [width, height] = ctx
             .physical_size
@@ -237,17 +255,20 @@ impl NativeHost for Host {
             },
         ];
         let scrolled = self.scene.scroll != scroll_before;
-        if dirty
+        if changes.scene
             || metrics != self.metrics
             || ctx.scale_factor != self.scale
-            || Some(state) != self.last_state
             || (scrolled && !visible)
         {
             self.metrics = metrics;
-            self.last_state = Some(state);
             self.scale = ctx.scale_factor;
-            self.scene
-                .draw(w, &self.model.borrow(), metrics, self.scale);
+            self.scene.draw_changed(
+                w,
+                &self.model.borrow(),
+                metrics,
+                self.scale,
+                changes.transcript,
+            );
             ctx.request_redraw()
         } else if scrolled {
             self.scene.scroll_transcript(w);
@@ -330,7 +351,6 @@ pub fn run() {
                 } else {
                     650
                 }),
-                last_state: None,
             })
         })
         .run()
