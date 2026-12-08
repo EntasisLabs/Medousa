@@ -70,9 +70,9 @@ fn enter_sql(app: &mut App, field: Entity, sql: &str) {
     app.world_mut().resource_mut::<Input>().unwrap().ime_commit = sql.into();
     frame(app);
     assert_eq!(
-        edit_value(app.world(), field),
+        sql_text(app.world()),
         sql,
-        "SQL prompt did not accept input"
+        "SQL editor did not accept input"
     );
 }
 

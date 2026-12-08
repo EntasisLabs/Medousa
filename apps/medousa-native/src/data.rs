@@ -1,7 +1,7 @@
 //! Retained owner-bound Data Workbench. Results are view state, not chat or artifacts.
 use medousa_sdk::MedousaClient;
 use medousa_types::data::*;
-use rndr_core::*;
+use rndr_core::{editing::SourceDocuments, *};
 use rndr_ui::{
     Typography,
     controls::{self, ButtonProps, HostIntent},
@@ -151,6 +151,7 @@ const MAX_COLUMNS: usize = 31;
 /// RNDR tables mount at most 256 rows; the daemon returns at most 200.
 const MAX_ROWS: usize = 256;
 const EDITOR_HEIGHT: f32 = 168.;
+const EDITOR: u64 = BASE + 0x700;
 const BAND: f32 = 40.;
 
 /// A result row tagged with its arrival order, which keys it in the grid.
@@ -176,7 +177,11 @@ struct State {
     path: Entity,
     label: Entity,
     bot_id: Entity,
+    /// The query editor's input target and the SQL session behind it.
     sql: Entity,
+    document: rndr_core::editing::DocumentId,
+    /// The revision and appearance the SQL colours were last made for.
+    highlighted: Option<(rndr_core::editing::Revision, Appearance)>,
     status: Entity,
     connection: Option<DataConnection>,
     objects: Vec<(String, String)>,
@@ -208,6 +213,12 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
         registry.remove(CHART_SLOT);
         registry.remove(GRID_SLOT);
+    }
+    let previous = world.resource::<State>().map(|s| s.document);
+    if let (Some(document), Some(documents)) =
+        (previous, world.resource_mut::<SourceDocuments>())
+    {
+        documents.close(document);
     }
     // Explorer: the connection, its tables and views, then what acts on it.
     let sidebar = panel(
@@ -401,37 +412,49 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     );
     world.insert(toolbar, WindowDrag);
     visual::rule(world, workbench);
-    let sql = world.spawn((
+    // The same editor as Code: line numbers, selection, undo, SQL colours.
+    if !world.has_resource::<SourceDocuments>() {
+        world.insert_resource(SourceDocuments::default());
+    }
+    let document = world
+        .resource_mut::<SourceDocuments>()
+        .unwrap()
+        .open("SELECT * FROM signups");
+    let host = panel(
+        world,
+        workbench,
         Layout {
             width: Size::Fill,
             height: Size::Px(EDITOR_HEIGHT),
-            padding: 14.,
-            ..Layout::column()
-        },
-        Label::new("SELECT * FROM signups"),
-        Focusable,
-        Prompt {
-            submit_on_enter: false,
-            max_lines: 7,
-            ..Default::default()
-        },
-        Placeholder::new("Write a read-only query…"),
-        Semantics {
-            name: Some("Read-only SQLite query".into()),
-            description: "Primary+Enter runs it".into(),
-            ..Default::default()
-        },
-    ));
-    set_parent(world, sql, workbench);
-    visual::transparent_plane(world, sql);
-    world.insert(
-        sql,
-        UiStyle {
-            background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
-            typography: Some(Typography::Code),
-            ..Default::default()
+            ..Layout::row()
         },
     );
+    world.insert(
+        host,
+        Padding {
+            top: 8.,
+            bottom: 4.,
+            left: 4.,
+            right: 0.,
+        },
+    );
+    let mut props = rndr_ui::editing::EditorSurfaceProps::new(document, "Read-only SQLite query");
+    props.description =
+        "Primary+Enter runs the query, or only the selected text when there is a selection".into();
+    // A query box this short rarely overflows; the wheel and caret still scroll it.
+    props.scrollbar = false;
+    let editor = rndr_ui::editing::EditorSurface::mount(world, host, UiId(EDITOR), props)
+        .expect("SQL document");
+    crate::code::style_editor(world, editor);
+    world.insert(
+        editor.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    let sql = editor.editor;
     visual::rule(world, workbench);
     let heading_row = panel(
         world,
@@ -519,6 +542,8 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         label,
         bot_id,
         sql,
+        document,
+        highlighted: None,
         status,
         connection: None,
         objects: vec![],
@@ -583,10 +608,9 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             world.resource_mut::<State>().unwrap().selected = Some(index);
             redraw_explorer(world);
             // An empty editor takes the table's query, ready to adapt.
-            let sql = world.resource::<State>().unwrap().sql;
-            if edit_value(world, sql).trim().is_empty() {
+            if sql_text(world).trim().is_empty() {
                 let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-                world.insert(sql, Label::new(format!("SELECT * FROM {quoted}")));
+                set_sql(world, &format!("SELECT * FROM {quoted}"));
             }
             // Choosing a table previews it, as in a database explorer.
             action(world, &HostIntent::Command(BASE + 5));
@@ -710,7 +734,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                     _ => {
                         heading = Some("Results".into());
                         DataOperation::Query {
-                            sql: edit_value(world, s.sql),
+                            sql: query_text(world),
                         }
                     }
                 };
@@ -924,6 +948,75 @@ fn edit_value(world: &World, field: Entity) -> String {
         .get::<Label>(field)
         .map(|label| label.text.to_string())
         .unwrap_or_default()
+}
+/// Everything in the SQL editor.
+fn sql_text(world: &World) -> String {
+    let Some(s) = world.resource::<State>() else {
+        return String::new();
+    };
+    world
+        .resource::<SourceDocuments>()
+        .and_then(|d| d.get(s.document))
+        .map(|d| d.text().to_string())
+        .unwrap_or_default()
+}
+/// What Run sends: the selected text when there is a selection, as in SSMS,
+/// otherwise the whole editor.
+fn query_text(world: &World) -> String {
+    let Some(s) = world.resource::<State>() else {
+        return String::new();
+    };
+    let Some(session) = world
+        .resource::<SourceDocuments>()
+        .and_then(|d| d.get(s.document))
+    else {
+        return String::new();
+    };
+    let text = session.text();
+    let picked = session.selection();
+    let range = picked.anchor.min(picked.head)..picked.anchor.max(picked.head);
+    match text.get(range) {
+        Some(selected) if !selected.trim().is_empty() => selected.to_string(),
+        _ => text.to_string(),
+    }
+}
+/// Replace the editor's text, unless an input method is mid-composition.
+fn set_sql(world: &mut World, text: &str) {
+    let Some(document) = world.resource::<State>().map(|s| s.document) else {
+        return;
+    };
+    if let Some(session) = world
+        .resource_mut::<SourceDocuments>()
+        .and_then(|d| d.get_mut(document))
+    {
+        let revision = session.revision();
+        let _ = session.reload(revision, text.to_string());
+    }
+}
+/// Colour the SQL with RNDR's grammar whenever the text or theme changes.
+fn highlight_sql(world: &mut World) {
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    let (editor, document, last) = (s.sql, s.document, s.highlighted);
+    let Some(session) = world
+        .resource::<SourceDocuments>()
+        .and_then(|d| d.get(document))
+    else {
+        return;
+    };
+    let theme = world.resource::<UiTheme>().cloned().unwrap_or_default();
+    let now = (session.revision(), theme.appearance);
+    if last == Some(now) {
+        return;
+    }
+    let runs = rndr_core::code_spans(
+        session.text(),
+        Some(rndr_core::CodeLanguage::Sql),
+        &theme.markdown_theme().code_palette(),
+    );
+    world.insert(editor, Spans { runs });
+    world.resource_mut::<State>().unwrap().highlighted = Some(now);
 }
 fn panel(world: &mut World, parent: Entity, layout: Layout) -> Entity {
     let e = world.spawn((layout,));
@@ -1760,6 +1853,7 @@ pub(crate) fn tick(world: &mut World) {
         clear_results(world);
         status(world, "Chart to view");
     }
+    highlight_sql(world);
     sync_results(world);
     sync_controls(world);
 }
@@ -2161,6 +2255,62 @@ mod tests {
             world.resource::<Clipboard>().unwrap().text,
             "id\tname\n2\tNULL"
         );
+    }
+
+    #[test]
+    fn primary_enter_in_the_sql_editor_runs_instead_of_breaking_the_line() {
+        use rndr_core::editing::SourceSelection;
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.dirty = true;
+        frame(&mut app);
+        let editor = app.world().resource::<State>().unwrap().sql;
+        click(&mut app, editor);
+        assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(editor));
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(w.get::<Spans>(s.sql).is_some_and(|s| !s.runs.is_empty()));
+        let mac = Platform::host().primary_is_super();
+        app.world_mut().resource_mut::<Input>().unwrap().keys = vec![KeyEvent::named(
+            NamedKey::Enter,
+            Modifiers {
+                ctrl: !mac,
+                super_key: mac,
+                ..Modifiers::default()
+            },
+        )];
+        frame(&mut app);
+        let w = app.world();
+        assert_eq!(sql_text(w), "SELECT * FROM signups", "Enter reached the editor");
+        let s = w.resource::<State>().unwrap();
+        assert!(s.pending, "Primary+Enter did not start a run");
+        assert_eq!(edit_value(w, s.status), "Working…");
+        // With a selection, Run takes only the selected statement.
+        let w = app.world_mut();
+        set_sql(w, "SELECT 1;\nSELECT 2;");
+        let document = w.resource::<State>().unwrap().document;
+        let session = w.resource_mut::<SourceDocuments>().unwrap().get_mut(document);
+        let session = session.unwrap();
+        session
+            .set_selection(SourceSelection { anchor: 19, head: 10 })
+            .unwrap();
+        assert_eq!(query_text(w), "SELECT 2;");
+        let session = w.resource_mut::<SourceDocuments>().unwrap().get_mut(document);
+        let session = session.unwrap();
+        session
+            .set_selection(SourceSelection { anchor: 3, head: 3 })
+            .unwrap();
+        assert_eq!(query_text(w), "SELECT 1;\nSELECT 2;");
     }
 
     fn find(w: &World, parent: Entity, name: &str) -> Entity {

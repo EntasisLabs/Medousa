@@ -623,7 +623,7 @@ fn row(w: &mut World, p: Entity) -> Entity {
     set_parent(w, e, p);
     e
 }
-fn style_editor(w: &mut World, handle: EditorSurfaceHandle) {
+pub(crate) fn style_editor(w: &mut World, handle: EditorSurfaceHandle) {
     visual::transparent_plane(w, handle.root);
     // No parallel text projection: core retains composition, selection and undo.
     w.insert(
