@@ -226,6 +226,10 @@ pub fn app() -> App {
             .unwrap()
             .bind(KeyBinding::new("chat.send", [stroke]).context("Chat composer"));
     }
+    // Run the Data Workbench query; plain Enter keeps editing it.
+    app.world_mut().resource_mut::<Keymap>().unwrap().bind(
+        KeyBinding::new("data.run", [Keystroke::named(NamedKey::Enter).primary()]).context("Data"),
+    );
     // Tests render the default theme, not whatever this machine has chosen.
     let medousa = crate::theme::resolve(&if cfg!(test) {
         crate::theme::default_id()

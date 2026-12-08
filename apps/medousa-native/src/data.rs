@@ -3,6 +3,7 @@ use medousa_sdk::MedousaClient;
 use medousa_types::data::*;
 use rndr_core::*;
 use rndr_ui::{
+    Typography,
     controls::{self, ButtonProps, HostIntent},
     *,
 };
@@ -10,6 +11,7 @@ use rndr_ui::{
 const BASE: u64 = 0x4442_0000;
 const SELECT: u64 = BASE + 100;
 const CHART_SLOT: u64 = 0x4442_0000_0000_0001;
+const GRID_SLOT: u64 = 0x4442_0000_0000_0002;
 
 pub(crate) enum Command {
     List,
@@ -139,8 +141,37 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
     }
 }
 
+const TABLE: u64 = BASE + 0x800;
+const COLUMN: u64 = BASE + 0x1000;
+/// The leading row-number column; past every result column's id.
+const ROW_NUMBER: u64 = COLUMN + 0x100;
+/// Results above this many columns show the leading ones: RNDR tables hold
+/// 32 columns, and the row numbers take one.
+const MAX_COLUMNS: usize = 31;
+/// RNDR tables mount at most 256 rows; the daemon returns at most 200.
+const MAX_ROWS: usize = 256;
+const EDITOR_HEIGHT: f32 = 168.;
+const BAND: f32 = 40.;
+
+/// A result row tagged with its arrival order, which keys it in the grid.
+type Row = (u64, Vec<serde_json::Value>);
+
 struct State {
+    /// Sidebar header: connection name and its dialect/object count.
+    title: Entity,
+    meta: Entity,
+    head: Entity,
     explorer: Entity,
+    analytics: Entity,
+    grants: Entity,
+    /// Sidebar sections that act on a registered connection.
+    tools: Entity,
+    toolbar: Entity,
+    landing: Entity,
+    landing_list: Entity,
+    workbench: Entity,
+    heading: Entity,
+    heading_row: Entity,
     result: Entity,
     path: Entity,
     label: Entity,
@@ -155,6 +186,13 @@ struct State {
     cancelling: bool,
     saved: Option<DataSavedQuery>,
     chart: Option<(String, tokio::sync::oneshot::Sender<()>)>,
+    /// The shown result: columns and rows tagged with their arrival order.
+    data: Option<(Vec<String>, Vec<Row>)>,
+    sort: Option<rndr_ui::data::SortState>,
+    table: Option<rndr_ui::data::TableHandle>,
+    body_height: f32,
+    /// Controls whose enabled state or placement follows the state above.
+    dirty: bool,
 }
 
 pub(crate) fn can_rebind(world: &World) -> bool {
@@ -164,26 +202,144 @@ pub(crate) fn can_rebind(world: &World) -> bool {
 }
 
 pub(crate) fn mount(world: &mut World, root: Entity) {
+    use crate::native_style as visual;
     // Rebinding despawns the old view before mounting the new one. Remove its
     // registered painter as well; replacing State below stops the old monitor.
     if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
         registry.remove(CHART_SLOT);
+        registry.remove(GRID_SLOT);
     }
-    let content = panel(
+    // Explorer: the connection, its tables and views, then what acts on it.
+    let sidebar = panel(
+        world,
+        root,
+        Layout {
+            width: Size::Px(crate::workspace::SIDE_DEFAULT),
+            height: Size::Fill,
+            gap: 4.,
+            ..Layout::column()
+        },
+    );
+    visual::navigation_frame(world, sidebar);
+    let head = panel(
+        world,
+        sidebar,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(BAND + 8.),
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        head,
+        Padding {
+            left: 6.,
+            bottom: 6.,
+            ..Default::default()
+        },
+    );
+    world.insert(
+        head,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let identity = panel(
+        world,
+        head,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            min_width: 0.,
+            gap: 1.,
+            ..Layout::column()
+        },
+    );
+    let title = caption(world, identity, "No connection", Typography::Emphasis);
+    let meta = caption(world, identity, "SQLite", Typography::Caption);
+    tertiary(world, meta);
+    visual::icon_action(
+        world,
+        head,
+        BASE,
+        Icon::RefreshCw,
+        "Reload connection",
+        true,
+    );
+    let explorer = panel(
+        world,
+        sidebar,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_height: 0.,
+            gap: 1.,
+            ..Layout::column()
+        },
+    );
+    world.insert(explorer, Scroll::default());
+    let tools = panel(
+        world,
+        sidebar,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 4.,
+            ..Layout::column()
+        },
+    );
+    visual::rule(world, tools);
+    section(world, tools, "Weekly signups");
+    let analytics = actions_row(world, tools);
+    section(world, tools, "Bot access");
+    let bot_id = crate::settings::kit::input(world, tools, "Bot ID", "", "bot_…", false);
+    world.get_mut::<Layout>(bot_id).unwrap().width = Size::Fill;
+    let grants = actions_row(world, tools);
+    let note = caption(
+        world,
+        tools,
+        "Granted Bots can query and see run status. Rows never enter chat.",
+        Typography::Caption,
+    );
+    world.get_mut::<Label>(note).unwrap().overflow = TextOverflow::Wrap;
+    world.insert(
+        note,
+        LabelBox {
+            inset_x: 6.,
+            inset_y: 2.,
+            min_height: 0.,
+        },
+    );
+    tertiary(world, note);
+    world.insert(tools, Hidden);
+
+    // Workbench: toolbar, query editor, then the result grid.
+    let main = panel(
         world,
         root,
         Layout {
             width: Size::Fill,
             height: Size::Fill,
-            padding: 12.,
-            gap: 10.,
+            min_width: 0.,
             ..Layout::column()
         },
     );
-    let register = row(world, content);
+    crate::ui::chrome::frame_body(world, main);
+    let landing_host = panel(world, main, fill());
+    let landing = visual::landing(
+        world,
+        landing_host,
+        Icon::Table,
+        "Open a SQLite fixture",
+        "Register a closed, disposable SQLite file on this workshop. Queries are read-only, \
+         and results stay in this view — never in chat.",
+    );
+    world.get_mut::<Layout>(landing.list).unwrap().gap = 8.;
     let path = crate::settings::kit::input(
         world,
-        register,
+        landing.list,
         "Fixture path on workshop",
         "",
         "/absolute/path/to/fixture.sqlite",
@@ -191,85 +347,173 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     );
     let label = crate::settings::kit::input(
         world,
-        register,
+        landing.list,
         "Connection label",
         "",
-        "Disposable fixture",
+        "Label (optional)",
         false,
     );
-    for (offset, title) in [(0, "Reload"), (1, "Register fixture"), (2, "Revoke")] {
-        button(world, register, BASE + offset, title);
+    for field in [path, label] {
+        let layout = world.get_mut::<Layout>(field).unwrap();
+        layout.width = Size::Fill;
+        layout.height = Size::Px(34.);
     }
-    let body = row(world, content);
-    world.get_mut::<Layout>(body).unwrap().height = Size::Fill;
-    let side = panel(
-        world,
-        body,
-        Layout {
-            width: Size::Px(210.),
-            height: Size::Fill,
-            gap: 4.,
-            ..Layout::column()
+    let register = actions_row(world, landing.list);
+    let mut props = ButtonProps::new("Register fixture", HostIntent::Command(BASE + 1));
+    props.variant = controls::ButtonVariant::Primary;
+    let h = controls::Button::mount(world, register, UiId(BASE + 1), props).unwrap();
+    world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(32.);
+    world.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 12.,
+            min: 96.,
+            max: 220.,
         },
     );
-    let explorer = scroll_column(world, side);
-    let main = panel(
+    let workbench = panel(world, main, fill());
+    world.insert(workbench, Hidden);
+    let toolbar = panel(
         world,
-        body,
+        workbench,
         Layout {
             width: Size::Fill,
-            height: Size::Fill,
-            gap: 8.,
-            ..Layout::column()
+            height: Size::Px(BAND),
+            gap: 4.,
+            ..Layout::row()
         },
     );
+    world.insert(
+        toolbar,
+        Padding {
+            left: 8.,
+            right: 12.,
+            ..Default::default()
+        },
+    );
+    world.insert(
+        toolbar,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    world.insert(toolbar, WindowDrag);
+    visual::rule(world, workbench);
     let sql = world.spawn((
         Layout {
             width: Size::Fill,
-            height: Size::Px(92.),
-            padding: 8.,
+            height: Size::Px(EDITOR_HEIGHT),
+            padding: 14.,
             ..Layout::column()
         },
         Label::new("SELECT * FROM signups"),
         Focusable,
         Prompt {
             submit_on_enter: false,
-            max_lines: 5,
+            max_lines: 7,
             ..Default::default()
         },
+        Placeholder::new("Write a read-only query…"),
         Semantics {
             name: Some("Read-only SQLite query".into()),
+            description: "Primary+Enter runs it".into(),
             ..Default::default()
         },
     ));
-    set_parent(world, sql, main);
-    crate::native_style::plane(world, sql, crate::native_style::rail());
-    let actions = row(world, main);
-    for (offset, title) in [
-        (3, "Browse"),
-        (4, "Columns"),
-        (5, "Preview"),
-        (6, "Run SQL"),
-        (7, "Cancel"),
-    ] {
-        button(world, actions, BASE + offset, title);
+    set_parent(world, sql, workbench);
+    visual::transparent_plane(world, sql);
+    world.insert(
+        sql,
+        UiStyle {
+            background: Some(rndr_ui::UiColor::Explicit(Color::TRANSPARENT)),
+            typography: Some(Typography::Code),
+            ..Default::default()
+        },
+    );
+    visual::rule(world, workbench);
+    let heading_row = panel(
+        world,
+        workbench,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(34.),
+            gap: 12.,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        heading_row,
+        Padding {
+            left: 14.,
+            right: 14.,
+            ..Default::default()
+        },
+    );
+    world.insert(
+        heading_row,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    let heading = caption(world, heading_row, "Results", Typography::Label);
+    world.get_mut::<Layout>(heading).unwrap().width = Size::Hug;
+    world.insert(
+        heading,
+        visual::FitLabel {
+            label: heading,
+            extra: 0.,
+            min: 0.,
+            max: 320.,
+        },
+    );
+    let status = caption(world, heading_row, "", Typography::Caption);
+    world.get_mut::<Label>(status).unwrap().overflow = TextOverflow::Ellipsis;
+    tertiary(world, status);
+    let result = panel(
+        world,
+        workbench,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_height: 0.,
+            ..Layout::column()
+        },
+    );
+    world.insert(
+        result,
+        Padding {
+            left: 4.,
+            right: 4.,
+            ..Default::default()
+        },
+    );
+    // Gridlines paint under the result grid, so row hover and selection
+    // fills sit above them.
+    world.insert(result, SurfaceSlot { id: GRID_SLOT });
+    if !world.has_resource::<rndr_paint::CanvasRegistry>() {
+        world.insert_resource(rndr_paint::CanvasRegistry::new());
     }
-    let analytics = row(world, main);
-    for (offset, title) in [
-        (8, "Save weekly signups"),
-        (9, "Refresh chart"),
-        (10, "Reload fixture data"),
-    ] {
-        button(world, analytics, BASE + offset, title);
-    }
-    let agent = row(world, main);
-    let bot_id = crate::settings::kit::input(world, agent, "Bot ID", "", "bot_…", false);
-    button(world, agent, BASE + 11, "Grant query + status");
-    button(world, agent, BASE + 12, "Clear Bot access");
-    let status = label_at(world, main, "Choose a workshop and Reload");
-    let result = scroll_column(world, main);
+    world
+        .resource_mut::<rndr_paint::CanvasRegistry>()
+        .unwrap()
+        .insert(GRID_SLOT, GridPainter);
     world.insert_resource(State {
+        title,
+        meta,
+        head,
         explorer,
+        analytics,
+        grants,
+        tools,
+        toolbar,
+        landing: landing_host,
+        landing_list: landing.list,
+        workbench,
+        heading,
+        heading_row,
         result,
         path,
         label,
@@ -284,7 +528,35 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         cancelling: false,
         saved: None,
         chart: None,
+        data: None,
+        sort: None,
+        table: None,
+        body_height: 280.,
+        dirty: true,
     });
+    self::status(world, "");
+    redraw_explorer(world);
+    empty_result(world, "Run a query, or pick a table to preview it.");
+    sync_controls(world);
+    // After the actions, so it trails them at the toolbar's end.
+    panel(world, toolbar, fill());
+    let shortcut = if Platform::host().primary_is_super() {
+        "⌘↩ runs the query"
+    } else {
+        "Ctrl+Enter runs the query"
+    };
+    let hint = caption(world, toolbar, shortcut, Typography::Caption);
+    world.get_mut::<Layout>(hint).unwrap().width = Size::Hug;
+    world.insert(
+        hint,
+        crate::native_style::FitLabel {
+            label: hint,
+            extra: 0.,
+            min: 0.,
+            max: 200.,
+        },
+    );
+    tertiary(world, hint);
 }
 
 pub(crate) fn activate(world: &mut World) {
@@ -306,8 +578,18 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     }
     if (*id >= SELECT) && (*id < SELECT + s.objects.len() as u64) {
         if !s.pending && s.active.is_none() {
-            world.resource_mut::<State>().unwrap().selected = Some((*id - SELECT) as usize);
+            let index = (*id - SELECT) as usize;
+            let name = s.objects[index].0.clone();
+            world.resource_mut::<State>().unwrap().selected = Some(index);
             redraw_explorer(world);
+            // An empty editor takes the table's query, ready to adapt.
+            let sql = world.resource::<State>().unwrap().sql;
+            if edit_value(world, sql).trim().is_empty() {
+                let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+                world.insert(sql, Label::new(format!("SELECT * FROM {quoted}")));
+            }
+            // Choosing a table previews it, as in a database explorer.
+            action(world, &HostIntent::Command(BASE + 5));
         }
         return;
     }
@@ -318,7 +600,9 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             && let Some(connection) = &s.connection
         {
             let connection_id = connection.id.clone();
-            world.resource_mut::<State>().unwrap().cancelling = true;
+            let s = world.resource_mut::<State>().unwrap();
+            s.cancelling = true;
+            s.dirty = true;
             crate::auxiliary::send(
                 world,
                 crate::auxiliary::Command::Data(Command::Cancel(DataCancelRequest {
@@ -332,6 +616,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     if s.pending {
         return;
     }
+    let mut heading = None;
     let command = match offset {
         0 => Command::List,
         1 => {
@@ -382,6 +667,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                     let query = s.saved.clone();
                     let run_id = uuid::Uuid::new_v4().to_string();
                     world.resource_mut::<State>().unwrap().active = Some(run_id.clone());
+                    heading = Some("Weekly signups".to_string());
                     Command::RefreshChart {
                         connection_id,
                         run_id,
@@ -410,15 +696,23 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                             status(world, "Select a table or view first");
                             return;
                         };
+                        heading = Some(format!(
+                            "{} · {}",
+                            visible(&object),
+                            if offset == 4 { "Columns" } else { "Preview" }
+                        ));
                         if offset == 4 {
                             DataOperation::Columns { object }
                         } else {
                             DataOperation::Preview { object }
                         }
                     }
-                    _ => DataOperation::Query {
-                        sql: edit_value(world, s.sql),
-                    },
+                    _ => {
+                        heading = Some("Results".into());
+                        DataOperation::Query {
+                            sql: edit_value(world, s.sql),
+                        }
+                    }
                 };
                 let run_id = uuid::Uuid::new_v4().to_string();
                 world.resource_mut::<State>().unwrap().active = Some(run_id.clone());
@@ -431,8 +725,25 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         }
         _ => return,
     };
-    world.resource_mut::<State>().unwrap().pending = true;
-    clear_results(world);
+    let s = world.resource_mut::<State>().unwrap();
+    s.pending = true;
+    s.dirty = true;
+    // Listing objects refreshes the explorer and keeps what is shown.
+    if !matches!(
+        &command,
+        Command::Run(DataRunRequest {
+            operation: DataOperation::Objects,
+            ..
+        }) | Command::Save(_)
+            | Command::Grant(_)
+            | Command::ReloadFixture(_)
+    ) {
+        clear_results(world);
+    }
+    if let Some(heading) = heading {
+        let e = world.resource::<State>().unwrap().heading;
+        set_text(world, e, &heading);
+    }
     status(world, "Working…");
     crate::auxiliary::send(world, crate::auxiliary::Command::Data(command));
 }
@@ -441,6 +752,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
     let Some(s) = world.resource_mut::<State>() else {
         return;
     };
+    s.dirty = true;
     match update {
         Update::Grant { enabled, value } => {
             s.pending = false;
@@ -462,7 +774,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                     s.saved = Some(query);
                     status(
                         world,
-                        &format!("Weekly signups v{version} saved · Refresh chart to view"),
+                        &format!("Weekly signups v{version} saved · Chart to view"),
                     );
                 }
                 Err(message) => status(world, &message),
@@ -471,7 +783,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
         Update::Reloaded(value) => {
             s.pending = false;
             match value {
-                Ok(_) => status(world, "Fixture data reloaded · Refresh chart to view"),
+                Ok(_) => status(world, "Fixture data reloaded · Chart to view"),
                 Err(message) => status(world, &message),
             }
         }
@@ -489,6 +801,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                 Ok(chart) => {
                     let check = chart_check(&chart);
                     let (tx, stop) = tokio::sync::oneshot::channel();
+                    clear_results(world);
                     let s = world.resource_mut::<State>().unwrap();
                     s.saved = Some(chart.query.clone());
                     s.chart = Some((run_id.clone(), tx));
@@ -508,10 +821,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
         Update::ChartInvalidated(id) => {
             if s.chart.as_ref().is_some_and(|(run, _)| *run == id) {
                 clear_results(world);
-                status(
-                    world,
-                    "Chart access or snapshot changed · Refresh chart to view",
-                );
+                status(world, "Chart access or snapshot changed · Chart to view");
             }
         }
         Update::Cancel(value) => {
@@ -540,7 +850,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                     if s.connection.is_some() {
                         "Connected".into()
                     } else {
-                        "No fixture registered".into()
+                        String::new()
                     }
                 }
                 Err(message) => message,
@@ -570,17 +880,34 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                             })
                             .collect();
                         redraw_explorer(world);
+                        let n = world.resource::<State>().unwrap().objects.len();
+                        status(
+                            world,
+                            &format!("{n} {}", if n == 1 { "object" } else { "objects" }),
+                        );
+                        return;
                     }
+                    let wide = result.columns.len() > MAX_COLUMNS;
                     status(
                         world,
                         &format!(
-                            "{} rows · {} ms{}",
+                            "{} {} · {} ms{}{}",
                             result.rows.len(),
+                            if result.rows.len() == 1 {
+                                "row"
+                            } else {
+                                "rows"
+                            },
                             result.elapsed_ms,
                             if result.truncated {
                                 " · truncated"
                             } else {
                                 ""
+                            },
+                            if wide {
+                                format!(" · first {MAX_COLUMNS} columns")
+                            } else {
+                                String::new()
                             }
                         ),
                     );
@@ -603,61 +930,72 @@ fn panel(world: &mut World, parent: Entity, layout: Layout) -> Entity {
     set_parent(world, e, parent);
     e
 }
-fn row(world: &mut World, parent: Entity) -> Entity {
-    panel(
+fn fill() -> Layout {
+    Layout {
+        width: Size::Fill,
+        height: Size::Fill,
+        min_width: 0.,
+        min_height: 0.,
+        ..Layout::column()
+    }
+}
+fn actions_row(world: &mut World, parent: Entity) -> Entity {
+    let e = panel(
         world,
         parent,
         Layout {
             width: Size::Fill,
             height: Size::Hug,
-            gap: 6.,
+            gap: 2.,
             ..Layout::row()
-        },
-    )
-}
-fn scroll_column(world: &mut World, parent: Entity) -> Entity {
-    let el = panel(
-        world,
-        parent,
-        Layout {
-            width: Size::Fill,
-            height: Size::Fill,
-            gap: 4.,
-            ..Layout::column()
         },
     );
-    world.insert(el, Scroll::default());
-    el
-}
-fn label_at(world: &mut World, parent: Entity, text: &str) -> Entity {
-    let e = world.spawn((
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            ..Layout::row()
-        },
-        Label::new(text),
-    ));
-    set_parent(world, e, parent);
+    world.insert(e, Wrap { line_gap: 2. });
     e
 }
-fn button(world: &mut World, parent: Entity, id: u64, title: &str) -> Entity {
-    controls::Button::mount(
-        world,
-        parent,
-        UiId(id),
-        ButtonProps::new(title, HostIntent::Command(id)),
-    )
-    .unwrap()
-    .root
+fn caption(world: &mut World, parent: Entity, value: &str, style: Typography) -> Entity {
+    let e = rndr_ui::text(world, parent, value, style).unwrap();
+    world.get_mut::<Layout>(e).unwrap().width = Size::Fill;
+    world.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
+    e
+}
+fn tertiary(world: &mut World, e: Entity) {
+    let mut style = world.get::<UiStyle>(e).cloned().unwrap_or_default();
+    style.foreground = Some(rndr_ui::Token::Tertiary.into());
+    world.insert(e, style);
+}
+/// A sidebar group heading, inset to the rows' text.
+fn section(world: &mut World, parent: Entity, title: &str) -> Entity {
+    let e = caption(world, parent, title, Typography::Secondary);
+    crate::native_style::section_heading(world, e);
+    world.insert(
+        e,
+        LabelBox {
+            inset_x: 6.,
+            inset_y: 0.,
+            min_height: crate::native_style::SECTION_HEIGHT,
+        },
+    );
+    e
 }
 fn status(world: &mut World, text: &str) {
     let e = world.resource::<State>().unwrap().status;
-    world.insert(e, Label::new(text));
+    set_text(world, e, text);
+}
+/// Change a label's words, keeping its resolved color and overflow.
+fn set_text(world: &mut World, e: Entity, text: &str) {
+    if let Some(label) = world.get_mut::<Label>(e)
+        && label.text != text
+    {
+        label.text = text.into();
+    }
 }
 fn clear_results(world: &mut World) {
     let s = world.resource_mut::<State>().unwrap();
     s.chart = None;
+    s.data = None;
+    s.sort = None;
+    s.table = None;
     let root = s.result;
     if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
         registry.remove(CHART_SLOT);
@@ -666,8 +1004,142 @@ fn clear_results(world: &mut World) {
         despawn(world, e);
     }
 }
+/// What the result pane says while it has nothing to show.
+fn empty_result(world: &mut World, hint: &str) {
+    let root = world.resource::<State>().unwrap().result;
+    let e = caption(world, root, hint, Typography::Secondary);
+    world.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Wrap;
+    world.insert(
+        e,
+        LabelBox {
+            inset_x: 10.,
+            inset_y: 10.,
+            min_height: 0.,
+        },
+    );
+    tertiary(world, e);
+}
+
+/// Enabled state and placement that follow the workbench state.
+fn sync_controls(world: &mut World) {
+    use crate::native_style as visual;
+    let Some(s) = world.resource_mut::<State>() else {
+        return;
+    };
+    if !std::mem::take(&mut s.dirty) {
+        return;
+    }
+    let connected = s.connection.is_some();
+    let idle = !s.pending && s.active.is_none();
+    let running = s.active.is_some() && !s.cancelling;
+    let s_active = s.active.is_some();
+    let picked = s.selected.is_some();
+    let (toolbar, landing, workbench, tools, status, list, heading_row) = (
+        s.toolbar,
+        s.landing,
+        s.workbench,
+        s.tools,
+        s.status,
+        s.landing_list,
+        s.heading_row,
+    );
+    let (title, meta) = (s.title, s.meta);
+    let identity = s
+        .connection
+        .as_ref()
+        .map(|c| (c.label.clone(), s.objects.len()));
+    for (e, show) in [
+        (landing, !connected),
+        (workbench, connected),
+        (tools, connected),
+    ] {
+        if show {
+            world.remove::<Hidden>(e);
+        } else {
+            world.insert(e, Hidden);
+        }
+    }
+    // Status speaks next to what it is about: the register form, or results.
+    let home = if connected { heading_row } else { list };
+    if world.get::<Parent>(status).map(|p| p.entity) != Some(home) {
+        set_parent(world, status, home);
+    }
+    world.get_mut::<Layout>(status).unwrap().width = Size::Fill;
+    match identity {
+        Some((label, n)) => {
+            set_text(world, title, &visible(&label));
+            let objects = format!("SQLite · {n} {}", if n == 1 { "object" } else { "objects" });
+            set_text(world, meta, &objects);
+        }
+        None => {
+            set_text(world, title, "No connection");
+            set_text(world, meta, "SQLite");
+        }
+    }
+    let (head, analytics, grants) = {
+        let s = world.resource::<State>().unwrap();
+        (s.head, s.analytics, s.grants)
+    };
+    let revoke = visual::icon_action(
+        world,
+        head,
+        BASE + 2,
+        Icon::Trash2,
+        "Revoke fixture",
+        connected && idle,
+    );
+    if connected {
+        world.remove::<Hidden>(revoke.root);
+    } else {
+        world.insert(revoke.root, Hidden);
+    }
+    let mut run = ButtonProps::new("Run", HostIntent::Command(BASE + 6));
+    run.name = Some("Run SQL".into());
+    run.variant = controls::ButtonVariant::Primary;
+    run.enabled = idle;
+    let h = controls::Button::mount(world, toolbar, UiId(BASE + 6), run).unwrap();
+    // Height hugs: the fill belongs to the inner face, which the toolbar centres.
+    world.get_mut::<Layout>(h.root).unwrap().height = Size::Hug;
+    world.insert(
+        h.root,
+        visual::FitLabel {
+            label: h.label,
+            extra: 4.,
+            min: 56.,
+            max: 120.,
+        },
+    );
+    world.insert(
+        h.label,
+        LabelBox {
+            inset_x: 10.,
+            inset_y: 3.,
+            min_height: 0.,
+        },
+    );
+    // Actions appear when they apply rather than resting as disabled chips.
+    for (parent, offset, label, enabled, shown) in [
+        (toolbar, 7, "Cancel", running, s_active),
+        (toolbar, 5, "Preview", idle, picked),
+        (toolbar, 4, "Columns", idle, picked),
+        (analytics, 8, "Save query", idle, true),
+        (analytics, 9, "Chart", idle, true),
+        (analytics, 10, "Reload data", idle, true),
+        (grants, 11, "Grant query + status", idle, true),
+        (grants, 12, "Clear", idle, true),
+    ] {
+        let h = visual::document_action(world, parent, BASE + offset, label, enabled);
+        if shown {
+            world.remove::<Hidden>(h.root);
+        } else {
+            world.insert(h.root, Hidden);
+        }
+    }
+}
+
 fn redraw_explorer(world: &mut World) {
-    let s = world.resource::<State>().unwrap();
+    let s = world.resource_mut::<State>().unwrap();
+    s.dirty = true;
     let (root, connection, objects, selected) = (
         s.explorer,
         s.connection.clone(),
@@ -677,14 +1149,75 @@ fn redraw_explorer(world: &mut World) {
     for e in children_of(world, root) {
         despawn(world, e);
     }
-    if let Some(connection) = connection {
-        label_at(world, root, &format!("{} · SQLite", connection.label));
-        for (i, (name, kind)) in objects.iter().enumerate() {
-            let prefix = if selected == Some(i) { "› " } else { "" };
-            let title = format!("{prefix}{} · {kind}", visible(name));
-            button(world, root, SELECT + i as u64, &title);
+    if connection.is_none() {
+        let hint = caption(
+            world,
+            root,
+            "Register a fixture to browse its tables.",
+            Typography::Caption,
+        );
+        world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
+        world.insert(
+            hint,
+            LabelBox {
+                inset_x: 6.,
+                inset_y: 6.,
+                min_height: 0.,
+            },
+        );
+        tertiary(world, hint);
+        return;
+    }
+    for (group, kinds) in [("Tables", &["table"][..]), ("Views", &["view"][..])] {
+        let members: Vec<_> = objects
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, kind))| kinds.contains(&kind.as_str()))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        section(world, root, group);
+        for (i, (name, _)) in members {
+            object_row(world, root, i, name, selected == Some(i));
         }
     }
+    let others: Vec<_> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, kind))| !matches!(kind.as_str(), "table" | "view"))
+        .collect();
+    if !others.is_empty() {
+        section(world, root, "Other");
+        for (i, (name, kind)) in others {
+            let title = format!("{} · {kind}", visible(name));
+            object_row(world, root, i, &title, selected == Some(i));
+        }
+    }
+}
+fn object_row(world: &mut World, parent: Entity, i: usize, name: &str, selected: bool) {
+    let id = SELECT + i as u64;
+    let h = controls::NavigationRow::mount(
+        world,
+        parent,
+        UiId(id),
+        ButtonProps::new(visible(name), HostIntent::Command(id)),
+        controls::NavigationMeta {
+            selected,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.insert(
+        h.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Px(crate::native_style::ROW_HEIGHT),
+            padding: 0.,
+            ..Layout::column()
+        },
+    );
+    world.get_mut::<Label>(h.label).unwrap().overflow = TextOverflow::Ellipsis;
 }
 fn visible(text: &str) -> String {
     let mut shortened: String = text
@@ -697,26 +1230,513 @@ fn visible(text: &str) -> String {
     }
     shortened
 }
+fn cell_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => visible(s),
+        serde_json::Value::Null => "NULL".into(),
+        v => visible(&v.to_string()),
+    }
+}
 fn render(world: &mut World, result: DataResult) {
-    let parent = world.resource::<State>().unwrap().result;
-    let cells = |world: &mut World, values: Vec<String>| {
-        let line = row(world, parent);
-        for value in values {
-            let cell = label_at(world, line, &visible(&value));
-            world.get_mut::<Layout>(cell).unwrap().width = Size::Px(142.);
-        }
+    let columns: Vec<String> = result.columns.into_iter().take(MAX_COLUMNS).collect();
+    let rows = result
+        .rows
+        .into_iter()
+        .take(MAX_ROWS)
+        .enumerate()
+        .map(|(i, row)| (i as u64 + 1, row))
+        .collect();
+    clear_results(world);
+    world.resource_mut::<State>().unwrap().data = Some((columns, rows));
+    mount_table(world);
+}
+/// Order rows by one column: numbers by value, then text, NULL last.
+fn sort_rows(rows: &mut [Row], sort: rndr_ui::data::SortState) {
+    use serde_json::Value;
+    let column = (sort.column.0 - COLUMN) as usize;
+    rows.sort_by(|(ia, a), (ib, b)| {
+        let (a, b) = (a.get(column), b.get(column));
+        let null = |v: Option<&Value>| v.is_none_or(Value::is_null);
+        let order = match (null(a), null(b)) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (false, true) => return std::cmp::Ordering::Less,
+            _ => match (a.unwrap().as_f64(), b.unwrap().as_f64()) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                _ => cell_text(a.unwrap()).cmp(&cell_text(b.unwrap())),
+            },
+        };
+        let order = match sort.direction {
+            rndr_ui::data::SortDirection::Ascending => order,
+            rndr_ui::data::SortDirection::Descending => order.reverse(),
+        };
+        order.then(ia.cmp(ib))
+    });
+}
+fn mount_table(world: &mut World) {
+    use rndr_ui::data::{CellAlignment, Column, ColumnId, DataTable, TableProps};
+    let s = world.resource::<State>().unwrap();
+    let Some((names, rows)) = s.data.clone() else {
+        return;
     };
-    cells(world, result.columns);
-    for row in result.rows {
-        cells(
-            world,
-            row.into_iter()
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s,
-                    _ => v.to_string(),
-                })
+    let (parent, sort, body_height) = (s.result, s.sort, s.body_height);
+    let columns: Vec<Column> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let values = rows.iter().filter_map(|(_, r)| r.get(i));
+            let numeric = values.clone().all(|v| v.is_number() || v.is_null())
+                && rows
+                    .iter()
+                    .any(|(_, r)| r.get(i).is_some_and(|v| v.is_number()));
+            // Rough 13pt advance; the grid scrolls sideways past the pane.
+            let longest = values
+                .map(|v| cell_text(v).chars().count())
+                .chain([name.chars().count() + 2])
+                .max()
+                .unwrap_or(4);
+            Column {
+                id: ColumnId(COLUMN + i as u64),
+                label: if name.trim().is_empty() {
+                    format!("column {}", i + 1)
+                } else {
+                    visible(name)
+                },
+                width: (longest as f32 * 7.4 + 22.).clamp(64., 320.),
+                alignment: if numeric {
+                    CellAlignment::End
+                } else {
+                    CellAlignment::Start
+                },
+                sortable: true,
+            }
+        })
+        .collect();
+    if columns.is_empty() {
+        clear_results(world);
+        empty_result(world, "The statement returned no columns.");
+        return;
+    }
+    // Row numbers count the rows as shown, so they stay 1… after a sort.
+    let digits = rows.len().max(1).to_string().len();
+    let columns: Vec<Column> = [Column {
+        id: ColumnId(ROW_NUMBER),
+        label: "#".into(),
+        width: (digits as f32 * 7.4 + 22.).max(48.),
+        alignment: CellAlignment::End,
+        sortable: false,
+    }]
+    .into_iter()
+    .chain(columns)
+    .collect();
+    let positions: std::collections::HashMap<u64, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (*id, i + 1))
+        .collect();
+    let items: Vec<_> = rows
+        .iter()
+        .map(|(id, _)| rndr_ui::collections::Item::new(*id, format!("Row {id}")))
+        .collect();
+    let values: std::collections::HashMap<u64, Vec<serde_json::Value>> = rows.into_iter().collect();
+    let mut props = TableProps::new("Query results");
+    props.sort = sort;
+    props.body_height = body_height.clamp(80., 2000.);
+    props.empty = "No rows".into();
+    props.selection = rndr_ui::collections::SelectionMode::Range;
+    let Ok(handle) = DataTable::mount(
+        world,
+        parent,
+        UiId(TABLE),
+        props,
+        &columns,
+        &items,
+        |w, slot, item, column| {
+            for e in children_of(w, slot.content) {
+                despawn(w, e);
+            }
+            if column.id.0 == ROW_NUMBER {
+                let n = positions.get(&item.id.0).copied().unwrap_or_default();
+                let e = rndr_ui::text(w, slot.content, &n.to_string(), Typography::Label).unwrap();
+                tertiary(w, e);
+                return;
+            }
+            let value = values
+                .get(&item.id.0)
+                .and_then(|r| r.get((column.id.0 - COLUMN) as usize))
+                .cloned()
+                .unwrap_or_default();
+            let e = rndr_ui::text(w, slot.content, &cell_text(&value), Typography::Label).unwrap();
+            w.get_mut::<Label>(e).unwrap().overflow = TextOverflow::Ellipsis;
+            if value.is_null() {
+                tertiary(w, e);
+            }
+        },
+    ) else {
+        clear_results(world);
+        empty_result(world, "This result cannot be shown as a table.");
+        return;
+    };
+    world.resource_mut::<State>().unwrap().table = Some(handle);
+    style_table(world, handle, &columns, sort, &items);
+}
+
+/// A dense grid: quiet header cells on a raised strip, 28pt rows. Insets
+/// change only vertically, so cells stay under their headers.
+fn style_table(
+    world: &mut World,
+    handle: rndr_ui::data::TableHandle,
+    columns: &[rndr_ui::data::Column],
+    sort: Option<rndr_ui::data::SortState>,
+    items: &[rndr_ui::collections::Item],
+) {
+    use rndr_ui::data::SortDirection;
+    let Some(header) = children_of(world, handle.root).first().copied() else {
+        return;
+    };
+    // Clear planes: the grid painter beneath draws the header band and lines.
+    for e in [handle.root, header, handle.rows.root] {
+        crate::native_style::transparent_plane(world, e);
+    }
+    world.insert(
+        header,
+        Padding {
+            left: 10.,
+            right: 10.,
+            top: 2.,
+            bottom: 2.,
+        },
+    );
+    for column in columns {
+        let mark = match sort.filter(|s| s.column == column.id).map(|s| s.direction) {
+            Some(SortDirection::Ascending) => " ↑",
+            Some(SortDirection::Descending) => " ↓",
+            None => "",
+        };
+        let mut props = ButtonProps::new(
+            format!("{}{mark}", column.label),
+            HostIntent::Command(column.id.0),
+        );
+        props.variant = controls::ButtonVariant::Quiet;
+        props.name = Some(if column.sortable {
+            format!(
+                "{}, {}",
+                column.label,
+                match mark {
+                    " ↑" => "ascending; activate for descending",
+                    " ↓" => "descending; activate for ascending",
+                    _ => "not sorted; activate to sort",
+                }
+            )
+        } else {
+            "Row number".into()
+        });
+        let Ok(h) = controls::Button::mount(world, header, UiId(column.id.0), props) else {
+            continue;
+        };
+
+        world.insert(
+            h.label,
+            UiStyle {
+                foreground: Some(crate::native_style::secondary().into()),
+                typography: Some(Typography::Caption),
+                ..Default::default()
+            },
+        );
+    }
+    for item in items {
+        let Some(row) = handle.rows.row(world, item.id) else {
+            continue;
+        };
+        world.insert(
+            row.root,
+            Padding {
+                left: 4.,
+                right: 4.,
+                top: 1.,
+                bottom: 1.,
+            },
+        );
+        world.insert(
+            row.content,
+            Padding {
+                left: 6.,
+                right: 6.,
+                top: 0.,
+                bottom: 0.,
+            },
+        );
+        // Rows touch, so the painted gridlines fall exactly between them;
+        // the row keeps its sides for the focus outline.
+        world.insert(
+            row.root,
+            Padding {
+                left: 4.,
+                right: 4.,
+                top: 0.,
+                bottom: 0.,
+            },
+        );
+        for (cell, column) in children_of(world, row.content).into_iter().zip(columns) {
+            world.insert(
+                cell,
+                Padding {
+                    left: 5.,
+                    right: 5.,
+                    top: 5.,
+                    bottom: 5.,
+                },
+            );
+            let (id, at) = (item.id.0, column_index(column.id.0));
+            crate::menus::attach(world, cell, move |w| cell_menu(w, id, at));
+        }
+    }
+}
+
+/// The fill a result row last took, so unchanged rows are left alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowFill(Option<rndr_ui::Token>);
+impl Component for RowFill {}
+
+/// Result rows are clear at rest so the gridlines beneath show; hover,
+/// press and selection keep their usual fills, as in Artifacts' list.
+fn row_fills(world: &mut World, table: rndr_ui::data::TableHandle) {
+    use rndr_ui::Token;
+    let Some((_, rows)) = world.resource::<State>().and_then(|s| s.data.as_ref()) else {
+        return;
+    };
+    let ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
+    let selected = table.rows.selection(world);
+    let hover = world
+        .resource::<Input>()
+        .and_then(|i| hit_test(world, i.pointer.position[0], i.pointer.position[1]));
+    for id in ids {
+        let item = rndr_ui::collections::ItemId(id);
+        let Some(row) = table.rows.row(world, item) else {
+            continue;
+        };
+        let fill = if interaction_pressed(world, row.root) {
+            Some(Token::ControlPressed)
+        } else if hover.is_some_and(|e| crate::surfaces::descendant(world, e, row.root)) {
+            Some(Token::ControlHover)
+        } else if selected.contains(&item) {
+            Some(Token::Selected)
+        } else {
+            None
+        };
+        if world.get::<RowFill>(row.root) == Some(&RowFill(fill)) {
+            continue;
+        }
+        world.insert(row.root, RowFill(fill));
+        let face = children_of(world, row.root).first().copied();
+        for e in [Some(row.root), face].into_iter().flatten() {
+            match fill {
+                Some(token) => crate::native_style::plane(world, e, token),
+                None => crate::native_style::transparent_plane(world, e),
+            }
+        }
+    }
+}
+
+/// The result column behind a grid column; `None` for row numbers.
+fn column_index(id: u64) -> Option<usize> {
+    (id != ROW_NUMBER).then(|| (id - COLUMN) as usize)
+}
+
+/// Right-click on a cell: that value, its row, the selection or everything.
+fn cell_menu(world: &mut World, row: u64, column: Option<usize>) -> crate::menus::Menu {
+    let selected = selection(world);
+    let mac = Platform::host().primary_is_super();
+    let (copy, with) = if mac {
+        ("⌘C", "⇧⌘C")
+    } else {
+        ("Ctrl+C", "Ctrl+Shift+C")
+    };
+    let mut menu = crate::menus::Menu::default();
+    if let Some(column) = column {
+        menu = menu.item("Copy value", move |w| {
+            copy_rows(w, Some(vec![row]), Some(column), false)
+        });
+    }
+    menu = menu
+        .item("Copy row", move |w| {
+            copy_rows(w, Some(vec![row]), None, false)
+        })
+        .item("Copy row with headers", move |w| {
+            copy_rows(w, Some(vec![row]), None, true)
+        });
+    if selected.len() > 1 {
+        let (a, b) = (selected.clone(), selected);
+        menu = menu
+            .separator()
+            .item(format!("Copy {} selected rows", a.len()), move |w| {
+                copy_rows(w, Some(a), None, false)
+            })
+            .keys(copy.into())
+            .item("Copy selection with headers", move |w| {
+                copy_rows(w, Some(b), None, true)
+            })
+            .keys(with.into());
+    }
+    menu.separator()
+        .item("Copy all", |w| copy_rows(w, None, None, false))
+        .item("Copy all with headers", |w| copy_rows(w, None, None, true))
+}
+
+/// Selected rows in the order shown, else the focused one.
+fn selection(world: &World) -> Vec<u64> {
+    let Some(s) = world.resource::<State>() else {
+        return vec![];
+    };
+    let (Some(table), Some((_, rows))) = (s.table, s.data.as_ref()) else {
+        return vec![];
+    };
+    let mut chosen: std::collections::BTreeSet<u64> = table
+        .rows
+        .selection(world)
+        .into_iter()
+        .map(|i| i.0)
+        .collect();
+    if chosen.is_empty() {
+        chosen.extend(table.rows.focused(world).map(|i| i.0));
+    }
+    rows.iter()
+        .map(|(id, _)| *id)
+        .filter(|id| chosen.contains(id))
+        .collect()
+}
+
+/// One value as copied text: exact, unabridged, and kept to one line so
+/// pasted rows stay a grid.
+fn copy_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.replace(['\t', '\r', '\n'], " "),
+        serde_json::Value::Null => "NULL".into(),
+        v => v.to_string(),
+    }
+}
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Put `rows` (all when `None`) on the clipboard, in the order shown: tab
+/// separated text for editors and an HTML table for spreadsheets.
+fn copy_rows(world: &mut World, rows: Option<Vec<u64>>, column: Option<usize>, headers: bool) {
+    let Some((names, data)) = world.resource::<State>().and_then(|s| s.data.clone()) else {
+        return;
+    };
+    let picked: Vec<&Vec<serde_json::Value>> = data
+        .iter()
+        .filter(|(id, _)| rows.as_ref().is_none_or(|r| r.contains(id)))
+        .map(|(_, values)| values)
+        .collect();
+    if picked.is_empty() {
+        return;
+    }
+    let columns: Vec<usize> = match column {
+        Some(c) => vec![c],
+        None => (0..names.len()).collect(),
+    };
+    let mut lines: Vec<Vec<String>> = vec![];
+    if headers {
+        lines.push(columns.iter().map(|&c| names[c].clone()).collect());
+    }
+    for values in &picked {
+        lines.push(
+            columns
+                .iter()
+                .map(|&c| values.get(c).map(copy_text).unwrap_or_default())
                 .collect(),
         );
+    }
+    let text = lines
+        .iter()
+        .map(|line| line.join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut html = String::from("<table>");
+    for (i, line) in lines.iter().enumerate() {
+        let tag = if headers && i == 0 { "th" } else { "td" };
+        html.push_str("<tr>");
+        for cell in line {
+            html.push_str(&format!("<{tag}>{}</{tag}>", escape_html(cell)));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table>");
+    if world.resource::<Clipboard>().is_none() {
+        world.insert_resource(Clipboard::default());
+    }
+    let clip = world.resource_mut::<Clipboard>().unwrap();
+    clip.html_text = text.clone();
+    clip.text = text;
+    clip.html = html;
+    clip.dirty = true;
+}
+
+/// Fit the grid to its pane, sort on header requests and run on Primary+Enter.
+fn sync_results(world: &mut World) {
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    let (result, table) = (s.result, s.table);
+    if let Some(table) = table {
+        // Primary+C copies the selected rows while the grid has focus;
+        // Shift adds the header line.
+        let inside = world
+            .resource::<Focus>()
+            .and_then(|f| f.entity)
+            .is_some_and(|e| crate::surfaces::descendant(world, e, table.root));
+        let platform = Platform::host();
+        let copy = world.resource::<Input>().and_then(|input| {
+            input.keys.iter().find_map(|k| {
+                (inside
+                    && !k.released
+                    && !k.repeat
+                    && k.logical == LogicalKey::Character('c')
+                    && k.modifiers.primary(platform))
+                .then_some(k.modifiers.shift)
+            })
+        });
+        if let Some(headers) = copy {
+            let rows = selection(world);
+            if !rows.is_empty() {
+                copy_rows(world, Some(rows), None, headers);
+            }
+        }
+        row_fills(world, table);
+        for event in rndr_core::events::<rndr_ui::data::SortRequested>(world).to_vec() {
+            if event.table != table.root {
+                continue;
+            }
+            let s = world.resource_mut::<State>().unwrap();
+            s.sort = Some(event.sort);
+            if let Some((_, rows)) = s.data.as_mut() {
+                sort_rows(rows, event.sort);
+            }
+            mount_table(world);
+        }
+        if let Some(height) = world.get::<Rect>(result).map(|r| r.h)
+            && height > 0.
+        {
+            // The table's header band takes 60pt of its declared height.
+            let body = (height - 64.).clamp(80., 2000.);
+            let s = world.resource_mut::<State>().unwrap();
+            if (s.body_height - body).abs() > 0.5 {
+                s.body_height = body;
+                mount_table(world);
+            }
+        }
+    }
+    let run = crate::surfaces::effective(world) == crate::surfaces::SurfaceId::Data
+        && world
+            .resource::<KeymapFired>()
+            .is_some_and(|k| k.actions.iter().any(|a| a == "data.run"));
+    if run {
+        action(world, &HostIntent::Command(BASE + 6));
     }
 }
 
@@ -738,8 +1758,10 @@ pub(crate) fn tick(world: &mut World) {
         && !chart_surface_available(world)
     {
         clear_results(world);
-        status(world, "Refresh chart to view");
+        status(world, "Chart to view");
     }
+    sync_results(world);
+    sync_controls(world);
 }
 
 // This is authorization revalidation, not a scheduled refresh: no SQLite work
@@ -780,8 +1802,11 @@ fn render_chart(world: &mut World, chart: DataChart) {
             if chart.truncated { " · truncated" } else { "" }
         ),
     );
+    for e in children_of(world, parent) {
+        despawn(world, e);
+    }
     if chart.points.is_empty() {
-        label_at(world, parent, "No dated signups");
+        empty_result(world, "No dated signups");
         return;
     }
     let model = rndr_chart::Chart::new(rndr_chart::ChartKind::Bar)
@@ -803,10 +1828,10 @@ fn render_chart(world: &mut World, chart: DataChart) {
     } else if let Ok(model) = model.validate() {
         model
     } else {
-        label_at(world, parent, "Chart unavailable");
+        empty_result(world, "Chart unavailable");
         return;
     };
-    let height = model.default_height(400.0);
+    let height = model.default_height(360.0);
     let plot = world.spawn((
         Layout {
             width: Size::Fill,
@@ -831,6 +1856,92 @@ fn render_chart(world: &mut World, chart: DataChart) {
         .insert(CHART_SLOT, PlotPainter(plot));
 }
 
+/// One-point gridlines at the laid-out row and column edges of the visible
+/// result grid, header included.
+struct GridPainter;
+impl rndr_paint::CanvasPainter for GridPainter {
+    fn paint(&self, world: &World, canvas: &mut rndr_paint::Canvas) {
+        let Some(s) = world.resource::<State>() else {
+            return;
+        };
+        let (Some(table), Some((_, rows))) = (s.table, s.data.as_ref()) else {
+            return;
+        };
+        let rect = |e: Entity| world.get::<Rect>(e).copied();
+        let (Some(port), Some(body)) = (rect(table.root), rect(table.rows.root)) else {
+            return;
+        };
+        let Some(header) = children_of(world, table.root)
+            .first()
+            .and_then(|e| rect(*e))
+        else {
+            return;
+        };
+        let line = crate::native_style::color(world, crate::native_style::stroke());
+        let band = crate::native_style::color(world, rndr_ui::Token::Raised);
+        let visible = |r: &Rect| r.y + r.h > body.y && r.y < body.y + body.h;
+        let mut edges: Vec<f32> = vec![];
+        let mut ys = vec![header.y + header.h];
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
+        for (id, _) in rows {
+            let Some(row) = table.rows.row(world, rndr_ui::collections::ItemId(*id)) else {
+                continue;
+            };
+            let Some(r) = rect(row.root).filter(visible) else {
+                continue;
+            };
+            ys.push(r.y + r.h);
+            if edges.is_empty() {
+                for cell in children_of(world, row.content) {
+                    if let Some(c) = rect(cell) {
+                        left = left.min(c.x);
+                        right = right.max(c.x + c.w);
+                        edges.push(c.x + c.w);
+                    }
+                }
+            }
+        }
+        if edges.is_empty() {
+            return;
+        }
+        edges.pop();
+        let bottom = ys
+            .iter()
+            .copied()
+            .fold(f32::MIN, f32::max)
+            .min(body.y + body.h);
+        let clip = Rect {
+            x: port.x,
+            y: header.y,
+            w: port.w,
+            h: (body.y + body.h - header.y).max(0.),
+        };
+        let bar =
+            |x: f32, y: f32, w: f32, h: f32| rndr_paint::Path::round_rect(Rect { x, y, w, h }, 0.);
+        canvas.push_layer(rndr_paint::SceneLayer::scissor(clip));
+        canvas.fill(
+            bar(left, header.y, right - left, header.h),
+            band,
+            rndr_paint::FillRule::NonZero,
+        );
+        for y in ys {
+            canvas.fill(
+                bar(left, y - 1., right - left, 1.),
+                line,
+                rndr_paint::FillRule::NonZero,
+            );
+        }
+        for x in edges {
+            canvas.fill(
+                bar(x - 1., header.y, 1., bottom - header.y),
+                line,
+                rndr_paint::FillRule::NonZero,
+            );
+        }
+        canvas.pop_layer();
+    }
+}
+
 struct WeeklyPlot(rndr_chart::Chart);
 impl Component for WeeklyPlot {}
 
@@ -853,6 +1964,211 @@ impl rndr_paint::CanvasPainter for PlotPainter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorting_orders_numbers_by_value_and_keeps_null_last() {
+        use rndr_ui::data::{ColumnId, SortDirection, SortState};
+        let mut rows: Vec<Row> = [
+            serde_json::json!(10),
+            serde_json::Value::Null,
+            serde_json::json!(9),
+            serde_json::json!(100),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64 + 1, vec![v]))
+        .collect();
+        let order = |rows: &[Row]| -> Vec<u64> { rows.iter().map(|(id, _)| *id).collect() };
+        for (direction, expected) in [
+            (SortDirection::Ascending, [3, 1, 4, 2]),
+            (SortDirection::Descending, [4, 1, 3, 2]),
+        ] {
+            sort_rows(
+                &mut rows,
+                SortState {
+                    column: ColumnId(COLUMN),
+                    direction,
+                },
+            );
+            assert_eq!(order(&rows), expected);
+        }
+    }
+
+    #[test]
+    fn results_mount_as_a_bounded_table_and_state_drives_the_toolbar() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        let (landing, workbench) = (s.landing, s.workbench);
+        assert!(w.has::<Hidden>(workbench) && !w.has::<Hidden>(landing));
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.active = Some("r".into());
+        s.dirty = true;
+        let columns = (0..40).map(|i| format!("c{i}")).collect();
+        apply(
+            w,
+            Update::Result {
+                id: "r".into(),
+                objects: false,
+                value: Ok(DataResult {
+                    columns,
+                    rows: vec![vec![serde_json::json!(1); 40]],
+                    truncated: false,
+                    elapsed_ms: 2,
+                }),
+            },
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(!w.has::<Hidden>(s.workbench) && w.has::<Hidden>(s.landing));
+        assert!(s.table.is_some(), "result did not mount as a table");
+        assert_eq!(s.data.as_ref().unwrap().0.len(), MAX_COLUMNS);
+        assert_eq!(
+            edit_value(w, s.status),
+            format!("1 row · 2 ms · first {MAX_COLUMNS} columns")
+        );
+        // Idle with nothing picked: Cancel, Preview and Columns step aside.
+        for name in ["Cancel", "Preview", "Columns"] {
+            assert!(w.has::<Hidden>(find(w, s.toolbar, name)), "{name} shown");
+        }
+        assert!(!w.has::<Hidden>(find(w, s.toolbar, "Run SQL")));
+    }
+
+    fn frame(app: &mut App) {
+        rndr_paint::frame(app);
+        let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        p.pressed = false;
+        p.released = false;
+        p.press_at = None;
+    }
+
+    fn click(app: &mut App, entity: Entity) {
+        let r = *app.world().get::<Rect>(entity).expect("laid out");
+        let at = [r.x + r.w / 2., r.y + r.h / 2.];
+        let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        p.position = at;
+        p.press_at = Some(at);
+        p.button = PointerButton::Left;
+        p.down = true;
+        p.pressed = true;
+        frame(app);
+        let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        p.down = false;
+        p.released = true;
+        frame(app);
+    }
+
+    #[test]
+    fn header_click_sorts_renumbers_and_copy_follows_the_grid() {
+        use rndr_ui::{collections::ItemId, data::ColumnId};
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.active = Some("r".into());
+        apply(
+            w,
+            Update::Result {
+                id: "r".into(),
+                objects: false,
+                value: Ok(DataResult {
+                    columns: vec!["id".into(), "name".into()],
+                    rows: vec![
+                        vec![serde_json::json!(3), serde_json::json!("c")],
+                        vec![serde_json::json!(1), serde_json::json!("a\tb")],
+                        vec![serde_json::json!(2), serde_json::Value::Null],
+                    ],
+                    truncated: false,
+                    elapsed_ms: 1,
+                }),
+            },
+        );
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let table = app.world().resource::<State>().unwrap().table.unwrap();
+        let header = table.header(app.world(), ColumnId(COLUMN)).unwrap();
+        click(&mut app, header);
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert_eq!(s.sort.map(|s| s.column), Some(ColumnId(COLUMN)));
+        let order: Vec<u64> = s
+            .data
+            .as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(order, [2, 3, 1], "rows did not sort by id");
+        // Row numbers count displayed rows: the original second row is now first.
+        let first = table.cell(w, ItemId(2), ColumnId(ROW_NUMBER)).unwrap();
+        assert_eq!(edit_value(w, children_of(w, first.content)[0]), "1");
+        let world = app.world_mut();
+        copy_rows(world, None, None, true);
+        assert_eq!(
+            world.resource::<Clipboard>().unwrap().text,
+            "id\tname\n1\ta b\n2\tNULL\n3\tc"
+        );
+        copy_rows(world, Some(vec![2]), Some(1), false);
+        let clip = world.resource::<Clipboard>().unwrap();
+        assert_eq!(clip.text, "a b");
+        assert_eq!(clip.html, "<table><tr><td>a b</td></tr></table>");
+        // Clicking a row selects it and gives it the selection fill;
+        // Primary+C then copies it, Shift adding the header line.
+        let row = table.rows.row(world, ItemId(3)).unwrap().root;
+        click(&mut app, row);
+        let w = app.world();
+        assert_eq!(selection(w), [3]);
+        assert_eq!(
+            w.get::<RowFill>(table.rows.row(w, ItemId(1)).unwrap().root),
+            Some(&RowFill(None))
+        );
+        let mac = Platform::host().primary_is_super();
+        let input = app.world_mut().resource_mut::<Input>().unwrap();
+        input.keys = vec![KeyEvent::character(
+            'c',
+            Modifiers {
+                ctrl: !mac,
+                super_key: mac,
+                shift: true,
+                ..Modifiers::default()
+            },
+        )];
+        frame(&mut app);
+        let world = app.world_mut();
+        assert_eq!(
+            world.resource::<Clipboard>().unwrap().text,
+            "id\tname\n2\tNULL"
+        );
+    }
+
+    fn find(w: &World, parent: Entity, name: &str) -> Entity {
+        children_of(w, parent)
+            .into_iter()
+            .find(|e| w.get::<Semantics>(*e).and_then(|s| s.name.as_deref()) == Some(name))
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
 
     #[test]
     fn invalidated_chart_drops_series_and_stops_monitor() {
@@ -900,3 +2216,86 @@ mod tests {
 #[cfg(test)]
 #[path = "data_headless_test.rs"]
 mod headless_test;
+
+#[cfg(test)]
+mod visual {
+    use super::*;
+
+    /// Data Workbench with a connection, schema, a selected table and a result.
+    fn populated(app: &mut App) {
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "fixture".into(),
+            label: "Signups fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.objects = vec![
+            ("accounts".into(), "table".into()),
+            ("events".into(), "table".into()),
+            ("signups".into(), "table".into()),
+            ("weekly_signups".into(), "view".into()),
+        ];
+        s.selected = Some(2);
+        s.active = Some("run".into());
+        redraw_explorer(w);
+        let rows = (1..=24)
+            .map(|i| {
+                vec![
+                    serde_json::json!(i),
+                    serde_json::json!(format!("user{i}@example.com")),
+                    serde_json::json!(["web", "ios", "referral"][i % 3]),
+                    serde_json::json!(format!("2026-11-{:02} 09:{:02}:00", i, i * 2)),
+                    if i % 5 == 0 {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(i * 7 % 40)
+                    },
+                ]
+            })
+            .collect();
+        apply(
+            w,
+            Update::Result {
+                id: "run".into(),
+                objects: false,
+                value: Ok(DataResult {
+                    columns: ["id", "email", "source", "created_at", "score"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows,
+                    truncated: false,
+                    elapsed_ms: 3,
+                }),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "Data Workbench GPU acceptance"]
+    fn data_workbench_visual_acceptance() {
+        for (dark, wide, suffix) in [
+            (true, true, "dark-wide"),
+            (false, true, "light-wide"),
+            (true, false, "dark-narrow"),
+        ] {
+            let mut app = crate::ui::app();
+            populated(&mut app);
+            let (w, h) = if wide { (1280, 860) } else { (900, 700) };
+            crate::ui::visual_tests::render_sized_as(
+                &mut app,
+                &format!("native-data-{suffix}"),
+                w,
+                h,
+                dark,
+            );
+        }
+        let mut app = crate::ui::app();
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        crate::ui::visual_tests::render_sized_as(&mut app, "native-data-empty", 1280, 860, true);
+    }
+}

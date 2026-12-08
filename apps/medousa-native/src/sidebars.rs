@@ -8,7 +8,7 @@ use crate::workspace::{SIDE_MAX, SIDE_MIN, Side, Workspace};
 use rndr_core::*;
 
 /// Destinations with a sidebar, in `Preferences::sides` order.
-const SURFACES: [SurfaceId; 10] = [
+const SURFACES: [SurfaceId; 11] = [
     SurfaceId::Notes,
     SurfaceId::Code,
     SurfaceId::Create,
@@ -19,6 +19,7 @@ const SURFACES: [SurfaceId; 10] = [
     SurfaceId::Artifacts,
     SurfaceId::Terminal,
     SurfaceId::Workspace,
+    SurfaceId::Data,
 ];
 /// Content keeps at least this much room beside a widened sidebar.
 const CONTENT_MIN: f32 = 360.;

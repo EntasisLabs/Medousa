@@ -231,18 +231,26 @@ fn headless_data_cancel_and_reuse() {
     enter_sql(&mut app, field, "SELECT 1");
     click_button(&mut app, "Run SQL");
     let status = wait_idle(&mut app);
-    assert!(
-        status.starts_with("1 rows ·"),
-        "unexpected result: {status}"
-    );
+    assert!(status.starts_with("1 row ·"), "unexpected result: {status}");
     let world = app.world();
     assert_eq!(state(world).result, result, "Data view was remounted");
-    let lines = children_of(world, result);
-    assert_eq!(lines.len(), 2, "expected header and one row");
-    let cells = children_of(world, lines[1]);
-    assert_eq!(cells.len(), 1);
-    assert_eq!(edit_value(world, cells[0]), "1");
-    let rect = world.get::<Rect>(cells[0]).expect("result cell laid out");
+    let (columns, rows) = state(world).data.clone().expect("result grid");
+    assert_eq!(
+        (columns.len(), rows.len()),
+        (1, 1),
+        "expected one column and row"
+    );
+    let table = state(world).table.expect("result grid mounted");
+    let slot = table
+        .cell(
+            world,
+            rndr_ui::collections::ItemId(1),
+            rndr_ui::data::ColumnId(COLUMN),
+        )
+        .expect("first result cell");
+    let cell = children_of(world, slot.content)[0];
+    assert_eq!(edit_value(world, cell), "1");
+    let rect = world.get::<Rect>(cell).expect("result cell laid out");
     assert!(rect.w > 0. && rect.h > 0.);
     eprintln!("Same Data view rendered SELECT 1 → one row, cell 1 at {rect:?}");
 }
