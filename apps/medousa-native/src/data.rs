@@ -32,6 +32,12 @@ pub(crate) enum Command {
         check: DataChartCheck,
         stop: tokio::sync::oneshot::Receiver<()>,
     },
+    /// Save results to a file the viewer picks on this device.
+    Export {
+        name: String,
+        contents: String,
+        csv: bool,
+    },
 }
 pub(crate) enum Update {
     Connections(Result<Vec<DataConnection>, String>),
@@ -53,6 +59,8 @@ pub(crate) enum Update {
         value: Result<DataChart, String>,
     },
     ChartInvalidated(String),
+    /// The saved file's name, or None when the save dialog was dismissed.
+    Exported(Result<Option<String>, String>),
 }
 
 pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update {
@@ -99,6 +107,11 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             Update::Reloaded(api.reload_fixture(&req).await.map_err(safe))
         }
         Command::MonitorChart { .. } => unreachable!("monitor is dispatched separately"),
+        Command::Export {
+            name,
+            contents,
+            csv,
+        } => Update::Exported(save_export(name, contents, csv).await),
         Command::RefreshChart {
             connection_id,
             run_id,
@@ -141,6 +154,37 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
     }
 }
 
+/// Results are view state on this device, so they save here, as Artifacts'
+/// HTML export does; the daemon's disk is not involved.
+async fn save_export(name: String, contents: String, csv: bool) -> Result<Option<String>, String> {
+    let (kind, extension) = if csv {
+        ("CSV", "csv")
+    } else {
+        ("JSON", "json")
+    };
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title(format!("Save results as {kind}"))
+        .set_file_name(format!("{name}.{extension}"))
+        .add_filter(kind, &[extension])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = file.path().to_path_buf();
+    let shown = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    tokio::task::spawn_blocking(move || std::fs::write(path, contents))
+        .await
+        .map_err(|_| "The device save task failed".to_owned())?
+        .map_err(|_| {
+            "The selected file could not be written. Choose a writable location.".to_owned()
+        })?;
+    Ok(Some(shown))
+}
+
 const TABLE: u64 = BASE + 0x800;
 const COLUMN: u64 = BASE + 0x1000;
 /// The leading row-number column; past every result column's id.
@@ -157,6 +201,22 @@ const EDITOR: u64 = BASE + 0x700;
 const COLUMN_ROW: f32 = 24.;
 const COLUMN_INSET: f32 = 44.;
 const BAND: f32 = 40.;
+/// Results and Messages tabs, then the Export menu button.
+const TAB: u64 = BASE + 20;
+const EXPORT: u64 = BASE + 13;
+/// Messages keep this many recent entries.
+const LOG_LIMIT: usize = 100;
+
+/// One line of the Messages tab: what ran, when, and how it ended.
+#[derive(Clone, Debug, PartialEq)]
+struct Message {
+    /// The run it reports, empty for an export.
+    run: String,
+    at: String,
+    what: String,
+    /// None while running.
+    outcome: Option<Result<String, String>>,
+}
 
 /// A result row tagged with its arrival order, which keys it in the grid.
 type Row = (u64, Vec<serde_json::Value>);
@@ -177,6 +237,21 @@ struct State {
     workbench: Entity,
     heading: Entity,
     heading_row: Entity,
+    /// Holds the status between the heading and Export.
+    status_slot: Entity,
+    tabs: Entity,
+    /// The Messages pane, shown instead of `result`.
+    messages: Entity,
+    log: Vec<Message>,
+    showing_messages: bool,
+    export: Option<Entity>,
+    exporting: bool,
+    /// Every result column (the grid shows the first MAX_COLUMNS), and the
+    /// name an export is offered under.
+    all_columns: Vec<String>,
+    source: String,
+    /// The last result's summary, which a save note extends.
+    summary: String,
     result: Entity,
     path: Entity,
     label: Entity,
@@ -489,8 +564,25 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             ..Default::default()
         },
     );
-    let heading = caption(world, heading_row, "Results", Typography::Label);
+    let tabs = panel(
+        world,
+        heading_row,
+        Layout {
+            width: Size::Hug,
+            height: Size::Hug,
+            gap: 2.,
+            ..Layout::row()
+        },
+    );
+    let heading = caption(world, heading_row, "", Typography::Caption);
     world.get_mut::<Layout>(heading).unwrap().width = Size::Hug;
+    world.insert(
+        heading,
+        UiStyle {
+            foreground: Some(crate::native_style::secondary().into()),
+            ..Default::default()
+        },
+    );
     world.insert(
         heading,
         visual::FitLabel {
@@ -500,7 +592,16 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             max: 320.,
         },
     );
-    let status = caption(world, heading_row, "", Typography::Caption);
+    let status_slot = panel(
+        world,
+        heading_row,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            ..Layout::row()
+        },
+    );
+    let status = caption(world, status_slot, "", Typography::Caption);
     world.get_mut::<Label>(status).unwrap().overflow = TextOverflow::Ellipsis;
     tertiary(world, status);
     let result = panel(
@@ -521,6 +622,28 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             ..Default::default()
         },
     );
+    let messages = panel(
+        world,
+        workbench,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            min_height: 0.,
+            gap: 2.,
+            ..Layout::column()
+        },
+    );
+    world.insert(messages, Scroll::default());
+    world.insert(
+        messages,
+        Padding {
+            left: 14.,
+            right: 14.,
+            top: 4.,
+            bottom: 8.,
+        },
+    );
+    world.insert(messages, Hidden);
     // Gridlines paint under the result grid, so row hover and selection
     // fills sit above them.
     world.insert(result, SurfaceSlot { id: GRID_SLOT });
@@ -545,6 +668,16 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         workbench,
         heading,
         heading_row,
+        status_slot,
+        tabs,
+        messages,
+        log: vec![],
+        showing_messages: false,
+        export: None,
+        exporting: false,
+        all_columns: vec![],
+        source: "results".into(),
+        summary: String::new(),
         result,
         path,
         label,
@@ -573,6 +706,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     self::status(world, "");
     redraw_explorer(world);
     empty_result(world, "Run a query, or pick a table to preview it.");
+    redraw_messages(world);
     sync_controls(world);
     // After the actions, so it trails them at the toolbar's end.
     panel(world, toolbar, fill());
@@ -606,6 +740,15 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     let Some(s) = world.resource::<State>() else {
         return;
     };
+    // Tabs and saving act on what is already on screen.
+    if *id == TAB || *id == TAB + 1 {
+        show_messages(world, *id == TAB + 1);
+        return;
+    }
+    if *id == EXPORT {
+        open_export_menu(world);
+        return;
+    }
     if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
         if (BASE..SELECT + 200).contains(id) {
             status(world, "Workshop disconnected or not selected");
@@ -754,7 +897,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                         }
                     }
                     _ => {
-                        heading = Some("Results".into());
+                        heading = Some("Query".into());
                         DataOperation::Query {
                             sql: query_text(world),
                         }
@@ -790,8 +933,246 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         let e = world.resource::<State>().unwrap().heading;
         set_text(world, e, &heading);
     }
+    // Each run gets a Messages entry, and results an export name.
+    let started = match &command {
+        Command::Run(DataRunRequest {
+            run_id, operation, ..
+        }) => match operation {
+            DataOperation::Query { sql } => {
+                Some((run_id, sql.trim().to_string(), "results".into()))
+            }
+            DataOperation::Preview { object } => Some((
+                run_id,
+                format!("Preview {}", visible(object)),
+                object.clone(),
+            )),
+            DataOperation::Columns { object } => Some((
+                run_id,
+                format!("Columns of {}", visible(object)),
+                format!("{object}-columns"),
+            )),
+            _ => None,
+        },
+        Command::RefreshChart { run_id, .. } => Some((
+            run_id,
+            "Weekly signups chart".into(),
+            "weekly-signups".into(),
+        )),
+        _ => None,
+    };
+    if let Some((run, what, source)) = started {
+        let run = run.clone();
+        world.resource_mut::<State>().unwrap().source = source;
+        log(world, run, what, None);
+    }
     status(world, "Working…");
     crate::auxiliary::send(world, crate::auxiliary::Command::Data(command));
+}
+
+/// Add a Messages entry, or settle the one for `run`.
+fn log(world: &mut World, run: String, what: String, outcome: Option<Result<String, String>>) {
+    let s = world.resource_mut::<State>().unwrap();
+    let open = (!run.is_empty())
+        .then(|| s.log.iter_mut().rev().find(|m| m.run == run))
+        .flatten();
+    match open {
+        Some(entry) => entry.outcome = outcome,
+        // An outcome for a run Messages never saw start has nothing to say.
+        None if what.is_empty() => return,
+        None => {
+            s.log.push(Message {
+                run,
+                at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                what,
+                outcome,
+            });
+            let excess = s.log.len().saturating_sub(LOG_LIMIT);
+            s.log.drain(..excess);
+        }
+    }
+    redraw_messages(world);
+}
+/// Settle `run`'s entry. A failure opens Messages, as SSMS does; anything
+/// else shows the results.
+fn settle(world: &mut World, run: &str, outcome: Result<String, String>) {
+    let failed = outcome.is_err();
+    log(world, run.into(), String::new(), Some(outcome));
+    show_messages(world, failed);
+}
+fn show_messages(world: &mut World, on: bool) {
+    let s = world.resource_mut::<State>().unwrap();
+    s.showing_messages = on;
+    s.dirty = true;
+    let (result, messages) = (s.result, s.messages);
+    let (shown, hidden) = if on {
+        (messages, result)
+    } else {
+        (result, messages)
+    };
+    world.remove::<Hidden>(shown);
+    world.insert(hidden, Hidden);
+}
+/// Newest first: the statement, then its time and outcome.
+fn redraw_messages(world: &mut World) {
+    let s = world.resource::<State>().unwrap();
+    let (pane, log) = (s.messages, s.log.clone());
+    for e in children_of(world, pane) {
+        despawn(world, e);
+    }
+    if log.is_empty() {
+        let e = caption(
+            world,
+            pane,
+            "Each run's statement and outcome appears here.",
+            Typography::Secondary,
+        );
+        world.insert(
+            e,
+            LabelBox {
+                inset_x: 0.,
+                inset_y: 10.,
+                min_height: 0.,
+            },
+        );
+        tertiary(world, e);
+        return;
+    }
+    for entry in log.iter().rev() {
+        let block = panel(
+            world,
+            pane,
+            Layout {
+                width: Size::Fill,
+                height: Size::Hug,
+                gap: 2.,
+                ..Layout::column()
+            },
+        );
+        world.insert(
+            block,
+            Padding {
+                top: 6.,
+                bottom: 6.,
+                ..Default::default()
+            },
+        );
+        let what = caption(world, block, &visible(&entry.what), Typography::Code);
+        world.insert(
+            what,
+            UiStyle {
+                foreground: Some(crate::native_style::text().into()),
+                ..Default::default()
+            },
+        );
+        let line = panel(
+            world,
+            block,
+            Layout {
+                width: Size::Fill,
+                height: Size::Hug,
+                gap: 8.,
+                ..Layout::row()
+            },
+        );
+        let at = caption(world, line, &entry.at, Typography::Caption);
+        world.get_mut::<Layout>(at).unwrap().width = Size::Hug;
+        tertiary(world, at);
+        let (text, color) = match &entry.outcome {
+            None => ("Running…".to_string(), rndr_ui::Token::Tertiary),
+            Some(Ok(text)) => (text.clone(), crate::native_style::secondary()),
+            Some(Err(text)) => (text.clone(), rndr_ui::Token::DangerText),
+        };
+        let outcome = caption(world, line, &text, Typography::Caption);
+        world.insert(
+            outcome,
+            UiStyle {
+                foreground: Some(color.into()),
+                ..Default::default()
+            },
+        );
+    }
+}
+fn open_export_menu(world: &mut World) {
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    let (Some(anchor), true, false) = (s.export, s.data.is_some(), s.exporting) else {
+        return;
+    };
+    let menu = crate::menus::Menu::default()
+        .item("Save as CSV…", |w| export(w, true))
+        .item("Save as JSON…", |w| export(w, false));
+    crate::menus::open_below(world, anchor, menu);
+}
+fn export(world: &mut World, csv: bool) {
+    let s = world.resource::<State>().unwrap();
+    let Some((_, rows)) = &s.data else {
+        return;
+    };
+    let contents = if csv {
+        csv_text(&s.all_columns, rows)
+    } else {
+        json_text(&s.all_columns, rows)
+    };
+    let name = s.source.clone();
+    let s = world.resource_mut::<State>().unwrap();
+    s.exporting = true;
+    s.dirty = true;
+    crate::auxiliary::send(
+        world,
+        crate::auxiliary::Command::Data(Command::Export {
+            name,
+            contents,
+            csv,
+        }),
+    );
+}
+/// A cell's full value for a file: text unquoted, NULL empty.
+fn raw_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+/// RFC 4180: header line, CRLF rows, fields quoted when they need it.
+fn csv_text(columns: &[String], rows: &[Row]) -> String {
+    let field = |v: &str| {
+        if v.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", v.replace('"', "\"\""))
+        } else {
+            v.to_string()
+        }
+    };
+    let mut out = columns
+        .iter()
+        .map(|c| field(c))
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push_str("\r\n");
+    for (_, row) in rows {
+        let line: Vec<String> = (0..columns.len())
+            .map(|i| field(&raw_text(row.get(i))))
+            .collect();
+        out.push_str(&line.join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+/// An array of objects keyed by column, values keeping their JSON types.
+fn json_text(columns: &[String], rows: &[Row]) -> String {
+    let objects: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(_, row)| {
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.clone(), row.get(i).cloned().unwrap_or_default()))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        })
+        .collect();
+    serde_json::to_string_pretty(&objects).unwrap_or_default()
 }
 
 pub(crate) fn apply(world: &mut World, update: Update) {
@@ -852,6 +1233,7 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                     s.saved = Some(chart.query.clone());
                     s.chart = Some((run_id.clone(), tx));
                     render_chart(world, chart);
+                    settle(world, &run_id, Ok("Chart refreshed".into()));
                     crate::auxiliary::send(
                         world,
                         crate::auxiliary::Command::Data(Command::MonitorChart {
@@ -861,7 +1243,41 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                         }),
                     );
                 }
-                Err(message) => status(world, &message),
+                Err(message) => {
+                    status(world, &message);
+                    settle(world, &run_id, Err(message));
+                }
+            }
+        }
+        Update::Exported(value) => {
+            s.exporting = false;
+            s.dirty = true;
+            let rows = s.data.as_ref().map_or(0, |d| d.1.len());
+            let summary = s.summary.clone();
+            match value {
+                Ok(None) => {}
+                Ok(Some(name)) => {
+                    status(world, &format!("{summary} · saved {name}"));
+                    let what = format!(
+                        "Save {rows} {} as {name}",
+                        if rows == 1 { "row" } else { "rows" }
+                    );
+                    log(
+                        world,
+                        String::new(),
+                        what,
+                        Some(Ok("Saved on this device".into())),
+                    );
+                }
+                Err(message) => {
+                    status(world, &message);
+                    log(
+                        world,
+                        String::new(),
+                        "Save results".into(),
+                        Some(Err(message)),
+                    );
+                }
             }
         }
         Update::ChartInvalidated(id) => {
@@ -958,32 +1374,35 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                         return;
                     }
                     let wide = result.columns.len() > MAX_COLUMNS;
-                    status(
-                        world,
-                        &format!(
-                            "{} {} · {} ms{}{}",
-                            result.rows.len(),
-                            if result.rows.len() == 1 {
-                                "row"
-                            } else {
-                                "rows"
-                            },
-                            result.elapsed_ms,
-                            if result.truncated {
-                                " · truncated"
-                            } else {
-                                ""
-                            },
-                            if wide {
-                                format!(" · first {MAX_COLUMNS} columns")
-                            } else {
-                                String::new()
-                            }
-                        ),
+                    let summary = format!(
+                        "{} {} · {} ms{}{}",
+                        result.rows.len(),
+                        if result.rows.len() == 1 {
+                            "row"
+                        } else {
+                            "rows"
+                        },
+                        result.elapsed_ms,
+                        if result.truncated {
+                            " · truncated"
+                        } else {
+                            ""
+                        },
+                        if wide {
+                            format!(" · first {MAX_COLUMNS} columns")
+                        } else {
+                            String::new()
+                        }
                     );
+                    status(world, &summary);
+                    world.resource_mut::<State>().unwrap().summary = summary.clone();
                     render(world, result);
+                    settle(world, &id, Ok(summary));
                 }
-                Err(message) => status(world, &message),
+                Err(message) => {
+                    status(world, &message);
+                    settle(world, &id, Err(message));
+                }
             }
         }
     }
@@ -1171,7 +1590,9 @@ fn sync_controls(world: &mut World) {
     let connected = s.connection.is_some();
     let idle = !s.pending && s.active.is_none();
     let running = s.active.is_some() && !s.cancelling && s.describing.is_none();
-    let s_active = s.active.is_some();
+    let s_active = s.active.is_some() && s.describing.is_none();
+    let (tabs, on_messages, has_data, exporting) =
+        (s.tabs, s.showing_messages, s.data.is_some(), s.exporting);
     let picked = s.selected.is_some();
     let (toolbar, landing, workbench, tools, status, list, heading_row) = (
         s.toolbar,
@@ -1199,7 +1620,8 @@ fn sync_controls(world: &mut World) {
         }
     }
     // Status speaks next to what it is about: the register form, or results.
-    let home = if connected { heading_row } else { list };
+    let slot = world.resource::<State>().unwrap().status_slot;
+    let home = if connected { slot } else { list };
     if world.get::<Parent>(status).map(|p| p.entity) != Some(home) {
         set_parent(world, status, home);
     }
@@ -1256,6 +1678,20 @@ fn sync_controls(world: &mut World) {
             min_height: 0.,
         },
     );
+    visual::palette_tabs(
+        world,
+        tabs,
+        TAB,
+        &[("Results", !on_messages), ("Messages", on_messages)],
+        120.,
+    );
+    let export = visual::document_action(world, heading_row, EXPORT, "Export", !exporting);
+    if has_data {
+        world.remove::<Hidden>(export.root);
+    } else {
+        world.insert(export.root, Hidden);
+    }
+    world.resource_mut::<State>().unwrap().export = Some(export.root);
     // Actions appear when they apply rather than resting as disabled chips.
     for (parent, offset, label, enabled, shown) in [
         (toolbar, 7, "Cancel", running, s_active),
@@ -1577,6 +2013,7 @@ fn cell_text(value: &serde_json::Value) -> String {
     }
 }
 fn render(world: &mut World, result: DataResult) {
+    world.resource_mut::<State>().unwrap().all_columns = result.columns.clone();
     let columns: Vec<String> = result.columns.into_iter().take(MAX_COLUMNS).collect();
     let rows = result
         .rows
@@ -2060,6 +2497,7 @@ fn sync_results(world: &mut World) {
         }
         if let Some(height) = world.get::<Rect>(result).map(|r| r.h)
             && height > 0.
+            && !world.has::<Hidden>(result)
         {
             // The table's header band takes 60pt of its declared height.
             let body = (height - 64.).clamp(80., 2000.);
@@ -2661,6 +3099,118 @@ mod tests {
         assert!(s.active.is_none(), "folding does not preview");
     }
 
+    #[test]
+    fn exports_keep_every_column_full_values_and_types() {
+        let columns = ["id", "note", "score", "extra"].map(String::from).to_vec();
+        let long = "x".repeat(150);
+        let rows: Vec<Row> = vec![
+            (
+                2,
+                vec![
+                    serde_json::json!(2),
+                    serde_json::json!("say \"hi\", then\nleave"),
+                    serde_json::Value::Null,
+                    serde_json::json!(long),
+                ],
+            ),
+            (
+                1,
+                vec![
+                    serde_json::json!(1),
+                    serde_json::json!("plain"),
+                    serde_json::json!(1.5),
+                ],
+            ),
+        ];
+        assert_eq!(
+            csv_text(&columns, &rows),
+            format!(
+                "id,note,score,extra\r\n2,\"say \"\"hi\"\", then\nleave\",,{long}\r\n1,plain,1.5,\r\n"
+            )
+        );
+        let json: serde_json::Value = serde_json::from_str(&json_text(&columns, &rows)).unwrap();
+        assert_eq!(json[0]["score"], serde_json::Value::Null);
+        assert_eq!(json[0]["extra"], serde_json::json!(long));
+        assert_eq!(json[1]["id"], serde_json::json!(1));
+        assert_eq!(json[1]["score"], serde_json::json!(1.5));
+    }
+
+    #[test]
+    fn a_failed_run_opens_messages_and_the_next_result_returns_to_the_grid() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        (s.pending, s.active) = (false, None);
+        set_sql(w, "SELECT nope");
+        action(w, &HostIntent::Command(BASE + 6));
+        let s = w.resource::<State>().unwrap();
+        let run = s.active.clone().expect("run started");
+        assert_eq!(s.log.len(), 1);
+        assert!(s.log[0].outcome.is_none() && s.log[0].what == "SELECT nope");
+        let message = "SQLite rejected the statement or exceeded a SQLite limit";
+        apply(
+            w,
+            Update::Result {
+                id: run,
+                objects: false,
+                value: Err(message.into()),
+            },
+        );
+        frame(&mut app);
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(s.showing_messages, "a failure did not open Messages");
+        assert!(w.has::<Hidden>(s.result) && !w.has::<Hidden>(s.messages));
+        assert_eq!(s.log[0].outcome, Some(Err(message.into())));
+        let export = s.export.unwrap();
+        assert!(w.has::<Hidden>(export), "Export shown without results");
+        let w = app.world_mut();
+        set_sql(w, "SELECT 1 AS one");
+        action(w, &HostIntent::Command(BASE + 6));
+        let run = w.resource::<State>().unwrap().active.clone().unwrap();
+        apply(
+            w,
+            Update::Result {
+                id: run,
+                objects: false,
+                value: Ok(DataResult {
+                    columns: vec!["one".into()],
+                    rows: vec![vec![serde_json::json!(1)]],
+                    truncated: false,
+                    elapsed_ms: 1,
+                }),
+            },
+        );
+        frame(&mut app);
+        let w = app.world();
+        let s = w.resource::<State>().unwrap();
+        assert!(!s.showing_messages && !w.has::<Hidden>(s.result));
+        assert_eq!(s.log.len(), 2);
+        assert_eq!(s.log[1].outcome, Some(Ok("1 row · 1 ms".into())));
+        assert!(!w.has::<Hidden>(export), "Export hidden with results");
+        assert_eq!(s.source, "results");
+        click(&mut app, export);
+        let w = app.world();
+        assert_eq!(
+            crate::menus::tests::labels(w),
+            ["Save as CSV…", "Save as JSON…"]
+        );
+        assert!(crate::menus::tests::fits(w));
+        // The Messages tab can be picked by hand, too.
+        let w = app.world_mut();
+        action(w, &HostIntent::Command(TAB + 1));
+        assert!(w.resource::<State>().unwrap().showing_messages);
+    }
+
     fn find(w: &World, parent: Entity, name: &str) -> Entity {
         children_of(w, parent)
             .into_iter()
@@ -2739,6 +3289,27 @@ mod visual {
         ];
         s.selected = Some(2);
         s.active = Some("run".into());
+        let entry = |run: &str, at: &str, what: &str, outcome: Result<&str, &str>| Message {
+            run: run.into(),
+            at: at.into(),
+            what: what.into(),
+            outcome: Some(outcome.map(Into::into).map_err(Into::into)),
+        };
+        s.log = vec![
+            entry(
+                "a",
+                "09:41:02",
+                "SELECT source, count(*) FROM signups GROUP BY source",
+                Ok("3 rows · 2 ms"),
+            ),
+            entry(
+                "b",
+                "09:41:37",
+                "SELECT * FROM signup",
+                Err("SQLite rejected the statement or exceeded a SQLite limit"),
+            ),
+            entry("run", "09:42:10", "Preview signups", Ok("24 rows · 3 ms")),
+        ];
         s.expanded.insert("signups".into());
         s.described.insert(
             "signups".into(),
@@ -2804,6 +3375,28 @@ mod visual {
                 dark,
             );
         }
+        let mut app = crate::ui::app();
+        populated(&mut app);
+        let w = app.world_mut();
+        redraw_messages(w);
+        show_messages(w, true);
+        crate::ui::visual_tests::render_sized_as(&mut app, "native-data-messages", 1280, 860, true);
+        let export = app.world().resource::<State>().unwrap().export.unwrap();
+        let at = crate::menus::tests::middle(app.world(), export);
+        let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        (p.position, p.press_at, p.button) = (at, Some(at), PointerButton::Left);
+        (p.down, p.pressed) = (true, true);
+        app.update();
+        let p = &mut app.world_mut().resource_mut::<Input>().unwrap().pointer;
+        (p.down, p.pressed, p.released, p.press_at) = (false, false, true, None);
+        app.update();
+        app.world_mut()
+            .resource_mut::<Input>()
+            .unwrap()
+            .pointer
+            .released = false;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::ui::visual_tests::render_sized_as(&mut app, "native-data-export", 1280, 860, true);
         let mut app = crate::ui::app();
         app.update();
         crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
