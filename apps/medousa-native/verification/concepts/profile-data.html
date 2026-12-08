@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Profile concept: just the data</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #0f1115; --surface: #15171c; --raised: #1b1e24; --line: #262a32; --grid: #23262d;
+    --text: #eceef2; --text-2: #9aa0ab; --text-3: #6c727d; --accent: #9a6bff; --accent-soft: rgba(154,107,255,.16);
+    --stab: #338ced; --fric: #e76624; --logic: #00a888; --auto: #d28e05; --psi: #9887ef;
+    --trust: #338ced; --track: #262a32;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --page: #f4f5f7; --surface: #ffffff; --raised: #f7f8fa; --line: #e4e6ea; --grid: #eceef1;
+    --text: #17191d; --text-2: #5d636d; --text-3: #8a9099; --accent: #6a4ce2; --accent-soft: rgba(106,76,226,.10);
+    --stab: #257de0; --fric: #f47230; --logic: #00b894; --auto: #f2a600; --psi: #6a4ce2;
+    --trust: #257de0; --track: #e9ebee;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); font: 13px/1.45 -apple-system, "Inter", system-ui, sans-serif; }
+  .app { display: grid; grid-template-columns: 64px 1fr; min-height: 100vh; }
+  .rail { background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 16px 0; gap: 14px; }
+  .rail i { width: 20px; height: 20px; border-radius: 6px; background: var(--track); display: block; }
+  .rail .me { margin-top: auto; width: 32px; height: 32px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--accent); }
+  main { padding: 28px 36px 48px; max-width: 1240px; }
+
+  header { display: flex; align-items: center; gap: 16px; }
+  .avatar { width: 52px; height: 52px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-weight: 700; font-size: 18px; }
+  h1 { font-size: 22px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+  .sub { color: var(--text-2); }
+  header .actions { margin-left: auto; display: flex; gap: 8px; }
+  button { white-space: nowrap; font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--text-3); }
+  button.on { background: var(--text); color: var(--surface); border-color: var(--text); }
+
+  .tell { margin: 18px 0 22px; display: flex; gap: 8px; }
+  .tell input { flex: 1; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+  .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .tile b { display: block; font-size: 26px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .tile span { color: var(--text-2); }
+
+  .grid { display: grid; grid-template-columns: 340px 1fr; gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+  .card .hint { color: var(--text-3); font-size: 12px; margin-bottom: 12px; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+
+  /* What Medousa knows */
+  .group-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-3); margin: 14px 0 6px; }
+  .group-title:first-of-type { margin-top: 4px; }
+  .row { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 7px 8px; margin: 0 -8px; border-radius: 8px; cursor: pointer; }
+  .row:hover { background: var(--raised); }
+  .row .name { font-weight: 550; }
+  .row .meta { color: var(--text-2); font-size: 12px; }
+  .meter { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .meter .bar { width: 64px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+  .meter .bar > div { height: 100%; background: var(--trust); border-radius: 3px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 6px 0; border-top: 1px solid var(--grid); }
+  .kv:first-of-type { border-top: 0; }
+  .kv .k { color: var(--text-2); }
+  .fact { padding: 6px 0; border-top: 1px solid var(--grid); }
+
+  /* Overall feelings */
+  .feel { display: grid; grid-template-columns: 92px 1fr 40px; align-items: center; gap: 10px; padding: 5px 0; }
+  .feel .label { display: flex; align-items: center; gap: 8px; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .feel .track { height: 10px; background: var(--track); border-radius: 4px; position: relative; }
+  .feel .fill { position: absolute; inset: 0 auto 0 0; border-radius: 4px; }
+  .feel .v { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+
+  /* Timeline */
+  .toolbar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+  .toolbar .legend { margin-left: auto; display: flex; gap: 14px; color: var(--text-2); font-size: 12px; }
+  .toolbar .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .seg { display: inline-flex; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
+  .seg button { border: 0; background: transparent; padding: 4px 10px; border-radius: 6px; color: var(--text-2); }
+  .seg button.on { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
+  svg { display: block; width: 100%; user-select: none; }
+  svg text { font: 11px -apple-system, Inter, system-ui, sans-serif; fill: var(--text-3); }
+  svg .lane-label { fill: var(--text-2); font-size: 12px; }
+  svg .session-label { fill: var(--text-2); font-size: 11.5px; font-weight: 550; }
+  .plot { cursor: grab; }
+  .plot.dragging { cursor: grabbing; }
+  .tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; box-shadow: 0 6px 24px rgba(0,0,0,.25); font-size: 12px; display: none; max-width: 260px; }
+  .tip b { display: block; font-weight: 600; margin-bottom: 2px; }
+
+  /* Memory detail */
+  .detail h3 { font-size: 15px; margin: 2px 0 4px; font-weight: 600; }
+  .detail .when { color: var(--text-2); font-size: 12px; }
+  .detail p { color: var(--text); margin: 10px 0 12px; }
+  .tags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tags span { background: var(--raised); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 11.5px; color: var(--text-2); }
+  .table-toggle { color: var(--text-2); background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px; font-size: 12px; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  th, td { text-align: left; padding: 5px 6px; border-top: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
+  th { color: var(--text-3); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="rail"><i></i><i></i><i></i><i></i><i></i><i></i><div class="me">DV</div><i></i></nav>
+  <main>
+    <header>
+      <div class="avatar">DV</div>
+      <div><h1>Dee Vaz</h1><div class="sub">What Medousa knows about you on this workshop</div></div>
+      <div class="actions"><button id="theme">Light</button><button>Switch profile</button><button>Export…</button></div>
+    </header>
+    <div class="tell"><input placeholder="Tell Medousa something about you…  e.g. “Sam is my manager”"><button>Remember</button></div>
+
+    <div class="tiles">
+      <div class="tile"><b>3</b><span>People</span></div>
+      <div class="tile"><b>3</b><span>Preferences</span></div>
+      <div class="tile"><b>2</b><span>Facts</span></div>
+      <div class="tile"><b id="mem-count">0</b><span id="mem-sub">Memories</span></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>What Medousa knows</h2>
+        <div class="hint">Select anything to correct it</div>
+        <div class="group-title">People · how much Medousa trusts it</div>
+        <div id="people"></div>
+        <div class="group-title">Preferences</div>
+        <div id="prefs"></div>
+        <div class="group-title">Facts</div>
+        <div id="facts"></div>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="toolbar">
+            <div><h2>Memories over time</h2><div class="hint" style="margin:0">Each dot is a memory, in the row for how it felt most. Scroll or pinch to zoom, drag to move.</div></div>
+          </div>
+          <div class="toolbar">
+            <div class="seg" id="ranges"><button data-days="7">Week</button><button data-days="30" class="on">Month</button><button data-days="90">3 months</button></div>
+            <button id="fit">Fit all</button>
+            <div class="legend" id="legend"></div>
+          </div>
+          <svg id="chart" height="300"></svg>
+        </div>
+
+        <div class="two">
+          <div class="card">
+            <h2 id="overall-title">Overall, your memories felt</h2>
+            <div class="hint" id="overall-hint">Average of every memory in view</div>
+            <div id="overall"></div>
+            <button class="table-toggle" id="table-btn">Show as table</button>
+            <div id="table"></div>
+          </div>
+          <div class="card detail" id="detail"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const FEEL = [
+  { key: "stab", name: "Stability" },
+  { key: "fric", name: "Friction" },
+  { key: "logic", name: "Logic" },
+  { key: "auto", name: "Autonomy" },
+  { key: "psi", name: "ψ" },
+];
+const css = k => getComputedStyle(document.documentElement).getPropertyValue("--" + k).trim();
+const DAY = 864e5, NOW = new Date("2026-12-06T18:00:00").getTime();
+
+// ---- sample data ----
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+const r = rng(42);
+const SESSIONS = [
+  { name: "Planning the launch", daysAgo: 0.3, n: 6, lean: [0.7, 0.2, 0.8, 0.5, 0.6] },
+  { name: "Rust refactor", daysAgo: 1.2, n: 4, lean: [0.5, 0.3, 0.6, 0.8, 0.5] },
+  { name: "Hard feedback", daysAgo: 3.4, n: 5, lean: [0.3, 0.85, 0.5, 0.4, 0.9] },
+  { name: "Late-night ideas", daysAgo: 8, n: 3, lean: [0.4, 0.2, 0.4, 0.5, 1.6] },
+  { name: "Onboarding Sam", daysAgo: 16, n: 3, lean: [0.85, 0.2, 0.5, 0.4, 0.6] },
+  { name: "Tax questions", daysAgo: 34, n: 2, lean: [0.5, 0.4, 0.9, 0.3, 0.4] },
+  { name: "First chat", daysAgo: 71, n: 1, lean: [0.8, 0.1, 0.4, 0.5, 0.5] },
+];
+const TITLES = ["Agreed the launch date", "Picked the pricing tier", "Worried about the deadline", "Split the crate in two", "Chose async over threads",
+  "Sam's review stung", "Asked for clearer goals", "Wrote down a strange idea", "Felt sure about the plan", "Set up Sam's laptop",
+  "Filed the extension", "Said hello", "Drafted the announcement", "Renamed the engine", "Took a walk instead", "Wanted more say"];
+const MEM = [];
+SESSIONS.forEach((s, si) => {
+  s.start = NOW - s.daysAgo * DAY - s.n * 25 * 60e3;
+  s.end = NOW - s.daysAgo * DAY;
+  for (let i = 0; i < s.n; i++) {
+    const p = s.lean.map(v => Math.max(0, Math.min(v > 1 ? 2.5 : 1, v + (r() - 0.5) * 0.5)));
+    // ψ runs past one; compare on a shared 0-1 footing to choose the row.
+    const norm = p.map((v, k) => k === 4 ? Math.min(1, v / 2.5) : v);
+    const top = norm.indexOf(Math.max(...norm));
+    MEM.push({ id: MEM.length, session: si, t: s.start + (i + 0.5) * (s.end - s.start) / s.n, p, norm, top,
+      title: TITLES[(si * 3 + i) % TITLES.length], tags: ["chat", s.name.split(" ")[0].toLowerCase()] });
+  }
+});
+document.getElementById("mem-count").textContent = MEM.length;
+document.getElementById("mem-sub").textContent = `Memories from ${SESSIONS.length} sessions`;
+
+// ---- what Medousa knows ----
+const PEOPLE = [["Sam", "Manager · at Acme", 0.82], ["Alex", "Friend", 0.64], ["Mentor", "Connection to no one listed", 0.35]];
+document.getElementById("people").innerHTML = PEOPLE.map(([n, m, t]) =>
+  `<div class="row"><div><div class="name">${n}</div><div class="meta">${m}</div></div>
+   <div class="meter" title="Trust ${Math.round(t * 100)}%"><div class="bar"><div style="width:${t * 100}%"></div></div>${Math.round(t * 100)}%</div></div>`).join("");
+document.getElementById("prefs").innerHTML = [["Timezone", "Europe/Lisbon"], ["Call me", "Dee"], ["Reply length", "Short"]]
+  .map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span>${v}</span></div>`).join("");
+document.getElementById("facts").innerHTML = ["Allergic to cilantro", "Works in Lisbon"].map(f => `<div class="fact">${f}</div>`).join("");
+document.getElementById("legend").innerHTML = FEEL.map(f => `<span><i class="swatch" style="background:var(--${f.key})"></i>${f.name}</span>`).join("");
+
+// ---- the timeline: a camera over time ----
+const svg = document.getElementById("chart"), tip = document.getElementById("tip");
+const M = { l: 92, r: 16, t: 30, b: 26 }, LANE = 46;
+let view = [NOW - 30 * DAY, NOW + 1 * DAY], selected = MEM[0].id, anim = null;
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const width = () => svg.clientWidth;
+const x = t => M.l + (t - view[0]) / (view[1] - view[0]) * (width() - M.l - M.r);
+const tAt = px => view[0] + (px - M.l) / (width() - M.l - M.r) * (view[1] - view[0]);
+const laneY = k => M.t + k * LANE + LANE / 2;
+
+function ticks() {
+  const span = view[1] - view[0], out = [];
+  const step = span > 60 * DAY ? 14 * DAY : span > 20 * DAY ? 7 * DAY : span > 4 * DAY ? DAY : span > DAY ? 6 * 3600e3 : 3600e3;
+  const fmt = step >= DAY ? { month: "short", day: "numeric" } : { hour: "numeric" };
+  let t = Math.ceil(view[0] / step) * step;
+  for (; t < view[1]; t += step) out.push([t, new Date(t).toLocaleString("en", fmt)]);
+  return out;
+}
+function draw() {
+  const w = width(), h = M.t + FEEL.length * LANE + M.b;
+  svg.setAttribute("height", h);
+  let s = `<defs><clipPath id="clip"><rect x="${M.l}" y="0" width="${w - M.l - M.r}" height="${h}"/></clipPath></defs>`;
+  // Lanes: recessive grid, labels in text ink with a colour key beside them.
+  FEEL.forEach((f, k) => {
+    const y = laneY(k);
+    s += `<line x1="${M.l}" x2="${w - M.r}" y1="${y}" y2="${y}" stroke="${css("grid")}"/>`;
+    s += `<rect x="8" y="${y - 5}" width="10" height="10" rx="3" fill="${css(f.key)}"/>`;
+    s += `<text class="lane-label" x="26" y="${y + 4}">${f.name}</text>`;
+  });
+  s += `<g clip-path="url(#clip)">`;
+  ticks().forEach(([t, l]) => {
+    s += `<line x1="${x(t)}" x2="${x(t)}" y1="${M.t - 4}" y2="${h - M.b}" stroke="${css("grid")}" stroke-dasharray="2 4"/>`;
+    if (Math.abs(x(t) - x(NOW)) > 48) s += `<text x="${x(t) + 4}" y="${h - 8}">${l}</text>`;
+  });
+  // "Now" marker.
+  s += `<line x1="${x(NOW)}" x2="${x(NOW)}" y1="${M.t - 6}" y2="${h - M.b}" stroke="${css("text-3")}"/>`;
+  s += `<text x="${x(NOW) - 4}" y="${h - 8}" text-anchor="end" style="fill:var(--text-2)">Now</text>`;
+  // Sessions: a soft band each, named when there's room.
+  SESSIONS.forEach((se, i) => {
+    const a = x(se.start), b = Math.max(x(se.end), a + 3);
+    s += `<rect x="${a - 4}" y="${M.t - 4}" width="${b - a + 8}" height="${FEEL.length * LANE + 4}" rx="6" fill="${css("text")}" opacity="0.025"/>`;
+    const room = (i === 0 ? w - M.r : x(SESSIONS[i - 1].start)) - a;
+    if (room > se.name.length * 6.6 + 10 && a > M.l) s += `<text class="session-label" x="${a}" y="${M.t - 10}">${se.name}</text>`;
+  });
+  // Memories: dots, ringed in the surface so overlaps stay readable.
+  MEM.forEach(m => {
+    const cx = x(m.t), cy = laneY(m.top), on = m.id === selected;
+    s += `<circle data-id="${m.id}" cx="${cx}" cy="${cy}" r="${on ? 7 : 5}" fill="${css(FEEL[m.top].key)}" stroke="${css("surface")}" stroke-width="2"/>`;
+    if (on) s += `<circle cx="${cx}" cy="${cy}" r="11" fill="none" stroke="${css("text")}" stroke-width="1.5"/>`;
+  });
+  s += `</g>`;
+  s += `<rect class="plot" id="hit" x="${M.l}" y="0" width="${w - M.l - M.r}" height="${h}" fill="transparent"/>`;
+  svg.innerHTML = s;
+  overall();
+}
+
+// Glide the camera from one span of time to another.
+function glide(to) {
+  if (reduced) { view = to; draw(); return; }
+  const from = view.slice(), t0 = performance.now(), dur = 420;
+  cancelAnimationFrame(anim);
+  const step = now => {
+    const u = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - u, 3);
+    view = [from[0] + (to[0] - from[0]) * e, from[1] + (to[1] - from[1]) * e];
+    draw();
+    if (u < 1) anim = requestAnimationFrame(step);
+  };
+  anim = requestAnimationFrame(step);
+}
+function setRange(days) {
+  document.querySelectorAll("#ranges button").forEach(b => b.classList.toggle("on", +b.dataset.days === days));
+  glide([NOW - days * DAY, NOW + days * DAY * 0.03]);
+}
+document.querySelectorAll("#ranges button").forEach(b => b.onclick = () => setRange(+b.dataset.days));
+document.getElementById("fit").onclick = () => {
+  document.querySelectorAll("#ranges button").forEach(b => b.classList.remove("on"));
+  const lo = Math.min(...MEM.map(m => m.t)), hi = NOW, pad = (hi - lo) * 0.05;
+  glide([lo - pad, hi + pad]);
+};
+
+// Pointer: wheel zooms about the pointer, drag pans, hover names, click selects.
+svg.addEventListener("wheel", e => {
+  e.preventDefault();
+  const at = tAt(e.offsetX), k = Math.exp((e.ctrlKey ? e.deltaY * 3 : e.deltaY) * 0.0015);
+  const span = Math.min(400 * DAY, Math.max(3600e3, (view[1] - view[0]) * k));
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey) {
+    const d = e.deltaX / (width() - M.l - M.r) * (view[1] - view[0]);
+    view = [view[0] + d, view[1] + d];
+  } else {
+    const u = (at - view[0]) / (view[1] - view[0]);
+    view = [at - u * span, at + (1 - u) * span];
+  }
+  document.querySelectorAll("#ranges button").forEach(b => b.classList.remove("on"));
+  draw();
+}, { passive: false });
+let drag = null;
+svg.addEventListener("pointerdown", e => { drag = { x: e.clientX, v: view.slice(), moved: false }; svg.setPointerCapture(e.pointerId); });
+svg.addEventListener("pointermove", e => {
+  if (drag) {
+    const dx = e.clientX - drag.x;
+    if (Math.abs(dx) > 3) drag.moved = true;
+    if (drag.moved) {
+      const d = dx / (width() - M.l - M.r) * (drag.v[1] - drag.v[0]);
+      view = [drag.v[0] - d, drag.v[1] - d]; draw(); svg.querySelector("#hit")?.classList.add("dragging");
+      tip.style.display = "none"; return;
+    }
+  }
+  const m = nearest(e);
+  if (!m) { tip.style.display = "none"; return; }
+  const se = SESSIONS[m.session];
+  tip.innerHTML = `<b>${m.title}</b>${se.name} · ${when(m.t)}<br>Felt mostly ${FEEL[m.top].name.toLowerCase()} (${m.p[m.top].toFixed(2)})`;
+  tip.style.display = "block"; tip.style.left = e.clientX + 14 + "px"; tip.style.top = e.clientY + 14 + "px";
+});
+svg.addEventListener("pointerup", e => {
+  if (drag && !drag.moved) { const m = nearest(e); if (m) { selected = m.id; draw(); detail(); } }
+  drag = null;
+});
+svg.addEventListener("pointerleave", () => tip.style.display = "none");
+function nearest(e) {
+  const rect = svg.getBoundingClientRect(), px = e.clientX - rect.left, py = e.clientY - rect.top;
+  let best = null, bd = 14;
+  MEM.forEach(m => { const d = Math.hypot(x(m.t) - px, laneY(m.top) - py); if (d < bd) { bd = d; best = m; } });
+  return best;
+}
+function when(t) {
+  const d = (NOW - t) / DAY;
+  const day = d < 1 ? "Today" : d < 2 ? "Yesterday" : `${Math.floor(d)} days ago`;
+  return `${day} · ${new Date(t).toLocaleTimeString("en", { hour: "numeric", minute: "2-digit" })}`;
+}
+
+// ---- overall: average posture of what's in view ----
+let tableOpen = false;
+function overall() {
+  const seen = MEM.filter(m => m.t >= view[0] && m.t <= view[1]);
+  document.getElementById("overall-hint").textContent = `Average of the ${seen.length} ${seen.length === 1 ? "memory" : "memories"} in view`;
+  const avg = FEEL.map((_, k) => seen.length ? seen.reduce((a, m) => a + m.norm[k], 0) / seen.length : 0);
+  document.getElementById("overall").innerHTML = FEEL.map((f, k) =>
+    `<div class="feel"><div class="label"><i class="swatch" style="background:var(--${f.key})"></i>${f.name}</div>
+     <div class="track"><div class="fill" style="width:${avg[k] * 100}%;background:var(--${f.key})"></div></div>
+     <div class="v">${avg[k].toFixed(2)}</div></div>`).join("");
+  document.getElementById("table").innerHTML = tableOpen ? `<table><tr><th>Memory</th>${FEEL.map(f => `<th>${f.name}</th>`).join("")}</tr>${
+    seen.map(m => `<tr><td>${m.title}</td>${m.p.map(v => `<td>${v.toFixed(2)}</td>`).join("")}</tr>`).join("")}</table>` : "";
+}
+document.getElementById("table-btn").onclick = e => { tableOpen = !tableOpen; e.target.textContent = tableOpen ? "Hide table" : "Show as table"; overall(); };
+
+// ---- the selected memory ----
+function detail() {
+  const m = MEM[selected], se = SESSIONS[m.session];
+  document.getElementById("detail").innerHTML = `
+    <div class="when">${se.name} · ${when(m.t)}</div>
+    <h3>${m.title}</h3>
+    <p>A short summary of what was said and decided, as Medousa saved it.</p>
+    <div class="tags">${m.tags.map(t => `<span>${t}</span>`).join("")}</div>
+    <div class="hint" style="margin-bottom:6px">How it felt</div>
+    ${FEEL.map((f, k) => `<div class="feel"><div class="label"><i class="swatch" style="background:var(--${f.key})"></i>${f.name}</div>
+      <div class="track"><div class="fill" style="width:${m.norm[k] * 100}%;background:var(--${f.key})"></div></div>
+      <div class="v">${m.p[k].toFixed(2)}</div></div>`).join("")}`;
+}
+
+document.getElementById("theme").onclick = e => {
+  const light = document.documentElement.dataset.theme === "dark";
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  e.target.textContent = light ? "Dark" : "Light";
+  draw();
+};
+addEventListener("resize", draw);
+draw(); detail();
+</script>
+</body>
+</html>
