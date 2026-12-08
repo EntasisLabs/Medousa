@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Profile concept: deep water</title>
+<style>
+  body { margin: 0; background: #0b0d12; color: #e8e6ef; font: 13px -apple-system, "Inter", system-ui, sans-serif; }
+  .frame { width: 1280px; margin: 28px auto 8px; }
+  .frame h2 { font-size: 13px; font-weight: 600; color: #9a97a8; margin: 0 0 10px 4px; letter-spacing: .02em; }
+  canvas { display: block; width: 1280px; height: 720px; border-radius: 14px; }
+  p.note { width: 1280px; margin: 6px auto 0; color: #8a8798; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="frame"><h2>1 · You: your bell near the surface, the people and things Medousa knows held in its light</h2><canvas id="you" width="2560" height="1440"></canvas></div>
+<p class="note">Depth is time. The gauge on the right replaces the timeline strip; recent sessions wait just below.</p>
+<div class="frame"><h2>2 · All sessions: the camera dives; older sessions hang deeper, memories glow along their tentacles</h2><canvas id="sessions" width="2560" height="1440"></canvas></div>
+<p class="note">Memory colour is how it felt (blue stability, red friction, yellow logic, green autonomy, violet ψ). With a Felt filter on, only matching beads keep glowing.</p>
+<div class="frame"><h2>3 · Light appearance: sunlit shallows</h2><canvas id="light" width="2560" height="1440"></canvas></div>
+<script>
+const W = 1280, H = 720;
+const HUE = { stab: "#62b0ee", fric: "#ee7378", logic: "#f0cb6a", auto: "#71d495", psi: "#b394ff" };
+const ACCENT = "#9a6bff";
+
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+function rgba(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+function mix(a, b, t) {
+  const p = x => [parseInt(x.slice(1,3),16), parseInt(x.slice(3,5),16), parseInt(x.slice(5,7),16)];
+  const [A, B] = [p(a), p(b)];
+  return "#" + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- water ----------
+function water(g, top, mid, deep, light) {
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, top); grad.addColorStop(0.45, mid); grad.addColorStop(1, deep);
+  g.fillStyle = grad; g.fillRect(0, 0, W, H);
+  // Shafts of light from the surface, leaning slightly.
+  g.save(); g.globalCompositeOperation = light ? "soft-light" : "screen";
+  const r = rng(7);
+  for (let i = 0; i < 9; i++) {
+    const x = 80 + r() * (W - 160), w = 40 + r() * 120, lean = 120 + r() * 80;
+    const sg = g.createLinearGradient(0, 0, 0, H * 0.85);
+    sg.addColorStop(0, light ? "rgba(255,255,255,0.55)" : "rgba(140,220,240,0.10)");
+    sg.addColorStop(1, "rgba(140,220,240,0)");
+    g.fillStyle = sg; g.beginPath();
+    g.moveTo(x, 0); g.lineTo(x + w, 0); g.lineTo(x + w + lean, H * 0.85); g.lineTo(x + lean - w * 0.3, H * 0.85); g.closePath(); g.fill();
+  }
+  g.restore();
+  // Caustic ripples at the very top.
+  g.save(); g.globalAlpha = light ? 0.35 : 0.18; g.strokeStyle = light ? "#ffffff" : "#9fe7f5"; g.lineWidth = 1;
+  for (let k = 0; k < 26; k++) {
+    g.beginPath();
+    const y0 = 6 + k * 3.2;
+    for (let x = 0; x <= W; x += 8) {
+      const y = y0 + Math.sin(x * 0.021 + k * 1.7) * 3 + Math.sin(x * 0.047 + k) * 1.6;
+      x ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.globalAlpha = (light ? 0.35 : 0.18) * (1 - k / 26); g.stroke();
+  }
+  g.restore();
+}
+
+function snow(g, seed, light, n = 260) {
+  const r = rng(seed);
+  for (let i = 0; i < n; i++) {
+    const x = r() * W, y = r() * H, layer = r();
+    const s = 0.5 + layer * 1.6, a = (0.12 + layer * 0.4) * (light ? 0.6 : 1);
+    g.fillStyle = light ? `rgba(40,80,100,${a * 0.5})` : `rgba(200,235,245,${a})`;
+    g.beginPath(); g.ellipse(x, y, s, s * 1.4, 0.3, 0, Math.PI * 2); g.fill();
+  }
+}
+
+// ---------- a bell ----------
+// at: top-centre of dome; r: half-width; hue: body colour; t: phase.
+function bell(g, x, y, r, hue, o = {}) {
+  const { glow = 1, tentacles = 5, length = r * 3, beads = [], light = false, phase = 0, dim = 1, label, sub, labelSide = "right" } = o;
+  g.save(); g.globalAlpha = dim;
+  // Glow behind.
+  const halo = g.createRadialGradient(x, y + r * 0.5, 0, x, y + r * 0.5, r * 4.2);
+  halo.addColorStop(0, rgba(hue, (light ? 0.22 : 0.32) * glow)); halo.addColorStop(1, rgba(hue, 0));
+  g.fillStyle = halo; g.beginPath(); g.arc(x, y + r * 0.5, r * 4.2, 0, Math.PI * 2); g.fill();
+
+  const base = y + r * 1.05; // where the dome ends
+  // Tentacles: soft ribbons, each swaying a little differently.
+  const tips = [];
+  for (let i = 0; i < tentacles; i++) {
+    const u = tentacles === 1 ? 0.5 : i / (tentacles - 1);
+    const sx = x + (u - 0.5) * r * 1.5;
+    const len = length * (0.75 + 0.25 * Math.sin(i * 2.3 + phase));
+    const sway = Math.sin(i * 1.9 + phase) * r * 0.7;
+    const pts = [[sx, base], [sx + sway * 0.4, base + len * 0.35], [sx - sway * 0.5, base + len * 0.7], [sx + sway * 0.3, base + len]];
+    const tg = g.createLinearGradient(0, base, 0, base + len);
+    tg.addColorStop(0, rgba(hue, light ? 0.55 : 0.5)); tg.addColorStop(1, rgba(hue, 0));
+    g.strokeStyle = tg; g.lineWidth = Math.max(0.8, r * (i % 2 ? 0.05 : 0.08)); g.lineCap = "round";
+    g.beginPath(); g.moveTo(...pts[0]); g.bezierCurveTo(...pts[1], ...pts[2], ...pts[3]); g.stroke();
+    tips.push(pts);
+  }
+  // Oral arm down the middle, like the mark.
+  const ag = g.createLinearGradient(0, base, 0, base + length * 1.05);
+  ag.addColorStop(0, rgba(hue, 0.7)); ag.addColorStop(1, rgba(hue, 0));
+  g.fillStyle = ag; g.beginPath();
+  g.moveTo(x - r * 0.12, base); g.quadraticCurveTo(x - r * 0.05, base + length * 0.6, x, base + length * 1.05);
+  g.quadraticCurveTo(x + r * 0.05, base + length * 0.6, x + r * 0.12, base); g.fill();
+
+  // Dome.
+  g.beginPath();
+  g.moveTo(x - r, base);
+  g.bezierCurveTo(x - r, y + r * 0.1, x - r * 0.55, y - r * 0.02, x, y);
+  g.bezierCurveTo(x + r * 0.55, y - r * 0.02, x + r, y + r * 0.1, x + r, base);
+  // Scalloped rim.
+  const lobes = 6;
+  for (let i = lobes; i > 0; i--) {
+    const x0 = x + r - (2 * r * i) / lobes, x1 = x + r - (2 * r * (i - 0.5)) / lobes;
+    g.quadraticCurveTo(x + r - (2 * r * (lobes - i + 0.5)) / lobes, base + r * 0.16, x + r - (2 * r * (lobes - i + 1)) / lobes, base);
+  }
+  g.closePath();
+  const dg = g.createRadialGradient(x - r * 0.25, y + r * 0.25, r * 0.05, x, y + r * 0.5, r * 1.25);
+  dg.addColorStop(0, light ? mix(hue, "#ffffff", 0.75) : mix(hue, "#ffffff", 0.55));
+  dg.addColorStop(0.45, rgba(hue, 0.85));
+  dg.addColorStop(1, rgba(mix(hue, "#000000", light ? 0.1 : 0.35), light ? 0.55 : 0.45));
+  g.fillStyle = dg; g.fill();
+  // Rim light.
+  g.strokeStyle = light ? rgba(mix(hue, "#000000", 0.3), 0.35) : "rgba(255,255,255,0.35)";
+  g.lineWidth = Math.max(0.6, r * 0.03); g.stroke();
+  // Inner veins.
+  g.save(); g.clip(); g.strokeStyle = "rgba(255,255,255,0.18)"; g.lineWidth = Math.max(0.5, r * 0.02);
+  for (let i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(x + i * r * 0.18, y + r * 0.12); g.quadraticCurveTo(x + i * r * 0.42, y + r * 0.6, x + i * r * 0.36, base); g.stroke(); }
+  g.restore();
+
+  // Memories: glowing beads along the tentacles.
+  beads.forEach((b, i) => {
+    const t = tips[i % tips.length], along = 0.25 + 0.6 * ((Math.floor(i / tips.length) + 0.5) / Math.ceil(beads.length / tips.length));
+    const p = bez(t, along);
+    const br = b.r ?? Math.max(2, r * 0.13);
+    const on = b.on !== false;
+    const bg = g.createRadialGradient(p[0], p[1], 0, p[0], p[1], br * 4);
+    bg.addColorStop(0, rgba(b.c, on ? 0.6 : 0.08)); bg.addColorStop(1, rgba(b.c, 0));
+    g.fillStyle = bg; g.beginPath(); g.arc(p[0], p[1], br * 4, 0, Math.PI * 2); g.fill();
+    g.fillStyle = on ? mix(b.c, "#ffffff", 0.35) : rgba(b.c, 0.25);
+    g.beginPath(); g.arc(p[0], p[1], br, 0, Math.PI * 2); g.fill();
+    if (b.label) text(g, b.label, p[0] + br + 8, p[1] + 4, 11.5, light ? "#33404a" : "rgba(232,240,245,0.8)", 500);
+  });
+
+  if (label) {
+    const lx = labelSide === "right" ? x + r + 14 : x - r - 14;
+    g.textAlign = labelSide === "right" ? "left" : "right";
+    text(g, label, lx, y + r * 0.55, 13, light ? "#14222b" : "#f2f4f8", 600);
+    if (sub) text(g, sub, lx, y + r * 0.55 + 17, 11.5, light ? "#4f6570" : "rgba(200,220,230,0.65)", 400);
+    g.textAlign = "left";
+  }
+  g.restore();
+}
+function bez(p, t) {
+  const u = 1 - t;
+  return [0, 1].map(k => u*u*u*p[0][k] + 3*u*u*t*p[1][k] + 3*u*t*t*p[2][k] + t*t*t*p[3][k]);
+}
+function text(g, s, x, y, size, color, weight = 500) {
+  g.font = `${weight} ${size}px -apple-system, Inter, system-ui, sans-serif`; g.fillStyle = color; g.fillText(s, x, y);
+}
+function mote(g, x, y, r, c, label, light, sub) {
+  const gg = g.createRadialGradient(x, y, 0, x, y, r * 5);
+  gg.addColorStop(0, rgba(c, light ? 0.35 : 0.5)); gg.addColorStop(1, rgba(c, 0));
+  g.fillStyle = gg; g.beginPath(); g.arc(x, y, r * 5, 0, Math.PI * 2); g.fill();
+  const core = g.createRadialGradient(x - r * 0.3, y - r * 0.3, 0, x, y, r);
+  core.addColorStop(0, mix(c, "#ffffff", 0.6)); core.addColorStop(1, c);
+  g.fillStyle = core; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  if (label) {
+    text(g, label, x + r + 8, y + 4, 12, light ? "#1d2b33" : "rgba(240,244,248,0.92)", 500);
+    if (sub) text(g, sub, x + r + 8, y + 19, 10.5, light ? "#5b707a" : "rgba(190,210,220,0.55)", 400);
+  }
+}
+
+// ---------- chrome: glass bar and depth gauge ----------
+function glass(g, x, y, w, h, light) {
+  g.save();
+  g.fillStyle = light ? "rgba(255,255,255,0.62)" : "rgba(18,30,40,0.48)";
+  g.strokeStyle = light ? "rgba(20,50,70,0.10)" : "rgba(170,230,245,0.12)";
+  g.beginPath(); g.roundRect(x, y, w, h, 12); g.fill(); g.stroke(); g.restore();
+}
+function bar(g, active, light, hint) {
+  glass(g, 14, 14, W - 28, 44, light);
+  const items = ["You", "All sessions", "Session", "Memory"];
+  let x = 24;
+  g.font = "500 12.5px -apple-system, Inter, system-ui";
+  items.forEach((s, i) => {
+    const w = g.measureText(s).width + 28;
+    if (i === active) {
+      g.fillStyle = light ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.12)";
+      g.beginPath(); g.roundRect(x, 22, w, 28, 8); g.fill();
+    }
+    text(g, s, x + 14, 40, 12.5, i === active ? (light ? "#0f1c24" : "#ffffff") : (light ? "#51656f" : "rgba(220,232,240,0.6)"), i === active ? 600 : 500);
+    x += w + 2;
+  });
+  text(g, hint, x + 16, 40, 12, light ? "#5b707a" : "rgba(200,220,230,0.55)", 400);
+  // Felt as a real control.
+  const fx = W - 140;
+  g.fillStyle = light ? "rgba(255,255,255,0.8)" : "rgba(255,255,255,0.07)";
+  g.beginPath(); g.roundRect(fx, 22, 112, 28, 8); g.fill();
+  [HUE.stab, HUE.fric, HUE.logic, HUE.auto, HUE.psi].forEach((c, i) => { g.fillStyle = c; g.beginPath(); g.arc(fx + 14 + i * 7, 36, 3, 0, Math.PI * 2); g.fill(); });
+  text(g, "Felt: any", fx + 54, 40, 12, light ? "#1d2b33" : "rgba(235,242,246,0.85)", 500);
+}
+// Depth gauge: time down the right edge. marks: [{y, label}], dots: [{y, c, on}]
+function gauge(g, marks, dots, view, light) {
+  const x = W - 34;
+  glass(g, x - 18, 70, 36, H - 84, light);
+  g.strokeStyle = light ? "rgba(20,50,70,0.18)" : "rgba(180,230,245,0.18)"; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(x, 84); g.lineTo(x, H - 26); g.stroke();
+  // What the camera sees.
+  g.fillStyle = light ? "rgba(20,60,80,0.08)" : "rgba(160,230,250,0.08)";
+  g.beginPath(); g.roundRect(x - 12, view[0], 24, view[1] - view[0], 6); g.fill();
+  marks.forEach(m => {
+    g.textAlign = "right"; text(g, m.label, x - 26, m.y + 4, 10.5, light ? "#5b707a" : "rgba(190,215,228,0.55)", 500); g.textAlign = "left";
+    g.beginPath(); g.moveTo(x - 5, m.y); g.lineTo(x + 5, m.y); g.stroke();
+  });
+  dots.forEach(d => { g.fillStyle = d.c; g.beginPath(); g.arc(x, d.y, d.on ? 4 : 2.6, 0, Math.PI * 2); g.fill(); if (d.on) { g.strokeStyle = light ? "#1d2b33" : "#fff"; g.lineWidth = 1.2; g.beginPath(); g.arc(x, d.y, 7, 0, Math.PI * 2); g.stroke(); } });
+}
+function vignette(g, light) {
+  const v = g.createRadialGradient(W / 2, H * 0.42, H * 0.3, W / 2, H * 0.5, H * 0.95);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, light ? "rgba(30,70,90,0.10)" : "rgba(0,0,6,0.55)");
+  g.fillStyle = v; g.fillRect(0, 0, W, H);
+}
+function ctx(id) { const c = document.getElementById(id), g = c.getContext("2d"); g.scale(2, 2); return g; }
+
+// ---------- frame 1: You ----------
+(() => {
+  const g = ctx("you");
+  water(g, "#164a5c", "#0b2234", "#04070f", false);
+  snow(g, 3, false);
+  // Sessions waiting below, soft and out of focus.
+  g.save(); g.filter = "blur(2.5px)";
+  bell(g, 300, 560, 22, mix(HUE.stab, HUE.logic, 0.4), { tentacles: 4, length: 70, phase: 1, dim: 0.55, beads: [{c: HUE.stab}, {c: HUE.logic}, {c: HUE.stab}] });
+  bell(g, 960, 610, 16, mix(HUE.auto, HUE.stab, 0.5), { tentacles: 3, length: 50, phase: 2, dim: 0.45, beads: [{c: HUE.auto}, {c: HUE.stab}] });
+  bell(g, 640, 660, 12, HUE.fric, { tentacles: 3, length: 40, phase: 4, dim: 0.35 });
+  g.restore();
+  // Your bell.
+  const cx = 640, cy = 210;
+  bell(g, cx, cy, 58, ACCENT, { tentacles: 5, length: 170, phase: 0.6, glow: 1.4 });
+  g.textAlign = "center"; text(g, "Dee Vaz", cx, cy - 26, 15, "#ffffff", 650);
+  text(g, "3 people · 3 preferences · 2 facts", cx, cy - 9, 11, "rgba(210,225,235,0.6)", 400); g.textAlign = "left";
+  // What Medousa knows, held in your light: no lines, nearness is trust.
+  mote(g, 470, 250, 6, "#f080b0", "Sam", false, "Manager · Acme");
+  mote(g, 800, 225, 6, "#f080b0", "Alex", false, "Friend");
+  mote(g, 760, 360, 5, "#c49bff", "Mentor", false, "Connection");
+  mote(g, 520, 380, 3.5, HUE.logic, "Allergic to cilantro", false);
+  mote(g, 860, 300, 3.5, HUE.logic, "Works in Lisbon", false);
+  mote(g, 420, 160, 3, HUE.auto, "Timezone · Europe/Lisbon", false);
+  mote(g, 850, 150, 3, HUE.auto, "Short answers", false);
+  mote(g, 395, 330, 3, HUE.auto, "Call me Dee", false);
+  vignette(g, false);
+  bar(g, 0, false, "Drag to drift, scroll to dive");
+  gauge(g, [{ y: 120, label: "Now" }, { y: 260, label: "This week" }, { y: 430, label: "Last month" }, { y: 620, label: "Earlier" }],
+    [{ y: 150, c: HUE.stab }, { y: 230, c: HUE.auto }, { y: 300, c: HUE.fric }, { y: 470, c: HUE.logic }, { y: 560, c: HUE.stab }],
+    [84, 230], false);
+  // Rail avatar preview, bottom-left.
+  glass(g, 14, H - 92, 78, 78, false);
+  bell(g, 53, H - 72, 15, ACCENT, { tentacles: 4, length: 26, phase: 0.6, glow: 1 });
+  g.textAlign = "center"; text(g, "DV", 53, H - 56, 10, "#fff", 700); text(g, "rail avatar", 53, H - 20, 9.5, "rgba(200,220,230,0.5)", 500); g.textAlign = "left";
+})();
+
+// ---------- frame 2: All sessions ----------
+(() => {
+  const g = ctx("sessions");
+  water(g, "#0f3446", "#081a29", "#02040a", false);
+  snow(g, 11, false, 320);
+  // You, now small near the surface.
+  bell(g, 640, 82, 18, ACCENT, { tentacles: 4, length: 46, phase: 0.6, dim: 0.9, label: "You", labelSide: "right" });
+  const S = [
+    { x: 330, y: 190, r: 30, c: mix(HUE.stab, HUE.logic, 0.35), label: "Planning the launch", sub: "Today · 6 memories",
+      beads: [HUE.stab, HUE.logic, HUE.stab, HUE.logic, HUE.auto, HUE.stab] },
+    { x: 860, y: 215, r: 22, c: mix(HUE.auto, HUE.stab, 0.4), label: "Rust refactor", sub: "Yesterday · 4 memories",
+      beads: [HUE.auto, HUE.stab, HUE.auto, HUE.logic] },
+    { x: 560, y: 345, r: 26, c: mix(HUE.fric, HUE.logic, 0.3), label: "Hard feedback", sub: "3 days ago · 5 memories",
+      beads: [HUE.fric, HUE.fric, HUE.logic, HUE.psi, HUE.fric] },
+    { x: 1010, y: 420, r: 16, c: HUE.psi, label: "Late-night ideas", sub: "Last week · 3 memories", beads: [HUE.psi, HUE.psi, HUE.auto] },
+    { x: 220, y: 470, r: 18, c: mix(HUE.stab, HUE.auto, 0.5), label: "Onboarding Sam", sub: "2 weeks ago · 3 memories", beads: [HUE.stab, HUE.auto, HUE.stab] },
+    { x: 720, y: 560, r: 13, c: HUE.logic, label: "Tax questions", sub: "Last month · 2 memories", beads: [HUE.logic, HUE.logic] },
+    { x: 420, y: 620, r: 11, c: HUE.stab, label: "First chat", sub: "2 months ago", beads: [HUE.stab] },
+  ];
+  S.forEach((s, i) => {
+    const depth = (s.y - 150) / 520; // deeper is dimmer and softer
+    g.save(); if (depth > 0.55) g.filter = `blur(${(depth - 0.55) * 3}px)`;
+    bell(g, s.x, s.y, s.r, s.c, {
+      tentacles: Math.min(5, Math.max(2, s.beads.length)), length: s.r * 3.4, phase: i * 1.3, dim: 1 - depth * 0.45,
+      beads: s.beads.map(c => ({ c })), label: s.label, sub: s.sub,
+    });
+    g.restore();
+  });
+  vignette(g, false);
+  bar(g, 1, false, "7 sessions · deeper is older");
+  gauge(g, [{ y: 110, label: "Now" }, { y: 260, label: "This week" }, { y: 430, label: "Last month" }, { y: 620, label: "Earlier" }],
+    [{ y: 190, c: S[0].c, on: true }, { y: 215, c: S[1].c }, { y: 345, c: S[2].c }, { y: 420, c: S[3].c }, { y: 470, c: S[4].c }, { y: 560, c: S[5].c }, { y: 620, c: S[6].c }],
+    [84, H - 26], false);
+})();
+
+// ---------- frame 3: light ----------
+(() => {
+  const g = ctx("light");
+  water(g, "#d9f1f4", "#a9d6df", "#5d93a6", true);
+  snow(g, 5, true, 160);
+  g.save(); g.filter = "blur(2px)";
+  bell(g, 300, 560, 22, mix(HUE.stab, HUE.logic, 0.4), { tentacles: 4, length: 70, phase: 1, dim: 0.6, light: true, beads: [{c: HUE.stab}, {c: HUE.logic}] });
+  bell(g, 960, 610, 16, mix(HUE.auto, HUE.stab, 0.5), { tentacles: 3, length: 50, phase: 2, dim: 0.5, light: true });
+  g.restore();
+  const cx = 640, cy = 210;
+  bell(g, cx, cy, 58, "#7b4dff", { tentacles: 5, length: 170, phase: 0.6, glow: 1.2, light: true });
+  g.textAlign = "center"; text(g, "Dee Vaz", cx, cy - 26, 15, "#0f1c24", 650);
+  text(g, "3 people · 3 preferences · 2 facts", cx, cy - 9, 11, "#4f6570", 400); g.textAlign = "left";
+  mote(g, 470, 250, 6, "#e0608f", "Sam", true, "Manager · Acme");
+  mote(g, 800, 225, 6, "#e0608f", "Alex", true, "Friend");
+  mote(g, 760, 360, 5, "#9b6bff", "Mentor", true, "Connection");
+  mote(g, 520, 380, 3.5, "#d9a52c", "Allergic to cilantro", true);
+  mote(g, 420, 160, 3, "#3fae6b", "Timezone · Europe/Lisbon", true);
+  mote(g, 850, 150, 3, "#3fae6b", "Short answers", true);
+  vignette(g, true);
+  bar(g, 0, true, "Drag to drift, scroll to dive");
+  gauge(g, [{ y: 120, label: "Now" }, { y: 260, label: "This week" }, { y: 430, label: "Last month" }, { y: 620, label: "Earlier" }],
+    [{ y: 150, c: HUE.stab }, { y: 230, c: HUE.auto }, { y: 300, c: HUE.fric }, { y: 470, c: HUE.logic }], [84, 230], true);
+})();
+</script>
+</body>
+</html>

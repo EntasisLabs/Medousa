@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#include <string.h>
 #ifdef MEDOUSA_LIVE
 #import <Network/Network.h>
 extern void chat_path_changed(void);
@@ -6,11 +7,13 @@ extern void chat_path_changed(void);
 
 extern void chat_lifecycle(bool active);
 extern void chat_edited(const char *text);
+extern bool chat_submit(const char *text);
 
 @interface ChatBar : UIStackView <UITextFieldDelegate>
 @property(nonatomic,strong) UITextField *field;
 @property(nonatomic,strong) UIButton *send;
 @property(nonatomic) BOOL submitted;
+@property(nonatomic) BOOL awaitingDraft;
 #ifdef MEDOUSA_LIVE
 @property(nonatomic,strong) nw_path_monitor_t monitor;
 #endif
@@ -18,12 +21,17 @@ extern void chat_edited(const char *text);
 
 @implementation ChatBar
 - (void)pressed {
-    if (self.field.markedTextRange || !self.send.enabled || !self.field.text.length) return;
+    if (self.submitted || self.field.markedTextRange || !self.send.enabled || !self.field.text.length) return;
+    if (!chat_submit(self.field.text.UTF8String)) return;
     self.submitted = YES;
+    self.awaitingDraft = YES;
+    self.send.enabled = NO;
+    self.field.text = @"";
     [self.field resignFirstResponder];
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)field { [self pressed]; return NO; }
 - (void)changed {
+    self.awaitingDraft = NO;
     if (!self.field.markedTextRange) chat_edited(self.field.text.UTF8String);
 }
 - (void)background:(NSNotification *)note { self.submitted = NO; chat_lifecycle(false); }
@@ -84,14 +92,19 @@ void *composer_attach(void *raw) {
 }
 float composer_update(void *raw, bool visible, bool enabled, const char *draft) {
     ChatBar *bar = (__bridge ChatBar *)raw;
-    if (!visible && !bar.hidden) [bar.field resignFirstResponder];
-    bar.hidden = !visible;
-    bar.send.enabled = enabled;
-    if (!bar.field.markedTextRange && !bar.field.isFirstResponder) {
-        NSString *value = [NSString stringWithUTF8String:draft];
-        if (![bar.field.text isEqualToString:value]) bar.field.text = value;
+    if (bar.hidden == visible) {
+        if (!visible) [bar.field resignFirstResponder];
+        bar.hidden = !visible;
+        if (visible) [bar.superview layoutIfNeeded];
     }
-    [bar.superview layoutIfNeeded];
+    if (bar.send.enabled != enabled) bar.send.enabled = enabled;
+    if (draft && visible && !bar.field.markedTextRange && (!bar.field.isFirstResponder || bar.awaitingDraft)) {
+        bar.awaitingDraft = NO;
+        const char *current = bar.field.text.UTF8String;
+        if (!current || strcmp(current, draft) != 0) bar.field.text = [NSString stringWithUTF8String:draft];
+    }
+    // UIKit already lays out the keyboard guide. Text and Send changes do not
+    // alter the constraints, so don't force layout on every RNDR frame.
     return CGRectGetMinY(bar.frame);
 }
 bool composer_take_submit(void *raw) {

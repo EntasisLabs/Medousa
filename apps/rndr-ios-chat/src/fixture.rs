@@ -14,6 +14,10 @@ pub enum Scenario {
     LostAck,
     Pages,
     LongTranscript,
+    TallMessage,
+    TallDelayed,
+    TallTransient,
+    TitleList,
     Expired,
     Revoked,
     Denied,
@@ -31,6 +35,10 @@ impl Scenario {
             "lost-ack" => Self::LostAck,
             "pages" => Self::Pages,
             "long-transcript" => Self::LongTranscript,
+            "tall-message" => Self::TallMessage,
+            "tall-delayed" => Self::TallDelayed,
+            "tall-transient" => Self::TallTransient,
+            "title-list" => Self::TitleList,
             "expired" => Self::Expired,
             "revoked" => Self::Revoked,
             "denied" => Self::Denied,
@@ -71,6 +79,7 @@ pub struct Fixture {
     first_list: bool,
     disconnected: bool,
     replay: bool,
+    follow_polls: u32,
     fault_used: bool,
     generation: AtomicU64,
 }
@@ -117,6 +126,31 @@ const SEED: &[(&str, &str)] = &[
     ("assistant", "Send a message below."),
 ];
 const LONG_ROWS: usize = 256;
+// The chat currently displays markdown literally. Exercise mixed scripts,
+// emoji/color atlas, links as text, line breaks and wrapping in one body.
+const TALL_ROW: usize = 250;
+fn tall_message() -> String {
+    let mut text = String::from("Tall message start\n\n");
+    for i in 1..=72 {
+        text.push_str(&format!(
+            "Section {i:02} • **notes** — café Ελληνικά العربية 👩‍💻\n[Reference](https://example.org/chat/{i}) and a line that wraps on an iPhone.\n\n"
+        ));
+    }
+    text.push_str("Tall message end");
+    text
+}
+
+impl Scenario {
+    fn has_long_history(self) -> bool {
+        self.has_tall_body() || self == Self::LongTranscript
+    }
+    fn has_tall_body(self) -> bool {
+        matches!(
+            self,
+            Self::TallMessage | Self::TallDelayed | Self::TallTransient
+        )
+    }
+}
 
 impl Fixture {
     pub fn open(store: Store, scenario: Scenario) -> Result<Self> {
@@ -128,6 +162,7 @@ impl Fixture {
             first_list: true,
             disconnected: false,
             replay: false,
+            follow_polls: 0,
             fault_used: false,
             generation: AtomicU64::new(0),
         })
@@ -154,7 +189,7 @@ impl Fixture {
     }
     fn seed_len(&self) -> usize {
         SEED.len()
-            + if self.scenario == Scenario::LongTranscript {
+            + if self.scenario.has_long_history() {
                 LONG_ROWS
             } else {
                 0
@@ -249,23 +284,32 @@ impl ChatClient for Fixture {
             Some("archive-page") => ("archive", None, None),
             _ => return Err(ChatError::InvalidInput),
         };
+        let first = SessionHistorySummary {
+            session_id: id.into(),
+            display_name: name.map(String::from),
+            turns: SEED.len(),
+            preview: "".into(),
+            verification_runs: 0,
+            last_timestamp: None,
+            last_verification_timestamp: None,
+            last_verification_confidence: None,
+            last_verification_coverage: None,
+            last_verification_verified: None,
+            catalog: None,
+            origin_surface: None,
+            has_code_work: false,
+            sidebar: Default::default(),
+        };
+        let mut sessions = vec![first.clone()];
+        if self.scenario == Scenario::TitleList && cursor.is_none() {
+            sessions.extend((1..40).map(|n| SessionHistorySummary {
+                session_id: format!("fixture-title-{n}"),
+                display_name: Some(format!("Workshop chat {n}")),
+                ..first.clone()
+            }));
+        }
         Ok(SessionHistoryListResponse {
-            sessions: vec![SessionHistorySummary {
-                session_id: id.into(),
-                display_name: name.map(String::from),
-                turns: SEED.len(),
-                preview: "".into(),
-                verification_runs: 0,
-                last_timestamp: None,
-                last_verification_timestamp: None,
-                last_verification_confidence: None,
-                last_verification_coverage: None,
-                last_verification_verified: None,
-                catalog: None,
-                origin_surface: None,
-                has_code_work: false,
-                sidebar: Default::default(),
-            }],
+            sessions,
             next_cursor: next,
         })
     }
@@ -281,11 +325,15 @@ impl ChatClient for Fixture {
         let extra = self.seed_len() - SEED.len();
         let mut rows: Vec<_> = (0..extra)
             .map(|i| {
-                let text = format!(
-                    "Fixture message {}\n{}",
-                    i + 1,
-                    "A line of history that wraps on a phone. ".repeat(i % 9)
-                );
+                let text = if self.scenario.has_tall_body() && i == TALL_ROW {
+                    tall_message()
+                } else {
+                    format!(
+                        "Fixture message {}\n{}",
+                        i + 1,
+                        "A line of history that wraps on a phone. ".repeat(i % 9)
+                    )
+                };
                 entry(
                     i as u64 + 1,
                     if i % 2 == 0 { "assistant" } else { "user" },
@@ -312,7 +360,7 @@ impl ChatClient for Fixture {
         if end == 0 || end > rows.len() {
             return Err(ChatError::InvalidInput);
         }
-        let start = if self.scenario == Scenario::LongTranscript {
+        let start = if self.scenario.has_long_history() {
             0
         } else {
             end.saturating_sub(12)
@@ -399,6 +447,20 @@ impl ChatClient for Fixture {
             .iter()
             .position(|a| a.turn == turn && &a.chat == chat)
             .ok_or(ChatError::Missing)?;
+        if matches!(
+            self.scenario,
+            Scenario::TallDelayed | Scenario::TallTransient
+        ) {
+            self.follow_polls += 1;
+            // A quiet, still-open stream during generation. Empty polls are not
+            // disconnects; neither they nor a reconnect can submit a message.
+            if self.scenario == Scenario::TallTransient && matches!(self.follow_polls, 9 | 25) {
+                return Err(ChatError::Offline);
+            }
+            if !self.follow_polls.is_multiple_of(8) {
+                return Ok(None);
+            }
+        }
         if self.scenario == Scenario::MissingTicket && after == 2 && !self.disconnected {
             self.disconnected = true;
             return Err(ChatError::Missing);

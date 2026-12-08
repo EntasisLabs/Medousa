@@ -120,12 +120,19 @@ mod unix {
                 let count = bytes
                     .len()
                     .min((self.config.max_bytes - self.len).min(usize::MAX as u64) as usize);
-                self.file
+                let file = self
+                    .file
                     .as_mut()
-                    .ok_or_else(|| io::Error::other("log sink closed"))?
-                    .write_all(&bytes[..count])?;
-                self.len += count as u64;
-                bytes = &bytes[count..];
+                    .ok_or_else(|| io::Error::other("log sink closed"))?;
+                match file.write(&bytes[..count]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => {
+                        self.len += written as u64;
+                        bytes = &bytes[written..];
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
             }
             Ok(())
         }
@@ -155,6 +162,7 @@ mod unix {
             .spawn(move || {
                 let mut buffer = [0; 8192];
                 let mut deadline = None;
+                let mut retry_at = None;
                 loop {
                     if stopped.try_recv().is_ok() {
                         deadline = Some(Instant::now() + Duration::from_secs(1));
@@ -165,10 +173,25 @@ mod unix {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
-                            // Fail closed on disk errors instead of silently dropping logs
-                            // indefinitely. A closed socket makes the failure visible.
+                            // Closing the reader breaks stdout/stderr for the whole daemon.
+                            // Drain during an outage and mark the gap when storage recovers.
+                            if let Some(retry) = retry_at {
+                                if Instant::now() < retry {
+                                    continue;
+                                }
+                                if sink
+                                    .write_all(
+                                        b"\n[medousa] Log output lost during a storage error.\n",
+                                    )
+                                    .is_err()
+                                {
+                                    retry_at = Some(Instant::now() + Duration::from_secs(1));
+                                    continue;
+                                }
+                                retry_at = None;
+                            }
                             if sink.write_all(&buffer[..count]).is_err() {
-                                break;
+                                retry_at = Some(Instant::now() + Duration::from_secs(1));
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -309,6 +332,62 @@ mod unix {
             std::fs::write(&path, b"untouched").unwrap();
             assert!(capture(&path, RotateConfig::default()).unwrap().is_none());
             assert_eq!(std::fs::read(path).unwrap(), b"untouched");
+        }
+
+        #[test]
+        fn storage_error_keeps_stderr_connected_and_resumes_logging() {
+            const CHILD_PATH: &str = "MEDOUSA_LOG_OUTAGE_TEST_CHILD";
+            if let Some(path) = std::env::var_os(CHILD_PATH) {
+                let path = PathBuf::from(path);
+                let _guard = capture(
+                    &path,
+                    RotateConfig {
+                        max_bytes: 1024,
+                        max_backups: 1,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                std::fs::create_dir(path.with_extension("log.1")).unwrap();
+                // The full log must rotate, but its backup path is a directory.
+                // Exceed the socket buffer so the reader must drain failed writes.
+                io::stderr()
+                    .write_all(&vec![b'X'; 2 * 1024 * 1024])
+                    .unwrap();
+                std::fs::remove_dir(path.with_extension("log.1")).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    eprintln!("after-outage");
+                    let log = std::fs::read_to_string(&path).unwrap_or_default();
+                    if log.contains("Log output lost") && log.contains("after-outage") {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "capture did not recover");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("daemon.log");
+            let log = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let thread = std::thread::current();
+            let test = thread.name().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD_PATH, &path)
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("after-outage")
+            );
         }
 
         #[test]

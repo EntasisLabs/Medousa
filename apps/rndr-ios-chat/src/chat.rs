@@ -97,6 +97,42 @@ impl<C> std::ops::Deref for Chat<C> {
     }
 }
 impl ChatView {
+    /// The stream cursor and empty segment markers are protocol state, not rows.
+    pub fn same_transcript(&self, next: &Self) -> bool {
+        self.selected() == next.selected()
+            && Arc::ptr_eq(&self.history, &next.history)
+            && self.older() == next.older()
+            && match (self.pending(), next.pending()) {
+                (Some(a), Some(b)) => {
+                    a.turn == b.turn
+                        && (a.turn.is_none()
+                            || (a.intent.text == b.intent.text
+                                && a.segments
+                                    .iter()
+                                    .filter(|(_, s)| !s.is_empty())
+                                    .eq(b.segments.iter().filter(|(_, s)| !s.is_empty()))))
+                }
+                (a, b) => a.and_then(|p| p.turn.as_ref()) == b.and_then(|p| p.turn.as_ref()),
+            }
+    }
+
+    /// Inputs to RNDR chrome and rows; the UIKit draft is deliberately absent.
+    pub fn same_scene(&self, next: &Self) -> bool {
+        self.state == next.state
+            && self.error == next.error
+            && self.chat_title() == next.chat_title()
+            && self.pending().is_some() == next.pending().is_some()
+            && self.outcome_label() == next.outcome_label()
+            && self.reviewed == next.reviewed
+            && self.same_transcript(next)
+            && (self.selected().is_some()
+                || (self.more_chats() == next.more_chats()
+                    && self
+                        .sessions
+                        .iter()
+                        .map(title_row)
+                        .eq(next.sessions.iter().map(title_row))))
+    }
     pub fn selected(&self) -> Option<&SessionRef> {
         self.saved.selected.as_ref()
     }
@@ -135,6 +171,21 @@ impl ChatView {
         self.history_cursor.is_some()
     }
 }
+fn title_row(row: &SessionHistorySummary) -> (&str, &str) {
+    (
+        &row.session_id,
+        row.display_name.as_deref().unwrap_or(&row.session_id),
+    )
+}
+
+fn same_entry(a: &TranscriptEntry, b: &TranscriptEntry) -> bool {
+    a.entry_seq == b.entry_seq
+        && a.caused_by == b.caused_by
+        && a.source == b.source
+        && a.content_digest == b.content_digest
+        && a.turn == b.turn
+}
+
 impl<C: ChatClient> Chat<C> {
     pub fn open(store: Store, client: C) -> Result<Self> {
         let saved: Journal = store.load("phone.json")?;
@@ -319,16 +370,27 @@ impl<C: ChatClient> Chat<C> {
         Ok(())
     }
     fn merge(&mut self, page: SessionHistoryResponse) {
-        if !page.turns.is_empty() {
-            let history = Arc::make_mut(&mut self.view.history);
-            for entry in page.turns {
-                if let Some(old) = history.iter_mut().find(|e| e.entry_id == entry.entry_id) {
-                    *old = entry
-                } else {
-                    history.push(entry)
+        let mut changed = false;
+        for entry in page.turns {
+            match self
+                .view
+                .history
+                .iter()
+                .position(|old| old.entry_id == entry.entry_id)
+            {
+                Some(i) if same_entry(&self.view.history[i], &entry) => {}
+                Some(i) => {
+                    Arc::make_mut(&mut self.view.history)[i] = entry;
+                    changed = true;
+                }
+                None => {
+                    Arc::make_mut(&mut self.view.history).push(entry);
+                    changed = true;
                 }
             }
-            history.sort_by_key(|e| e.entry_seq);
+        }
+        if changed {
+            Arc::make_mut(&mut self.view.history).sort_by_key(|e| e.entry_seq);
         }
         self.view.history_cursor = page.next_cursor;
     }
