@@ -4988,6 +4988,7 @@
           "id",
           "label"
         ],
+        "title": "DataConnection",
         "type": "object"
       },
       "DataConnectionRequest": {
@@ -5020,7 +5021,8 @@
       },
       "DataDialect": {
         "enum": [
-          "sqlite"
+          "sqlite",
+          "sql_server"
         ],
         "type": "string"
       },
@@ -5101,21 +5103,16 @@
         ]
       },
       "DataRegisterRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "label": {
-            "type": "string"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DataSqliteRegisterRequest"
           },
-          "path": {
-            "type": "string"
+          {
+            "$ref": "#/components/schemas/DataSqlServerRegisterRequest"
           }
-        },
-        "required": [
-          "label",
-          "path"
         ],
-        "title": "DataRegisterRequest",
-        "type": "object"
+        "description": "Request body accepted by the existing connection registration operation.",
+        "title": "DataRegisterRequest"
       },
       "DataResult": {
         "properties": {
@@ -5206,6 +5203,60 @@
           "connection_id",
           "query_id",
           "version"
+        ],
+        "type": "object"
+      },
+      "DataSqlServerRegisterRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "port": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "trust_server_certificate": {
+            "description": "Skip server certificate verification for this connection. Encryption is still required.",
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "host",
+          "label",
+          "password",
+          "port",
+          "username"
+        ],
+        "type": "object"
+      },
+      "DataSqliteRegisterRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "path"
         ],
         "type": "object"
       },

@@ -1,24 +1,22 @@
-//! A single workshop-owned profile for a closed, disposable SQLite fixture.
-//! Source paths never enter SQL or go to a caller other than registration.
+//! Workshop-owned connections and bounded read-only database operations.
 mod analytics;
+mod sql_server;
 mod sqlite;
 
-use std::fs::{File, Metadata};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use medousa_store::store_root::{StorePath, StoreRoot};
 use medousa_types::data::*;
-use tempfile::{NamedTempFile, TempDir};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_FIXTURE: u64 = 8 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 8;
+const ROWS: usize = 200;
+const PREVIEW_ROWS: usize = 20;
+const BYTES: usize = 256 * 1024;
+const SQL_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -31,6 +29,10 @@ pub enum Error {
     Cancelled,
     Timeout,
     Rejected,
+    SqlServerConnect,
+    SqlServerTls,
+    SqlServerRejected,
+    Unsupported,
     Unavailable,
 }
 
@@ -46,7 +48,7 @@ pub struct Workbench(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
-    profile: Option<Arc<Profile>>,
+    profiles: Vec<Arc<Profile>>,
     active: Option<Active>,
     grant: Option<DataAgentGrant>,
     saved: Option<DataSavedQuery>,
@@ -55,17 +57,21 @@ struct State {
 
 struct Profile {
     public: DataConnection,
-    source: PathBuf,
-    stamp: Stamp,
-    snapshot: NamedTempFile,
-    snapshot_id: String,
-    _directory: TempDir,
+    backend: Backend,
+}
+
+/// Only the workbench sees connection ownership, grants, and run reservations.
+/// Each backend implements the operations it can perform with read-only access.
+enum Backend {
+    Sqlite(sqlite::Fixture),
+    SqlServer(sql_server::Connection),
 }
 
 struct Active {
     caller: Caller,
     id: Uuid,
-    stopped: Arc<AtomicBool>,
+    connection_id: String,
+    stopped: CancellationToken,
 }
 
 impl State {
@@ -79,27 +85,22 @@ impl State {
         Ok(profile)
     }
 
-    fn authorized(&self, caller: &Caller) -> bool {
+    fn allowed(&self, caller: &Caller, id: &str) -> bool {
         match caller {
             Caller::Owner => true,
             Caller::Agent(bot) => self.grant.as_ref().is_some_and(|grant| {
-                &grant.bot_id == bot
-                    && grant.query
-                    && self
-                        .profile
-                        .as_ref()
-                        .is_some_and(|p| p.public.id == grant.connection_id)
+                &grant.bot_id == bot && grant.query && grant.connection_id == id
             }),
         }
     }
 
     fn authorize(&self, caller: &Caller, id: &str) -> Result<Arc<Profile>, Error> {
-        if !self.authorized(caller) {
+        if !self.allowed(caller, id) {
             return Err(Error::Denied);
         }
-        self.profile
-            .as_ref()
-            .filter(|p| p.public.id == id)
+        self.profiles
+            .iter()
+            .find(|p| p.public.id == id)
             .cloned()
             .ok_or(Error::Missing)
     }
@@ -108,12 +109,16 @@ impl State {
 impl Workbench {
     pub fn list(&self, caller: &Caller) -> Result<DataConnections, Error> {
         let state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        if !state.authorized(caller) {
+        let connections: Vec<_> = state
+            .profiles
+            .iter()
+            .filter(|profile| state.allowed(caller, &profile.public.id))
+            .map(|profile| profile.public.clone())
+            .collect();
+        if matches!(caller, Caller::Agent(_)) && connections.is_empty() {
             return Err(Error::Denied);
         }
-        Ok(DataConnections {
-            connections: state.profile.iter().map(|p| p.public.clone()).collect(),
-        })
+        Ok(DataConnections { connections })
     }
 
     pub async fn register(
@@ -124,31 +129,69 @@ impl Workbench {
         if caller != &Caller::Owner {
             return Err(Error::Denied);
         }
-        let label = request.label.trim().to_owned();
-        if label.is_empty()
-            || label.len() > 100
-            || label.chars().any(char::is_control)
-            || request.path.len() > 4096
-        {
+        let label = validate_label(&request.label)?;
+        if request.path.len() > 4096 {
             return Err(Error::InvalidRequest);
         }
-        {
-            let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-            if state.registering || state.active.is_some() || state.profile.is_some() {
-                return Err(Error::Busy);
-            }
-            state.registering = true;
-        }
+        let reservation = self.reserve_registration(Some(DataDialect::Sqlite))?;
         let workbench = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _reservation = Registration(workbench.clone());
-            let profile = Profile::new(label, PathBuf::from(request.path))?;
-            let public = profile.public.clone();
-            workbench.0.lock().map_err(|_| Error::Unavailable)?.profile = Some(Arc::new(profile));
-            Ok(public)
+            let _reservation = reservation;
+            let fixture = sqlite::Fixture::new(PathBuf::from(request.path))?;
+            workbench.add_profile(label, Backend::Sqlite(fixture))
         })
         .await
         .map_err(|_| Error::Unavailable)?
+    }
+
+    pub async fn register_sql_server(
+        &self,
+        caller: &Caller,
+        request: DataSqlServerRegisterRequest,
+    ) -> Result<DataConnection, Error> {
+        if caller != &Caller::Owner {
+            return Err(Error::Denied);
+        }
+        let label = validate_label(&request.label)?;
+        let connection = sql_server::Connection::new(request)?;
+        let _reservation = self.reserve_registration(None)?;
+        connection.probe().await?;
+        self.add_profile(label, Backend::SqlServer(connection))
+    }
+
+    fn reserve_registration(&self, unique: Option<DataDialect>) -> Result<Registration, Error> {
+        let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
+        if state.registering
+            || state.active.is_some()
+            || state.profiles.len() >= MAX_CONNECTIONS
+            || unique
+                .is_some_and(|dialect| state.profiles.iter().any(|p| p.public.dialect == dialect))
+        {
+            return Err(Error::Busy);
+        }
+        state.registering = true;
+        Ok(Registration(self.clone()))
+    }
+
+    fn add_profile(&self, label: String, backend: Backend) -> Result<DataConnection, Error> {
+        let dialect = match &backend {
+            Backend::Sqlite(_) => DataDialect::Sqlite,
+            Backend::SqlServer(_) => DataDialect::SqlServer,
+        };
+        let public = DataConnection {
+            id: Uuid::new_v4().to_string(),
+            label,
+            dialect,
+        };
+        self.0
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .profiles
+            .push(Arc::new(Profile {
+                public: public.clone(),
+                backend,
+            }));
+        Ok(public)
     }
 
     pub fn revoke(&self, caller: &Caller, id: &str) -> Result<DataChanged, Error> {
@@ -157,12 +200,14 @@ impl Workbench {
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         state.authorize(caller, id)?;
-        state.grant = None;
-        state.saved = None;
-        if let Some(active) = &state.active {
-            active.stopped.store(true, Ordering::Relaxed);
+        state.grant.take_if(|grant| grant.connection_id == id);
+        state.saved.take_if(|saved| saved.connection_id == id);
+        if let Some(active) = &state.active
+            && active.connection_id == id
+        {
+            active.stopped.cancel();
         }
-        state.profile = None;
+        state.profiles.retain(|p| p.public.id != id);
         Ok(DataChanged { changed: true })
     }
 
@@ -175,7 +220,7 @@ impl Workbench {
             return Err(Error::Denied);
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        state.authorize(caller, &grant.connection_id)?;
+        state.authorize(caller, &grant.connection_id)?.fixture()?;
         let clearing = !grant.query && !grant.result_context;
         if clearing
             && !state
@@ -189,7 +234,7 @@ impl Workbench {
             && let Caller::Agent(bot) = &active.caller
             && (bot != &grant.bot_id || !grant.query || !grant.result_context)
         {
-            active.stopped.store(true, Ordering::Relaxed);
+            active.stopped.cancel();
         }
         // One admitted Bot in this preview. Replacing it removes both prior grants.
         state.grant = (!clearing).then_some(grant);
@@ -210,7 +255,7 @@ impl Workbench {
         caller: &Caller,
         request: DataRunRequest,
         saved: Option<&DataSavedQuery>,
-    ) -> Result<(DataResult, String), Error> {
+    ) -> Result<(DataResult, Option<String>), Error> {
         let run_id = parse_id(&request.run_id)?;
         let (profile, stopped) = {
             let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
@@ -221,37 +266,33 @@ impl Workbench {
             if state.active.is_some() || state.registering {
                 return Err(Error::Busy);
             }
-            let stopped = Arc::new(AtomicBool::new(false));
+            let stopped = CancellationToken::new();
             state.active = Some(Active {
                 caller: caller.clone(),
                 id: run_id,
+                connection_id: request.connection_id.clone(),
                 stopped: stopped.clone(),
             });
             (profile, stopped)
         };
-        let started = Instant::now();
         let workbench = self.clone();
         let caller = caller.clone();
-        // If the HTTP request/agent future goes away, signal cancellation, but
-        // only the worker releases the slot, after SQLite and the profile drop.
-        let _cancel_on_drop = CancelOnDrop(stopped.clone());
-        tokio::task::spawn_blocking(move || {
-            let _reservation = Execution(workbench.clone());
-            let profile = profile;
-            let result = (|| {
-                check_stop(&stopped, started)?;
-                profile.revalidate()?;
-                sqlite::run(
-                    profile.snapshot.path(),
-                    request.operation,
-                    stopped.clone(),
-                    started,
-                )
-            })();
+        // Keep the slot until the backend has finished cancellation and cleanup,
+        // including when the requesting future is dropped.
+        let _cancel_on_drop = stopped.clone().drop_guard();
+        let reservation = Execution(workbench.clone());
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            let snapshot = profile.fixture().ok().map(|f| f.snapshot_id.clone());
+            let result = profile
+                .run_read_only(request.operation, stopped.clone())
+                .await;
             let state = workbench.0.lock().map_err(|_| Error::Unavailable)?;
             state.authorize_result(&caller, &request.connection_id)?;
-            check_stop(&stopped, started)?;
-            result.map(|result| (result, profile.snapshot_id.clone()))
+            if stopped.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            result.map(|result| (result, snapshot))
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -265,12 +306,11 @@ impl Workbench {
         let run_id = parse_id(&request.run_id)?;
         let state = self.0.lock().map_err(|_| Error::Unavailable)?;
         state.authorize(caller, &request.connection_id)?;
-        let active = state
-            .active
-            .as_ref()
-            .filter(|a| &a.caller == caller && a.id == run_id);
+        let active = state.active.as_ref().filter(|a| {
+            &a.caller == caller && a.id == run_id && a.connection_id == request.connection_id
+        });
         if let Some(active) = active {
-            active.stopped.store(true, Ordering::Relaxed);
+            active.stopped.cancel();
         }
         Ok(DataChanged {
             changed: active.is_some(),
@@ -294,19 +334,20 @@ impl Drop for Execution {
         }
     }
 }
-struct CancelOnDrop(Arc<AtomicBool>);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+fn validate_label(label: &str) -> Result<String, Error> {
+    let label = label.trim();
+    if label.is_empty() || label.len() > 100 || label.chars().any(char::is_control) {
+        return Err(Error::InvalidRequest);
     }
+    Ok(label.to_owned())
 }
 
 fn parse_id(input: &str) -> Result<Uuid, Error> {
     Uuid::parse_str(input).map_err(|_| Error::InvalidRequest)
 }
 
-fn check_stop(stopped: &AtomicBool, started: Instant) -> Result<(), Error> {
-    if stopped.load(Ordering::Relaxed) {
+fn check_stop(stopped: &CancellationToken, started: Instant) -> Result<(), Error> {
+    if stopped.is_cancelled() {
         Err(Error::Cancelled)
     } else if started.elapsed() >= DEADLINE {
         Err(Error::Timeout)
@@ -315,120 +356,31 @@ fn check_stop(stopped: &AtomicBool, started: Instant) -> Result<(), Error> {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn read(file: &File) -> Result<Self, Error> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let meta: Metadata = file.metadata().map_err(|_| Error::InvalidFixture)?;
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified().map_err(|_| Error::InvalidFixture)?,
-            #[cfg(unix)]
-            device: meta.dev(),
-            #[cfg(unix)]
-            inode: meta.ino(),
-            #[cfg(unix)]
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
 impl Profile {
-    fn new(label: String, source: PathBuf) -> Result<Self, Error> {
-        // This slice only enables source registration where file identity can
-        // be checked through the open handle with stable std APIs.
-        if !cfg!(unix) {
-            return Err(Error::Unavailable);
+    fn fixture(&self) -> Result<&sqlite::Fixture, Error> {
+        match &self.backend {
+            Backend::Sqlite(fixture) => Ok(fixture),
+            Backend::SqlServer(_) => Err(Error::Unsupported),
         }
-        let file = open_source(&source)?;
-        let stamp = Stamp::read(&file)?;
-        if !(100..=MAX_FIXTURE).contains(&stamp.len) {
-            return Err(Error::InvalidFixture);
-        }
-        let mut bytes = Vec::new();
-        (&file)
-            .take(MAX_FIXTURE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::InvalidFixture)?;
-        // Require rollback-mode header, not a WAL database missing its WAL.
-        if bytes.len() as u64 != stamp.len
-            || !bytes.starts_with(b"SQLite format 3\0")
-            || bytes[18..20] != [1, 1]
-            || Stamp::read(&file)? != stamp
-        {
-            return Err(Error::InvalidFixture);
-        }
-        let temp_root = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|_| Error::Unavailable)?;
-        let directory = tempfile::tempdir_in(temp_root).map_err(|_| Error::Unavailable)?;
-        let mut snapshot =
-            NamedTempFile::new_in(directory.path()).map_err(|_| Error::Unavailable)?;
-        snapshot.write_all(&bytes).map_err(|_| Error::Unavailable)?;
-        let profile = Self {
-            public: DataConnection {
-                id: Uuid::new_v4().to_string(),
-                label,
-                dialect: DataDialect::Sqlite,
-            },
-            source,
-            stamp,
-            snapshot,
-            snapshot_id: Uuid::new_v4().to_string(),
-            _directory: directory,
-        };
-        profile.revalidate()?;
-        sqlite::run(
-            profile.snapshot.path(),
-            DataOperation::Objects,
-            Arc::new(AtomicBool::new(false)),
-            Instant::now(),
-        )
-        .map_err(|_| Error::InvalidFixture)?;
-        Ok(profile)
     }
 
-    fn revalidate(&self) -> Result<(), Error> {
-        let current = open_source(&self.source)
-            .and_then(|f| Stamp::read(&f))
-            .map_err(|_| Error::FixtureChanged)?;
-        if current != self.stamp {
-            return Err(Error::FixtureChanged);
-        }
-        Ok(())
-    }
-}
-
-fn open_source(path: &Path) -> Result<File, Error> {
-    let parent = path.parent().ok_or(Error::InvalidFixture)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(Error::InvalidFixture)?;
-    let root = StoreRoot::open_nofollow(parent).map_err(|_| Error::InvalidFixture)?;
-    let leaf = StorePath::parse(name).map_err(|_| Error::InvalidFixture)?;
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar =
-            StorePath::parse(&format!("{name}{suffix}")).map_err(|_| Error::InvalidFixture)?;
-        match root.metadata(&sidecar) {
-            Err(error) if error.is_not_found() => {}
-            _ => return Err(Error::InvalidFixture),
+    async fn run_read_only(
+        self: Arc<Self>,
+        operation: DataOperation,
+        stop: CancellationToken,
+    ) -> Result<DataResult, Error> {
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let started = Instant::now();
+                tokio::task::spawn_blocking(move || {
+                    self.fixture()?.run_read_only(operation, stop, started)
+                })
+                .await
+                .map_err(|_| Error::Unavailable)?
+            }
+            Backend::SqlServer(connection) => connection.run_read_only(operation, stop).await,
         }
     }
-    root.open_regular_read_file(&leaf)
-        .map_err(|_| Error::InvalidFixture)
 }
 
 #[cfg(all(test, unix))]

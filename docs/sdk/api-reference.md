@@ -467,6 +467,24 @@ destination's current execution policy.
 
 ---
 
+## `data()`
+
+| Rust method | HTTP | Response type |
+|-------------|------|---------------|
+| `connections()` | `GET /v1/data/connections` | `DataConnections` |
+| `register(&request)` | `POST /v1/data/connections` | `DataConnection` |
+| `register_sql_server(&request)` | `POST /v1/data/connections` | `DataConnection` |
+| `run(&request)` | `POST /v1/data/run` | `DataResult` |
+| `cancel(&request)` | `POST /v1/data/cancel` | `DataChanged` |
+| `revoke(id)` | `DELETE /v1/data/connections/{id}` | `DataChanged` |
+
+Pass a `DataSqlServerRegisterRequest` over the local workshop connection. Set
+`trust_server_certificate` to `true` for a self-signed development server you
+control. Use the
+returned connection ID for operations and a fresh UUID per run. The
+[Data Workbench guide](../guides/data-workbench.md) covers SQL Server login, TLS,
+and result limits.
+
 ## `calendar()`
 
 | Method | HTTP | Types |

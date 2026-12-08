@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use medousa_types::{data::*, folders::*};
 use medousa_types::*;
+use medousa_types::{data::*, folders::*};
 use schemars::schema::RootSchema;
 use schemars::schema_for;
 
@@ -664,7 +664,7 @@ fn main() {
     export_type!(schemas, FolderRegisterRequest, "FolderRegisterRequest");
     export_type!(schemas, DataConnection, "DataConnection");
     export_type!(schemas, DataConnections, "DataConnections");
-    export_type!(schemas, DataRegisterRequest, "DataRegisterRequest");
+    export_type!(schemas, DataRegistration, "DataRegisterRequest");
     export_type!(schemas, DataAgentGrant, "DataAgentGrant");
     export_type!(schemas, DataConnectionRequest, "DataConnectionRequest");
     export_type!(schemas, DataSavedQuery, "DataSavedQuery");

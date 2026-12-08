@@ -14,7 +14,7 @@ use crate::daemon::{
     http::{DeclaredApiError, request_id_from},
     route_policy::{DeclaredRouter, RateLimitClass},
 };
-use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal};
+use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal, TransportClass};
 use crate::vault_handlers::vault_admin_policy;
 
 const CONNECTIONS: &str = "/v1/data/connections";
@@ -99,7 +99,7 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
             Error::Missing => (StatusCode::NOT_FOUND, "Data connection, saved query or snapshot not found"),
             Error::Busy => (
                 StatusCode::CONFLICT,
-                "Data Workbench is busy or already has a registered fixture",
+                "Data Workbench is busy or has reached a connection limit",
             ),
             Error::InvalidFixture => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -118,6 +118,22 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
             Error::Rejected => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "SQLite rejected the statement or exceeded a SQLite limit",
+            ),
+            Error::SqlServerConnect => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SQL Server connection failed. Check network reachability, the server certificate, and the database login.",
+            ),
+            Error::SqlServerTls => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SQL Server TLS handshake failed. Check the certificate and TLS configuration.",
+            ),
+            Error::SqlServerRejected => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SQL Server could not return a supported result for a single read-only query",
+            ),
+            Error::Unsupported => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This operation is unavailable for this connection type",
             ),
             Error::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -139,10 +155,17 @@ async fn register(
     State(s): State<Workbench>,
     Extension(p): Extension<RequestPrincipal>,
     headers: HeaderMap,
-    Json(req): Json<DataRegisterRequest>,
+    Json(req): Json<DataRegistration>,
 ) -> Result<Json<DataConnection>, DeclaredApiError> {
     let Json(caller) = reply(owner(&p), &headers)?;
-    reply(s.register(&caller, req).await, &headers)
+    let result = match req {
+        DataRegistration::Sqlite(req) => s.register(&caller, req).await,
+        DataRegistration::SqlServer(req) if p.transport() == TransportClass::Loopback => {
+            s.register_sql_server(&caller, req).await
+        }
+        DataRegistration::SqlServer(_) => Err(Error::Denied),
+    };
+    reply(result, &headers)
 }
 async fn revoke(
     State(s): State<Workbench>,
@@ -249,7 +272,6 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::request_principal::TransportClass;
 
     #[test]
     fn owner_boundary_never_inherits_worker_or_member_access() {

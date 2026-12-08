@@ -1,4 +1,4 @@
-//! Data Workbench wire types. Only registration accepts a filesystem path.
+//! Data Workbench wire types. Connection credentials are accepted only on registration.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -9,19 +9,49 @@ pub struct DataConnection {
     pub dialect: DataDialect,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DataDialect {
     Sqlite,
+    SqlServer,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(rename = "DataSqliteRegisterRequest")
+)]
+#[serde(deny_unknown_fields)]
+pub struct DataRegisterRequest {
+    pub path: String,
+    pub label: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct DataRegisterRequest {
-    pub path: String,
+pub struct DataSqlServerRegisterRequest {
     pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+    /// Skip server certificate verification for this connection. Encryption is still required.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_server_certificate: bool,
+}
+
+/// Request body accepted by the existing connection registration operation.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "DataRegisterRequest"))]
+#[serde(untagged)]
+pub enum DataRegistration {
+    Sqlite(DataRegisterRequest),
+    SqlServer(DataSqlServerRegisterRequest),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

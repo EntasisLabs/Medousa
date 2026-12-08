@@ -22,6 +22,26 @@ impl DataApi<'_> {
     ) -> Result<DataConnection, SdkError> {
         self.post(ops::DATA_CONNECTIONS_POST.path, request).await
     }
+    pub async fn register_sql_server(
+        &self,
+        request: &DataSqlServerRegisterRequest,
+    ) -> Result<DataConnection, SdkError> {
+        let base = reqwest::Url::parse(self.0.base_url())
+            .map_err(|_| SdkError::Transport("Invalid workshop address".into()))?;
+        let local = match base.host_str() {
+            Some("localhost" | "[::1]") => true,
+            Some(host) => host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            None => false,
+        };
+        if !local {
+            return Err(SdkError::Transport(
+                "Add SQL Server from a local workshop connection".into(),
+            ));
+        }
+        self.post(ops::DATA_CONNECTIONS_POST.path, request).await
+    }
     pub async fn revoke(&self, id: &str) -> Result<DataChanged, SdkError> {
         let path = op_path(&ops::DATA_CONNECTIONS_BY_ID_DELETE, &[("id", id)])?;
         decode(

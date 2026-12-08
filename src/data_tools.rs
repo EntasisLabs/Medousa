@@ -80,7 +80,12 @@ fn safe_error(error: Error) -> StasisError {
             Error::Timeout => "Query deadline exceeded",
             Error::Rejected => "SQLite rejected the statement or exceeded a limit",
             Error::InvalidRequest => "Invalid Data Workbench request",
-            Error::InvalidFixture | Error::Unavailable => "Data Workbench unavailable",
+            Error::Unsupported => "This operation is unavailable for this connection type",
+            Error::InvalidFixture
+            | Error::SqlServerTls
+            | Error::SqlServerConnect
+            | Error::SqlServerRejected
+            | Error::Unavailable => "Data Workbench unavailable",
         }
         .into(),
     )

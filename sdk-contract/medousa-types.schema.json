@@ -20329,7 +20329,8 @@
       "DataDialect": {
         "type": "string",
         "enum": [
-          "sqlite"
+          "sqlite",
+          "sql_server"
         ]
       }
     }
@@ -20386,7 +20387,8 @@
       "DataDialect": {
         "type": "string",
         "enum": [
-          "sqlite"
+          "sqlite",
+          "sql_server"
         ]
       }
     }
@@ -20394,20 +20396,71 @@
   "DataRegisterRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "DataRegisterRequest",
-    "type": "object",
-    "required": [
-      "label",
-      "path"
-    ],
-    "properties": {
-      "label": {
-        "type": "string"
+    "description": "Request body accepted by the existing connection registration operation.",
+    "anyOf": [
+      {
+        "$ref": "#/definitions/DataSqliteRegisterRequest"
       },
-      "path": {
-        "type": "string"
+      {
+        "$ref": "#/definitions/DataSqlServerRegisterRequest"
       }
-    },
-    "additionalProperties": false
+    ],
+    "definitions": {
+      "DataSqlServerRegisterRequest": {
+        "type": "object",
+        "required": [
+          "database",
+          "host",
+          "label",
+          "password",
+          "port",
+          "username"
+        ],
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0.0
+          },
+          "trust_server_certificate": {
+            "description": "Skip server certificate verification for this connection. Encryption is still required.",
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DataSqliteRegisterRequest": {
+        "type": "object",
+        "required": [
+          "label",
+          "path"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
   },
   "DataResult": {
     "$schema": "http://json-schema.org/draft-07/schema#",

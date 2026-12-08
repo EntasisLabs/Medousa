@@ -1,8 +1,42 @@
-# Data Workbench preview: a disposable SQLite fixture
+# Data Workbench in Medousa Native
 
-Native's **Data** destination is workshop-bound. It lets the workshop owner register one closed, standalone SQLite fixture, browse tables and views, inspect declared column types, preview rows, and run or cancel a single read-only statement. It does not connect to live, WAL-mode or remote databases. The profile is in memory and does not survive daemon restart. Registration is supported on Unix in this preview.
+Native's **Data** destination is workshop-bound. A workshop owner can browse tables and views, inspect column types, preview rows, and run or cancel a read-only query. Data supports disposable SQLite fixtures and SQL Server connections. Connections live in the daemon's memory and expire when it restarts.
 
-## Native smoke test (disposable workshop only)
+## Connect to SQL Server
+
+1. Open **Data** from a local workshop connection and choose **SQL Server**. Use **Add a data connection** in the sidebar if you already have a connection.
+2. Enter the server's DNS name or IPv4 address as seen by the daemon, its TCP port, the database name, and a dedicated SQL login with `SELECT` permission on the tables or views you want to browse. By default, the daemon verifies the server certificate against its trust store and the host you enter. For a development server you control with a self-signed certificate, enable **Trust server certificate** before clicking **Connect**. This connection still uses TLS and skips certificate verification. Keep the option off for production.
+3. Select **Connect**, then select a table or view to preview rows and expand its columns. The explorer shows schema-qualified names such as `[sales].[orders]`. Run a single T-SQL `SELECT` or CTE using **Run**, and use **Export** to save the current result as CSV or JSON.
+4. Select another connection in the sidebar to switch databases. Each connection keeps its own editor draft while the view is open. **Remove connection** drops the current connection and its credentials from the workshop.
+
+The server login controls data access. Data admits a supported single read-only statement against the selected database and applies separate five-second login and command deadlines. It returns up to 200 rows, 20 preview rows, and 256 KiB per response. Exact decimals and money values are represented as strings. Cast XML or other unsupported values to a bounded text type before returning them from a query. SQL Server connections are owner-only in this preview.
+
+### SQL Server smoke test
+
+Use a disposable TLS-enabled SQL Server instance. If it uses a self-signed certificate, set `MEDOUSA_TEST_MSSQL_TRUST_SERVER_CERTIFICATE=1` to exercise the development option in the Rust smoke test. In its test database, create two tables with one row each and grant read access to a dedicated database user mapped to a SQL login. Replace `medousa_reader` with that user name.
+
+```sql
+CREATE SCHEMA sales;
+GO
+CREATE TABLE dbo.orders(id int NOT NULL);
+CREATE TABLE sales.orders(id int NOT NULL);
+INSERT INTO dbo.orders VALUES (1);
+INSERT INTO sales.orders VALUES (2);
+GRANT SELECT ON dbo.orders TO medousa_reader;
+GRANT SELECT ON sales.orders TO medousa_reader;
+```
+
+Open the two tables in Native and check that each preview shows its own row. Try `SELECT TOP (1) * FROM sales.orders`, then verify that a write is rejected. The opt-in Rust smoke test also exercises exact decimals, truncation, cancellation, and a subsequent query. Set `MEDOUSA_TEST_MSSQL_HOST`, `MEDOUSA_TEST_MSSQL_DATABASE`, `MEDOUSA_TEST_MSSQL_USERNAME`, and `MEDOUSA_TEST_MSSQL_PASSWORD` in the test process environment. Set `MEDOUSA_TEST_MSSQL_PORT` if the instance uses a port other than 1433.
+
+```sh
+cargo test --locked -p medousa-data live_sql_server_browses_runs_truncates_and_cancels -- --ignored
+```
+
+## Disposable SQLite fixture
+
+SQLite registration supports closed, standalone fixtures on Unix. The following smoke test also covers the SQLite-only saved chart and Bot grant.
+
+### Native smoke test (disposable workshop only)
 
 1. Create a directory and generate the test fixture. The script prints the **canonical absolute path** to use in the Data view. Do not substitute a live database.
 

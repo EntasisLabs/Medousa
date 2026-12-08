@@ -10,12 +10,14 @@ use rndr_ui::{
 
 const BASE: u64 = 0x4442_0000;
 const SELECT: u64 = BASE + 100;
+const CONNECTION_SELECT: u64 = BASE + 40;
 const CHART_SLOT: u64 = 0x4442_0000_0000_0001;
 const GRID_SLOT: u64 = 0x4442_0000_0000_0002;
 
 pub(crate) enum Command {
     List,
     Register(DataRegisterRequest),
+    RegisterSqlServer(DataSqlServerRegisterRequest),
     Revoke(String),
     Run(DataRunRequest),
     Cancel(DataCancelRequest),
@@ -41,7 +43,8 @@ pub(crate) enum Command {
 }
 pub(crate) enum Update {
     Connections(Result<Vec<DataConnection>, String>),
-    Registered(Result<Vec<DataConnection>, String>),
+    Registered(Result<DataConnection, String>),
+    Revoked(String, Result<DataChanged, String>),
     Result {
         id: String,
         objects: bool,
@@ -68,8 +71,9 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
     // The declared API reports sanitized errors. Never display/retain paths or
     // SQL from an underlying transport error (including incompatible servers).
     fn safe(error: medousa_sdk::SdkError) -> String {
-        let medousa_sdk::SdkError::Http(error) = error else {
-            return "Data Workbench request failed".into();
+        let error = match error {
+            medousa_sdk::SdkError::Http(error) | medousa_sdk::SdkError::Transport(error) => error,
+            _ => return "Data Workbench request failed".into(),
         };
         for message in [
             "Data Workbench access denied",
@@ -79,7 +83,14 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             "Select a closed, standalone disposable SQLite fixture",
             "Data connection, saved query or snapshot not found",
             "SQLite rejected the statement or exceeded a SQLite limit",
+            "Data Workbench is busy or has reached a connection limit",
             "Data Workbench is busy or already has a registered fixture",
+            "Invalid Data Workbench request",
+            "SQL Server connection failed. Check network reachability, the server certificate, and the database login.",
+            "SQL Server TLS handshake failed. Check the certificate and TLS configuration.",
+            "SQL Server could not return a supported result for a single read-only query",
+            "This operation is unavailable for this connection type",
+            "Add SQL Server from a local workshop connection",
         ] {
             if error.contains(message) {
                 return message.into();
@@ -92,10 +103,14 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             Update::Connections(api.connections().await.map(|r| r.connections).map_err(safe))
         }
         Command::Register(request) => {
-            Update::Registered(api.register(&request).await.map(|r| vec![r]).map_err(safe))
+            Update::Registered(api.register(&request).await.map_err(safe))
+        }
+        Command::RegisterSqlServer(request) => {
+            Update::Registered(api.register_sql_server(&request).await.map_err(safe))
         }
         Command::Revoke(id) => {
-            Update::Connections(api.revoke(&id).await.map(|_| vec![]).map_err(safe))
+            let value = api.revoke(&id).await.map_err(safe);
+            Update::Revoked(id, value)
         }
         Command::Cancel(request) => Update::Cancel(api.cancel(&request).await.map_err(safe)),
         Command::Grant(req) => Update::Grant {
@@ -229,6 +244,7 @@ struct State {
     meta: Entity,
     head: Entity,
     explorer: Entity,
+    connection_list: Entity,
     analytics: Entity,
     grants: Entity,
     /// Sidebar sections that act on a registered connection.
@@ -259,14 +275,31 @@ struct State {
     result: Entity,
     path: Entity,
     label: Entity,
+    sqlite_fields: Entity,
+    sql_server_fields: Entity,
+    server_host: Entity,
+    server_port: Entity,
+    server_database: Entity,
+    server_username: Entity,
+    server_password: Entity,
+    trust_server_certificate: SwitchHandle,
+    form_tabs: Entity,
+    register_button: Entity,
+    connect_button: Entity,
+    form_dialect: DataDialect,
+    configuring: bool,
     bot_id: Entity,
     /// The query editor's input target and the SQL session behind it.
     sql: Entity,
+    editor: rndr_ui::editing::EditorSurfaceHandle,
+    editor_host: Entity,
+    documents: std::collections::HashMap<String, rndr_core::editing::DocumentId>,
     document: rndr_core::editing::DocumentId,
     /// The revision and appearance the SQL colours were last made for.
     highlighted: Option<(rndr_core::editing::Revision, Appearance)>,
     status: Entity,
     connection: Option<DataConnection>,
+    connections: Vec<DataConnection>,
     objects: Vec<(String, String)>,
     selected: Option<usize>,
     /// Tables and views opened in the explorer, by name.
@@ -359,7 +392,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         },
     );
     let title = caption(world, identity, "No connection", Typography::Emphasis);
-    let meta = caption(world, identity, "SQLite", Typography::Caption);
+    let meta = caption(world, identity, "", Typography::Caption);
     tertiary(world, meta);
     visual::icon_action(
         world,
@@ -368,6 +401,16 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         Icon::RefreshCw,
         "Reload connection",
         true,
+    );
+    let connection_list = panel(
+        world,
+        sidebar,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 1.,
+            ..Layout::column()
+        },
     );
     let explorer = panel(
         world,
@@ -433,20 +476,12 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         world,
         landing_host,
         Icon::Table,
-        "Open a SQLite fixture",
-        "Register a closed, disposable SQLite file on this workshop. Queries are read-only, \
-         and results stay in this view — never in chat.",
+        "Add a data connection",
+        "Browse tables and run read-only queries from this workshop.",
     );
     world.get_mut::<Layout>(landing.list).unwrap().gap = 8.;
-    let path = crate::settings::kit::input(
-        world,
-        landing.list,
-        "Fixture path on workshop",
-        "",
-        "/absolute/path/to/fixture.sqlite",
-        false,
-    );
-    let label = crate::settings::kit::input(
+    let form_tabs = actions_row(world, landing.list);
+    let label = connection_field(
         world,
         landing.list,
         "Connection label",
@@ -454,11 +489,77 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         "Label (optional)",
         false,
     );
-    for field in [path, label] {
-        let layout = world.get_mut::<Layout>(field).unwrap();
-        layout.width = Size::Fill;
-        layout.height = Size::Px(34.);
+    let fields = Layout {
+        width: Size::Fill,
+        height: Size::Hug,
+        gap: 8.,
+        ..Layout::column()
+    };
+    let sqlite_fields = panel(world, landing.list, fields.clone());
+    let path = connection_field(
+        world,
+        sqlite_fields,
+        "Fixture path on workshop",
+        "",
+        "/absolute/path/to/fixture.sqlite",
+        false,
+    );
+    let sql_server_fields = panel(world, landing.list, fields);
+    let address = actions_row(world, sql_server_fields);
+    let server_host = connection_field(world, address, "Server host", "", "Server host", false);
+    let server_port = connection_field(world, address, "TCP port", "1433", "1433", false);
+    world.get_mut::<Layout>(server_port).unwrap().width = Size::Px(78.);
+    let server_database =
+        connection_field(world, sql_server_fields, "Database", "", "Database", false);
+    let server_username = connection_field(
+        world,
+        sql_server_fields,
+        "SQL login",
+        "",
+        "SQL login",
+        false,
+    );
+    let server_password =
+        connection_field(world, sql_server_fields, "Password", "", "Password", true);
+    let trust_row = panel(
+        world,
+        sql_server_fields,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            ..Layout::row()
+        },
+    );
+    world.insert(
+        trust_row,
+        Align {
+            items: Items::Center,
+            ..Default::default()
+        },
+    );
+    caption(
+        world,
+        trust_row,
+        "Trust server certificate",
+        Typography::Label,
+    );
+    let trust_server_certificate = Switch::mount(
+        world,
+        trust_row,
+        UiId(BASE + 24),
+        "Trust server certificate",
+        false,
+        true,
+    )
+    .unwrap();
+    let trust_help = "Skip certificate verification for a development server.";
+    if let Some(semantics) = world.get_mut::<Semantics>(trust_server_certificate.root) {
+        semantics.description = trust_help.into();
     }
+    let hint = caption(world, sql_server_fields, trust_help, Typography::Caption);
+    world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
+    tertiary(world, hint);
+    world.insert(sql_server_fields, Hidden);
     let register = actions_row(world, landing.list);
     let mut props = ButtonProps::new("Register fixture", HostIntent::Command(BASE + 1));
     props.variant = controls::ButtonVariant::Primary;
@@ -473,6 +574,20 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             max: 220.,
         },
     );
+    let mut props = ButtonProps::new("Connect", HostIntent::Command(BASE + 15));
+    props.variant = controls::ButtonVariant::Primary;
+    let connect = controls::Button::mount(world, register, UiId(BASE + 15), props).unwrap();
+    world.get_mut::<Layout>(connect.root).unwrap().height = Size::Px(32.);
+    world.insert(
+        connect.root,
+        visual::FitLabel {
+            label: connect.label,
+            extra: 12.,
+            min: 96.,
+            max: 220.,
+        },
+    );
+    world.insert(connect.root, Hidden);
     let workbench = panel(world, main, fill());
     world.insert(workbench, Hidden);
     let toolbar = panel(
@@ -539,20 +654,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             right: 0.,
         },
     );
-    let mut props = rndr_ui::editing::EditorSurfaceProps::new(document, "Read-only SQLite query");
-    props.description =
-        "Primary+Enter runs the query, or only the selected text when there is a selection".into();
-    let editor = rndr_ui::editing::EditorSurface::mount(world, host, UiId(EDITOR), props)
-        .expect("SQL document");
-    crate::code::style_editor(world, editor);
-    world.insert(
-        editor.root,
-        Layout {
-            width: Size::Fill,
-            height: Size::Fill,
-            ..Layout::row()
-        },
-    );
+    let editor = mount_query_editor(world, host, document);
     let sql = editor.editor;
     let lower = split.trailing;
     let heading_row = panel(
@@ -675,6 +777,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         meta,
         head,
         explorer,
+        connection_list,
         analytics,
         grants,
         tools,
@@ -699,12 +802,29 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         result,
         path,
         label,
+        sqlite_fields,
+        sql_server_fields,
+        server_host,
+        server_port,
+        server_database,
+        server_username,
+        server_password,
+        trust_server_certificate,
+        form_tabs,
+        register_button: h.root,
+        connect_button: connect.root,
+        form_dialect: DataDialect::Sqlite,
+        configuring: false,
         bot_id,
         sql,
+        editor,
+        editor_host: host,
+        documents: Default::default(),
         document,
         highlighted: None,
         status,
         connection: None,
+        connections: Vec::new(),
         objects: vec![],
         selected: None,
         expanded: Default::default(),
@@ -773,11 +893,24 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         }
         return;
     }
-    if (*id >= SELECT) && (*id < SELECT + s.objects.len() as u64) {
+    if (CONNECTION_SELECT..CONNECTION_SELECT + s.connections.len() as u64).contains(id) {
         if !s.pending && s.active.is_none() {
+            let connection = s.connections[(*id - CONNECTION_SELECT) as usize].clone();
+            if select_connection(world, Some(connection)) {
+                action(world, &HostIntent::Command(BASE + 3));
+            }
+        }
+        return;
+    }
+    if (*id >= SELECT) && (*id < SELECT + s.objects.len() as u64) {
+        if !s.configuring && !s.pending && s.active.is_none() {
             let index = (*id - SELECT) as usize;
             let (name, kind) = s.objects[index].clone();
             let again = s.selected == Some(index);
+            let sqlite = s
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.dialect == DataDialect::Sqlite);
             let s = world.resource_mut::<State>().unwrap();
             s.selected = Some(index);
             if matches!(kind.as_str(), "table" | "view") {
@@ -792,7 +925,11 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             redraw_explorer(world);
             // An empty editor takes the table's query, ready to adapt.
             if sql_text(world).trim().is_empty() {
-                let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+                let quoted = if sqlite {
+                    format!("\"{}\"", name.replace('"', "\"\""))
+                } else {
+                    name.clone()
+                };
                 set_sql(world, &format!("SELECT * FROM {quoted}"));
             }
             // Choosing a table previews it, as in a database explorer.
@@ -823,10 +960,34 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     if s.pending {
         return;
     }
+    match offset {
+        14 => {
+            let s = world.resource_mut::<State>().unwrap();
+            s.configuring = !s.configuring;
+            s.dirty = true;
+            let trust = s.trust_server_certificate;
+            let _ = trust.set_checked(world, false);
+            status(world, "");
+            return;
+        }
+        22 | 23 => {
+            let s = world.resource_mut::<State>().unwrap();
+            s.form_dialect = if offset == 22 {
+                DataDialect::Sqlite
+            } else {
+                DataDialect::SqlServer
+            };
+            s.dirty = true;
+            status(world, "");
+            return;
+        }
+        2..=12 if s.configuring => return,
+        _ => {}
+    }
     let mut heading = None;
     let command = match offset {
         0 => Command::List,
-        1 => {
+        1 if s.form_dialect == DataDialect::Sqlite => {
             let path = edit_value(world, s.path);
             let label = edit_value(world, s.label);
             if path.trim().is_empty() {
@@ -846,9 +1007,50 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                 },
             })
         }
+        15 if s.form_dialect == DataDialect::SqlServer => {
+            let host = edit_value(world, s.server_host).trim().to_owned();
+            let database = edit_value(world, s.server_database).trim().to_owned();
+            let username = edit_value(world, s.server_username).trim().to_owned();
+            let password = edit_value(world, s.server_password);
+            let Some(port) = edit_value(world, s.server_port)
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+            else {
+                status(world, "Enter a TCP port between 1 and 65535");
+                return;
+            };
+            if host.is_empty() || database.is_empty() || username.is_empty() || password.is_empty()
+            {
+                status(
+                    world,
+                    "Enter the server host, database, login, and password",
+                );
+                return;
+            }
+            let label = edit_value(world, s.label);
+            let field = s.server_password;
+            let trust_server_certificate =
+                s.trust_server_certificate.checked(world).unwrap_or(false);
+            set_text(world, field, "");
+            Command::RegisterSqlServer(DataSqlServerRegisterRequest {
+                label: if label.trim().is_empty() {
+                    format!("{database} @ {host}")
+                } else {
+                    label
+                },
+                host,
+                port,
+                database,
+                username,
+                password,
+                trust_server_certificate,
+            })
+        }
         11 | 12 => {
             let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
-                status(world, "Register or reload a fixture first");
+                status(world, "Select a connection first");
                 return;
             };
             let value = edit_value(world, s.bot_id);
@@ -865,7 +1067,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         }
         8..=10 => {
             let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
-                status(world, "Register or reload a fixture first");
+                status(world, "Select a connection first");
                 return;
             };
             match offset {
@@ -886,7 +1088,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         }
         2..=6 => {
             let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
-                status(world, "Register or reload a fixture first");
+                status(world, "Select a connection first");
                 return;
             };
             if offset == 2 {
@@ -1310,35 +1512,62 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                 status(
                     world,
                     match value {
-                        Ok(r) if r.changed => "Cancelling SQLite execution…",
+                        Ok(r) if r.changed => "Cancelling query…",
                         Ok(_) => "Run no longer active; waiting for its response",
                         Err(_) => "Cancellation request failed",
                     },
                 );
             }
         }
-        Update::Connections(value) | Update::Registered(value) => {
-            let should_browse = value.as_ref().is_ok_and(|profiles| !profiles.is_empty());
+        Update::Connections(value) => {
             s.pending = false;
-            s.objects.clear();
-            s.selected = None;
-            s.connection = None;
-            s.saved = None;
-            let message = match value {
+            match value {
                 Ok(profiles) => {
-                    s.connection = profiles.into_iter().next();
-                    if s.connection.is_some() {
-                        "Connected".into()
-                    } else {
-                        String::new()
+                    let selected = s
+                        .connection
+                        .as_ref()
+                        .and_then(|current| {
+                            profiles.iter().find(|profile| profile.id == current.id)
+                        })
+                        .or_else(|| profiles.first())
+                        .cloned();
+                    s.connections = profiles;
+                    select_connection(world, selected);
+                    redraw_explorer(world);
+                    prune_documents(world);
+                    status(world, "");
+                    if world.resource::<State>().unwrap().connection.is_some() {
+                        action(world, &HostIntent::Command(BASE + 3));
                     }
                 }
-                Err(message) => message,
-            };
-            redraw_explorer(world);
-            status(world, &message);
-            if should_browse {
-                action(world, &HostIntent::Command(BASE + 3));
+                Err(message) => status(world, &message),
+            }
+        }
+        Update::Registered(value) => {
+            s.pending = false;
+            match value {
+                Ok(connection) => {
+                    s.connections.push(connection.clone());
+                    if select_connection(world, Some(connection)) {
+                        action(world, &HostIntent::Command(BASE + 3));
+                    }
+                }
+                Err(message) => status(world, &message),
+            }
+        }
+        Update::Revoked(id, value) => {
+            s.pending = false;
+            match value {
+                Ok(_) => {
+                    s.connections.retain(|profile| profile.id != id);
+                    let next = s.connections.first().cloned();
+                    select_connection(world, next);
+                    prune_documents(world);
+                    if world.resource::<State>().unwrap().connection.is_some() {
+                        action(world, &HostIntent::Command(BASE + 3));
+                    }
+                }
+                Err(message) => status(world, &message),
             }
         }
         Update::Result { id, objects, value } => {
@@ -1423,6 +1652,122 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                 }
             }
         }
+    }
+}
+
+fn connection_field(
+    world: &mut World,
+    parent: Entity,
+    name: &str,
+    value: &str,
+    hint: &str,
+    secure: bool,
+) -> Entity {
+    let field = crate::settings::kit::input(world, parent, name, value, hint, secure);
+    let layout = world.get_mut::<Layout>(field).unwrap();
+    layout.width = Size::Fill;
+    layout.height = Size::Px(34.);
+    field
+}
+
+fn mount_query_editor(
+    world: &mut World,
+    host: Entity,
+    document: rndr_core::editing::DocumentId,
+) -> rndr_ui::editing::EditorSurfaceHandle {
+    let mut props = rndr_ui::editing::EditorSurfaceProps::new(document, "Read-only SQL query");
+    props.description =
+        "Primary+Enter runs the query, or only the selected text when there is a selection".into();
+    let editor = rndr_ui::editing::EditorSurface::mount(world, host, UiId(EDITOR), props)
+        .expect("SQL document");
+    crate::code::style_editor(world, editor);
+    world.insert(
+        editor.root,
+        Layout {
+            width: Size::Fill,
+            height: Size::Fill,
+            ..Layout::row()
+        },
+    );
+    editor
+}
+
+fn select_connection(world: &mut World, next: Option<DataConnection>) -> bool {
+    let s = world.resource::<State>().unwrap();
+    if s.connection.as_ref().map(|c| &c.id) == next.as_ref().map(|c| &c.id) {
+        let s = world.resource_mut::<State>().unwrap();
+        s.configuring = false;
+        s.dirty = true;
+        let trust = s.trust_server_certificate;
+        let _ = trust.set_checked(world, false);
+        return false;
+    }
+    let (host, editor, previous) = (s.editor_host, s.editor, s.document);
+    let previous_id = s.connection.as_ref().map(|c| c.id.clone());
+    let existing = next.as_ref().and_then(|c| s.documents.get(&c.id)).copied();
+    if editor.destroy(world).is_err() {
+        let s = world.resource_mut::<State>().unwrap();
+        s.configuring = true;
+        s.dirty = true;
+        status(world, "Finish editing before switching connections");
+        return false;
+    }
+    let store = world.resource_mut::<SourceDocuments>().unwrap();
+    if previous_id.is_none() {
+        store.close(previous);
+    }
+    let document = existing.unwrap_or_else(|| {
+        store.open(match next.as_ref().map(|c| c.dialect) {
+            Some(DataDialect::Sqlite) => "SELECT * FROM signups",
+            Some(DataDialect::SqlServer) => "SELECT 1 AS value",
+            None => "",
+        })
+    });
+    let editor = mount_query_editor(world, host, document);
+    let s = world.resource_mut::<State>().unwrap();
+    if let Some(id) = previous_id {
+        s.documents.insert(id, previous);
+    }
+    if let Some(profile) = &next {
+        s.documents.insert(profile.id.clone(), document);
+    }
+    s.connection = next;
+    s.document = document;
+    s.editor = editor;
+    s.sql = editor.editor;
+    s.highlighted = None;
+    s.configuring = false;
+    s.objects.clear();
+    s.expanded.clear();
+    s.described.clear();
+    s.selected = None;
+    s.saved = None;
+    s.log.clear();
+    let (heading, password, trust) = (s.heading, s.server_password, s.trust_server_certificate);
+    let _ = trust.set_checked(world, false);
+    set_text(world, heading, "Results");
+    set_text(world, password, "");
+    clear_results(world);
+    empty_result(world, "Run a query, or pick a table to preview it.");
+    redraw_messages(world);
+    redraw_explorer(world);
+    status(world, "");
+    true
+}
+
+fn prune_documents(world: &mut World) {
+    let s = world.resource_mut::<State>().unwrap();
+    let mut stale = Vec::new();
+    s.documents.retain(|id, document| {
+        let keep = *document == s.document || s.connections.iter().any(|c| c.id == *id);
+        if !keep {
+            stale.push(*document);
+        }
+        keep
+    });
+    let store = world.resource_mut::<SourceDocuments>().unwrap();
+    for document in stale {
+        store.close(document);
     }
 }
 
@@ -1597,6 +1942,13 @@ fn empty_result(world: &mut World, hint: &str) {
 }
 
 /// Enabled state and placement that follow the workbench state.
+fn dialect_name(dialect: DataDialect) -> &'static str {
+    match dialect {
+        DataDialect::Sqlite => "SQLite",
+        DataDialect::SqlServer => "SQL Server",
+    }
+}
+
 fn sync_controls(world: &mut World) {
     use crate::native_style as visual;
     let Some(s) = world.resource_mut::<State>() else {
@@ -1606,7 +1958,26 @@ fn sync_controls(world: &mut World) {
         return;
     }
     let connected = s.connection.is_some();
+    let showing_form = !connected || s.configuring;
+    let sqlite = s
+        .connection
+        .as_ref()
+        .is_some_and(|c| c.dialect == DataDialect::Sqlite);
+    let sql_server_form = s.form_dialect == DataDialect::SqlServer;
+    let (form_tabs, sqlite_fields, sql_server_fields, register_button, connect_button) = (
+        s.form_tabs,
+        s.sqlite_fields,
+        s.sql_server_fields,
+        s.register_button,
+        s.connect_button,
+    );
+    let (connection_list, profiles, selected_id) = (
+        s.connection_list,
+        s.connections.clone(),
+        s.connection.as_ref().map(|c| c.id.clone()),
+    );
     let idle = !s.pending && s.active.is_none();
+    let trust = s.trust_server_certificate.root;
     let running = s.active.is_some() && !s.cancelling && s.describing.is_none();
     let s_active = s.active.is_some() && s.describing.is_none();
     let (tabs, on_messages, has_data, exporting) =
@@ -1625,11 +1996,15 @@ fn sync_controls(world: &mut World) {
     let identity = s
         .connection
         .as_ref()
-        .map(|c| (c.label.clone(), s.objects.len()));
+        .map(|c| (c.label.clone(), c.dialect, s.objects.len()));
     for (e, show) in [
-        (landing, !connected),
-        (workbench, connected),
-        (tools, connected),
+        (landing, showing_form),
+        (workbench, !showing_form),
+        (tools, !showing_form && sqlite),
+        (sqlite_fields, !sql_server_form),
+        (sql_server_fields, sql_server_form),
+        (register_button, !sql_server_form),
+        (connect_button, sql_server_form),
     ] {
         if show {
             world.remove::<Hidden>(e);
@@ -1637,35 +2012,87 @@ fn sync_controls(world: &mut World) {
             world.insert(e, Hidden);
         }
     }
+    if let Some(button) = world.get_mut::<Button>(trust) {
+        button.enabled = idle;
+    }
     // Status speaks next to what it is about: the register form, or results.
     let slot = world.resource::<State>().unwrap().status_slot;
-    let home = if connected { slot } else { list };
+    let home = if showing_form { list } else { slot };
     if world.get::<Parent>(status).map(|p| p.entity) != Some(home) {
         set_parent(world, status, home);
     }
     world.get_mut::<Layout>(status).unwrap().width = Size::Fill;
     match identity {
-        Some((label, n)) => {
+        Some((label, dialect, n)) => {
             set_text(world, title, &visible(&label));
-            let objects = format!("SQLite · {n} {}", if n == 1 { "object" } else { "objects" });
+            let engine = dialect_name(dialect);
+            let objects = format!(
+                "{engine} · {n} {}",
+                if n == 1 { "object" } else { "objects" }
+            );
             set_text(world, meta, &objects);
         }
         None => {
             set_text(world, title, "No connection");
-            set_text(world, meta, "SQLite");
+            set_text(world, meta, "");
         }
     }
     let (head, analytics, grants) = {
         let s = world.resource::<State>().unwrap();
         (s.head, s.analytics, s.grants)
     };
+    visual::palette_tabs(
+        world,
+        form_tabs,
+        BASE + 22,
+        &[
+            ("SQLite", !sql_server_form),
+            ("SQL Server", sql_server_form),
+        ],
+        112.,
+    );
+    let add = visual::icon_action(
+        world,
+        head,
+        BASE + 14,
+        Icon::Plus,
+        "Add a data connection",
+        idle,
+    );
+    if connected {
+        world.remove::<Hidden>(add.root);
+    } else {
+        world.insert(add.root, Hidden);
+    }
+    for child in children_of(world, connection_list) {
+        despawn(world, child);
+    }
+    for (index, profile) in profiles.iter().enumerate() {
+        let id = CONNECTION_SELECT + index as u64;
+        let mut props = controls::ButtonProps::new(
+            format!(
+                "{} · {}",
+                visible(&profile.label),
+                dialect_name(profile.dialect)
+            ),
+            HostIntent::Command(id),
+        );
+        props.enabled = idle;
+        if selected_id.as_deref() == Some(&profile.id) && !showing_form {
+            props.variant = controls::ButtonVariant::Primary;
+        }
+        let h = controls::Button::mount(world, connection_list, UiId(id), props).unwrap();
+        let layout = world.get_mut::<Layout>(h.root).unwrap();
+        layout.width = Size::Fill;
+        layout.height = Size::Px(28.);
+    }
     let revoke = visual::icon_action(
         world,
         head,
         BASE + 2,
         Icon::Trash2,
-        "Revoke fixture",
-        connected && idle,
+        "Remove connection",
+        connected && idle && !showing_form,
     );
     if connected {
         world.remove::<Hidden>(revoke.root);
@@ -1749,7 +2176,7 @@ fn redraw_explorer(world: &mut World) {
         let hint = caption(
             world,
             root,
-            "Register a fixture to browse its tables.",
+            "Add a connection to browse its tables.",
             Typography::Caption,
         );
         world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
@@ -1948,7 +2375,7 @@ fn describe_next(world: &mut World) {
     let Some(s) = world.resource::<State>() else {
         return;
     };
-    if s.pending || s.active.is_some() || s.describing.is_some() {
+    if s.configuring || s.pending || s.active.is_some() || s.describing.is_some() {
         return;
     }
     let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
@@ -2774,6 +3201,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_database_preserves_each_query_document() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let sqlite = DataConnection {
+            id: "fixture".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        };
+        let sql_server = DataConnection {
+            id: "server".into(),
+            label: "Reporting".into(),
+            dialect: DataDialect::SqlServer,
+        };
+        apply(w, Update::Registered(Ok(sqlite.clone())));
+        set_sql(w, "SELECT 'sqlite draft'");
+        let sqlite_document = w.resource::<State>().unwrap().document;
+        let trust = w.resource::<State>().unwrap().trust_server_certificate;
+        assert!(!trust.checked(w).unwrap());
+        trust.set_checked(w, true).unwrap();
+        apply(
+            w,
+            Update::Registered(Err("SQL Server TLS handshake failed".into())),
+        );
+        assert!(trust.checked(w).unwrap());
+        apply(w, Update::Registered(Ok(sql_server.clone())));
+        assert!(!trust.checked(w).unwrap());
+        assert_eq!(sql_text(w), "SELECT 1 AS value");
+        set_sql(w, "SELECT TOP (1) * FROM [sales].[orders]");
+        let server_document = w.resource::<State>().unwrap().document;
+        assert_ne!(sqlite_document, server_document);
+        assert!(select_connection(w, Some(sqlite)));
+        assert_eq!(sql_text(w), "SELECT 'sqlite draft'");
+        assert!(select_connection(w, Some(sql_server)));
+        assert_eq!(query_text(w), "SELECT TOP (1) * FROM [sales].[orders]");
+        assert_eq!(w.resource::<State>().unwrap().connections.len(), 2);
+    }
+
+    #[test]
     fn sorting_orders_numbers_by_value_and_keeps_null_last() {
         use rndr_ui::data::{ColumnId, SortDirection, SortState};
         let mut rows: Vec<Row> = [
@@ -3275,7 +3744,11 @@ mod tests {
         let s = app.world().resource::<State>().unwrap();
         let (split, body) = (s.split, s.body_height);
         let editor = height(&app, split.leading);
-        assert!((s.split_ratio - SPLIT_DEFAULT).abs() < 0.02, "ratio {}", s.split_ratio);
+        assert!(
+            (s.split_ratio - SPLIT_DEFAULT).abs() < 0.02,
+            "ratio {}",
+            s.split_ratio
+        );
         // Arrow keys move a focused sash, as a drag does.
         app.world_mut().resource_mut::<Focus>().unwrap().entity = Some(split.sash);
         for _ in 0..2 {

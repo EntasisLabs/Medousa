@@ -1,8 +1,10 @@
 use std::ffi::CString;
-use std::path::Path;
-use std::sync::{Arc, atomic::AtomicBool};
-use std::time::Instant;
+use std::fs::{File, Metadata};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
+use medousa_store::store_root::{StorePath, StoreRoot};
 use medousa_types::data::{DataOperation, DataResult};
 use rusqlite::{
     Connection, OpenFlags, PrepFlags,
@@ -12,18 +14,159 @@ use rusqlite::{
     types::ValueRef,
 };
 use serde_json::{Value, json};
+use tempfile::{NamedTempFile, TempDir};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use super::{Error, check_stop};
+use super::{BYTES, Error, PREVIEW_ROWS, ROWS, SQL_BYTES, check_stop};
 
-const ROWS: usize = 200;
-const PREVIEW_ROWS: usize = 20;
-const BYTES: usize = 256 * 1024;
-const SQL_BYTES: usize = 8 * 1024;
+const MAX_FIXTURE: u64 = 8 * 1024 * 1024;
 
-pub(super) fn run(
+pub(super) struct Fixture {
+    source: PathBuf,
+    stamp: Stamp,
+    pub(super) snapshot: NamedTempFile,
+    pub(super) snapshot_id: String,
+    _directory: TempDir,
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn read(file: &File) -> Result<Self, Error> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta: Metadata = file.metadata().map_err(|_| Error::InvalidFixture)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().map_err(|_| Error::InvalidFixture)?,
+            #[cfg(unix)]
+            device: meta.dev(),
+            #[cfg(unix)]
+            inode: meta.ino(),
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+impl Fixture {
+    pub(super) fn new(source: PathBuf) -> Result<Self, Error> {
+        // This slice only enables source registration where file identity can
+        // be checked through the open handle with stable std APIs.
+        if !cfg!(unix) {
+            return Err(Error::Unavailable);
+        }
+        let file = open_source(&source)?;
+        let stamp = Stamp::read(&file)?;
+        if !(100..=MAX_FIXTURE).contains(&stamp.len) {
+            return Err(Error::InvalidFixture);
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MAX_FIXTURE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::InvalidFixture)?;
+        // Require rollback-mode header, not a WAL database missing its WAL.
+        if bytes.len() as u64 != stamp.len
+            || !bytes.starts_with(b"SQLite format 3\0")
+            || bytes[18..20] != [1, 1]
+            || Stamp::read(&file)? != stamp
+        {
+            return Err(Error::InvalidFixture);
+        }
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| Error::Unavailable)?;
+        let directory = tempfile::tempdir_in(temp_root).map_err(|_| Error::Unavailable)?;
+        let mut snapshot =
+            NamedTempFile::new_in(directory.path()).map_err(|_| Error::Unavailable)?;
+        snapshot.write_all(&bytes).map_err(|_| Error::Unavailable)?;
+        let profile = Self {
+            source,
+            stamp,
+            snapshot,
+            snapshot_id: Uuid::new_v4().to_string(),
+            _directory: directory,
+        };
+        profile.revalidate()?;
+        run(
+            profile.snapshot.path(),
+            DataOperation::Objects,
+            CancellationToken::new(),
+            Instant::now(),
+        )
+        .map_err(|_| Error::InvalidFixture)?;
+        Ok(profile)
+    }
+
+    pub(super) fn reload(&self) -> Result<Self, Error> {
+        let next = Self::new(self.source.clone())?;
+        #[cfg(unix)]
+        if (self.stamp.device, self.stamp.inode) != (next.stamp.device, next.stamp.inode) {
+            return Err(Error::FixtureChanged);
+        }
+        Ok(next)
+    }
+
+    pub(super) fn run_read_only(
+        &self,
+        operation: DataOperation,
+        stop: CancellationToken,
+        started: Instant,
+    ) -> Result<DataResult, Error> {
+        check_stop(&stop, started)?;
+        self.revalidate()?;
+        let result = run(self.snapshot.path(), operation, stop.clone(), started);
+        check_stop(&stop, started)?;
+        result
+    }
+
+    fn revalidate(&self) -> Result<(), Error> {
+        let current = open_source(&self.source)
+            .and_then(|f| Stamp::read(&f))
+            .map_err(|_| Error::FixtureChanged)?;
+        if current != self.stamp {
+            return Err(Error::FixtureChanged);
+        }
+        Ok(())
+    }
+}
+
+fn open_source(path: &Path) -> Result<File, Error> {
+    let parent = path.parent().ok_or(Error::InvalidFixture)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error::InvalidFixture)?;
+    let root = StoreRoot::open_nofollow(parent).map_err(|_| Error::InvalidFixture)?;
+    let leaf = StorePath::parse(name).map_err(|_| Error::InvalidFixture)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar =
+            StorePath::parse(&format!("{name}{suffix}")).map_err(|_| Error::InvalidFixture)?;
+        match root.metadata(&sidecar) {
+            Err(error) if error.is_not_found() => {}
+            _ => return Err(Error::InvalidFixture),
+        }
+    }
+    root.open_regular_read_file(&leaf)
+        .map_err(|_| Error::InvalidFixture)
+}
+
+fn run(
     path: &Path,
     operation: DataOperation,
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     started: Instant,
 ) -> Result<DataResult, Error> {
     let db = Connection::open_with_flags(

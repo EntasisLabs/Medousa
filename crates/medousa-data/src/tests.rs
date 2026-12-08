@@ -1,3 +1,6 @@
+use std::path::Path;
+use tempfile::TempDir;
+
 use super::*;
 use serde_json::json;
 
@@ -367,8 +370,10 @@ async fn revocation_interrupts_active_execution_and_cleans_snapshot() {
         .0
         .lock()
         .unwrap()
-        .profile
-        .as_ref()
+        .profiles
+        .first()
+        .unwrap()
+        .fixture()
         .unwrap()
         .snapshot
         .path()
@@ -398,4 +403,75 @@ async fn revocation_interrupts_active_execution_and_cleans_snapshot() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn connection_scope_is_preserved_with_different_backends_registered() {
+    let fixture = Fixture::new().await;
+    let owner = Caller::Owner;
+    let service = &fixture.service;
+    let server = sql_server::Connection::new(DataSqlServerRegisterRequest {
+        label: "Reporting".into(),
+        host: "127.0.0.1".into(),
+        port: 1433,
+        database: "reporting".into(),
+        username: "reader".into(),
+        password: "fixture-password".into(),
+        trust_server_certificate: false,
+    })
+    .unwrap();
+    let server = service
+        .add_profile("Reporting".into(), Backend::SqlServer(server))
+        .unwrap();
+    assert_eq!(service.list(&owner).unwrap().connections.len(), 2);
+    grant(&fixture, true, true);
+    let agent = Caller::Agent(bot('a'));
+    assert_eq!(service.list(&agent).unwrap().connections[0].id, fixture.id);
+    assert_eq!(
+        service
+            .set_agent_grant(
+                &owner,
+                DataAgentGrant {
+                    connection_id: server.id.clone(),
+                    bot_id: bot('a'),
+                    query: true,
+                    result_context: true,
+                }
+            )
+            .unwrap_err(),
+        Error::Unsupported,
+    );
+
+    let request = fixture.request(query(LONG));
+    let run_id = request.run_id.clone();
+    let run = tokio::spawn({
+        let service = fixture.service.clone();
+        async move { service.run(&Caller::Owner, request).await }
+    });
+    // Wait for execution to reserve the slot before issuing either cancel.
+    for _ in 0..50 {
+        if service.0.lock().unwrap().active.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let cancel = |connection_id| DataCancelRequest {
+        connection_id,
+        run_id: run_id.clone(),
+    };
+    assert!(
+        !service
+            .cancel(&owner, cancel(server.id.clone()))
+            .unwrap()
+            .changed
+    );
+    service.revoke(&owner, &server.id).unwrap();
+    assert!(
+        service
+            .cancel(&owner, cancel(fixture.id.clone()))
+            .unwrap()
+            .changed
+    );
+    assert_eq!(run.await.unwrap().unwrap_err(), Error::Cancelled);
+    assert_eq!(service.list(&agent).unwrap().connections[0].id, fixture.id);
 }

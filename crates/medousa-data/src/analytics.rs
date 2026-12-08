@@ -14,7 +14,7 @@ impl Workbench {
         connection_id: &str,
     ) -> Result<DataSavedQueries, Error> {
         let state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        state.authorize_result(caller, connection_id)?;
+        state.authorize_result(caller, connection_id)?.fixture()?;
         Ok(DataSavedQueries {
             queries: state.saved.iter().cloned().collect(),
         })
@@ -25,12 +25,17 @@ impl Workbench {
         caller: &Caller,
         connection_id: &str,
     ) -> Result<DataSavedQuery, Error> {
+        self.0
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .authorize_result(caller, connection_id)?
+            .fixture()?;
         let request = weekly_request(connection_id, Uuid::new_v4().to_string(), 1)?;
         let (result, snapshot) = self.execute(caller, request, None).await?;
         chart_points(result)?;
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         let profile = state.authorize_result(caller, connection_id)?;
-        if profile.snapshot_id != snapshot {
+        if snapshot.as_deref() != Some(&profile.fixture()?.snapshot_id) {
             return Err(Error::FixtureChanged);
         }
         Ok(state
@@ -70,7 +75,7 @@ impl Workbench {
         Ok(DataChart {
             query: req.query,
             refreshed_at_unix_ms,
-            snapshot_id,
+            snapshot_id: snapshot_id.ok_or(Error::Unsupported)?,
             points,
             truncated,
         })
@@ -82,7 +87,9 @@ impl Workbench {
         }
         let state = self.0.lock().map_err(|_| Error::Unavailable)?;
         let profile = state.authorize(caller, &req.query.connection_id)?;
-        if state.saved.as_ref() != Some(&req.query) || profile.snapshot_id != req.snapshot_id {
+        if state.saved.as_ref() != Some(&req.query)
+            || profile.fixture()?.snapshot_id != req.snapshot_id
+        {
             return Err(Error::Missing);
         }
         Ok(DataChanged { changed: false })
@@ -101,6 +108,7 @@ impl Workbench {
         let profile = {
             let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
             let profile = state.authorize(caller, connection_id)?;
+            profile.fixture()?;
             if state.registering || state.active.is_some() {
                 return Err(Error::Busy);
             }
@@ -110,16 +118,18 @@ impl Workbench {
         let workbench = self.clone();
         tokio::task::spawn_blocking(move || {
             let _reservation = Registration(workbench.clone());
-            let mut next = Profile::new(profile.public.label.clone(), profile.source.clone())?;
-            #[cfg(unix)]
-            if (profile.stamp.device, profile.stamp.inode) != (next.stamp.device, next.stamp.inode)
-            {
-                return Err(Error::FixtureChanged);
-            }
-            next.public.id.clone_from(&profile.public.id);
+            let next = profile.fixture()?.reload()?;
             let mut state = workbench.0.lock().map_err(|_| Error::Unavailable)?;
             state.authorize(&Caller::Owner, &profile.public.id)?;
-            state.profile = Some(Arc::new(next));
+            let entry = state
+                .profiles
+                .iter_mut()
+                .find(|p| p.public.id == profile.public.id)
+                .ok_or(Error::Missing)?;
+            *entry = Arc::new(Profile {
+                public: profile.public.clone(),
+                backend: Backend::Sqlite(next),
+            });
             Ok(DataChanged { changed: true })
         })
         .await
