@@ -150,12 +150,11 @@ impl NativeSessionWait {
             result_payload: None,
             error_message: None,
         };
-        if store.get(&id).await?.is_none() {
-            if let Err(error) = store.insert(record.clone()).await
-                && store.get(&id).await?.is_none()
-            {
-                return Err(error);
-            }
+        if store.get(&id).await?.is_none()
+            && let Err(error) = store.insert(record.clone()).await
+            && store.get(&id).await?.is_none()
+        {
+            return Err(error);
         }
         Ok(Self { id, store, record })
     }

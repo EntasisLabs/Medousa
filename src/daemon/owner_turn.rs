@@ -16,6 +16,14 @@ struct OwnerTurn {
     human_turn: String,
 }
 
+struct TurnBinding<'a> {
+    owner: &'a str,
+    session: &'a str,
+    turn: &'a str,
+    parent: Option<&'a str>,
+    require_origin: bool,
+}
+
 fn path(session: &str, turn: &str) -> Result<StorePath> {
     Ok(crate::session_storage::session_object_path(
         b"owner-turn",
@@ -49,11 +57,13 @@ pub(super) async fn bind(
                     bind_in(
                         &root,
                         principal,
-                        &owner,
-                        &session,
-                        &turn,
-                        parent.as_deref(),
-                        require_origin,
+                        TurnBinding {
+                            owner: &owner,
+                            session: &session,
+                            turn: &turn,
+                            parent: parent.as_deref(),
+                            require_origin,
+                        },
                         &credentials,
                     )
                 })())
@@ -172,11 +182,13 @@ pub(super) fn verify_running_delegate(
 fn bind_in(
     root: &StoreRoot,
     principal: RequestPrincipal,
-    owner: &str,
-    session: &str,
-    turn: &str,
-    parent: Option<&str>,
-    require_origin: bool,
+    TurnBinding {
+        owner,
+        session,
+        turn,
+        parent,
+        require_origin,
+    }: TurnBinding<'_>,
     credentials: &medousa_local_credential::LocalCredentialSet,
 ) -> Result<(RequestPrincipal, Option<String>)> {
     let (binding, principal) = if let Some(parent) = parent {
@@ -257,11 +269,13 @@ mod tests {
             bind_in(
                 &root,
                 principal,
-                "alice",
-                "chat",
-                turn,
-                parent,
-                false,
+                TurnBinding {
+                    owner: "alice",
+                    session: "chat",
+                    turn,
+                    parent,
+                    require_origin: false,
+                },
                 &credentials,
             )
         };
@@ -285,11 +299,13 @@ mod tests {
         let (other, origin) = bind_in(
             &root,
             RequestPrincipal::continuation("alice"),
-            "alice",
-            "other-chat",
-            "return",
-            Some("human"),
-            false,
+            TurnBinding {
+                owner: "alice",
+                session: "other-chat",
+                turn: "return",
+                parent: Some("human"),
+                require_origin: false,
+            },
             &credentials,
         )
         .unwrap();
@@ -300,11 +316,13 @@ mod tests {
             bind_in(
                 &root,
                 RequestPrincipal::continuation("alice"),
-                "alice",
-                "other-chat",
-                "work-return",
-                Some("human"),
-                true,
+                TurnBinding {
+                    owner: "alice",
+                    session: "other-chat",
+                    turn: "work-return",
+                    parent: Some("human"),
+                    require_origin: true,
+                },
                 &credentials,
             )
             .is_err()

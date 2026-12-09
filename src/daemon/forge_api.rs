@@ -9085,20 +9085,15 @@ fn task_executable_available(executable: &str) -> bool {
         return false;
     };
     std::env::split_paths(&search_path).any(|directory| {
-        let candidate = directory.join(executable);
-        if candidate.is_file() {
-            return true;
-        }
+        let found = directory.join(executable).is_file();
         #[cfg(windows)]
-        {
-            return ["exe", "cmd", "bat", "com"].into_iter().any(|extension| {
+        let found = found
+            || ["exe", "cmd", "bat", "com"].into_iter().any(|extension| {
                 directory
                     .join(format!("{executable}.{extension}"))
                     .is_file()
             });
-        }
-        #[cfg(not(windows))]
-        false
+        found
     })
 }
 

@@ -66,6 +66,52 @@ pub async fn upload_media(
     Ok(Json(response))
 }
 
+pub async fn get_media(
+    Path(media_id): Path<String>,
+    Query(query): Query<MediaSessionQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let session_id = crate::session_storage::validate_session_id(&query.session_id)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let media_id = media_id.trim();
+    if media_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "media_id is required".to_string()));
+    }
+
+    // Tool-produced images are binary artifacts, not user uploads. Resolve exact
+    // IDs in this session only; never use the cross-chat presentation resolver.
+    let session_id = session_id.to_string();
+    let media_id = media_id.to_string();
+    let (mime, bytes) = tokio::task::spawn_blocking(move || {
+        if media_id.starts_with("art:") {
+            let image = crate::artifact_store::fetch_binary_artifact(&session_id, &media_id)
+                .ok_or((StatusCode::NOT_FOUND, "image not found".to_string()))?;
+            Ok((image.mime, image.bytes))
+        } else {
+            let record = crate::media_store::get_media_record(&session_id, &media_id)
+                .ok_or((StatusCode::NOT_FOUND, "media not found".to_string()))?;
+            let bytes = crate::media_store::open_media_payload(&record)
+                .map_err(|err| (StatusCode::NOT_FOUND, err))?;
+            Ok((record.mime, bytes))
+        }
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "media reader unavailable".to_string(),
+        )
+    })??;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_str())
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::from(bytes))
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,50 +165,4 @@ mod tests {
             );
         }
     }
-}
-
-pub async fn get_media(
-    Path(media_id): Path<String>,
-    Query(query): Query<MediaSessionQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    let session_id = crate::session_storage::validate_session_id(&query.session_id)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    let media_id = media_id.trim();
-    if media_id.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "media_id is required".to_string()));
-    }
-
-    // Tool-produced images are binary artifacts, not user uploads. Resolve exact
-    // IDs in this session only; never use the cross-chat presentation resolver.
-    let session_id = session_id.to_string();
-    let media_id = media_id.to_string();
-    let (mime, bytes) = tokio::task::spawn_blocking(move || {
-        if media_id.starts_with("art:") {
-            let image = crate::artifact_store::fetch_binary_artifact(&session_id, &media_id)
-                .ok_or((StatusCode::NOT_FOUND, "image not found".to_string()))?;
-            Ok((image.mime, image.bytes))
-        } else {
-            let record = crate::media_store::get_media_record(&session_id, &media_id)
-                .ok_or((StatusCode::NOT_FOUND, "media not found".to_string()))?;
-            let bytes = crate::media_store::open_media_payload(&record)
-                .map_err(|err| (StatusCode::NOT_FOUND, err))?;
-            Ok((record.mime, bytes))
-        }
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "media reader unavailable".to_string(),
-        )
-    })??;
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime.as_str())
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .header(header::CONTENT_LENGTH, bytes.len())
-        .body(Body::from(bytes))
-        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
 }

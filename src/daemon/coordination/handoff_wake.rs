@@ -189,25 +189,17 @@ impl LocalPeerDispatcher {
         .await?;
         if let Some((session, turn, body)) =
             self.assistant_decision(domain.clone(), id.clone()).await?
-        {
-            if crate::turn_ticket::get_active_interactive_turn(&self.state.turn_tickets, &session)
+            && crate::turn_ticket::get_active_interactive_turn(&self.state.turn_tickets, &session)
                 .await
                 .turn
                 .is_none()
-                && crate::agent_messaging::enqueue_work_decision(
-                    owner,
-                    session,
-                    turn,
-                    id.clone(),
-                    body,
-                )
+            && crate::agent_messaging::enqueue_work_decision(owner, session, turn, id.clone(), body)
                 .await?
-                    == crate::agent_messaging::WorkDecisionQueue::Stalled
-            {
-                // Stop waking instead of spending turns on a state nobody changes.
-                self.flag_assistant_work(domain, id, NO_PROGRESS_REASON.into())
-                    .await?;
-            }
+                == crate::agent_messaging::WorkDecisionQueue::Stalled
+        {
+            // Stop waking instead of spending turns on a state nobody changes.
+            self.flag_assistant_work(domain, id, NO_PROGRESS_REASON.into())
+                .await?;
         }
         Ok(())
     }

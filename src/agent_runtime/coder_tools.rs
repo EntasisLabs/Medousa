@@ -2746,7 +2746,7 @@ fn portable_shell_command_mutates_git_authority(command: &str) -> bool {
     // not turn ordinary inspection into a refusal.
     command
         .split([';', '\n', '|', '&'])
-        .any(|segment| shell_segment_mutates_git_authority(segment))
+        .any(shell_segment_mutates_git_authority)
 }
 
 fn shell_segment_mutates_git_authority(command: &str) -> bool {

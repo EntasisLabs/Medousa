@@ -427,7 +427,7 @@ pub fn persist_and_enrich_artifact_refs(
         && id.len() <= 256
         && let Some(size) = image.get("byte_size").and_then(serde_json::Value::as_u64)
         && size > 0
-        && size <= crate::media_vision::MAX_MODEL_IMAGE_BYTES as u64
+        && size <= crate::media_vision::MAX_MODEL_IMAGE_BYTES
     {
         refs.push(StreamToolArtifactRef {
             role: "output".into(),

@@ -412,8 +412,8 @@ pub async fn pair(service: Arc<PairingService>, request: PairRequest) -> Result<
         session_expires_at: DateTime::parse_from_rfc3339(field(&proof, "sessionExpiresAt")?)?
             .with_timezone(&Utc),
     };
-    if row.iroh_ticket.is_none() {
-        if let Ok(info) = wire(
+    if row.iroh_ticket.is_none()
+        && let Ok(info) = wire(
             &row.lan_base,
             None,
             "GET",
@@ -422,20 +422,19 @@ pub async fn pair(service: Arc<PairingService>, request: PairRequest) -> Result<
             None,
         )
         .await
-        {
-            row.iroh_ticket = info
-                .get("ticket")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-        }
+    {
+        row.iroh_ticket = info
+            .get("ticket")
+            .and_then(Value::as_str)
+            .map(str::to_string);
     }
     let summary = row.summary();
     store_io(move || {
         mutate(&service, |rows| {
-            if let Some(old) = rows.iter().find(|old| old.device_id == row.device_id) {
-                if old.public_key != row.public_key {
-                    bail!("peer key changed; forget old trust explicitly first");
-                }
+            if let Some(old) = rows.iter().find(|old| old.device_id == row.device_id)
+                && old.public_key != row.public_key
+            {
+                bail!("peer key changed; forget old trust explicitly first");
             }
             crate::mesh::registry::register_outbound_identity(
                 &row.device_id,

@@ -352,13 +352,13 @@ pub async fn execute(
     }
     // Admission is not a durability acknowledgement. Await the workspace
     // writer before reporting worker fences as durable, including on retries.
-    if !batch.workers.is_empty() {
-        if let Err(error) = crate::workspace::persist::flush_persist_writer().await {
-            for target in &mut targets {
-                if target.status != "failed" {
-                    target.status = "failed".into();
-                    target.error = Some(format!("stop fence durability unconfirmed: {error}"));
-                }
+    if !batch.workers.is_empty()
+        && let Err(error) = crate::workspace::persist::flush_persist_writer().await
+    {
+        for target in &mut targets {
+            if target.status != "failed" {
+                target.status = "failed".into();
+                target.error = Some(format!("stop fence durability unconfirmed: {error}"));
             }
         }
     }

@@ -761,7 +761,7 @@ mod tests {
         let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
         let mut event = message("a", "a", "unit");
         event.wake_source = Some("work_unit".into());
-        let mut ran = |store: &MessageStore| {
+        let ran = |store: &MessageStore| {
             let pending = store.pending().unwrap();
             assert_eq!(pending.len(), 1);
             store
