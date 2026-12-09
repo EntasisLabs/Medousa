@@ -4,10 +4,10 @@ This developer demo runs as a separate Medousa app on an arm64 iPhone simulator.
 
 ## Run the demo
 
-Use Xcode with a booted iPhone simulator, the Rust `aarch64-apple-ios-sim` target, and a local RNDR repository containing lane A's commit. The screen tests also use XcodeGen. From the Medousa repository root, run the following commands with your booted device's UDID.
+Use Xcode with a booted iPhone simulator, the Rust `aarch64-apple-ios-sim` target, and a local RNDR repository containing the iOS renderer commit below. The screen tests also use XcodeGen. From the `native-mobile` checkout, run the following commands with your booted device's UDID.
 
 ```sh
-cd apps/rndr-ios-chat
+cd ~/medousa/native-mobile
 export RNDR_REPO="$HOME/rndr"
 xcrun simctl list devices booted
 UDID=your-booted-iphone-udid
@@ -43,15 +43,15 @@ xcrun simctl launch --terminate-running-process "$UDID" org.medousa.fixture-chat
 ./test-simulator.sh "$UDID"
 ```
 
-XCTest locates RNDR text in screenshots, taps its screen coordinates, drags history, types in the UIKit field, and checks the field and Send button against the visible keyboard frame. Each run writes an XCTest result bundle and screenshot attachments beneath `apps/rndr-ios-chat/evidence/`.
+XCTest locates RNDR text in screenshots, taps its screen coordinates, drags history, types in the UIKit field, and checks the field and Send button against the visible keyboard frame. Each run writes an XCTest result bundle and screenshot attachments beneath `native-mobile/evidence/`.
 
 ## Source and integration notes
 
 Medousa's starting revision is `a95820d1254555a1bd3d5829a23098adfce2d93b`. The fixture contract was copied byte-for-byte from the uncommitted document in lane B's RNDR iOS chat checkout at that revision. Its SHA-256 is `88a06140c48a6f80bf61d36f87b55e36be79bf9e1db731e3fa13f834223235b9`. [Fixture contract](../../architecture/rndr-ios-remote-chat.md)
 
-The app manifest and lockfile pin RNDR to `8ff42932f428ac251104386b79b85d7ad823049a` from `worktree/rndr-ios-platform-smoke`. The app uses A's single-scene manifest pattern, UIKit window handle and logical-point input. The build wrapper resolves the public Git URL against `RNDR_REPO` for that command only. A local commit is sufficient. [App files](../../apps/rndr-ios-chat/)
+The app manifest and lockfile pin RNDR to `8ff42932f428ac251104386b79b85d7ad823049a` from `worktree/rndr-ios-platform-smoke`. The app uses A's single-scene manifest pattern, UIKit window handle and logical-point input. The build wrapper resolves the public Git URL against `RNDR_REPO` for that command only. A local commit is sufficient.
 
-The Rust controller consumes the shared session, history, ticket and v3 event types through a synchronous, stepped fixture port. The phone journal saves the scoped selection, draft, intent ID, receipt and projected segments with their cursor. The synthetic workshop has its own state. Only an explicit submit calls admission. Recovery reads the active tickets and authoritative history. [Client boundary](../../apps/rndr-ios-chat/src/client.rs) · [Chat controller](../../apps/rndr-ios-chat/src/chat.rs)
+The Rust controller consumes the shared session, history, ticket and v3 event types through a synchronous, stepped fixture port. The phone journal saves the scoped selection, draft, intent ID, receipt and projected segments with their cursor. The synthetic workshop has its own state. Only an explicit submit calls admission. Recovery reads the active tickets and authoritative history. See `src/client.rs` and `src/chat.rs` in the mobile checkout.
 
 The separate live build uses the same UI and journal with an Iroh worker and iOS Keychain. [Live chat and cellular qualification](rndr-ios-live-chat.md)
 

@@ -1,6 +1,6 @@
 # Native Medousa desktop: delivery plan
 
-Status: implementation plan, not a completion claim.
+Status: historical plan for the retired RNDR Home preview. The current app lives in [medousa-desktop](https://github.com/EntasisLabs/medousa-desktop).
 Date: 2026-11-14. Inspected Medousa `3f513009abcd196e3c03cd39ba7780615b0b0ad2`
 and the RNDR dependency checkout at `44f5dc7`.
 

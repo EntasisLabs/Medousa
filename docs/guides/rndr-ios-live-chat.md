@@ -4,10 +4,10 @@ The live RNDR build pairs with one Medousa workshop. Use an authorized test work
 
 ## Build and pair
 
-From the Medousa repository root, use a local RNDR checkout containing commit `8ff42932f428ac251104386b79b85d7ad823049a`. The build wrapper resolves the Git dependency for this command.
+From the `native-mobile` checkout, point the build at a local RNDR checkout containing commit `8ff42932f428ac251104386b79b85d7ad823049a`. The build wrapper resolves the Git dependency for this command.
 
 ```sh
-cd apps/rndr-ios-chat
+cd ~/medousa/native-mobile
 export RNDR_REPO="$HOME/rndr"
 ./build-ios.sh aarch64-apple-ios live
 ```

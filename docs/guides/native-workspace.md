@@ -1,8 +1,8 @@
 # Native workspace: focused views and mixed desktops
 
-The native app in the `native-desktop` repository is the RNDR desktop implementation under
-active development. It is separate from the older `apps/rndr-home` preview and
-does not replace the installed Tauri app automatically.
+The [Medousa Desktop repository](https://github.com/EntasisLabs/medousa-desktop)
+contains the RNDR desktop app. Use the developer checkout to try it alongside
+the installed Medousa app.
 
 Start it from a developer checkout with the configured daemon already running:
 
