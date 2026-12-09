@@ -4,13 +4,12 @@ WORKDIR /build
 COPY . .
 # Override the repository's ../.cache/cargo-target so output paths are explicit.
 ENV CARGO_TARGET_DIR=/build/target
-# Stage standalone artifacts BEFORE enabling tui: Cargo features unify per invocation,
-# and a later build may rebuild the daemon as a launcher dependency.
-RUN cargo build --locked --release -p medousa -p medousa-cli --no-default-features --features medousa/full-daemon --bin medousa_daemon --bin medousa_cli \
+# Build the daemon and the launcher from separate packages.
+RUN cargo build --locked --release -p medousa --no-default-features --features full-daemon --bin medousa_daemon \
     && mkdir -p /build/packaged \
-    && cp /build/target/release/medousa_daemon /build/target/release/medousa_cli /build/packaged/
-RUN cargo build --locked --release -p medousa --no-default-features --features tui --bin medousa \
-    && cp /build/target/release/medousa /build/packaged/
+    && cp /build/target/release/medousa_daemon /build/packaged/
+RUN cargo build --locked --release -p medousa-cli --no-default-features --bin medousa --bin medousa_cli \
+    && cp /build/target/release/medousa /build/target/release/medousa_cli /build/packaged/
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*

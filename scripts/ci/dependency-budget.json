@@ -275,7 +275,7 @@
     "terminal-clients": {
       "crates": ["medousa-cli", "medousa-tui"],
       "features": [],
-      "binaries": ["medousa_cli", "medousa_tui"],
+      "binaries": ["medousa", "medousa_cli", "medousa_tui"],
       "inDefaultEngineLink": false
     },
     "desktop": {

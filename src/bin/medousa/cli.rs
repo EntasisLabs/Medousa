@@ -1011,6 +1011,59 @@ impl ModelsArgs {
     }
 }
 
+pub fn print_operator_help(data_dir: &std::path::Path) {
+    println!("Medousa operator CLI — run and troubleshoot your engine.");
+    println!("Everyday chat → open the Medousa app. This CLI is for operators and automation.");
+    println!();
+    println!("Lifecycle (run the engine):");
+    println!(
+        "  medousa start <service>     daemon, mcp-gateway, discord, telegram, slack, whatsapp, all"
+    );
+    println!("  medousa stop [--local-engine]   Graceful engine shutdown");
+    println!("  medousa status              Engine bind, health, data dir");
+    println!("  medousa daemon [--backend <name>] [--bind <host:port>] [--public]");
+    println!("  medousa tui [--daemon-url <url>] [--no-daemon]");
+    println!();
+    println!("Packages (CDN install into data dir):");
+    println!("  medousa pull <name> [--json]     engine, mcp-gateway, telegram, local-brain, …");
+    println!("  medousa update [<name>] [--json] Update installed packages when newer");
+    println!("  medousa packages list|status [--json]");
+    println!();
+    println!("Diagnose:");
+    println!("  medousa doctor [--config] [--json] [--local-engine]");
+    println!("  medousa session-storage [--apply] [--json]   Inventory/migrate legacy sessions");
+    println!("  medousa models probe|catalog|list|download|remove|engine-status|engine-load");
+    println!();
+    println!("Workshop (sessions, artifacts, remote):");
+    println!("  medousa workspace …");
+    println!("  medousa vault …");
+    println!("  medousa pair status|list|qr|remove|lan …   host pairing + LAN window");
+    println!("  medousa peer nearby|connect|list|send|inbox …  headless peer/portal client");
+    #[cfg(feature = "iroh-transport")]
+    println!("  medousa iroh …");
+    println!();
+    println!("Configure:");
+    println!("  medousa setup|onboard|init [--yes] [--provider <name>] [--model <name>] …");
+    println!("  medousa doctor --config      Paths, profiles, MCP — script with --json");
+    println!();
+    println!("Extend:");
+    println!("  medousa identity-export|identity-remember|identity-profiles …");
+    println!("  medousa manuscript-list|manuscript-install|skill-import|openshell-probe");
+    println!();
+    println!("Channels (adapters):");
+    println!("  medousa discord|telegram|slack|whatsapp …");
+    println!();
+    println!("Data dir: {}", data_dir.display());
+    println!();
+    println!("EXAMPLES:");
+    println!("  medousa status");
+    println!("  medousa doctor --config");
+    println!("  medousa start daemon --inference");
+    println!("  medousa tui");
+    println!();
+    println!("Run medousa <command> --help for flags.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

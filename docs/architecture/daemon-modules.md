@@ -12,9 +12,10 @@ settings. `tools::TuiRuntime`, `events::TuiEvent` and the terminal settings modu
 are compatibility names, not alternate runtime/store authorities.
 
 The default `full-daemon` profile excludes Ratatui and direct TUI dependencies.
-Use `--features tui` for `medousa_tui` and the terminal `medousa` launcher. Build
-the daemon separately from these targets: Cargo unifies a package's features
-within an invocation, even when more than one binary is selected.
+The `medousa`, `medousa_cli`, and `medousa_tui` clients build separately from the
+daemon. Local engine maintenance runs through a command mode in
+`medousa_daemon`. The launcher owns the setup wizard and passes choices to the
+daemon over standard input.
 
 The platform owns its best-effort headless event drain; process recovery,
 scheduler/task shutdown, durable turn ordering and store drains remain owned by

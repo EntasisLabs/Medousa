@@ -10,7 +10,7 @@ Per-package stamps live in [`scripts/release/package-versions.toml`](../../scrip
 
 | Package id | Binaries | Notes |
 |------------|----------|-------|
-| `engine` | `medousa`, `medousa_daemon`, `medousa_cli`, `medousa_tui` | Headless core — no separate `cli` package |
+| `engine` | `medousa`, `medousa_daemon`, `medousa_cli`, `medousa_tui` | The launcher and terminal clients build separately from the daemon. Engine maintenance lives in the daemon executable. |
 | `adapter-*` | one each | Slim crates under `adapters/` (not root `[[bin]]`s) |
 | `mcp-gateway` | `medousa_mcp_gateway` | Slim crate under `adapters/medousa-mcp-gateway` |
 | `local-brain` | `medousa_local` | Offline inference |

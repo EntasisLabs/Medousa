@@ -40,10 +40,11 @@ def main():
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
     manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    assert "tui" not in manifest["features"]["default"]
     bins = {entry["name"]: entry for entry in manifest["bin"]}
+    assert set(bins) == {"medousa_daemon"}
     assert bins["medousa_daemon"]["required-features"] == ["full-daemon"]
-    assert bins["medousa"]["required-features"] == ["tui"]
+    cli = tomllib.loads((ROOT / "crates/medousa-cli/Cargo.toml").read_text())
+    assert {entry["name"] for entry in cli["bin"]} == {"medousa", "medousa_cli"}
     # A shared consumer must never import terminal-owned contracts/assembly again.
     for path in (ROOT / "src").rglob("*.rs"):
         relative = path.relative_to(ROOT / "src")
@@ -100,15 +101,12 @@ def main():
         "grapheme-signatures": modules,
     }.items():
         assert required <= effective.get(package, set()), (package, required, effective.get(package))
-    assert grapheme_features(["--no-default-features", "--features", "tui"]) == slim
     print("Extended Grapheme closure: implementations, signatures, AOT, WASIX and LSP retained")
-    terminal = graph(["--no-default-features", "--features", "tui"])
-    assert {"ratatui", "ratatui-image", "crossterm"} <= terminal
     for client in ("medousa-cli", "medousa-tui"):
         names = packages(cargo_tree(["--all-features"], client))
         forbidden = {"medousa", "medousa-engine", "medousa-runtime", "surrealdb", "stasis-rs", "grapheme-runtime", "grapheme-sdk", "medousa-forge"}
         assert not names & forbidden, (client, names & forbidden)
-        assert ("ratatui" in names) == (client == "medousa-tui")
+        assert {"ratatui", "crossterm"} <= names
         print(f"{client}: {len(names)} packages, daemon runtime excluded")
     print("terminal positive control: rendering dependencies present")
     print("daemon-dependencies: PASS (host target, standalone package selection)")

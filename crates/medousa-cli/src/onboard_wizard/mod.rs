@@ -13,7 +13,7 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 mod model;
 mod ui;
 
-pub(crate) use model::{WizardBootstrap, WizardOutput};
+use crate::operator_protocol::{WizardBootstrap, WizardOutput};
 use model::{WizardState, WizardTransition};
 
 struct WizardMedia {

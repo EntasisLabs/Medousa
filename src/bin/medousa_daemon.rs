@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,12 +28,16 @@ use medousa::daemon::router::{
 use medousa::daemon::state::AppState;
 use medousa::daemon::worker_host::{run_materializer_loop, run_worker_host};
 use medousa::daemon_api::DEFAULT_DAEMON_BIND;
+use medousa::local_daemon_auth;
 use medousa::user_profiles::UserProfileRegistry;
 use medousa::{
     PlatformBuildConfig, apply_daemon_env, build_daemon_platform, channel_delivery,
     load_product_config, parse_backend, remove_surrealkv_lock,
 };
 use tokio::sync::{RwLock, watch};
+
+#[path = "medousa/operator.rs"]
+mod operator;
 
 /// How often the bounded in-memory state caps are swept. Independent of the
 /// (env-gated, 6h) durable retention pass so memory stays bounded on every
@@ -283,6 +288,16 @@ fn resolve_max_concurrency() -> usize {
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os();
+    let command = args.nth(1);
+    if command.as_ref().and_then(|arg| arg.to_str()) == Some(operator::PROBE) {
+        println!("{}", operator::PROBE);
+        return Ok(());
+    }
+    if let Some(mode) = command.as_deref().and_then(operator::Mode::from_arg) {
+        return operator::run(mode, std::iter::once(OsString::from("medousa")).chain(args));
+    }
+
     // Capture before creating the runtime/worker threads. Only redirected
     // canonical daemon.log output is taken over; foreground output is unchanged.
     #[cfg(unix)]
@@ -1110,7 +1125,10 @@ async fn start_daemon() -> Result<()> {
         ))
         .merge(medousa::daemon::agents::permission_surface())
         .merge(medousa::vault_handlers::vault_surface())
-        .merge(medousa::data_handlers::surface().with_state(medousa::data_handlers::workshop_service()))
+        .merge(
+            medousa::data_handlers::surface()
+                .with_state(medousa::data_handlers::workshop_service()),
+        )
         .merge(medousa::folders_handlers::surface().with_state(
             medousa::folders_handlers::FolderState::for_daemon(
                 medousa::paths::medousa_data_dir(),

@@ -25,7 +25,7 @@ pub fn run_pull(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let data_dir = medousa::paths::medousa_data_dir();
+    let data_dir = crate::paths::medousa_data_dir();
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     let package = rt
         .block_on(async {
@@ -64,7 +64,7 @@ pub fn run_pull(args: &[String]) -> Result<()> {
 pub fn run_update(args: &[String]) -> Result<()> {
     let json = has_flag(args, "--json");
     let name = positional_arg(args);
-    let data_dir = medousa::paths::medousa_data_dir();
+    let data_dir = crate::paths::medousa_data_dir();
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
 
     let results = rt.block_on(async {
@@ -196,7 +196,7 @@ pub fn run_packages(args: &[String]) -> Result<()> {
 
     match sub {
         "list" | "status" => {
-            let data_dir = medousa::paths::medousa_data_dir();
+            let data_dir = crate::paths::medousa_data_dir();
             let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
             let rows = rt.block_on(async {
                 let remote = fetch_release_manifest().await.ok();

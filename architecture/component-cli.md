@@ -12,8 +12,9 @@ CLI is operator-first: honest framing, plain language, scriptable (`--json`). Cu
 
 ## Entry points
 
-- **`medousa`** — `src/bin/medousa.rs` — lifecycle, diagnose, workshop, configure, channels
-- **`medousa-cli`** — `src/bin/medousa_cli.rs` — `daemon-ask`, `daemon-health`, etc.
+- **`medousa`** — `crates/medousa-cli/src/medousa.rs` — launcher, package management, setup wizard, and workshop clients
+- **`medousa_daemon`** — `src/bin/medousa_daemon.rs` — engine and local maintenance commands invoked by the launcher
+- **`medousa_cli`** — `crates/medousa-cli/src/main.rs` — `daemon-ask`, `daemon-health`, etc.
 - **`medousa_tui`** — terminal workspace (optional; not required for headless)
 
 ## Command taxonomy (`medousa --help`)

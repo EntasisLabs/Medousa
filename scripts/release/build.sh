@@ -196,20 +196,13 @@ stage_bin() {
   medousa_log "  ${bin}"
 }
 
-ROOT_BINS=()
 if [[ "${NEED_ENGINE}" -eq 1 ]]; then
-  if [[ -n "${MEDOUSA_PREBUILT_LAUNCHER:-}" && -f "${MEDOUSA_PREBUILT_LAUNCHER}" ]]; then
-    medousa_log "reusing prebuilt launcher: ${MEDOUSA_PREBUILT_LAUNCHER}"
-  else
-    ROOT_BINS+=(medousa)
-  fi
   if [[ -n "${MEDOUSA_PREBUILT_DAEMON:-}" && -f "${MEDOUSA_PREBUILT_DAEMON}" ]]; then
     medousa_log "reusing prebuilt daemon: ${MEDOUSA_PREBUILT_DAEMON}"
     stage_bin medousa_daemon "${MEDOUSA_PREBUILT_DAEMON}"
   else
-    # Separate invocation: terminal features must not unify into the daemon.
+    # Build the engine and terminal clients independently.
     cargo build -p medousa "${CARGO_BUILD_ARGS[@]}" --bin medousa_daemon
-    # Preserve BEFORE any launcher/adapter build can replace Cargo's output.
     src="$(medousa_find_release_binary medousa_daemon "${TARGET}")"
     [[ -n "${src}" ]] || { echo "error: expected binary missing: medousa_daemon" >&2; exit 1; }
     stage_bin medousa_daemon "${src}"
@@ -218,16 +211,11 @@ if [[ "${NEED_ENGINE}" -eq 1 ]]; then
   if [[ "${WITH_IROH}" -eq 1 ]]; then
     CLIENT_ARGS+=(--features medousa-cli/iroh-transport)
   fi
-  cargo build "${CLIENT_ARGS[@]}" --bin medousa_cli --bin medousa_tui
-fi
-
-if [[ ${#ROOT_BINS[@]} -gt 0 ]]; then
-  medousa_log "cargo build (root): ${ROOT_BINS[*]}"
-  BIN_ARGS=()
-  for bin in "${ROOT_BINS[@]}"; do
-    BIN_ARGS+=(--bin "${bin}")
-  done
-  cargo build -p medousa "${CARGO_BUILD_ARGS[@]}" --features tui "${BIN_ARGS[@]}"
+  CLIENT_BINS=(--bin medousa_cli --bin medousa_tui)
+  if [[ ! -f "${MEDOUSA_PREBUILT_LAUNCHER:-}" ]]; then
+    CLIENT_BINS+=(--bin medousa)
+  fi
+  cargo build "${CLIENT_ARGS[@]}" "${CLIENT_BINS[@]}"
 fi
 
 build_adapter_manifest() {
@@ -268,7 +256,6 @@ WA_RELEASE="$(medousa_whatsapp_cargo_release_dir "${TARGET}")"
 medousa_log "staging release binaries → ${BIN_DIR}"
 
 if [[ "${NEED_ENGINE}" -eq 1 ]]; then
-  # The daemon was already validated and staged before terminal compilation.
   if [[ -n "${MEDOUSA_PREBUILT_LAUNCHER:-}" && -f "${MEDOUSA_PREBUILT_LAUNCHER}" ]]; then
     stage_bin medousa "${MEDOUSA_PREBUILT_LAUNCHER}"
   else

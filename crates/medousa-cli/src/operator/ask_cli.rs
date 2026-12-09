@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use medousa::daemon_api::resolve_daemon_url;
+use medousa_types::resolve_daemon_url;
 use serde_json::{Value, json};
 
 use super::cli::AskArgs;
@@ -14,7 +14,7 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         .as_deref()
         .map(str::to_owned)
         .unwrap_or_else(|| resolve_daemon_url(None));
-    let client = medousa::local_daemon_auth::blocking_client_with_timeout(
+    let client = crate::local_daemon_auth::blocking_client_with_timeout(
         &daemon_url,
         medousa_local_credential::CLI_LOCAL_NAME,
         Duration::from_secs(15),

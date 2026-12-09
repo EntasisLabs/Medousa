@@ -120,7 +120,8 @@ Future / deferred (not blockers):
 | `src/tools.rs` | Tool registry |
 | `src/bin/medousa_daemon.rs` | Engine |
 | `src/bin/medousa_tui.rs` | TUI |
-| `src/bin/medousa.rs` | CLI + doctor |
+| `crates/medousa-cli/src/medousa.rs` | Launcher and client commands |
+| `src/bin/medousa/operator.rs` | Daemon maintenance commands |
 | `src/user_profiles.rs` | Workshop profile registry |
 | `src/locus_memory.rs` | Locus session scoping |
 | `apps/medousa-home/` | Medousa app (Tauri + Svelte) |

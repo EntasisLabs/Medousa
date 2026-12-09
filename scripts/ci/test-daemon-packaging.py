@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Execute real Docker/release packaging shell invocations with a fake Cargo.
 
-No Rust compilation or Docker execution. The fake enforces required binary features
-and deliberately overwrites daemon output during a tui build, proving staging keeps
-standalone artifacts. This complements (does not replace) the real Cargo graph guard.
+No Rust compilation or Docker execution. The fake enforces package and feature
+selection so the launcher and clients build independently of the daemon.
+The Cargo graph guard separately checks the real dependencies.
 """
 import json
 import os
@@ -17,9 +17,15 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-BINS = {entry["name"]: entry.get("required-features", [])
-        for manifest in ("Cargo.toml", "crates/medousa-cli/Cargo.toml", "crates/medousa-tui/Cargo.toml")
-        for entry in tomllib.loads((ROOT / manifest).read_text())["bin"]}
+MANIFESTS = [
+    tomllib.loads((ROOT / path).read_text())
+    for path in ("Cargo.toml", "crates/medousa-cli/Cargo.toml", "crates/medousa-tui/Cargo.toml")
+]
+BINS = {
+    entry["name"]: (manifest["package"]["name"], entry.get("required-features", []))
+    for manifest in MANIFESTS
+    for entry in manifest["bin"]
+}
 FAKE_CARGO = '''#!{python}
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -31,19 +37,19 @@ for i, arg in enumerate(args):
         features.update(f.split("/")[-1] for f in args[i + 1].split(","))
 bins = [args[i + 1] for i, a in enumerate(args) if a == "--bin"]
 required = json.loads(os.environ["BINARY_REQUIREMENTS"])
+packages = set(args[i + 1] for i, arg in enumerate(args) if arg == "-p")
 for name in bins:
-    assert set(required[name]) <= features, (name, features)
-assert not ("medousa_daemon" in bins and "tui" in features), "unified daemon build"
+    package, needed = required[name]
+    assert package in packages and set(needed) <= features, (name, packages, features)
+if any(name != "medousa_daemon" for name in bins):
+    assert "medousa" not in packages, "terminal client build includes the engine"
 root = pathlib.Path(os.environ["CARGO_TARGET_DIR"])
 target = args[args.index("--target") + 1] if "--target" in args else ""
 release = root / target / "release"
 release.mkdir(parents=True, exist_ok=True)
 ext = ".exe" if "windows" in target else ""
 for name in bins:
-    (release / (name + ext)).write_text("terminal" if "tui" in features else "standalone")
-if "tui" in features:
-    # Adversarially model a launcher rebuilding its daemon dependency.
-    (release / ("medousa_daemon" + ext)).write_text("terminal-rebuilt-daemon")
+    (release / (name + ext)).write_text("standalone")
 with open(os.environ["INVOCATIONS"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 '''
@@ -95,8 +101,8 @@ class PackagingInvocations(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(files["packaged/medousa_daemon"], "standalone")
         self.assertEqual(files["packaged/medousa_cli"], "standalone")
-        self.assertEqual(files["packaged/medousa"], "terminal")
-        self.assertEqual(files["target/release/medousa_daemon"], "terminal-rebuilt-daemon")
+        self.assertEqual(files["packaged/medousa"], "standalone")
+        self.assertEqual(calls[1][calls[1].index("-p") + 1], "medousa-cli")
         copies = re.findall(r"^COPY --from=builder (\S+) (\S+)$", docker, re.M)
         self.assertEqual(len(copies), 3)
         for source, destination in copies:
@@ -107,17 +113,16 @@ class PackagingInvocations(unittest.TestCase):
     def test_release_invocations_preserve_standalone_for_each_suffix(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         commands = [workflow_run(workflow, name) for name in (
-            "Build daemon separately from terminal launcher", "Stage daemon + launcher binaries")]
+            "Build daemon and launcher separately", "Stage launcher binary")]
         for target in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
             with self.subTest(target=target):
                 files, calls = execute(commands, target)
                 ext = ".exe" if "windows" in target else ""
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(files[f"dist/daemon/medousa_daemon-{target}{ext}"], "standalone")
-                self.assertEqual(files[f"dist/daemon/medousa-{target}{ext}"], "terminal")
-                self.assertEqual(files[f"target/{target}/release/medousa_daemon{ext}"], "terminal-rebuilt-daemon")
+                self.assertEqual(files[f"dist/daemon/medousa-{target}{ext}"], "standalone")
 
-    def test_bash_release_caller_stages_before_terminal_build(self):
+    def test_bash_release_builds_clients_separately(self):
         source = (ROOT / "scripts/release/build.sh").read_text()
         section = source[source.index("stage_bin() {"):source.index("build_adapter_manifest() {")]
         # Keep actual release function/build control flow; only tool/path/native
@@ -138,13 +143,12 @@ medousa_find_release_binary() { echo "$CARGO_TARGET_DIR/$2/release/$1"; }
             with self.subTest(prebuilt=prebuilt):
                 initialize = ""
                 if prebuilt:
-                    initialize = ('cargo build --no-default-features --features full-daemon '
+                    initialize = ('cargo build -p medousa --no-default-features --features full-daemon '
                                   '--bin medousa_daemon --target "$TARGET"\n'
                                   'MEDOUSA_PREBUILT_DAEMON="$CARGO_TARGET_DIR/$TARGET/release/medousa_daemon"\n')
                 files, _ = execute([setup + initialize + section])
                 self.assertEqual(files["dist/bin/medousa_daemon"], "standalone")
-                self.assertEqual(files["target/x86_64-unknown-linux-gnu/release/medousa_daemon"],
-                                 "terminal-rebuilt-daemon")
+                self.assertEqual(files["target/x86_64-unknown-linux-gnu/release/medousa"], "standalone")
         late = source[source.index('medousa_log "staging release binaries'):]
         self.assertNotIn("stage_bin medousa_daemon", late)
 
@@ -189,37 +193,30 @@ print("test result: ok. " + os.environ["PASS_COUNT"] + " passed; 0 failed; 0 ign
                                      cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertNotEqual(refused.returncode, 0, "zero matching Rust tests must fail closed")
 
-    def test_powershell_preservation_order_static_only(self):
+    def test_powershell_builds_clients_separately(self):
         # No pwsh on this host: explicitly static, not an executed PS qualification.
         source = (ROOT / "scripts/release/build.ps1").read_text()
-        standalone = source.index("Invoke-MedousaCargo @cargoBuildArgs --bin medousa_daemon")
-        preserve = source.index("Copy-Item -Force $daemonSrc")
-        terminal = source.index("Invoke-MedousaCargo @cargoBuildArgs --features tui")
-        self.assertLess(standalone, preserve)
-        self.assertLess(preserve, terminal)
-        self.assertIn('$bin -eq "medousa_daemon") { continue }', source)
+        daemon = source.index("Invoke-MedousaCargo @cargoBuildArgs --bin medousa_daemon -p medousa")
+        clients = source.index("@clientArgs --bin medousa --bin medousa_cli --bin medousa_tui")
+        self.assertLess(daemon, clients)
+        self.assertIn('"--no-default-features", "--target", $Target, "-p", "medousa-cli"', source)
 
-    def test_inherited_missing_tui_invocation_is_rejected(self):
+    def test_engine_cannot_supply_the_launcher(self):
         with self.assertRaises(subprocess.CalledProcessError):
             execute(["cargo build --release -p medousa --no-default-features --features full-daemon "
-                     "--bin medousa_daemon --bin medousa --bin medousa_cli"])
+                     "--bin medousa"])
 
-    def test_combined_tui_daemon_invocation_is_rejected(self):
+    def test_launcher_cannot_be_built_with_the_engine(self):
         with self.assertRaises(subprocess.CalledProcessError):
-            execute(["cargo build --release -p medousa --no-default-features --features tui,full-daemon "
-                     "--bin medousa_daemon --bin medousa"])
+            execute(["cargo build --release -p medousa -p medousa-cli --no-default-features "
+                     "--features medousa/full-daemon --bin medousa_daemon --bin medousa"])
 
-    def test_late_daemon_copy_would_package_contaminated_binary(self):
-        commands = docker_commands((ROOT / "Dockerfile").read_text())
-        files, _ = execute(commands + ["cp /build/target/release/medousa_daemon /build/packaged/"])
-        self.assertNotEqual(files["packaged/medousa_daemon"], "standalone")
-
-    def test_mobile_documented_launcher_commands_opt_in(self):
+    def test_mobile_documented_launcher_uses_client_package(self):
         document = (ROOT / "apps/medousa-home/MOBILE-DEV.md").read_text()
-        for line in document.splitlines():
-            if re.search(r"cargo (?:install|run).*--bin medousa(?: |$)", line):
-                self.assertIn("--features tui", line)
-        self.assertIn("--features tui", (ROOT / "scripts/mobile-dev-daemon.sh").read_text())
+        self.assertIn("cargo run -p medousa-cli --bin medousa", document)
+        source = (ROOT / "scripts/mobile-dev-daemon.sh").read_text()
+        self.assertIn("cargo build --locked -p medousa --bin medousa_daemon", source)
+        self.assertIn("cargo run --locked -p medousa-cli --bin medousa", source)
 
 
 if __name__ == "__main__":

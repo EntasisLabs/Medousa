@@ -103,14 +103,17 @@ cargo run --locked -p medousa-tui -- --daemon-url http://127.0.0.1:7419
 
 Add `--features medousa-cli/iroh-transport` for CLI callbacks over Iroh. The release script enables this by default.
 
-The `medousa` management launcher and standalone daemon are built separately for packaging.
+The `medousa` command builds from `medousa-cli`. It runs client commands against
+the workshop directly and handles local tasks such as installing packages and
+displaying the setup wizard. For engine maintenance it invokes the installed
+`medousa_daemon` in a local command mode.
 
 ```bash
 cargo build --locked -p medousa --bin medousa_daemon
-cargo build --locked -p medousa --features tui --bin medousa
+cargo build --locked -p medousa-cli --bin medousa
 ```
 
-For a source install, use `cargo install --locked --path crates/medousa-cli` or `cargo install --locked --path crates/medousa-tui`. Use a Rust toolchain compatible with `Cargo.lock`. The release script stages the daemon before building the launcher. Cargo writes to `../.cache/cargo-target` by default.
+For a source install, use `cargo install --locked --path crates/medousa-cli` or `cargo install --locked --path crates/medousa-tui`. Use a Rust toolchain compatible with `Cargo.lock`. Cargo writes to `../.cache/cargo-target` by default.
 
 **[Developer docs →](docs/README.md)**
 

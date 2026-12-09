@@ -3,9 +3,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use medousa::daemon_api::{
-    DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL, detect_lan_ipv4, resolve_daemon_url,
-};
+use medousa_types::{DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL, detect_lan_ipv4, resolve_daemon_url};
 use serde_json::{Value, json};
 
 pub fn run_pair(args: &[String]) -> Result<()> {
@@ -443,7 +441,7 @@ fn resolve_pair_daemon_url(args: &[String]) -> String {
 }
 
 fn http_client(daemon_url: &str) -> Result<reqwest::blocking::Client> {
-    medousa::local_daemon_auth::blocking_client_with_timeout(
+    crate::local_daemon_auth::blocking_client_with_timeout(
         daemon_url,
         medousa_local_credential::CLI_LOCAL_NAME,
         std::time::Duration::from_secs(10),

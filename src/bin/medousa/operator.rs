@@ -1,15 +1,15 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use crossterm::style::Stylize;
 use medousa::session::{
     discord_bot_token_configured, load_discord_bot_token, load_slack_app_token,
     load_slack_bot_token, load_surreal_password, load_telegram_bot_token, load_tui_api_key,
@@ -32,32 +32,26 @@ const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 const DEFAULT_OLLAMA_MODEL: &str = "llama3.2";
 const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1/";
 
-#[path = "medousa/cli.rs"]
+#[path = "cli.rs"]
+#[allow(
+    dead_code,
+    reason = "the launcher handles the other operator subcommands"
+)]
 mod cli;
-#[path = "medousa/credentials_cli.rs"]
-mod credentials_cli;
+#[path = "../../../crates/medousa-cli/src/operator/protocol.rs"]
+mod protocol;
+pub(super) use protocol::PROBE;
+use protocol::{WizardBootstrap, WizardOutput};
 
-#[path = "medousa/onboard_wizard/mod.rs"]
-mod onboard_wizard;
-
-#[path = "medousa/pair_cli.rs"]
-mod pair_cli;
-
-#[path = "medousa/peer_cli.rs"]
-mod peer_cli;
+#[path = "../../../crates/medousa-cli/src/operator/http.rs"]
+mod http;
+use http::{cli_daemon_client, daemon_http_healthy, find_arg_value, has_flag, probe_daemon_http};
 
 #[cfg(feature = "iroh-transport")]
-#[path = "medousa/iroh_cli.rs"]
+#[path = "iroh_cli.rs"]
 mod iroh_cli;
-
-#[path = "medousa/ask_cli.rs"]
-mod ask_cli;
-#[path = "medousa/bot_cli.rs"]
-mod bot_cli;
-#[path = "medousa/packages_cli.rs"]
-mod packages_cli;
-#[path = "medousa/project_cli.rs"]
-mod project_cli;
+#[path = "peer_cli.rs"]
+mod peer_cli;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct OnboardProfile {
@@ -72,17 +66,34 @@ struct ComponentCommand {
     pre_args: Vec<String>,
 }
 
-fn main() -> Result<()> {
-    let cli = cli::Cli::parse();
+pub(super) enum Mode {
+    Run,
+    OnboardBootstrap,
+    OnboardApply,
+}
+
+impl Mode {
+    pub(super) fn from_arg(arg: &OsStr) -> Option<Self> {
+        match arg.to_str()? {
+            protocol::OPERATOR => Some(Self::Run),
+            protocol::ONBOARD_BOOTSTRAP => Some(Self::OnboardBootstrap),
+            protocol::ONBOARD_APPLY => Some(Self::OnboardApply),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn run(mode: Mode, args: impl IntoIterator<Item = OsString>) -> Result<()> {
+    let cli = cli::Cli::parse_from(args);
+    if !matches!(mode, Mode::Run) && !matches!(&cli.command, Some(cli::Commands::Onboard(_))) {
+        anyhow::bail!("invalid setup phase");
+    }
     match cli.command {
-        Some(cli::Commands::Ask(args)) => ask_cli::run_ask(args),
-        Some(cli::Commands::Bot(args)) => bot_cli::run_bot(args),
-        Some(cli::Commands::Project(args)) => project_cli::run_project(args),
         None => {
-            print_help();
+            cli::print_operator_help(&medousa_data_dir());
             Ok(())
         }
-        Some(cli::Commands::Onboard(args)) => run_onboard(&args.to_legacy()),
+        Some(cli::Commands::Onboard(args)) => run_onboard(&args.to_legacy(), mode),
         Some(cli::Commands::Start(args)) => run_start(&args.to_legacy()),
         Some(cli::Commands::Tui(args)) => run_tui(&args.to_legacy()),
         Some(cli::Commands::Daemon(args)) => run_daemon(&args.to_legacy()),
@@ -108,23 +119,14 @@ fn main() -> Result<()> {
         }
         Some(cli::Commands::SkillImport(args)) => run_skill_import(&args.to_legacy()),
         Some(cli::Commands::OpenshellProbe(args)) => run_openshell_probe(&args.to_legacy()),
-        Some(cli::Commands::Workspace(args)) => run_workspace(&args.rest),
-        Some(cli::Commands::Vault(args)) => run_vault(&args.rest),
-        Some(cli::Commands::Pair(args)) => pair_cli::run_pair(&args.to_legacy()),
-        Some(cli::Commands::Credentials(args)) => credentials_cli::run_credentials(&args.rest),
         Some(cli::Commands::Peer(args)) => peer_cli::run_peer(&args.to_legacy()),
         #[cfg(feature = "iroh-transport")]
         Some(cli::Commands::Iroh(args)) => iroh_cli::run_iroh(&args.rest),
-        Some(cli::Commands::Models(args)) => {
-            medousa::local_inference_cli::run_models_command(&args.to_legacy())
-        }
-        Some(cli::Commands::Pull(args)) => packages_cli::run_pull(&args.to_legacy()),
-        Some(cli::Commands::Update(args)) => packages_cli::run_update(&args.to_legacy()),
-        Some(cli::Commands::Packages(args)) => packages_cli::run_packages(&args.to_legacy()),
+        Some(_) => anyhow::bail!("this command runs in the medousa launcher"),
     }
 }
 
-fn run_onboard(args: &[String]) -> Result<()> {
+fn run_onboard(args: &[String], mode: Mode) -> Result<()> {
     let started_at = Instant::now();
     let non_interactive = has_flag(args, "--yes");
     let advanced_mode = true;
@@ -203,14 +205,16 @@ fn run_onboard(args: &[String]) -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string);
 
-    let mut selected = if non_interactive {
+    let mut selected = if matches!(mode, Mode::OnboardApply) {
+        serde_json::from_reader(io::stdin().lock()).context("read setup choices")?
+    } else if non_interactive {
         let provider = if initial_provider.eq_ignore_ascii_case("custom") {
             "openai".to_string()
         } else {
             initial_provider.clone()
         };
 
-        onboard_wizard::WizardOutput {
+        WizardOutput {
             provider,
             model: initial_model,
             base_url: initial_base_url,
@@ -287,10 +291,8 @@ fn run_onboard(args: &[String]) -> Result<()> {
                 .unwrap_or_else(|| "runtime".to_string()),
         }
     } else {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(anyhow!(
-                "interactive setup requires a TTY. Use '--yes' for non-interactive mode"
-            ));
+        if !matches!(mode, Mode::OnboardBootstrap) {
+            anyhow::bail!("interactive setup must be run from the medousa launcher");
         }
 
         let surreal_kv_default_path = medousa_data_dir()
@@ -324,7 +326,7 @@ fn run_onboard(args: &[String]) -> Result<()> {
             .or_else(|| product_config.surreal.database.clone())
             .unwrap_or_else(|| "runtime".to_string());
 
-        let bootstrap = onboard_wizard::WizardBootstrap {
+        let bootstrap = WizardBootstrap {
             ollama_detected,
             advanced_mode,
             existing_api_key: existing_api_key.is_some(),
@@ -381,13 +383,11 @@ fn run_onboard(args: &[String]) -> Result<()> {
             force_no_tui: explicit_no_tui,
         };
 
-        match onboard_wizard::run(bootstrap)? {
-            Some(output) => output,
-            None => {
-                println!("{}", "Setup canceled. No changes were saved.".yellow());
-                return Ok(());
-            }
+        if io::stdout().is_terminal() {
+            anyhow::bail!("setup defaults require a private output pipe");
         }
+        serde_json::to_writer(io::stdout().lock(), &bootstrap).context("write setup defaults")?;
+        return Ok(());
     };
 
     if explicit_no_daemon {
@@ -468,10 +468,7 @@ fn run_onboard(args: &[String]) -> Result<()> {
         && !explicit_no_daemon
         && !is_bind_reachable(&daemon_bind)
     {
-        println!(
-            "{}",
-            "[info] Chat and adapters need daemon access. Auto-enabling daemon start.".yellow()
-        );
+        println!("[info] Chat and adapters need daemon access. Auto-enabling daemon start.");
         selected.start_daemon = true;
     }
 
@@ -516,44 +513,40 @@ fn run_onboard(args: &[String]) -> Result<()> {
     if selected.configure_discord {
         if let Some(token) = selected.discord_token.as_deref() {
             save_discord_bot_token(Some(token));
-            println!("{}", "[ok] Saved Discord bot token.".green());
+            println!("[ok] Saved Discord bot token.");
         } else if existing_discord_token.is_some() {
-            println!("{}", "[ok] Keeping existing Discord bot token.".green());
+            println!("[ok] Keeping existing Discord bot token.");
         }
     }
 
     if selected.configure_telegram {
         if let Some(token) = selected.telegram_token.as_deref() {
             save_telegram_bot_token(Some(token));
-            println!("{}", "[ok] Saved Telegram bot token.".green());
+            println!("[ok] Saved Telegram bot token.");
         } else if existing_telegram_token.is_some() {
-            println!("{}", "[ok] Keeping existing Telegram bot token.".green());
+            println!("[ok] Keeping existing Telegram bot token.");
         }
     }
 
     if selected.configure_slack {
         if let Some(token) = selected.slack_bot_token.as_deref() {
             save_slack_bot_token(Some(token));
-            println!("{}", "[ok] Saved Slack bot token.".green());
+            println!("[ok] Saved Slack bot token.");
         } else if existing_slack_bot_token.is_some() {
-            println!("{}", "[ok] Keeping existing Slack bot token.".green());
+            println!("[ok] Keeping existing Slack bot token.");
         }
         if let Some(token) = selected.slack_app_token.as_deref() {
             save_slack_app_token(Some(token));
-            println!("{}", "[ok] Saved Slack app token.".green());
+            println!("[ok] Saved Slack app token.");
         } else if existing_slack_app_token.is_some() {
-            println!("{}", "[ok] Keeping existing Slack app token.".green());
+            println!("[ok] Keeping existing Slack app token.");
         }
     }
 
     if selected.configure_whatsapp {
         println!(
-            "{}",
-            format!(
-                "[ok] WhatsApp deliver bind saved in product_config (session db: {}/whatsapp/session.db).",
-                medousa_data_dir().display()
-            )
-            .green()
+            "[ok] WhatsApp deliver bind saved in product_config (session db: {}/whatsapp/session.db).",
+            medousa_data_dir().display()
         );
     }
 
@@ -561,10 +554,7 @@ fn run_onboard(args: &[String]) -> Result<()> {
     medousa::sync_profile_daemon_backend(&mut profile.daemon_backend, &product_config, &defaults);
     save_onboard_profile(&profile)?;
 
-    println!(
-        "{}",
-        "[ok] Saved defaults, product config, and startup profile.".green()
-    );
+    println!("[ok] Saved defaults, product config, and startup profile.");
 
     let daemon_launch_backend = medousa::resolve_daemon_launch_backend(
         None,
@@ -584,46 +574,31 @@ fn run_onboard(args: &[String]) -> Result<()> {
             print_daemon_ready_messages(&plan, true);
         } else if is_bind_reachable(&plan.bind) {
             println!(
-                "{}",
                 "[warn] Port is open but the daemon API is not healthy (dashboard and delivery will not work)."
-                    .yellow()
             );
-            println!(
-                "{}",
-                "       Restart with: medousa start daemon-restart".blue()
-            );
+            println!("       Restart with: medousa start daemon-restart");
         } else {
             ensure_daemon_running(&daemon_launch_backend, &plan)?;
             if wait_for_daemon_healthy(&plan.health_url, Duration::from_secs(20)) {
                 print_daemon_ready_messages(&plan, false);
             } else {
                 println!(
-                    "{}",
-                    format!(
-                        "[warn] Daemon start requested, but /health did not respond in time. Check {}",
-                        daemon_log_path().display()
-                    )
-                    .yellow()
+                    "[warn] Daemon start requested, but /health did not respond in time. Check {}",
+                    daemon_log_path().display()
                 );
             }
         }
     } else {
-        println!("{}", "[ok] Daemon start skipped.".green());
+        println!("[ok] Daemon start skipped.");
     }
 
     if selected.configure_mcp_gateway {
         match medousa::install_starter_gateway_config_if_missing() {
             Ok(path) => {
-                println!(
-                    "{}",
-                    format!("[ok] MCP gateway config ready at {}", path.display()).green()
-                );
+                println!("[ok] MCP gateway config ready at {}", path.display());
             }
             Err(error) => {
-                println!(
-                    "{}",
-                    format!("[warn] MCP gateway config install failed: {error:#}").yellow()
-                );
+                println!("[warn] MCP gateway config install failed: {error:#}");
             }
         }
     }
@@ -633,48 +608,30 @@ fn run_onboard(args: &[String]) -> Result<()> {
         if !medousa::mcp_gateway::gateway_config_path().exists() {
             match medousa::install_starter_gateway_config_if_missing() {
                 Ok(path) => println!(
-                    "{}",
-                    format!(
-                        "[ok] MCP gateway config created at {} (required for start)",
-                        path.display()
-                    )
-                    .green()
+                    "[ok] MCP gateway config created at {} (required for start)",
+                    path.display()
                 ),
-                Err(error) => println!(
-                    "{}",
-                    format!("[warn] MCP gateway config missing and install failed: {error:#}")
-                        .yellow()
-                ),
+                Err(error) => {
+                    println!("[warn] MCP gateway config missing and install failed: {error:#}")
+                }
             }
         }
         if is_bind_reachable(mcp_bind) {
             println!(
-                "{}",
-                format!(
-                    "[ok] MCP gateway already running at {}",
-                    medousa::DEFAULT_MCP_GATEWAY_URL
-                )
-                .green()
+                "[ok] MCP gateway already running at {}",
+                medousa::DEFAULT_MCP_GATEWAY_URL
             );
         } else {
             start_mcp_gateway_background()?;
             if wait_for_bind_reachable(mcp_bind, Duration::from_secs(8)) {
                 println!(
-                    "{}",
-                    format!(
-                        "[ok] MCP gateway started at {}",
-                        medousa::DEFAULT_MCP_GATEWAY_URL
-                    )
-                    .green()
+                    "[ok] MCP gateway started at {}",
+                    medousa::DEFAULT_MCP_GATEWAY_URL
                 );
             } else {
                 println!(
-                    "{}",
-                    format!(
-                        "[warn] MCP gateway start requested, but it is not reachable yet. Check {}",
-                        mcp_gateway_log_path().display()
-                    )
-                    .yellow()
+                    "[warn] MCP gateway start requested, but it is not reachable yet. Check {}",
+                    mcp_gateway_log_path().display()
                 );
             }
         }
@@ -683,24 +640,18 @@ fn run_onboard(args: &[String]) -> Result<()> {
     if selected.start_discord {
         if let Some(token) = load_discord_bot_token() {
             start_discord_background(&selected.daemon_url, &token)?;
-            println!("{}", "[ok] Discord adapter launch requested.".green());
+            println!("[ok] Discord adapter launch requested.");
         } else {
-            println!(
-                "{}",
-                "[warn] Discord adapter start requested, but no token is configured.".yellow()
-            );
+            println!("[warn] Discord adapter start requested, but no token is configured.");
         }
     }
 
     if selected.start_telegram {
         if let Some(token) = load_telegram_bot_token() {
             start_telegram_background(&selected.daemon_url, &token)?;
-            println!("{}", "[ok] Telegram adapter launch requested.".green());
+            println!("[ok] Telegram adapter launch requested.");
         } else {
-            println!(
-                "{}",
-                "[warn] Telegram adapter start requested, but no token is configured.".yellow()
-            );
+            println!("[warn] Telegram adapter start requested, but no token is configured.");
         }
     }
 
@@ -710,14 +661,10 @@ fn run_onboard(args: &[String]) -> Result<()> {
         match (bot_token, app_token) {
             (Some(bot_token), Some(app_token)) => {
                 start_slack_background(&selected.daemon_url, &bot_token, &app_token)?;
-                println!("{}", "[ok] Slack adapter launch requested.".green());
+                println!("[ok] Slack adapter launch requested.");
             }
             _ => {
-                println!(
-                    "{}",
-                    "[warn] Slack adapter start requested, but bot/app tokens are missing."
-                        .yellow()
-                );
+                println!("[warn] Slack adapter start requested, but bot/app tokens are missing.");
             }
         }
     }
@@ -728,33 +675,25 @@ fn run_onboard(args: &[String]) -> Result<()> {
             &selected.whatsapp_deliver_bind,
             product_config.whatsapp.session_db_path.as_deref(),
         )?;
-        println!("{}", "[ok] WhatsApp adapter launch requested.".green());
+        println!("[ok] WhatsApp adapter launch requested.");
         println!(
-            "{}",
-            format!(
-                "Scan QR on first pairing — log: {}",
-                whatsapp_log_path().display()
-            )
-            .yellow()
+            "Scan QR on first pairing — log: {}",
+            whatsapp_log_path().display()
         );
     }
 
     let elapsed = started_at.elapsed().as_secs_f32();
     println!(
-        "{}",
-        format!(
-            "[ok] Setup complete in {:.1}s. Provider={} Model={}",
-            elapsed, selected.provider, selected.model
-        )
-        .green()
+        "[ok] Setup complete in {:.1}s. Provider={} Model={}",
+        elapsed, selected.provider, selected.model
     );
     medousa::local_inference_cli::print_home_app_hint();
 
     if selected.launch_tui {
-        println!("{}", "Launching Medousa chat...".magenta().bold());
+        println!("Launching Medousa chat...");
         launch_tui_process(&selected.daemon_url, &[], Some("in-memory"))?;
     } else {
-        println!("{}", "Next command: medousa tui".blue());
+        println!("Next command: medousa tui");
     }
 
     Ok(())
@@ -1537,11 +1476,7 @@ fn run_doctor(args: &[String]) -> Result<()> {
     );
     if daemon_http.healthy && !mcp_gateway_reachable {
         println!(
-            "{}",
-            format!(
-                "[warn] Daemon is up but MCP gateway is not reachable at {mcp_gateway_url}. Run: medousa start mcp-gateway (see docs/mcp-gateway-setup.md)"
-            )
-            .yellow()
+            "[warn] Daemon is up but MCP gateway is not reachable at {mcp_gateway_url}. Run: medousa start mcp-gateway (see docs/mcp-gateway-setup.md)"
         );
     }
     if mcp_gateway_reachable {
@@ -1556,23 +1491,17 @@ fn run_doctor(args: &[String]) -> Result<()> {
             );
             if !health.invokes_enabled {
                 println!(
-                    "{}",
                     "[warn] MCP gateway invokes are disabled — cognition.mcp.invoke will be rejected."
-                        .yellow()
                 );
             }
             if health.registered_servers > 0 && health.connected_servers == 0 {
                 println!(
-                    "{}",
                     "[warn] MCP gateway has registered servers but none are connected. Check ~/.config/medousa/mcp-gateway.toml or enable use_mock on servers."
-                        .yellow()
                 );
             }
             if health.registered_servers == 0 {
                 println!(
-                    "{}",
                     "[hint] No MCP servers registered. See docs/mcp-gateway-setup.md or run: medousa setup / medousa start mcp-gateway"
-                        .blue()
                 );
             }
         }
@@ -1679,34 +1608,24 @@ fn run_doctor(args: &[String]) -> Result<()> {
     );
     if !openshell.cli_installed {
         println!(
-            "{}",
             "[hint] Install OpenShell CLI: uv tool install openshell — see docs/openshell-handoff-setup.md"
-                .blue()
         );
     } else if !openshell.gateway_reachable {
         println!(
-            "{}",
             "[warn] OpenShell gateway is not reachable. Start: openshell-gateway --disable-tls --port 8080 --bind-address 127.0.0.1 --drivers docker (or podman). See docs/openshell-handoff-setup.md"
-                .yellow()
         );
     } else if !openshell.readyz_ok {
         println!(
-            "{}",
             "[warn] OpenShell gateway TCP is open but /readyz failed — gateway may still be starting or compute driver is wedged."
-                .yellow()
         );
     } else if !openshell.podman_socket_active {
         println!(
-            "{}",
             "[hint] Podman user socket inactive — use --drivers docker if Docker is available, or enable podman.socket."
-                .blue()
         );
     }
     if openshell.policy_template_count == 0 {
         println!(
-            "{}",
             "[hint] No OpenShell policy templates in ~/.config/medousa/openshell-policies/ — copy from config/openshell-policies/ or re-run doctor."
-                .blue()
         );
     }
 
@@ -1734,16 +1653,12 @@ fn run_doctor(args: &[String]) -> Result<()> {
     );
     if !identity_export_dir.is_dir() {
         println!(
-            "{}",
             "[hint] Run `medousa identity-export` to write SOUL.md, USER.md, and IDENTITY.md from identity memory."
-                .blue()
         );
     }
 
     println!(
-        "{}",
         "[hint] For DOM/browser automation, register a browser MCP server (Playwright, Puppeteer, etc.) in ~/.config/medousa/mcp-gateway.toml — Medousa uses MCP BYOB, not native browser."
-            .blue()
     );
 
     medousa::local_inference_cli::print_doctor_local_inference(
@@ -2258,14 +2173,6 @@ fn fetch_mcp_gateway_health(gateway_url: &str) -> Result<medousa::McpGatewayHeal
     Ok(response.json()?)
 }
 
-fn cli_daemon_client(daemon_url: &str, timeout: Duration) -> Result<reqwest::blocking::Client> {
-    medousa::local_daemon_auth::blocking_client_with_timeout(
-        daemon_url,
-        medousa_local_credential::CLI_LOCAL_NAME,
-        timeout,
-    )
-}
-
 fn fetch_capabilities(daemon_url: &str) -> Result<medousa::CapabilityListResponse> {
     let daemon_url = daemon_url.trim_end_matches('/');
     let response = cli_daemon_client(daemon_url, Duration::from_secs(3))?
@@ -2302,7 +2209,7 @@ fn fetch_continuation_health(daemon_url: &str) -> Result<medousa::ContinuationSt
     Ok(response.json()?)
 }
 
-fn product_config_from_wizard(selected: &onboard_wizard::WizardOutput) -> ProductConfig {
+fn product_config_from_wizard(selected: &WizardOutput) -> ProductConfig {
     let mut config = load_product_config();
     config.daemon.bind = if selected.daemon_bind.trim().is_empty() {
         DEFAULT_DAEMON_BIND.to_string()
@@ -2524,104 +2431,32 @@ fn daemon_bind_from_url(url: &str) -> Option<String> {
     }
 }
 
-struct DaemonHttpProbe {
-    healthy: bool,
-    label: &'static str,
-    detail: String,
-}
-
 fn daemon_dashboard_url(daemon_url: &str) -> String {
     format!("{}/dashboard", daemon_url.trim_end_matches('/'))
-}
-
-fn daemon_http_healthy(daemon_url: &str) -> bool {
-    probe_daemon_http(daemon_url).healthy
-}
-
-fn probe_daemon_http(daemon_url: &str) -> DaemonHttpProbe {
-    let daemon_url = daemon_url.trim_end_matches('/');
-    // `/health` is deliberately anonymous. Status and doctor must not unlock
-    // the CLI credential just to determine whether the daemon is alive.
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return DaemonHttpProbe {
-                healthy: false,
-                label: "client_error",
-                detail: err.to_string(),
-            };
-        }
-    };
-    match client.get(format!("{daemon_url}/health")).send() {
-        Ok(response) if response.status().is_success() => DaemonHttpProbe {
-            healthy: true,
-            label: "ok",
-            detail: String::new(),
-        },
-        Ok(response) => DaemonHttpProbe {
-            healthy: false,
-            label: "http_error",
-            detail: format!("GET /health returned {}", response.status()),
-        },
-        Err(err) if err.is_timeout() => DaemonHttpProbe {
-            healthy: false,
-            label: "timeout",
-            detail: "GET /health timed out (daemon likely wedged on Surreal or startup)"
-                .to_string(),
-        },
-        Err(err) => DaemonHttpProbe {
-            healthy: false,
-            label: "unreachable",
-            detail: err.to_string(),
-        },
-    }
 }
 
 fn print_daemon_ready_messages(plan: &DaemonLaunchPlan, already_running: bool) {
     let daemon_url = &plan.health_url;
     if already_running {
-        println!(
-            "{}",
-            format!("[ok] Medousa Engine is running at {daemon_url}").green()
-        );
+        println!("[ok] Medousa Engine is running at {daemon_url}");
     } else {
-        println!(
-            "{}",
-            format!("[ok] Medousa Engine started at {daemon_url}").green()
-        );
+        println!("[ok] Medousa Engine started at {daemon_url}");
     }
     if plan.private_brain {
         println!(
-            "{}",
             "[info] Loading your private brain — Gemma may take a few minutes the first time."
-                .blue()
         );
     }
     println!(
-        "{}",
-        format!(
-            "[ok] Stasis dashboard at {}",
-            daemon_dashboard_url(daemon_url)
-        )
-        .green()
+        "[ok] Stasis dashboard at {}",
+        daemon_dashboard_url(daemon_url)
     );
     if let Some(mobile_url) = &plan.mobile_url {
-        println!(
-            "{}",
-            format!("[ok] Phone pairing URL: {mobile_url}").green()
-        );
-        println!(
-            "{}",
-            "[info] On iPhone: Medousa → Settings → Connection".blue()
-        );
+        println!("[ok] Phone pairing URL: {mobile_url}");
+        println!("[info] On iPhone: Medousa → Settings → Connection");
     } else if plan.bind.starts_with("0.0.0.0:") || plan.bind.starts_with("[::]:") {
         println!(
-            "{}",
             "[warn] Public bind but no LAN IP detected — phone URLs may fail until MEDOUSA_DAEMON_PUBLIC_URL is set."
-                .yellow()
         );
     }
     if !plan.private_brain {
@@ -2641,7 +2476,9 @@ fn wait_for_daemon_healthy(daemon_url: &str, timeout: Duration) -> bool {
 }
 
 fn stop_medousa_daemon_process() {
-    let _ = medousa_host::request_process_stop_by_name("medousa_daemon");
+    for pid in serving_daemon_pids() {
+        let _ = medousa_host::request_process_stop_by_pid(pid);
+    }
     medousa_host::stop_workshop_sidecars();
     thread::sleep(Duration::from_millis(400));
 }
@@ -2658,7 +2495,7 @@ fn wait_for_bind_closed(bind: &str, timeout: Duration) -> bool {
 }
 
 fn restart_daemon_service(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> {
-    println!("{}", "[info] Stopping medousa_daemon…".yellow());
+    println!("[info] Stopping medousa_daemon…");
     stop_medousa_daemon_process();
     if is_bind_reachable(&plan.bind) && !wait_for_bind_closed(&plan.bind, Duration::from_secs(8)) {
         return Err(anyhow!(
@@ -2700,20 +2537,26 @@ fn wait_for_bind_reachable(bind: &str, timeout: Duration) -> bool {
 }
 
 fn is_medousa_daemon_process_running() -> bool {
-    #[cfg(unix)]
-    {
-        Command::new("pgrep")
-            .args(["-x", "medousa_daemon"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    !serving_daemon_pids().is_empty()
+}
+
+fn serving_daemon_pids() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .filter(|process| {
+            protocol::is_serving_daemon(process.pid().as_u32(), process.name(), process.cmd())
+        })
+        .map(|process| process.pid().as_u32())
+        .collect()
 }
 
 fn ensure_daemon_running(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> {
@@ -2793,24 +2636,15 @@ fn start_daemon_background(backend: &str, plan: &DaemonLaunchPlan) -> Result<()>
     medousa::runtime::stasis_otel::prepare_stasis_otel_from_tui_defaults();
     if plan.private_brain {
         println!(
-            "{}",
-            "[info] Starting Medousa Engine with your private brain (Gemma loads in the background — first time can take several minutes)".to_string()
-            .blue()
+            "[info] Starting Medousa Engine with your private brain (Gemma loads in the background — first time can take several minutes)"
         );
     }
     println!(
-        "{}",
-        format!(
-            "[info] medousa_daemon --backend {backend} --bind {}",
-            plan.bind
-        )
-        .blue()
+        "[info] medousa_daemon --backend {backend} --bind {}",
+        plan.bind
     );
     if let Some(mobile_url) = &plan.mobile_url {
-        println!(
-            "{}",
-            format!("[info] Public stream URL base: {mobile_url}").blue()
-        );
+        println!("[info] Public stream URL base: {mobile_url}");
     }
     println!(
         "{}",
@@ -2971,19 +2805,24 @@ fn resolve_component_command(binary_name: &str) -> Result<ComponentCommand> {
         }
     }
 
-    if let Ok(current_exe) = env::current_exe() {
-        let sibling = current_exe.with_file_name(binary_name);
-        if sibling.exists() {
-            return Ok(ComponentCommand {
-                program: sibling.to_string_lossy().to_string(),
-                pre_args: Vec::new(),
-            });
-        }
+    let filename = format!("{binary_name}{}", std::env::consts::EXE_SUFFIX);
+    let launcher_dir = env::var_os(protocol::LAUNCHER_DIR_ENV).map(PathBuf::from);
+    let daemon_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if let Some(sibling) = launcher_dir
+        .into_iter()
+        .chain(daemon_dir)
+        .map(|dir| dir.join(&filename))
+        .find(|path| path.is_file())
+    {
+        return Ok(ComponentCommand {
+            program: sibling.to_string_lossy().to_string(),
+            pre_args: Vec::new(),
+        });
     }
 
-    let installed = medousa_data_dir()
-        .join("bin")
-        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
+    let installed = medousa_data_dir().join("bin").join(filename);
     if installed.is_file() {
         return Ok(ComponentCommand {
             program: installed.to_string_lossy().to_string(),
@@ -3032,7 +2871,8 @@ fn resolve_component_command(binary_name: &str) -> Result<ComponentCommand> {
                     "medousa_tui" => "medousa-tui",
                     "medousa_cli" => "medousa-cli",
                     _ => "medousa",
-                }.to_string(),
+                }
+                .to_string(),
                 "--bin".to_string(),
                 binary_name.to_string(),
                 "--".to_string(),
@@ -3070,15 +2910,6 @@ fn drop_flag_value_pair(args: &[String], flag: &str) -> Vec<String> {
     }
 
     out
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| arg == flag)
-}
-
-fn find_arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    let idx = args.iter().position(|arg| arg == key)?;
-    args.get(idx + 1).map(|value| value.as_str())
 }
 
 fn medousa_data_dir() -> PathBuf {
@@ -3170,27 +3001,16 @@ fn start_daemon_service(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> {
         if plan.private_brain {
             match medousa::local_inference_cli::fetch_local_engine_status(&plan.health_url) {
                 Ok(status) if status.loaded => {
-                    println!(
-                        "{}",
-                        "[ok] Medousa Engine is up and your private brain is loaded.".green()
-                    );
+                    println!("[ok] Medousa Engine is up and your private brain is loaded.");
                 }
                 Ok(status) if !status.feature_enabled => {
                     println!(
-                        "{}",
                         "[warn] This engine build cannot load a private brain — install Medousa from a release build."
-                            .yellow()
                     );
                 }
                 _ => {
-                    println!(
-                        "{}",
-                        "[info] Engine is already running without a loaded brain.".blue()
-                    );
-                    println!(
-                        "{}",
-                        "       Run: medousa start daemon-restart --inference".blue()
-                    );
+                    println!("[info] Engine is already running without a loaded brain.");
+                    println!("       Run: medousa start daemon-restart --inference");
                 }
             }
         }
@@ -3202,12 +3022,8 @@ fn start_daemon_service(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> {
         print_daemon_ready_messages(plan, false);
     } else {
         println!(
-            "{}",
-            format!(
-                "[warn] Daemon process started but /health not ready — try: medousa start daemon-restart (log: {})",
-                daemon_log_path().display()
-            )
-            .yellow()
+            "[warn] Daemon process started but /health not ready — try: medousa start daemon-restart (log: {})",
+            daemon_log_path().display()
         );
     }
     Ok(())
@@ -3217,33 +3033,21 @@ fn start_mcp_gateway_service() -> Result<()> {
     let mcp_bind = medousa::DEFAULT_MCP_GATEWAY_BIND;
     if is_bind_reachable(mcp_bind) {
         println!(
-            "{}",
-            format!(
-                "[ok] MCP gateway already running at {}",
-                medousa::DEFAULT_MCP_GATEWAY_URL
-            )
-            .green()
+            "[ok] MCP gateway already running at {}",
+            medousa::DEFAULT_MCP_GATEWAY_URL
         );
         return Ok(());
     }
     start_mcp_gateway_background()?;
     if wait_for_bind_reachable(mcp_bind, Duration::from_secs(10)) {
         println!(
-            "{}",
-            format!(
-                "[ok] MCP gateway running at {}",
-                medousa::DEFAULT_MCP_GATEWAY_URL
-            )
-            .green()
+            "[ok] MCP gateway running at {}",
+            medousa::DEFAULT_MCP_GATEWAY_URL
         );
     } else {
         println!(
-            "{}",
-            format!(
-                "[warn] MCP gateway started but not reachable yet. Check {}",
-                mcp_gateway_log_path().display()
-            )
-            .yellow()
+            "[warn] MCP gateway started but not reachable yet. Check {}",
+            mcp_gateway_log_path().display()
         );
     }
     Ok(())
@@ -3253,7 +3057,7 @@ fn start_discord_service(daemon_url: &str) -> Result<()> {
     let token = load_discord_bot_token()
         .ok_or_else(|| anyhow!("discord token missing — run medousa setup"))?;
     start_discord_background(daemon_url, &token)?;
-    println!("{}", "[ok] Discord adapter started in background.".green());
+    println!("[ok] Discord adapter started in background.");
     Ok(())
 }
 
@@ -3261,7 +3065,7 @@ fn start_telegram_service(daemon_url: &str) -> Result<()> {
     let token = load_telegram_bot_token()
         .ok_or_else(|| anyhow!("telegram token missing — run medousa setup"))?;
     start_telegram_background(daemon_url, &token)?;
-    println!("{}", "[ok] Telegram adapter started in background.".green());
+    println!("[ok] Telegram adapter started in background.");
     Ok(())
 }
 
@@ -3271,13 +3075,13 @@ fn start_slack_service(daemon_url: &str) -> Result<()> {
     let app = load_slack_app_token()
         .ok_or_else(|| anyhow!("slack app token missing — run medousa setup"))?;
     start_slack_background(daemon_url, &bot, &app)?;
-    println!("{}", "[ok] Slack adapter started in background.".green());
+    println!("[ok] Slack adapter started in background.");
     Ok(())
 }
 
 fn start_whatsapp_service(daemon_url: &str, product_config: &ProductConfig) -> Result<()> {
     start_whatsapp_background(daemon_url, &product_config.whatsapp.deliver_bind, None)?;
-    println!("{}", "[ok] WhatsApp adapter started in background.".green());
+    println!("[ok] WhatsApp adapter started in background.");
     Ok(())
 }
 
@@ -3357,452 +3161,4 @@ fn save_onboard_profile(profile: &OnboardProfile) -> Result<()> {
     fs::write(&path, raw)
         .with_context(|| format!("failed to write onboard profile {}", path.display()))?;
     Ok(())
-}
-
-fn run_workspace(args: &[String]) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("snapshot");
-    let daemon_url = find_arg_value(args, "--daemon-url")
-        .map(str::to_string)
-        .or_else(|| std::env::var("MEDOUSA_DAEMON_URL").ok())
-        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string());
-    let daemon_url = daemon_url.trim_end_matches('/').to_string();
-
-    if !daemon_http_healthy(&daemon_url) {
-        return Err(anyhow!(
-            "daemon not healthy at {daemon_url} — run: medousa start daemon"
-        ));
-    }
-
-    let client = cli_daemon_client(&daemon_url, Duration::from_secs(10))?;
-
-    let (method, path, body) = match sub {
-        "cancel" => {
-            let card_id = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa workspace cancel <card-id>"))?;
-            (
-                "POST".to_string(),
-                format!("/v1/workspace/cards/{card_id}/cancel"),
-                None,
-            )
-        }
-        "retry" => {
-            let card_id = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa workspace retry <card-id>"))?;
-            (
-                "POST".to_string(),
-                format!("/v1/workspace/cards/{card_id}/retry"),
-                None,
-            )
-        }
-        "link-vault" => {
-            let card_id = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| {
-                    anyhow!("usage: medousa workspace link-vault <card-id> --path <vault-path>")
-                })?;
-            let vault_path = find_arg_value(args, "--path").ok_or_else(|| {
-                anyhow!("usage: medousa workspace link-vault <card-id> --path <vault-path>")
-            })?;
-            let payload = serde_json::json!({ "vault_path": vault_path });
-            (
-                "POST".to_string(),
-                format!("/v1/workspace/cards/{card_id}/link-vault"),
-                Some(payload.to_string()),
-            )
-        }
-        "cards" => {
-            let mut query = Vec::new();
-            if let Some(limit) = find_arg_value(args, "--limit") {
-                query.push(format!("limit={limit}"));
-            }
-            if has_flag(args, "--include-terminal") {
-                query.push("include_terminal=true".to_string());
-            }
-            if let Some(session) = find_arg_value(args, "--session") {
-                query.push(format!("session_id={session}"));
-            }
-            if let Some(column) = find_arg_value(args, "--column") {
-                query.push(format!("column={column}"));
-            }
-            let suffix = if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", query.join("&"))
-            };
-            (
-                "GET".to_string(),
-                format!("/v1/workspace/cards{suffix}"),
-                None,
-            )
-        }
-        "feed" => {
-            let mut query = Vec::new();
-            if let Some(limit) = find_arg_value(args, "--limit") {
-                query.push(format!("limit={limit}"));
-            }
-            if let Some(since) = find_arg_value(args, "--since-id") {
-                query.push(format!("since_id={since}"));
-            }
-            if let Some(card) = find_arg_value(args, "--card") {
-                query.push(format!("card_id={card}"));
-            }
-            let suffix = if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", query.join("&"))
-            };
-            (
-                "GET".to_string(),
-                format!("/v1/workspace/feed{suffix}"),
-                None,
-            )
-        }
-        "card" => {
-            let card_id = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa workspace card <card-id>"))?;
-            (
-                "GET".to_string(),
-                format!("/v1/workspace/cards/{card_id}"),
-                None,
-            )
-        }
-        "stream" => {
-            return run_workspace_stream(&daemon_url, args);
-        }
-        _ => {
-            let mut query = Vec::new();
-            if let Some(limit) = find_arg_value(args, "--feed-tail") {
-                query.push(format!("feed_tail_limit={limit}"));
-            }
-            let suffix = if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", query.join("&"))
-            };
-            (
-                "GET".to_string(),
-                format!("/v1/workspace/snapshot{suffix}"),
-                None,
-            )
-        }
-    };
-
-    let url = format!("{daemon_url}{path}");
-    let response = if method == "POST" {
-        let mut request = client.post(&url);
-        if let Some(payload) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(payload);
-        }
-        request
-            .send()
-            .with_context(|| format!("POST {url} failed"))?
-    } else {
-        client
-            .get(&url)
-            .send()
-            .with_context(|| format!("GET {url} failed"))?
-    };
-    let status = response.status();
-    let body = response
-        .text()
-        .context("failed to read workspace response")?;
-    if !status.is_success() {
-        return Err(anyhow!("workspace request failed ({status}): {body}"));
-    }
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).context("workspace response was not valid JSON")?;
-    println!("{}", serde_json::to_string_pretty(&parsed)?);
-    Ok(())
-}
-
-fn run_workspace_stream(daemon_url: &str, args: &[String]) -> Result<()> {
-    let mut query = Vec::new();
-    if let Some(revision) = find_arg_value(args, "--since-revision") {
-        query.push(format!("since_revision={revision}"));
-    }
-    if let Some(session) = find_arg_value(args, "--session") {
-        query.push(format!("session_id={session}"));
-    }
-    if let Some(limit) = find_arg_value(args, "--feed-tail") {
-        query.push(format!("feed_tail_limit={limit}"));
-    }
-    let suffix = if query.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", query.join("&"))
-    };
-    let url = format!("{daemon_url}/v1/workspace/stream{suffix}");
-    let max_events = find_arg_value(args, "--max-events")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-
-    let client = cli_daemon_client(daemon_url, Duration::from_secs(600))?;
-
-    let response = client
-        .get(&url)
-        .send()
-        .with_context(|| format!("GET {url} failed"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().unwrap_or_default();
-        return Err(anyhow!("workspace stream failed ({status}): {body}"));
-    }
-
-    let mut buf = String::new();
-    let mut event_count = 0usize;
-    let mut response = response;
-    let mut chunk_buf = [0u8; 8192];
-    loop {
-        let n = response
-            .read(&mut chunk_buf)
-            .context("workspace stream read failed")?;
-        if n == 0 {
-            break;
-        }
-        buf.push_str(&String::from_utf8_lossy(&chunk_buf[..n]));
-
-        while let Some(idx) = buf.find("\n\n") {
-            let frame = buf[..idx].to_string();
-            buf = buf[idx + 2..].to_string();
-            let Some(data) = parse_workspace_sse_data(&frame) else {
-                continue;
-            };
-            println!("{data}");
-            event_count += 1;
-            if max_events > 0 && event_count >= max_events {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn run_vault(args: &[String]) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("list");
-    let daemon_url = find_arg_value(args, "--daemon-url")
-        .map(str::to_string)
-        .or_else(|| std::env::var("MEDOUSA_DAEMON_URL").ok())
-        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string());
-    let daemon_url = daemon_url.trim_end_matches('/').to_string();
-
-    if !daemon_http_healthy(&daemon_url) {
-        return Err(anyhow!(
-            "daemon not healthy at {daemon_url} — run: medousa start daemon"
-        ));
-    }
-
-    let client = cli_daemon_client(&daemon_url, Duration::from_secs(30))?;
-
-    let (method, path, body) = match sub {
-        "list" => {
-            let mut query = Vec::new();
-            if let Some(prefix) = find_arg_value(args, "--prefix") {
-                query.push(format!("prefix={prefix}"));
-            }
-            if let Some(limit) = find_arg_value(args, "--limit") {
-                query.push(format!("limit={limit}"));
-            }
-            let suffix = if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", query.join("&"))
-            };
-            ("GET".to_string(), format!("/v1/vault/notes{suffix}"), None)
-        }
-        "read" => {
-            let note_path = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa vault read <path>"))?;
-            (
-                "GET".to_string(),
-                format!("/v1/vault/notes/{note_path}"),
-                None,
-            )
-        }
-        "write" => {
-            let note_path = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| {
-                    anyhow!("usage: medousa vault write <path> [--content <text>|--stdin]")
-                })?;
-            let content = if has_flag(args, "--stdin") {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf
-            } else {
-                find_arg_value(args, "--content")
-                    .map(str::to_string)
-                    .ok_or_else(|| {
-                        anyhow!("usage: medousa vault write <path> --content <markdown>")
-                    })?
-            };
-            let payload = serde_json::json!({ "path": note_path, "content": content });
-            (
-                "POST".to_string(),
-                "/v1/vault/notes".to_string(),
-                Some(payload.to_string()),
-            )
-        }
-        "search" => {
-            let query = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa vault search <query>"))?;
-            let encoded = urlencoding_encode(query);
-            let mut suffix = format!("?q={encoded}");
-            if let Some(limit) = find_arg_value(args, "--limit") {
-                suffix.push_str(&format!("&limit={limit}"));
-            }
-            ("GET".to_string(), format!("/v1/vault/search{suffix}"), None)
-        }
-        "delete" => {
-            let note_path = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa vault delete <path>"))?;
-            (
-                "DELETE".to_string(),
-                format!("/v1/vault/notes/{note_path}"),
-                None,
-            )
-        }
-        "backlinks" => {
-            let note_path = args
-                .get(1)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| anyhow!("usage: medousa vault backlinks <path>"))?;
-            let encoded = urlencoding_encode(note_path);
-            (
-                "GET".to_string(),
-                format!("/v1/vault/backlinks?path={encoded}"),
-                None,
-            )
-        }
-        other => return Err(anyhow!("unknown vault subcommand: {other}")),
-    };
-
-    let url = format!("{daemon_url}{path}");
-    let response = match method.as_str() {
-        "POST" => {
-            let mut request = client.post(&url);
-            if let Some(payload) = body {
-                request = request
-                    .header("content-type", "application/json")
-                    .body(payload);
-            }
-            request
-                .send()
-                .with_context(|| format!("POST {url} failed"))?
-        }
-        "DELETE" => client
-            .delete(&url)
-            .send()
-            .with_context(|| format!("DELETE {url} failed"))?,
-        _ => client
-            .get(&url)
-            .send()
-            .with_context(|| format!("GET {url} failed"))?,
-    };
-
-    let status = response.status();
-    let body = response.text().context("failed to read vault response")?;
-    if !status.is_success() {
-        return Err(anyhow!("vault request failed ({status}): {body}"));
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).context("vault response was not valid JSON")?;
-    println!("{}", serde_json::to_string_pretty(&parsed)?);
-    Ok(())
-}
-
-fn urlencoding_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
-}
-
-fn parse_workspace_sse_data(frame: &str) -> Option<String> {
-    let mut data_lines = Vec::new();
-    for line in frame.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.trim_start());
-        }
-    }
-    if data_lines.is_empty() {
-        return None;
-    }
-    let joined = data_lines.join("\n");
-    let parsed: serde_json::Value = serde_json::from_str(&joined).ok()?;
-    serde_json::to_string_pretty(&parsed).ok()
-}
-
-fn print_help() {
-    println!("Medousa operator CLI — run and troubleshoot your engine.");
-    println!("Everyday chat → open the Medousa app. This CLI is for operators and automation.");
-    println!();
-    println!("Lifecycle (run the engine):");
-    println!(
-        "  medousa start <service>     daemon, mcp-gateway, discord, telegram, slack, whatsapp, all"
-    );
-    println!("  medousa stop [--local-engine]   Graceful engine shutdown");
-    println!("  medousa status              Engine bind, health, data dir");
-    println!("  medousa daemon [--backend <name>] [--bind <host:port>] [--public]");
-    println!("  medousa tui [--daemon-url <url>] [--no-daemon]");
-    println!();
-    println!("Packages (CDN install into data dir):");
-    println!("  medousa pull <name> [--json]     engine, mcp-gateway, telegram, local-brain, …");
-    println!("  medousa update [<name>] [--json] Update installed packages when newer");
-    println!("  medousa packages list|status [--json]");
-    println!();
-    println!("Diagnose:");
-    println!("  medousa doctor [--config] [--json] [--local-engine]");
-    println!("  medousa session-storage [--apply] [--json]   Inventory/migrate legacy sessions");
-    println!("  medousa models probe|catalog|list|download|remove|engine-status|engine-load");
-    println!();
-    println!("Workshop (sessions, artifacts, remote):");
-    println!("  medousa workspace …");
-    println!("  medousa vault …");
-    println!("  medousa pair status|list|qr|remove|lan …   host pairing + LAN window");
-    println!("  medousa peer nearby|connect|list|send|inbox …  headless peer/portal client");
-    #[cfg(feature = "iroh-transport")]
-    println!("  medousa iroh …");
-    println!();
-    println!("Configure:");
-    println!("  medousa setup|onboard|init [--yes] [--provider <name>] [--model <name>] …");
-    println!("  medousa doctor --config      Paths, profiles, MCP — script with --json");
-    println!();
-    println!("Extend:");
-    println!("  medousa identity-export|identity-remember|identity-profiles …");
-    println!("  medousa manuscript-list|manuscript-install|skill-import|openshell-probe");
-    println!();
-    println!("Channels (adapters):");
-    println!("  medousa discord|telegram|slack|whatsapp …");
-    println!();
-    println!("Data dir: {}", medousa_data_dir().display());
-    println!();
-    println!("EXAMPLES:");
-    println!("  medousa status");
-    println!("  medousa doctor --config");
-    println!("  medousa start daemon --inference");
-    println!("  medousa tui");
-    println!();
-    println!("Run medousa <command> --help for flags.");
 }

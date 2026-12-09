@@ -3,13 +3,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use medousa::daemon_api::{DEFAULT_DAEMON_URL, resolve_daemon_url};
+use medousa_types::{DEFAULT_DAEMON_URL, resolve_daemon_url};
 
 pub fn run_credentials(args: &[String]) -> Result<()> {
     let daemon_url = find_arg_value(args, "--daemon-url")
         .map(|value| value.trim_end_matches('/').to_string())
         .unwrap_or_else(|| resolve_daemon_url(None));
-    let client = medousa::local_daemon_auth::blocking_client_with_timeout(
+    let client = crate::local_daemon_auth::blocking_client_with_timeout(
         &daemon_url,
         medousa_local_credential::CLI_LOCAL_NAME,
         Duration::from_secs(10),

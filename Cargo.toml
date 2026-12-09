@@ -57,11 +57,6 @@ members = [
 exclude = ["apps/medousa-home/src-tauri", "apps/medousa-installer/src-tauri"]
 
 [[bin]]
-name = "medousa"
-path = "src/bin/medousa.rs"
-required-features = ["tui"]
-
-[[bin]]
 name = "medousa_daemon"
 path = "src/bin/medousa_daemon.rs"
 required-features = ["full-daemon"]
@@ -126,10 +121,7 @@ genai-reqwest = { package = "reqwest", version = "0.13", default-features = fals
 zeroize = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 dirs = { version = "5", optional = true }
-ratatui = { version = "0.30.0", optional = true }
-ratatui-image = { version = "11.0.2", default-features = false, features = ["crossterm"], optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
-crossterm = { version = "0.28", features = ["event-stream"], optional = true }
 futures-util = { version = "0.3", optional = true }
 stasis-rs = { version = "0.13.0", default-features = false }
 grapheme-sdk = { version = "0.7.1", default-features = false, features = ["host"], optional = true }
@@ -230,8 +222,6 @@ web-sys = { version = "0.3", features = [
 
 [features]
 default = ["full-daemon"]
-# Terminal presentation is opt-in for daemon-only builds.
-tui = ["full-daemon", "dep:ratatui", "dep:ratatui-image", "dep:crossterm"]
 # The default native daemon uses the same Grapheme host surface as embedded-daemon.
 # Opt in to the previous heavy execution modules and in-process editor LSP.
 grapheme-extended = [
