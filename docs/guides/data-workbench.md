@@ -84,7 +84,7 @@ cargo test --locked --manifest-path apps/medousa-native/Cargo.toml headless_post
 2. In a chat you start with that Bot, ask it to use `cognition_data`. It can list the connection, run a read-only query or preview, and cancel its run.
 3. To take access away, choose **⋯ → Bot access → No Bot access**, or remove the connection.
 
-The Bot learns whether a run finished, never the rows: results stay in Native for you to inspect. One Bot can have access to one connection at a time, so granting another Bot or another connection replaces the earlier grant. A grant lasts until the daemon restarts.
+The Bot learns whether a run finished, never the rows: results stay in Native for you to inspect. One Bot can have access to one connection at a time, so granting another Bot or another connection replaces the earlier grant. **Bot access** shows the current grant, including one made from another device. A grant lasts until the daemon restarts.
 
 ### SQLite smoke test (disposable workshop only)
 

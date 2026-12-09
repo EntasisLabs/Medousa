@@ -20161,6 +20161,17 @@
       "connections"
     ],
     "properties": {
+      "agent_grant": {
+        "description": "The workshop's one Bot grant, if any. Reported to the owner only.",
+        "anyOf": [
+          {
+            "$ref": "#/definitions/DataAgentGrant"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "connections": {
         "type": "array",
         "items": {
@@ -20169,6 +20180,35 @@
       }
     },
     "definitions": {
+      "BotId": {
+        "description": "Stable daemon-issued identity for one durable Bot profile.",
+        "type": "string"
+      },
+      "DataAgentGrant": {
+        "description": "Two independent opt-ins for one Bot on the named workshop connection, of any dialect. One Bot grant at a time: a new grant replaces it.",
+        "type": "object",
+        "required": [
+          "bot_id",
+          "connection_id",
+          "query",
+          "result_context"
+        ],
+        "properties": {
+          "bot_id": {
+            "$ref": "#/definitions/BotId"
+          },
+          "connection_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "boolean"
+          },
+          "result_context": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "DataConnection": {
         "type": "object",
         "required": [

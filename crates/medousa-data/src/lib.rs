@@ -124,7 +124,15 @@ impl Workbench {
         if matches!(caller, Caller::Agent(_)) && connections.is_empty() {
             return Err(Error::Denied);
         }
-        Ok(DataConnections { connections })
+        // A Bot sees the connection it may use, not who else was granted.
+        let agent_grant = match caller {
+            Caller::Owner => state.grant.clone(),
+            Caller::Agent(_) => None,
+        };
+        Ok(DataConnections {
+            connections,
+            agent_grant,
+        })
     }
 
     pub async fn register(

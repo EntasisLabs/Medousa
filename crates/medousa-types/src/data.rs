@@ -85,6 +85,9 @@ pub enum DataRegistration {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct DataConnections {
     pub connections: Vec<DataConnection>,
+    /// The workshop's one Bot grant, if any. Reported to the owner only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_grant: Option<DataAgentGrant>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -131,7 +134,7 @@ pub struct DataResult {
 
 /// Two independent opt-ins for one Bot on the named workshop connection, of
 /// any dialect. One Bot grant at a time: a new grant replaces it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DataAgentGrant {

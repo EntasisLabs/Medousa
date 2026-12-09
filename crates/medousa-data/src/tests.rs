@@ -211,6 +211,10 @@ async fn agent_context_and_connection_revocations_are_independent() {
     );
     grant(&f, true, false);
     assert_eq!(f.service.list(&agent).unwrap().connections[0].id, f.id);
+    // The owner's list reports the grant; the Bot's does not.
+    let reported = f.service.list(&Caller::Owner).unwrap().agent_grant.unwrap();
+    assert_eq!((reported.bot_id, reported.query), (bot('a'), true));
+    assert!(f.service.list(&agent).unwrap().agent_grant.is_none());
     assert_eq!(
         f.service.agent_run(&agent, request.clone()).await,
         Err(Error::Denied)
@@ -233,6 +237,13 @@ async fn agent_context_and_connection_revocations_are_independent() {
     assert_eq!(
         f.service.agent_run(&agent, request).await,
         Err(Error::Denied)
+    );
+    assert!(
+        f.service
+            .list(&Caller::Owner)
+            .unwrap()
+            .agent_grant
+            .is_none()
     );
     assert!(f.run(query("SELECT 1")).await.is_ok());
     f.service.revoke(&Caller::Owner, &f.id).unwrap();
@@ -349,7 +360,8 @@ async fn a_wal_database_in_use_by_its_app_is_read_in_place() {
         )
     };
     assert_eq!(json!(count().await.unwrap().rows), json!([[1]]));
-    app.execute("INSERT INTO events VALUES ('two')", []).unwrap();
+    app.execute("INSERT INTO events VALUES ('two')", [])
+        .unwrap();
     assert_eq!(json!(count().await.unwrap().rows), json!([[2]]));
 }
 

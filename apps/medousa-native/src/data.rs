@@ -30,7 +30,8 @@ pub(crate) enum Command {
     },
 }
 pub(crate) enum Update {
-    Connections(Result<Vec<DataConnection>, String>),
+    /// The workshop's connections, and its Bot grant if any.
+    Connections(Result<DataConnections, String>),
     Registered(Result<DataConnection, String>),
     Revoked(String, Result<DataChanged, String>),
     Result {
@@ -82,9 +83,7 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
         "Data Workbench request failed".into()
     }
     match command {
-        Command::List => {
-            Update::Connections(api.connections().await.map(|r| r.connections).map_err(safe))
-        }
+        Command::List => Update::Connections(api.connections().await.map_err(safe)),
         Command::Register(request) => {
             Update::Registered(api.register(&request).await.map_err(safe))
         }
@@ -261,8 +260,9 @@ struct State {
     pending: bool,
     active: Option<String>,
     cancelling: bool,
-    /// The Bot grant this view last set: which Bot may query which
-    /// connection. The daemon keeps one, and forgets it when it restarts.
+    /// The workshop's Bot grant: which Bot may query which connection, as the
+    /// last list reported it or a grant from this view changed it. The daemon
+    /// keeps one, and forgets it when it restarts.
     granted: Option<DataAgentGrant>,
     /// The explorer head's ⋯, which the connection menu opens below.
     more: Option<Entity>,
@@ -962,7 +962,10 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             let path = edit_value(world, s.path).trim().to_owned();
             let label = edit_value(world, s.label);
             if path.is_empty() {
-                status(world, "Enter the database file's absolute path on the workshop");
+                status(
+                    world,
+                    "Enter the database file's absolute path on the workshop",
+                );
                 return;
             }
             let field = s.path;
@@ -1302,7 +1305,9 @@ fn open_connection_menu(world: &mut World) {
         let on = granted.as_ref() == Some(&bot.bot_id);
         let id = bot.bot_id;
         bots = bots
-            .item(visible(&bot.display_name), move |w| set_bot_access(w, Some(id)))
+            .item(visible(&bot.display_name), move |w| {
+                set_bot_access(w, Some(id))
+            })
             .checked(on)
             .enabled(idle);
     }
@@ -1522,7 +1527,14 @@ pub(crate) fn apply(world: &mut World, update: Update) {
         Update::Connections(value) => {
             s.pending = false;
             match value {
-                Ok(profiles) => {
+                Ok(DataConnections {
+                    connections: profiles,
+                    agent_grant,
+                }) => {
+                    // The daemon's grant wins over what this view last set:
+                    // it may have been changed elsewhere, or set before this
+                    // view started.
+                    s.granted = agent_grant;
                     let selected = s
                         .connection
                         .as_ref()
@@ -3579,8 +3591,26 @@ mod tests {
         assert!(!s.pending);
         assert_eq!(s.granted.as_ref().map(|g| g.bot_id.clone()), Some(bot));
         assert!(edit_value(w, s.status).contains("read-only queries"));
+        // A fresh list reports the daemon's grant, so a restarted view
+        // still knows which Bot has access.
+        w.resource_mut::<State>().unwrap().granted = None;
+        apply(
+            w,
+            Update::Connections(Ok(DataConnections {
+                connections: vec![DataConnection {
+                    id: "f".into(),
+                    label: "app.sqlite".into(),
+                    dialect: DataDialect::Sqlite,
+                }],
+                agent_grant: Some(grant.clone()),
+            })),
+        );
+        assert_eq!(w.resource::<State>().unwrap().granted, Some(grant));
         // Removing the connection removes the grant this view knew of.
-        apply(w, Update::Revoked("f".into(), Ok(DataChanged { changed: true })));
+        apply(
+            w,
+            Update::Revoked("f".into(), Ok(DataChanged { changed: true })),
+        );
         assert!(w.resource::<State>().unwrap().granted.is_none());
     }
 
@@ -3849,7 +3879,6 @@ mod tests {
             .find(|e| w.get::<Semantics>(*e).and_then(|s| s.name.as_deref()) == Some(name))
             .unwrap_or_else(|| panic!("no {name}"))
     }
-
 }
 
 #[cfg(test)]

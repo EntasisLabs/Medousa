@@ -1021,6 +1021,16 @@ class DataDialect(Enum):
     postgresql = 'postgresql'
 
 
+class DataAgentGrant(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    bot_id: BotId
+    connection_id: str
+    query: bool
+    result_context: bool
+
+
 class DataConnection(MedousaModel):
     dialect: DataDialect
     id: str
@@ -5001,16 +5011,6 @@ class CreativeProposalDecision(MedousaModel):
     expected_revision: int = Field(..., ge=0)
 
 
-class DataAgentGrant(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    bot_id: BotId
-    connection_id: str
-    query: bool
-    result_context: bool
-
-
 class DataCancelRequest(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -5024,6 +5024,9 @@ class DataChanged(MedousaModel):
 
 
 class DataConnections(MedousaModel):
+    agent_grant: DataAgentGrant | None = Field(
+        None, description="The workshop's one Bot grant, if any. Reported to the owner only."
+    )
     connections: list[DataConnection]
 
 

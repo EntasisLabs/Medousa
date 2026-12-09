@@ -39,6 +39,8 @@ and run IDs, or `DELETE /v1/data/connections/{id}` to remove a connection.
 `POST /v1/data/agent-grant` lets one workshop Bot run read-only queries on a
 connection of any dialect; the Bot sees completion status, never rows. Send
 `query` and `result_context` as `false` for that Bot to clear it.
+`GET /v1/data/connections` reports the current grant to the owner as
+`agent_grant`; the field is absent when no Bot has access.
 
 ## Authentication
 

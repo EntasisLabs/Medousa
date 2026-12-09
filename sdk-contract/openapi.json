@@ -4906,6 +4906,17 @@
       },
       "DataConnections": {
         "properties": {
+          "agent_grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DataAgentGrant"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workshop's one Bot grant, if any. Reported to the owner only."
+          },
           "connections": {
             "items": {
               "$ref": "#/components/schemas/DataConnection"
