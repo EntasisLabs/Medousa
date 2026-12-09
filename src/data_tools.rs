@@ -24,9 +24,6 @@ enum Command {
     Connections,
     Run { request: DataRunRequest },
     Cancel { request: DataCancelRequest },
-    SaveWeekly { connection_id: String },
-    SavedQueries { connection_id: String },
-    RefreshChart { request: DataChartRefresh },
 }
 
 // The tagged enum already describes object variants, but Schemars omits the
@@ -53,8 +50,6 @@ enum Receipt {
     Connections { connection_ids: Vec<String> },
     Complete,
     Cancel { changed: bool },
-    Saved { query: DataSavedQuery },
-    SavedQueries { queries: Vec<DataSavedQuery> },
 }
 
 fn admitted_bot(turn: &TurnExecutionContext) -> Option<Caller> {
@@ -73,20 +68,21 @@ fn safe_error(error: Error) -> StasisError {
     StasisError::PortFailure(
         match error {
             Error::Denied => "Data Workbench access denied",
-            Error::Missing => "Data connection or saved query not found",
+            Error::Missing => "Data connection not found",
             Error::Busy => "Data Workbench is busy",
-            Error::FixtureChanged => "Fixture changed; ask the workshop owner to reload it",
             Error::Cancelled => "Query cancelled",
             Error::Timeout => "Query deadline exceeded",
-            Error::Rejected => "SQLite rejected the statement or exceeded a limit",
+            Error::Rejected
+            | Error::SqlServerRejected
+            | Error::PostgresRejected => {
+                "The database rejected the statement or exceeded a limit"
+            }
             Error::InvalidRequest => "Invalid Data Workbench request",
             Error::Unsupported => "This operation is unavailable for this connection type",
-            Error::InvalidFixture
+            Error::InvalidDatabase
             | Error::SqlServerTls
             | Error::SqlServerConnect
-            | Error::SqlServerRejected
             | Error::PostgresConnect
-            | Error::PostgresRejected
             | Error::Unavailable => "Data Workbench unavailable",
         }
         .into(),
@@ -95,7 +91,7 @@ fn safe_error(error: Error) -> StasisError {
 
 #[medousa_tool(id = TOOL)]
 impl DataTool {
-    /// Run bounded read-only SQLite work or save weekly signups for the private Native Data chart. Requires an explicit workshop Bot grant. Only status and opaque references are returned; inspect rows in Native.
+    /// List the workshop data connection this Bot was granted, run a bounded read-only query on it (SQLite, SQL Server or PostgreSQL), or cancel that run. Requires an explicit workshop Bot grant. Only completion status is returned, never rows; the owner inspects results in Native.
     async fn invoke_typed(&self, input: CommandInput) -> Result<Receipt> {
         let caller = active_turn_execution_context()
             .as_deref()
@@ -128,21 +124,11 @@ impl DataTool {
             Command::Cancel { request } => Receipt::Cancel {
                 changed: service.cancel(caller, request)?.changed,
             },
-            Command::SaveWeekly { connection_id } => Receipt::Saved {
-                query: service.save_weekly(caller, &connection_id).await?,
-            },
-            Command::SavedQueries { connection_id } => Receipt::SavedQueries {
-                queries: service.saved_queries(caller, &connection_id)?.queries,
-            },
-            Command::RefreshChart { request } => {
-                service.agent_refresh(caller, request).await?;
-                Receipt::Complete
-            }
         })
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_runtime::execution_context::{
@@ -151,7 +137,7 @@ mod tests {
     use crate::request_principal::{RequestPrincipal, TransportClass};
     use crate::session_storage::SessionId;
     use crate::turn_scope::TurnContinuationScope;
-    use crate::typed_tools::{__private::StasisTool, TypedTool};
+    use crate::typed_tools::TypedTool;
     use axum::Extension;
     use medousa_sdk::{MedousaClient, SdkError};
     use serde_json::json;
@@ -215,7 +201,7 @@ mod tests {
     fn data_tool_advertises_an_object_without_changing_its_wire_format() {
         let schema = &DataTool::contract().input_schema;
         assert_eq!(schema["type"], "object");
-        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 6);
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 3);
         assert!(serde_json::from_value::<CommandInput>(json!({"action": "save_weekly"})).is_err());
         assert!(
             serde_json::from_value::<CommandInput>(
@@ -226,7 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sdk_and_admitted_bot_share_the_disposable_workbench() {
+    async fn sdk_and_admitted_bot_share_the_workbench() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("signups.sqlite");
         rusqlite::Connection::open(&path).unwrap().execute_batch(
@@ -244,9 +230,6 @@ mod tests {
         };
         http_error(denied.data().register(&registration).await, "403");
         let connection_id = api.register(&registration).await.unwrap().id;
-        let connection = DataConnectionRequest {
-            connection_id: connection_id.clone(),
-        };
         let request = |operation| DataRunRequest {
             connection_id: connection_id.clone(),
             run_id: uuid::Uuid::new_v4().to_string(),
@@ -372,62 +355,22 @@ mod tests {
             serde_json::to_value(result).unwrap(),
             serde_json::json!({"kind": "complete"})
         );
-        let saved = with_turn_execution_context(
-            admitted.clone(),
-            tool.invoke(json!({"action": "save_weekly", "connection_id": connection_id})),
-        )
-        .await
-        .unwrap();
-        let query: DataSavedQuery = serde_json::from_value(saved["query"].clone()).unwrap();
-        assert_eq!(saved, json!({"kind": "saved", "query": query}));
-        assert_eq!(query.version, 1);
-        assert_eq!(
-            api.saved_queries(&connection).await.unwrap().queries,
-            [query.clone()]
-        );
-        let refresh = || DataChartRefresh {
-            query: query.clone(),
-            run_id: uuid::Uuid::new_v4().to_string(),
-        };
-        http_error(denied.data().refresh_chart(&refresh()).await, "403");
-        let first = api.refresh_chart(&refresh()).await.unwrap();
-        assert_eq!(first.points[0].signups, 1);
-        let check = DataChartCheck {
-            query: query.clone(),
-            snapshot_id: first.snapshot_id,
-        };
-        api.check_chart(&check).await.unwrap();
-        http_error(denied.data().check_chart(&check).await, "403");
+        // Reads are live: the Bot's next run sees rows written since.
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute("INSERT INTO signups VALUES ('2026-12-02')", [])
             .unwrap();
-        api.reload_fixture(&connection).await.unwrap();
-        http_error(api.check_chart(&check).await, "404");
-        let updated = api.refresh_chart(&refresh()).await.unwrap();
-        assert_eq!(updated.points[0].signups, 2);
+        assert_eq!(
+            json!(api.run(&sql("SELECT count(*) FROM signups")).await.unwrap().rows),
+            json!([[3]])
+        );
         api.set_agent_grant(&grant(false, false)).await.unwrap();
-        let agent_refresh = || CommandInput(Command::RefreshChart { request: refresh() });
         assert!(
             with_turn_execution_context(admitted.clone(), tool.invoke_typed(run()))
                 .await
                 .is_err()
         );
-        assert!(
-            with_turn_execution_context(admitted.clone(), tool.invoke_typed(agent_refresh()))
-                .await
-                .is_err()
-        );
         api.revoke(&connection_id).await.unwrap();
         http_error(api.run(&sql("SELECT 1")).await, "404");
-        http_error(api.refresh_chart(&refresh()).await, "404");
-        http_error(
-            api.check_chart(&DataChartCheck {
-                query,
-                snapshot_id: updated.snapshot_id,
-            })
-            .await,
-            "404",
-        );
     }
 }

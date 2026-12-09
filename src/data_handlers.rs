@@ -21,10 +21,6 @@ const CONNECTIONS: &str = "/v1/data/connections";
 const CONNECTION: &str = "/v1/data/connections/{id}";
 const RUN: &str = "/v1/data/run";
 const GRANT: &str = "/v1/data/agent-grant";
-const SAVED: &str = "/v1/data/saved-queries";
-const RELOAD: &str = "/v1/data/reload-fixture";
-const REFRESH: &str = "/v1/data/chart/refresh";
-const CHECK: &str = "/v1/data/chart/check";
 const CANCEL: &str = "/v1/data/cancel";
 
 /// One service for the single workshop hosted by this daemon process.
@@ -34,10 +30,6 @@ pub fn workshop_service() -> Workbench {
 }
 
 pub fn surface() -> DeclaredRouter<Workbench> {
-    let read = |path| crate::daemon::route_policy::RoutePolicy {
-        rate_limit_class: RateLimitClass::Read,
-        ..vault_admin_policy(Method::POST, path, 2048)
-    };
     DeclaredRouter::default()
         .methods([
             (
@@ -62,22 +54,11 @@ pub fn surface() -> DeclaredRouter<Workbench> {
         )
         .route(vault_admin_policy(Method::POST, CANCEL, 1024), post(cancel))
         .route(vault_admin_policy(Method::POST, GRANT, 2048), post(grant))
-        .route(read(SAVED), post(saved))
-        .route(
-            vault_admin_policy(Method::PUT, SAVED, 2048),
-            axum::routing::put(save),
-        )
-        .route(
-            vault_admin_policy(Method::POST, RELOAD, 2048),
-            post(reload_fixture),
-        )
-        .route(read(REFRESH), post(refresh))
-        .route(read(CHECK), post(check))
 }
 
 pub(crate) fn owner(principal: &RequestPrincipal) -> Result<Caller, Error> {
     // No shared-mode or ambient profile fallback. Only a co-located app, or
-    // the existing personal Portal operator identity, can manage fixtures.
+    // the existing personal Portal operator identity, can manage connections.
     if principal.capabilities().contains(Capability::AdminRuntime)
         && (principal.kind() == PrincipalKind::LocalApp
             || crate::request_principal::personal_portal_workshop_owner(
@@ -96,18 +77,14 @@ fn reply<T>(result: Result<T, Error>, headers: &HeaderMap) -> Result<Json<T>, De
     result.map(Json).map_err(|err| {
         let (status, message) = match err {
             Error::Denied => (StatusCode::FORBIDDEN, "Data Workbench access denied"),
-            Error::Missing => (StatusCode::NOT_FOUND, "Data connection, saved query or snapshot not found"),
+            Error::Missing => (StatusCode::NOT_FOUND, "Data connection not found"),
             Error::Busy => (
                 StatusCode::CONFLICT,
                 "Data Workbench is busy or has reached a connection limit",
             ),
-            Error::InvalidFixture => (
+            Error::InvalidDatabase => (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "Select a closed, standalone disposable SQLite fixture",
-            ),
-            Error::FixtureChanged => (
-                StatusCode::CONFLICT,
-                "Fixture changed; reload it if updated in place, otherwise revoke and register again",
+                "Enter the absolute path to a SQLite database file the workshop can read. Symbolic links to the file are not accepted.",
             ),
             Error::InvalidRequest => (StatusCode::BAD_REQUEST, "Invalid Data Workbench request"),
             Error::Cancelled => (StatusCode::CONFLICT, "Query cancelled"),
@@ -227,59 +204,6 @@ async fn grant(
 ) -> Result<Json<DataChanged>, DeclaredApiError> {
     let Json(caller) = reply(owner(&p), &headers)?;
     reply(s.set_agent_grant(&caller, req), &headers)
-}
-
-async fn saved(
-    State(s): State<Workbench>,
-    Extension(p): Extension<RequestPrincipal>,
-    headers: HeaderMap,
-    Json(req): Json<DataConnectionRequest>,
-) -> Result<Json<DataSavedQueries>, DeclaredApiError> {
-    let Json(caller) = reply(owner(&p), &headers)?;
-    reply(s.saved_queries(&caller, &req.connection_id), &headers)
-}
-
-async fn save(
-    State(s): State<Workbench>,
-    Extension(p): Extension<RequestPrincipal>,
-    headers: HeaderMap,
-    Json(req): Json<DataConnectionRequest>,
-) -> Result<Json<DataSavedQuery>, DeclaredApiError> {
-    let Json(caller) = reply(owner(&p), &headers)?;
-    reply(s.save_weekly(&caller, &req.connection_id).await, &headers)
-}
-
-async fn reload_fixture(
-    State(s): State<Workbench>,
-    Extension(p): Extension<RequestPrincipal>,
-    headers: HeaderMap,
-    Json(req): Json<DataConnectionRequest>,
-) -> Result<Json<DataChanged>, DeclaredApiError> {
-    let Json(caller) = reply(owner(&p), &headers)?;
-    reply(
-        s.reload_fixture(&caller, &req.connection_id).await,
-        &headers,
-    )
-}
-
-async fn refresh(
-    State(s): State<Workbench>,
-    Extension(p): Extension<RequestPrincipal>,
-    headers: HeaderMap,
-    Json(req): Json<DataChartRefresh>,
-) -> PrivateReply<DataChart> {
-    let Json(caller) = reply(owner(&p), &headers)?;
-    private_reply(s.refresh_chart(&caller, req).await, &headers)
-}
-
-async fn check(
-    State(s): State<Workbench>,
-    Extension(p): Extension<RequestPrincipal>,
-    headers: HeaderMap,
-    Json(req): Json<DataChartCheck>,
-) -> Result<Json<DataChanged>, DeclaredApiError> {
-    let Json(caller) = reply(owner(&p), &headers)?;
-    reply(s.check_chart(&caller, req), &headers)
 }
 
 #[cfg(test)]

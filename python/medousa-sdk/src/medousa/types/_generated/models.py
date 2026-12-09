@@ -1015,28 +1015,67 @@ class CreativeProposalStatus(Enum):
     cancelled = 'cancelled'
 
 
-class DataChartPoint(MedousaModel):
-    signups: int = Field(..., ge=0)
-    week: str
-
-
-class DataSavedQuery(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    connection_id: str
-    query_id: str
-    version: int = Field(..., ge=0)
-
-
 class DataDialect(Enum):
     sqlite = 'sqlite'
+    sql_server = 'sql_server'
+    postgresql = 'postgresql'
 
 
 class DataConnection(MedousaModel):
     dialect: DataDialect
     id: str
     label: str
+
+
+class Dialect(Enum):
+    postgresql = 'postgresql'
+
+
+class DataNetworkRegistration1(MedousaModel):
+    database: str
+    dialect: Dialect
+    host: str
+    label: str
+    password: str
+    port: int = Field(..., ge=0)
+    trust_server_certificate: bool | None = Field(
+        None,
+        description='Skip server certificate verification for this connection. Encryption is still required.',
+    )
+    username: str
+
+
+class DataNetworkRegistration(RootModel[DataNetworkRegistration1]):
+    root: DataNetworkRegistration1 = Field(
+        ..., description='Explicit dialect discriminator for newer network backends.'
+    )
+
+
+class DataSqlServerRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    database: str
+    host: str
+    label: str
+    password: str
+    port: int = Field(..., ge=0)
+    trust_server_certificate: bool | None = Field(
+        None,
+        description='Skip server certificate verification for this connection. Encryption is still required.',
+    )
+    username: str
+
+
+class DataSqliteRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    label: str
+    path: str = Field(
+        ...,
+        description='Absolute path to the SQLite database file on the workshop. It is read in place, read-only.',
+    )
 
 
 class Kind13(Enum):
@@ -4984,47 +5023,20 @@ class DataChanged(MedousaModel):
     changed: bool
 
 
-class DataChart(MedousaModel):
-    points: list[DataChartPoint]
-    query: DataSavedQuery
-    refreshed_at_unix_ms: int = Field(..., ge=0)
-    snapshot_id: str
-    truncated: bool
-
-
-class DataChartCheck(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    query: DataSavedQuery
-    snapshot_id: str
-
-
-class DataChartRefresh(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    query: DataSavedQuery
-    run_id: str
-
-
-class DataConnectionRequest(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    connection_id: str
-
-
 class DataConnections(MedousaModel):
     connections: list[DataConnection]
 
 
-class DataRegisterRequest(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
+class DataRegisterRequest(
+    RootModel[DataSqliteRegisterRequest | DataSqlServerRegisterRequest | DataNetworkRegistration]
+):
+    root: DataSqliteRegisterRequest | DataSqlServerRegisterRequest | DataNetworkRegistration = (
+        Field(
+            ...,
+            description='Request body accepted by the existing connection registration operation.',
+            title='DataRegisterRequest',
+        )
     )
-    label: str
-    path: str
 
 
 class DataResult(MedousaModel):
@@ -5041,10 +5053,6 @@ class DataRunRequest(MedousaModel):
     connection_id: str
     operation: DataOperation
     run_id: str
-
-
-class DataSavedQueries(MedousaModel):
-    queries: list[DataSavedQuery]
 
 
 class DecideAgentModeProposalRequest(MedousaModel):

@@ -11,7 +11,6 @@ use rndr_ui::{
 const BASE: u64 = 0x4442_0000;
 const SELECT: u64 = BASE + 100;
 const CONNECTION_SELECT: u64 = BASE + 40;
-const CHART_SLOT: u64 = 0x4442_0000_0000_0001;
 const GRID_SLOT: u64 = 0x4442_0000_0000_0002;
 
 pub(crate) enum Command {
@@ -22,19 +21,7 @@ pub(crate) enum Command {
     Revoke(String),
     Run(DataRunRequest),
     Cancel(DataCancelRequest),
-    Save(DataConnectionRequest),
     Grant(DataAgentGrant),
-    ReloadFixture(DataConnectionRequest),
-    RefreshChart {
-        connection_id: String,
-        run_id: String,
-        query: Option<DataSavedQuery>,
-    },
-    MonitorChart {
-        run_id: String,
-        check: DataChartCheck,
-        stop: tokio::sync::oneshot::Receiver<()>,
-    },
     /// Save results to a file the viewer picks on this device.
     Export {
         name: String,
@@ -52,17 +39,11 @@ pub(crate) enum Update {
         value: Result<DataResult, String>,
     },
     Cancel(Result<DataChanged, String>),
-    Saved(Result<DataSavedQuery, String>),
+    /// The grant asked for, and how the daemon answered.
     Grant {
-        enabled: bool,
+        grant: DataAgentGrant,
         value: Result<DataChanged, String>,
     },
-    Reloaded(Result<DataChanged, String>),
-    Chart {
-        run_id: String,
-        value: Result<DataChart, String>,
-    },
-    ChartInvalidated(String),
     /// The saved file's name, or None when the save dialog was dismissed.
     Exported(Result<Option<String>, String>),
 }
@@ -80,12 +61,10 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             "Data Workbench access denied",
             "Query cancelled",
             "Query exceeded its execution deadline",
-            "Fixture changed; reload it if updated in place, otherwise revoke and register again",
-            "Select a closed, standalone disposable SQLite fixture",
-            "Data connection, saved query or snapshot not found",
+            "Enter the absolute path to a SQLite database file the workshop can read. Symbolic links to the file are not accepted.",
+            "Data connection not found",
             "SQLite rejected the statement or exceeded a SQLite limit",
             "Data Workbench is busy or has reached a connection limit",
-            "Data Workbench is busy or already has a registered fixture",
             "Invalid Data Workbench request",
             "SQL Server connection failed. Check network reachability, the server certificate, and the database login.",
             "SQL Server TLS handshake failed. Check the certificate and TLS configuration.",
@@ -120,54 +99,15 @@ pub(crate) async fn execute(client: &MedousaClient, command: Command) -> Update 
             Update::Revoked(id, value)
         }
         Command::Cancel(request) => Update::Cancel(api.cancel(&request).await.map_err(safe)),
-        Command::Grant(req) => Update::Grant {
-            enabled: req.query && req.result_context,
-            value: api.set_agent_grant(&req).await.map_err(safe),
+        Command::Grant(grant) => Update::Grant {
+            value: api.set_agent_grant(&grant).await.map_err(safe),
+            grant,
         },
-        Command::Save(req) => Update::Saved(api.save_weekly(&req).await.map_err(safe)),
-        Command::ReloadFixture(req) => {
-            Update::Reloaded(api.reload_fixture(&req).await.map_err(safe))
-        }
-        Command::MonitorChart { .. } => unreachable!("monitor is dispatched separately"),
         Command::Export {
             name,
             contents,
             csv,
         } => Update::Exported(save_export(name, contents, csv).await),
-        Command::RefreshChart {
-            connection_id,
-            run_id,
-            query,
-        } => {
-            let value = async {
-                let query = match query {
-                    Some(query) => query,
-                    None => api
-                        .saved_queries(&DataConnectionRequest { connection_id })
-                        .await
-                        .map_err(safe)?
-                        .queries
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "Save Weekly signups first".to_string())?,
-                };
-                let chart = api
-                    .refresh_chart(&DataChartRefresh {
-                        query,
-                        run_id: run_id.clone(),
-                    })
-                    .await
-                    .map_err(safe)?;
-                let check = chart_check(&chart);
-                tokio::time::timeout(std::time::Duration::from_secs(1), api.check_chart(&check))
-                    .await
-                    .map_err(|_| "Chart access check timed out".to_string())?
-                    .map_err(safe)?;
-                Ok(chart)
-            }
-            .await;
-            Update::Chart { run_id, value }
-        }
         Command::Run(request) => Update::Result {
             id: request.run_id.clone(),
             objects: matches!(request.operation, DataOperation::Objects),
@@ -228,6 +168,10 @@ const BAND: f32 = 40.;
 /// Results and Messages tabs, then the Export menu button.
 const TAB: u64 = BASE + 20;
 const EXPORT: u64 = BASE + 13;
+/// The explorer head's connection menu.
+const MORE: u64 = BASE + 27;
+/// Offset of the add form's Cancel, which acts as the sidebar's `+` toggle.
+const CANCEL_FORM: u64 = 26;
 /// Messages keep this many recent entries.
 const LOG_LIMIT: usize = 100;
 
@@ -252,10 +196,6 @@ struct State {
     head: Entity,
     explorer: Entity,
     connection_list: Entity,
-    analytics: Entity,
-    grants: Entity,
-    /// Sidebar sections that act on a registered connection.
-    tools: Entity,
     toolbar: Entity,
     landing: Entity,
     landing_list: Entity,
@@ -288,14 +228,17 @@ struct State {
     server_port: Entity,
     server_database: Entity,
     server_username: Entity,
+    /// The caption over `server_username`, which names it for the dialect.
+    server_username_label: Entity,
     server_password: Entity,
     trust_server_certificate: SwitchHandle,
     form_tabs: Entity,
     register_button: Entity,
     connect_button: Entity,
+    /// Leaves the add form for the connection it was opened over.
+    cancel_form: Entity,
     form_dialect: DataDialect,
     configuring: bool,
-    bot_id: Entity,
     /// The query editor's input target and the SQL session behind it.
     sql: Entity,
     editor: rndr_ui::editing::EditorSurfaceHandle,
@@ -318,8 +261,11 @@ struct State {
     pending: bool,
     active: Option<String>,
     cancelling: bool,
-    saved: Option<DataSavedQuery>,
-    chart: Option<(String, tokio::sync::oneshot::Sender<()>)>,
+    /// The Bot grant this view last set: which Bot may query which
+    /// connection. The daemon keeps one, and forgets it when it restarts.
+    granted: Option<DataAgentGrant>,
+    /// The explorer head's ⋯, which the connection menu opens below.
+    more: Option<Entity>,
     /// The shown result: columns and rows tagged with their arrival order.
     data: Option<(Vec<String>, Vec<Row>)>,
     sort: Option<rndr_ui::data::SortState>,
@@ -340,7 +286,6 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     // Rebinding despawns the old view before mounting the new one. Remove its
     // registered painter as well; replacing State below stops the old monitor.
     if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
-        registry.remove(CHART_SLOT);
         registry.remove(GRID_SLOT);
     }
     let previous = world.resource::<State>().map(|s| s.document);
@@ -431,41 +376,6 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         },
     );
     world.insert(explorer, Scroll::default());
-    let tools = panel(
-        world,
-        sidebar,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 4.,
-            ..Layout::column()
-        },
-    );
-    visual::rule(world, tools);
-    section(world, tools, "Weekly signups");
-    let analytics = actions_row(world, tools);
-    section(world, tools, "Bot access");
-    let bot_id = crate::settings::kit::input(world, tools, "Bot ID", "", "bot_…", false);
-    world.get_mut::<Layout>(bot_id).unwrap().width = Size::Fill;
-    let grants = actions_row(world, tools);
-    let note = caption(
-        world,
-        tools,
-        "Granted Bots can query and see run status. Rows never enter chat.",
-        Typography::Caption,
-    );
-    world.get_mut::<Label>(note).unwrap().overflow = TextOverflow::Wrap;
-    world.insert(
-        note,
-        LabelBox {
-            inset_x: 6.,
-            inset_y: 2.,
-            min_height: 0.,
-        },
-    );
-    tertiary(world, note);
-    world.insert(tools, Hidden);
-
     // Workbench: toolbar, query editor, then the result grid.
     let main = panel(
         world,
@@ -486,41 +396,79 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         "Add a data connection",
         "Browse tables and run read-only queries from this workshop.",
     );
-    world.get_mut::<Layout>(landing.list).unwrap().gap = 8.;
-    let form_tabs = actions_row(world, landing.list);
-    let label = connection_field(
+    // The form rests on a card so it reads as one thing over any backdrop.
+    let card = panel(
         world,
         landing.list,
-        "Connection label",
-        "",
-        "Label (optional)",
-        false,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 12.,
+            ..Layout::column()
+        },
     );
+    // Raised, so its fill follows the theme; the fields sit in it as insets.
+    visual::surface_filled(world, card, visual::Surface::Card, visual::raised());
+    world.insert(card, Padding::symmetric(16., 18.));
+    let form_tabs = actions_row(world, card);
+    let (_, label) = labeled_field(world, card, "Label", "", "Optional", false);
     let fields = Layout {
         width: Size::Fill,
         height: Size::Hug,
-        gap: 8.,
+        gap: 12.,
         ..Layout::column()
     };
-    let sqlite_fields = panel(world, landing.list, fields.clone());
-    let path = connection_field(
+    let sqlite_fields = panel(world, card, fields);
+    let (_, path) = labeled_field(
         world,
         sqlite_fields,
-        "Fixture path on workshop",
+        "Database file on the workshop",
         "",
-        "/absolute/path/to/fixture.sqlite",
+        "/absolute/path/to/app.sqlite",
         false,
     );
-    let network_fields = panel(world, landing.list, fields);
-    let address = actions_row(world, network_fields);
-    let server_host = connection_field(world, address, "Server host", "", "Server host", false);
-    let server_port = connection_field(world, address, "TCP port", "1433", "1433", false);
-    world.get_mut::<Layout>(server_port).unwrap().width = Size::Px(78.);
-    let server_database =
-        connection_field(world, network_fields, "Database", "", "Database", false);
-    let server_username =
-        connection_field(world, network_fields, "SQL login", "", "SQL login", false);
-    let server_password = connection_field(world, network_fields, "Password", "", "Password", true);
+    let read_only = caption(
+        world,
+        sqlite_fields,
+        "Read in place and read-only, so queries see the file as it is now.",
+        Typography::Caption,
+    );
+    world.get_mut::<Label>(read_only).unwrap().overflow = TextOverflow::Wrap;
+    tertiary(world, read_only);
+    let network_fields = panel(world, card, fields);
+    // Host and port share a line: the host takes what the port leaves.
+    let address = panel(
+        world,
+        network_fields,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            ..Layout::row()
+        },
+    );
+    let (_, server_host) =
+        labeled_field(world, address, "Server host", "", "db.example.com", false);
+    let (port_column, server_port) = labeled_field(world, address, "Port", "1433", "1433", false);
+    world.get_mut::<Layout>(port_column).unwrap().width = Size::Px(96.);
+    let (_, server_database) = labeled_field(
+        world,
+        network_fields,
+        "Database",
+        "",
+        "Database name",
+        false,
+    );
+    let (username_column, server_username) = labeled_field(
+        world,
+        network_fields,
+        "SQL login",
+        "",
+        "medousa_reader",
+        false,
+    );
+    let server_username_label = children_of(world, username_column)[0];
+    let (_, server_password) = labeled_field(world, network_fields, "Password", "", "", true);
     let trust_row = panel(
         world,
         network_fields,
@@ -552,7 +500,8 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         true,
     )
     .unwrap();
-    let trust_help = "Skip certificate verification for a development server.";
+    let trust_help =
+        "Still uses TLS, but skips certificate checks. Only for a development server you control.";
     if let Some(semantics) = world.get_mut::<Semantics>(trust_server_certificate.root) {
         semantics.description = trust_help.into();
     }
@@ -560,33 +509,39 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
     tertiary(world, hint);
     world.insert(network_fields, Hidden);
-    let register = actions_row(world, landing.list);
-    let mut props = ButtonProps::new("Register fixture", HostIntent::Command(BASE + 1));
-    props.variant = controls::ButtonVariant::Primary;
-    let h = controls::Button::mount(world, register, UiId(BASE + 1), props).unwrap();
-    world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(32.);
-    world.insert(
-        h.root,
-        visual::FitLabel {
-            label: h.label,
-            extra: 12.,
-            min: 96.,
-            max: 220.,
+    // Actions trail the form: Cancel (when there is a connection to return
+    // to), then the dialect's primary action.
+    let register = panel(
+        world,
+        card,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            gap: 8.,
+            ..Layout::row()
         },
     );
+    world.insert(
+        register,
+        Align {
+            items: Items::Center,
+            justify: Justify::End,
+        },
+    );
+    let mut props = ButtonProps::new("Cancel", HostIntent::Command(BASE + CANCEL_FORM));
+    props.variant = controls::ButtonVariant::Secondary;
+    let cancel_form =
+        controls::Button::mount(world, register, UiId(BASE + CANCEL_FORM), props).unwrap();
+    form_button(world, cancel_form);
+    world.insert(cancel_form.root, Hidden);
+    let mut props = ButtonProps::new("Connect", HostIntent::Command(BASE + 1));
+    props.variant = controls::ButtonVariant::Primary;
+    let h = controls::Button::mount(world, register, UiId(BASE + 1), props).unwrap();
+    form_button(world, h);
     let mut props = ButtonProps::new("Connect", HostIntent::Command(BASE + 15));
     props.variant = controls::ButtonVariant::Primary;
     let connect = controls::Button::mount(world, register, UiId(BASE + 15), props).unwrap();
-    world.get_mut::<Layout>(connect.root).unwrap().height = Size::Px(32.);
-    world.insert(
-        connect.root,
-        visual::FitLabel {
-            label: connect.label,
-            extra: 12.,
-            min: 96.,
-            max: 220.,
-        },
-    );
+    form_button(world, connect);
     world.insert(connect.root, Hidden);
     let workbench = panel(world, main, fill());
     world.insert(workbench, Hidden);
@@ -778,12 +733,9 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         head,
         explorer,
         connection_list,
-        analytics,
-        grants,
-        tools,
         toolbar,
         landing: landing_host,
-        landing_list: landing.list,
+        landing_list: card,
         workbench,
         heading,
         heading_row,
@@ -808,14 +760,15 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         server_port,
         server_database,
         server_username,
+        server_username_label,
         server_password,
         trust_server_certificate,
         form_tabs,
         register_button: h.root,
         connect_button: connect.root,
+        cancel_form: cancel_form.root,
         form_dialect: DataDialect::Sqlite,
         configuring: false,
-        bot_id,
         sql,
         editor,
         editor_host: host,
@@ -833,8 +786,8 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         pending: false,
         active: None,
         cancelling: false,
-        saved: None,
-        chart: None,
+        granted: None,
+        more: None,
         data: None,
         sort: None,
         table: None,
@@ -885,6 +838,10 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     }
     if *id == EXPORT {
         open_export_menu(world);
+        return;
+    }
+    if *id == MORE {
+        open_connection_menu(world);
         return;
     }
     if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
@@ -961,7 +918,10 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         return;
     }
     match offset {
-        14 => {
+        14 | CANCEL_FORM => {
+            if offset == CANCEL_FORM && !(s.configuring && s.connection.is_some()) {
+                return;
+            }
             let s = world.resource_mut::<State>().unwrap();
             s.configuring = !s.configuring;
             s.dirty = true;
@@ -982,10 +942,9 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                 s.dirty = true;
                 let (port, password, trust) =
                     (s.server_port, s.server_password, s.trust_server_certificate);
-                match dialect {
-                    DataDialect::Sqlite => {}
-                    DataDialect::SqlServer => set_text(world, port, "1433"),
-                    DataDialect::Postgresql => set_text(world, port, "5432"),
+                if dialect != DataDialect::Sqlite {
+                    set_text(world, port, dialect_copy(dialect).1);
+                    apply_dialect_copy(world);
                 }
                 set_text(world, password, "");
                 let _ = trust.set_checked(world, false);
@@ -1000,24 +959,27 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
     let command = match offset {
         0 => Command::List,
         1 if s.form_dialect == DataDialect::Sqlite => {
-            let path = edit_value(world, s.path);
+            let path = edit_value(world, s.path).trim().to_owned();
             let label = edit_value(world, s.label);
-            if path.trim().is_empty() {
-                status(world, "Enter an absolute daemon-side fixture path");
+            if path.is_empty() {
+                status(world, "Enter the database file's absolute path on the workshop");
                 return;
             }
             let field = s.path;
             if let Some(value) = world.get_mut::<Label>(field) {
                 *value = Label::new("");
             }
-            Command::Register(DataRegisterRequest {
-                path,
-                label: if label.trim().is_empty() {
-                    "Disposable fixture".into()
-                } else {
-                    label
-                },
-            })
+            // Unnamed, a database goes by its file name.
+            let label = if label.trim().is_empty() {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("SQLite database")
+                    .into()
+            } else {
+                label
+            };
+            Command::Register(DataRegisterRequest { path, label })
         }
         15 if s.form_dialect != DataDialect::Sqlite => {
             let host = edit_value(world, s.server_host).trim().to_owned();
@@ -1035,9 +997,14 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             };
             if host.is_empty() || database.is_empty() || username.is_empty() || password.is_empty()
             {
+                let login = if s.form_dialect == DataDialect::Postgresql {
+                    "username"
+                } else {
+                    "login"
+                };
                 status(
                     world,
-                    "Enter the server host, database, login, and password",
+                    &format!("Enter the server host, database, {login}, and password"),
                 );
                 return;
             }
@@ -1074,44 +1041,6 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                     })
                 }
                 DataDialect::Sqlite => unreachable!("network form"),
-            }
-        }
-        11 | 12 => {
-            let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
-                status(world, "Select a connection first");
-                return;
-            };
-            let value = edit_value(world, s.bot_id);
-            let Ok(bot_id) = medousa_types::BotId::parse(value.trim()) else {
-                status(world, "Enter the Bot ID from this workshop");
-                return;
-            };
-            Command::Grant(DataAgentGrant {
-                connection_id,
-                bot_id,
-                query: offset == 11,
-                result_context: offset == 11,
-            })
-        }
-        8..=10 => {
-            let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
-                status(world, "Select a connection first");
-                return;
-            };
-            match offset {
-                8 => Command::Save(DataConnectionRequest { connection_id }),
-                9 => {
-                    let query = s.saved.clone();
-                    let run_id = uuid::Uuid::new_v4().to_string();
-                    world.resource_mut::<State>().unwrap().active = Some(run_id.clone());
-                    heading = Some("Weekly signups".to_string());
-                    Command::RefreshChart {
-                        connection_id,
-                        run_id,
-                        query,
-                    }
-                }
-                _ => Command::ReloadFixture(DataConnectionRequest { connection_id }),
             }
         }
         2..=6 => {
@@ -1171,9 +1100,7 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
         Command::Run(DataRunRequest {
             operation: DataOperation::Objects,
             ..
-        }) | Command::Save(_)
-            | Command::Grant(_)
-            | Command::ReloadFixture(_)
+        }) | Command::Grant(_)
     ) {
         clear_results(world);
     }
@@ -1201,11 +1128,6 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
             )),
             _ => None,
         },
-        Command::RefreshChart { run_id, .. } => Some((
-            run_id,
-            "Weekly signups chart".into(),
-            "weekly-signups".into(),
-        )),
         _ => None,
     };
     if let Some((run, what, source)) = started {
@@ -1352,6 +1274,112 @@ fn open_export_menu(world: &mut World) {
         .item("Save as JSON…", |w| export(w, false));
     crate::menus::open_below(world, anchor, menu);
 }
+/// The open connection's menu: which Bot may run read-only queries on it,
+/// and removing it.
+fn open_connection_menu(world: &mut World) {
+    use crate::menus::Menu;
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    let (Some(anchor), Some(connection)) = (s.more, s.connection.as_ref()) else {
+        return;
+    };
+    let idle = !s.pending && s.active.is_none();
+    let granted = s
+        .granted
+        .as_ref()
+        .filter(|grant| grant.connection_id == connection.id)
+        .map(|grant| grant.bot_id.clone());
+    let roster: Vec<_> = crate::bots::roster(world)
+        .into_iter()
+        .filter(|bot| !bot.archived)
+        .collect();
+    let mut bots = Menu::default().heading("Read-only queries · Rows never enter chat");
+    if roster.is_empty() {
+        bots = bots.item("No Bots in this workshop", |_| {}).enabled(false);
+    }
+    for bot in roster {
+        let on = granted.as_ref() == Some(&bot.bot_id);
+        let id = bot.bot_id;
+        bots = bots
+            .item(visible(&bot.display_name), move |w| set_bot_access(w, Some(id)))
+            .checked(on)
+            .enabled(idle);
+    }
+    let menu = Menu::default()
+        .submenu(
+            "Bot access",
+            bots.separator()
+                .item("No Bot access", |w| set_bot_access(w, None))
+                .checked(granted.is_none())
+                .enabled(idle && granted.is_some()),
+        )
+        .separator()
+        .item("Remove connection", |w| {
+            action(w, &HostIntent::Command(BASE + 2))
+        })
+        .danger()
+        .enabled(idle);
+    crate::menus::open_below(world, anchor, menu);
+}
+
+/// Let `bot` run read-only queries on the open connection, or take the
+/// access this view granted away. The daemon keeps one Bot grant, so a new
+/// one replaces whatever was granted before, here or on another connection.
+fn set_bot_access(world: &mut World, bot: Option<medousa_types::BotId>) {
+    if !crate::auxiliary::available(world, crate::surfaces::SurfaceId::Data) {
+        status(world, "Workshop disconnected or not selected");
+        return;
+    }
+    let Some(s) = world.resource::<State>() else {
+        return;
+    };
+    let Some(connection_id) = s.connection.as_ref().map(|c| c.id.clone()) else {
+        return;
+    };
+    if s.pending || s.active.is_some() {
+        return;
+    }
+    let grant = match bot {
+        Some(bot_id) => DataAgentGrant {
+            connection_id,
+            bot_id,
+            query: true,
+            result_context: true,
+        },
+        None => {
+            let Some(current) = s
+                .granted
+                .clone()
+                .filter(|grant| grant.connection_id == connection_id)
+            else {
+                return;
+            };
+            DataAgentGrant {
+                query: false,
+                result_context: false,
+                ..current
+            }
+        }
+    };
+    let s = world.resource_mut::<State>().unwrap();
+    s.pending = true;
+    s.dirty = true;
+    status(world, "Working…");
+    crate::auxiliary::send(
+        world,
+        crate::auxiliary::Command::Data(Command::Grant(grant)),
+    );
+}
+
+/// A Bot's name for status lines, from this workshop's roster.
+fn bot_name(world: &World, id: &medousa_types::BotId) -> String {
+    crate::bots::roster(world)
+        .into_iter()
+        .find(|bot| &bot.bot_id == id)
+        .map_or_else(|| "The Bot".into(), |bot| visible(&bot.display_name))
+}
+
 fn export(world: &mut World, csv: bool) {
     let s = world.resource::<State>().unwrap();
     let Some((_, rows)) = &s.data else {
@@ -1429,72 +1457,22 @@ pub(crate) fn apply(world: &mut World, update: Update) {
     };
     s.dirty = true;
     match update {
-        Update::Grant { enabled, value } => {
+        Update::Grant { grant, value } => {
             s.pending = false;
             match value {
-                Ok(_) if enabled => status(
-                    world,
-                    "Bot granted query and status access · No rows enter chat",
-                ),
-                Ok(r) if r.changed => status(world, "Bot access cleared"),
-                Ok(_) => status(world, "That Bot did not have a grant"),
-                Err(message) => status(world, &message),
-            }
-        }
-        Update::Saved(value) => {
-            s.pending = false;
-            match value {
-                Ok(query) => {
-                    let version = query.version;
-                    s.saved = Some(query);
+                Ok(_) if grant.query => {
+                    let name = bot_name(world, &grant.bot_id);
+                    world.resource_mut::<State>().unwrap().granted = Some(grant);
                     status(
                         world,
-                        &format!("Weekly signups v{version} saved · Chart to view"),
+                        &format!("{name} can run read-only queries here · Rows never enter chat"),
                     );
                 }
-                Err(message) => status(world, &message),
-            }
-        }
-        Update::Reloaded(value) => {
-            s.pending = false;
-            match value {
-                Ok(_) => status(world, "Fixture data reloaded · Chart to view"),
-                Err(message) => status(world, &message),
-            }
-        }
-        Update::Chart { run_id, value } => {
-            if s.active.as_ref() != Some(&run_id) {
-                return;
-            }
-            s.pending = false;
-            s.active = None;
-            s.cancelling = false;
-            if !chart_surface_available(world) {
-                return;
-            }
-            match value {
-                Ok(chart) => {
-                    let check = chart_check(&chart);
-                    let (tx, stop) = tokio::sync::oneshot::channel();
-                    clear_results(world);
-                    let s = world.resource_mut::<State>().unwrap();
-                    s.saved = Some(chart.query.clone());
-                    s.chart = Some((run_id.clone(), tx));
-                    render_chart(world, chart);
-                    settle(world, &run_id, Ok("Chart refreshed".into()));
-                    crate::auxiliary::send(
-                        world,
-                        crate::auxiliary::Command::Data(Command::MonitorChart {
-                            run_id,
-                            check,
-                            stop,
-                        }),
-                    );
+                Ok(_) => {
+                    world.resource_mut::<State>().unwrap().granted = None;
+                    status(world, "Bot access removed");
                 }
-                Err(message) => {
-                    status(world, &message);
-                    settle(world, &run_id, Err(message));
-                }
+                Err(message) => status(world, &message),
             }
         }
         Update::Exported(value) => {
@@ -1526,12 +1504,6 @@ pub(crate) fn apply(world: &mut World, update: Update) {
                         Some(Err(message)),
                     );
                 }
-            }
-        }
-        Update::ChartInvalidated(id) => {
-            if s.chart.as_ref().is_some_and(|(run, _)| *run == id) {
-                clear_results(world);
-                status(world, "Chart access or snapshot changed · Chart to view");
             }
         }
         Update::Cancel(value) => {
@@ -1587,6 +1559,8 @@ pub(crate) fn apply(world: &mut World, update: Update) {
             s.pending = false;
             match value {
                 Ok(_) => {
+                    // Removing a connection removes its Bot grant with it.
+                    s.granted.take_if(|grant| grant.connection_id == id);
                     s.connections.retain(|profile| profile.id != id);
                     let next = s.connections.first().cloned();
                     select_connection(world, next);
@@ -1698,6 +1672,80 @@ fn connection_field(
     field
 }
 
+/// A connection field with its name above it, so the name stays once text is
+/// typed. Returns the column (to size it) and the field.
+fn labeled_field(
+    world: &mut World,
+    parent: Entity,
+    name: &str,
+    value: &str,
+    hint: &str,
+    secure: bool,
+) -> (Entity, Entity) {
+    let column = panel(
+        world,
+        parent,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            min_width: 0.,
+            gap: 4.,
+            ..Layout::column()
+        },
+    );
+    let title = caption(world, column, name, Typography::Caption);
+    world.insert(
+        title,
+        UiStyle {
+            foreground: Some(crate::native_style::secondary().into()),
+            ..Default::default()
+        },
+    );
+    let field = connection_field(world, column, name, value, hint, secure);
+    crate::native_style::plane(world, field, crate::native_style::canvas());
+    (column, field)
+}
+
+fn form_button(world: &mut World, h: controls::ControlHandle) {
+    world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(32.);
+    world.insert(
+        h.root,
+        crate::native_style::FitLabel {
+            label: h.label,
+            extra: 12.,
+            min: 96.,
+            max: 220.,
+        },
+    );
+}
+
+/// What the network form calls its login, and the port it suggests.
+fn dialect_copy(dialect: DataDialect) -> (&'static str, &'static str) {
+    match dialect {
+        DataDialect::Postgresql => ("Username", "5432"),
+        _ => ("SQL login", "1433"),
+    }
+}
+
+/// Name the login field and hint the port for the form's dialect.
+fn apply_dialect_copy(world: &mut World) {
+    let s = world.resource::<State>().unwrap();
+    let (label, field, port, dialect) = (
+        s.server_username_label,
+        s.server_username,
+        s.server_port,
+        s.form_dialect,
+    );
+    let (login, default_port) = dialect_copy(dialect);
+    set_text(world, label, login);
+    if let Some(semantics) = world.get_mut::<Semantics>(field) {
+        semantics.name = Some(login.into());
+    }
+    if let Some(placeholder) = world.get_mut::<Placeholder>(port) {
+        placeholder.text = default_port.into();
+    }
+}
+
 fn mount_query_editor(
     world: &mut World,
     host: Entity,
@@ -1769,7 +1817,6 @@ fn select_connection(world: &mut World, next: Option<DataConnection>) -> bool {
     s.expanded.clear();
     s.described.clear();
     s.selected = None;
-    s.saved = None;
     s.log.clear();
     let (heading, password, trust) = (s.heading, s.server_password, s.trust_server_certificate);
     let _ = trust.set_checked(world, false);
@@ -1941,14 +1988,10 @@ fn set_text(world: &mut World, e: Entity, text: &str) {
 }
 fn clear_results(world: &mut World) {
     let s = world.resource_mut::<State>().unwrap();
-    s.chart = None;
     s.data = None;
     s.sort = None;
     s.table = None;
     let root = s.result;
-    if let Some(registry) = world.resource_mut::<rndr_paint::CanvasRegistry>() {
-        registry.remove(CHART_SLOT);
-    }
     for e in children_of(world, root) {
         despawn(world, e);
     }
@@ -1988,10 +2031,6 @@ fn sync_controls(world: &mut World) {
     }
     let connected = s.connection.is_some();
     let showing_form = !connected || s.configuring;
-    let sqlite = s
-        .connection
-        .as_ref()
-        .is_some_and(|c| c.dialect == DataDialect::Sqlite);
     let form_dialect = s.form_dialect;
     let sqlite_form = form_dialect == DataDialect::Sqlite;
     let (form_tabs, sqlite_fields, network_fields, register_button, connect_button) = (
@@ -2001,6 +2040,7 @@ fn sync_controls(world: &mut World) {
         s.register_button,
         s.connect_button,
     );
+    let cancel_form = s.cancel_form;
     let (connection_list, profiles, selected_id) = (
         s.connection_list,
         s.connections.clone(),
@@ -2013,11 +2053,10 @@ fn sync_controls(world: &mut World) {
     let (tabs, on_messages, has_data, exporting) =
         (s.tabs, s.showing_messages, s.data.is_some(), s.exporting);
     let picked = s.selected.is_some();
-    let (toolbar, landing, workbench, tools, status, list, heading_row) = (
+    let (toolbar, landing, workbench, status, list, heading_row) = (
         s.toolbar,
         s.landing,
         s.workbench,
-        s.tools,
         s.status,
         s.landing_list,
         s.heading_row,
@@ -2030,11 +2069,11 @@ fn sync_controls(world: &mut World) {
     for (e, show) in [
         (landing, showing_form),
         (workbench, !showing_form),
-        (tools, !showing_form && sqlite),
         (sqlite_fields, sqlite_form),
         (network_fields, !sqlite_form),
         (register_button, sqlite_form),
         (connect_button, !sqlite_form),
+        (cancel_form, showing_form && connected),
     ] {
         if show {
             world.remove::<Hidden>(e);
@@ -2067,10 +2106,7 @@ fn sync_controls(world: &mut World) {
             set_text(world, meta, "");
         }
     }
-    let (head, analytics, grants) = {
-        let s = world.resource::<State>().unwrap();
-        (s.head, s.analytics, s.grants)
-    };
+    let head = world.resource::<State>().unwrap().head;
     visual::palette_tabs(
         world,
         form_tabs,
@@ -2117,19 +2153,22 @@ fn sync_controls(world: &mut World) {
         layout.width = Size::Fill;
         layout.height = Size::Px(28.);
     }
-    let revoke = visual::icon_action(
+    // Bot access and removal act on the open connection, so they wait in
+    // its menu rather than beside the + that adds another.
+    let more = visual::icon_action(
         world,
         head,
-        BASE + 2,
-        Icon::Trash2,
-        "Remove connection",
+        MORE,
+        Icon::Ellipsis,
+        "Connection actions",
         connected && idle && !showing_form,
     );
     if connected {
-        world.remove::<Hidden>(revoke.root);
+        world.remove::<Hidden>(more.root);
     } else {
-        world.insert(revoke.root, Hidden);
+        world.insert(more.root, Hidden);
     }
+    world.resource_mut::<State>().unwrap().more = Some(more.root);
     let mut run = ButtonProps::new("Run", HostIntent::Command(BASE + 6));
     run.name = Some("Run SQL".into());
     run.variant = controls::ButtonVariant::Primary;
@@ -2173,11 +2212,6 @@ fn sync_controls(world: &mut World) {
         (toolbar, 7, "Cancel", running, s_active),
         (toolbar, 5, "Preview", idle, picked),
         (toolbar, 4, "Columns", idle, picked),
-        (analytics, 8, "Save query", idle, true),
-        (analytics, 9, "Chart", idle, true),
-        (analytics, 10, "Reload data", idle, true),
-        (grants, 11, "Grant query + status", idle, true),
-        (grants, 12, "Clear", idle, true),
     ] {
         let h = visual::document_action(world, parent, BASE + offset, label, enabled);
         if shown {
@@ -3004,122 +3038,46 @@ fn sync_results(world: &mut World) {
     }
 }
 
-fn chart_check(chart: &DataChart) -> DataChartCheck {
-    DataChartCheck {
-        query: chart.query.clone(),
-        snapshot_id: chart.snapshot_id.clone(),
-    }
-}
-
-fn chart_surface_available(world: &World) -> bool {
-    use crate::surfaces::{self, SurfaceId};
-    surfaces::effective(world) == SurfaceId::Data
-        && crate::auxiliary::available(world, SurfaceId::Data)
-}
-
 pub(crate) fn tick(world: &mut World) {
-    if world.resource::<State>().is_some_and(|s| s.chart.is_some())
-        && !chart_surface_available(world)
-    {
-        clear_results(world);
-        status(world, "Chart to view");
-    }
     highlight_sql(world);
     describe_next(world);
     sync_results(world);
     sync_controls(world);
 }
 
-// This is authorization revalidation, not a scheduled refresh: no SQLite work
-// or new data is requested. On denial, changed snapshot, disconnect or timeout
-// the worker wakes Native to remove the chart. It stops when the view clears.
-pub(crate) async fn monitor_chart(
-    client: &MedousaClient,
-    request: DataChartCheck,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
-) -> bool {
-    use std::time::Duration;
-    let api = client.data();
-    tokio::select! {
-        _ = &mut stop => false,
-        _ = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if !matches!(tokio::time::timeout(Duration::from_secs(1), api.check_chart(&request)).await, Ok(Ok(_))) {
-                    break;
-                }
-            }
-        } => true,
-    }
-}
-
-fn render_chart(world: &mut World, chart: DataChart) {
-    let parent = world.resource::<State>().unwrap().result;
-    let refresh = i64::try_from(chart.refreshed_at_unix_ms)
-        .ok()
-        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-        .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_default();
-    status(
-        world,
-        &format!(
-            "Weekly signups v{} · Refreshed {refresh}{}",
-            chart.query.version,
-            if chart.truncated { " · truncated" } else { "" }
-        ),
-    );
-    for e in children_of(world, parent) {
-        despawn(world, e);
-    }
-    if chart.points.is_empty() {
-        empty_result(world, "No dated signups");
-        return;
-    }
-    let model = rndr_chart::Chart::new(rndr_chart::ChartKind::Bar)
-        .categories(chart.points.iter().map(|point| point.week.clone()))
-        .series(rndr_chart::Series::new(
-            "signups",
-            "Signups",
-            chart
-                .points
-                .iter()
-                .map(|point| point.signups as f64)
-                .collect(),
-        ));
-    // RNDR's general chart validator requires two categories; its bar painter
-    // supports one band. Chart points here are typed, nonempty week labels and
-    // finite integer counts, so a single observed week needs no synthetic bar.
-    let model = if chart.points.len() == 1 {
-        model
-    } else if let Ok(model) = model.validate() {
-        model
-    } else {
-        empty_result(world, "Chart unavailable");
+/// Escape leaves the add form for the connection it was opened over, while
+/// focus is in the form or the explorer head that opened it. Runs at the front
+/// of input, before a focused field takes the key.
+pub(crate) fn take_escape(world: &mut World) {
+    let Some(s) = world.resource::<State>() else {
         return;
     };
-    let height = model.default_height(360.0);
-    let plot = world.spawn((
-        Layout {
-            width: Size::Fill,
-            height: Size::Px(height),
-            ..Layout::column()
-        },
-        SurfaceSlot { id: CHART_SLOT },
-        AccessMark(AccessRole::Group),
-        Semantics {
-            name: Some("Weekly signups".into()),
-            ..Semantics::default()
-        },
-        WeeklyPlot(model),
-    ));
-    set_parent(world, plot, parent);
-    if !world.has_resource::<rndr_paint::CanvasRegistry>() {
-        world.insert_resource(rndr_paint::CanvasRegistry::new());
+    if !s.configuring || s.connection.is_none() {
+        return;
     }
-    world
-        .resource_mut::<rndr_paint::CanvasRegistry>()
-        .unwrap()
-        .insert(CHART_SLOT, PlotPainter(plot));
+    let (landing, head) = (s.landing, s.head);
+    let inside = world
+        .resource::<Focus>()
+        .and_then(|f| f.entity)
+        .is_some_and(|e| {
+            crate::surfaces::descendant(world, e, landing)
+                || crate::surfaces::descendant(world, e, head)
+        });
+    let escape = world.resource::<Input>().is_some_and(|i| {
+        i.keys.iter().any(|k| {
+            !k.released && !k.synthetic && k.logical == LogicalKey::Named(NamedKey::Escape)
+        })
+    });
+    if !(inside && escape) {
+        return;
+    }
+    if let Some(input) = world.resource_mut::<Input>() {
+        input
+            .keys
+            .retain(|k| k.logical != LogicalKey::Named(NamedKey::Escape));
+        input.key = None;
+    }
+    action(world, &HostIntent::Command(BASE + CANCEL_FORM));
 }
 
 /// One-point gridlines at the laid-out row and column edges of the visible
@@ -3205,25 +3163,6 @@ impl rndr_paint::CanvasPainter for GridPainter {
             );
         }
         canvas.pop_layer();
-    }
-}
-
-struct WeeklyPlot(rndr_chart::Chart);
-impl Component for WeeklyPlot {}
-
-struct PlotPainter(Entity);
-impl rndr_paint::CanvasPainter for PlotPainter {
-    fn paint(&self, world: &World, canvas: &mut rndr_paint::Canvas) {
-        let (Some(chart), Some(rect)) =
-            (world.get::<WeeklyPlot>(self.0), world.get::<Rect>(self.0))
-        else {
-            return;
-        };
-        let theme = match world.resource::<UiTheme>().map(|theme| theme.appearance) {
-            Some(Appearance::Light) => rndr_chart::ChartTheme::light(),
-            _ => rndr_chart::ChartTheme::dark(),
-        };
-        rndr_chart::ChartPainter::new(chart.0.clone(), theme, *rect).paint(world, canvas);
     }
 }
 
@@ -3555,6 +3494,97 @@ mod tests {
     }
 
     #[test]
+    fn the_add_form_names_fields_for_its_dialect_and_escape_returns_to_the_connection() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "Fixture".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        (s.pending, s.active) = (false, None);
+        // Cancel does nothing until the form is open over a connection.
+        action(w, &HostIntent::Command(BASE + CANCEL_FORM));
+        assert!(!w.resource::<State>().unwrap().configuring);
+        action(w, &HostIntent::Command(BASE + 14));
+        assert!(w.resource::<State>().unwrap().configuring);
+        let name = |w: &World| {
+            let s = w.resource::<State>().unwrap();
+            let label = w
+                .get::<Label>(s.server_username_label)
+                .unwrap()
+                .text
+                .clone();
+            let hint = w.get::<Placeholder>(s.server_port).unwrap().text.clone();
+            (label, hint, edit_value(w, s.server_port))
+        };
+        action(w, &HostIntent::Command(BASE + 24));
+        assert_eq!(name(w), ("Username".into(), "5432".into(), "5432".into()));
+        action(w, &HostIntent::Command(BASE + 23));
+        assert_eq!(name(w), ("SQL login".into(), "1433".into(), "1433".into()));
+        // Escape, with focus in the form, leaves it for the connection.
+        frame(&mut app);
+        let field = app.world().resource::<State>().unwrap().server_host;
+        click(&mut app, field);
+        assert_eq!(app.world().resource::<Focus>().unwrap().entity, Some(field));
+        app.world_mut().resource_mut::<Input>().unwrap().keys =
+            vec![KeyEvent::named(NamedKey::Escape, Modifiers::default())];
+        frame(&mut app);
+        let s = app.world().resource::<State>().unwrap();
+        assert!(!s.configuring, "Escape did not close the add form");
+        assert!(app.world().has::<Hidden>(s.landing));
+    }
+
+    #[test]
+    fn bot_access_follows_the_grant_and_goes_with_its_connection() {
+        let mut app = crate::ui::app();
+        app.world_mut().insert_resource(Viewport::new(1280., 860.));
+        app.update();
+        crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
+        app.update();
+        let w = app.world_mut();
+        let s = w.resource_mut::<State>().unwrap();
+        s.connection = Some(DataConnection {
+            id: "f".into(),
+            label: "app.sqlite".into(),
+            dialect: DataDialect::Sqlite,
+        });
+        s.connections = vec![s.connection.clone().unwrap()];
+        (s.pending, s.active) = (false, None);
+        // Nothing to take away until this view has granted access.
+        set_bot_access(w, None);
+        assert!(!w.resource::<State>().unwrap().pending);
+        let bot = medousa_types::BotId::parse(format!("bot_{}", "a".repeat(32))).unwrap();
+        set_bot_access(w, Some(bot.clone()));
+        assert!(w.resource::<State>().unwrap().pending);
+        let grant = DataAgentGrant {
+            connection_id: "f".into(),
+            bot_id: bot.clone(),
+            query: true,
+            result_context: true,
+        };
+        apply(
+            w,
+            Update::Grant {
+                grant: grant.clone(),
+                value: Ok(DataChanged { changed: true }),
+            },
+        );
+        let s = w.resource::<State>().unwrap();
+        assert!(!s.pending);
+        assert_eq!(s.granted.as_ref().map(|g| g.bot_id.clone()), Some(bot));
+        assert!(edit_value(w, s.status).contains("read-only queries"));
+        // Removing the connection removes the grant this view knew of.
+        apply(w, Update::Revoked("f".into(), Ok(DataChanged { changed: true })));
+        assert!(w.resource::<State>().unwrap().granted.is_none());
+    }
+
+    #[test]
     fn picking_a_table_opens_its_columns_and_picking_it_again_folds_them() {
         let mut app = crate::ui::app();
         app.world_mut().insert_resource(Viewport::new(1280., 860.));
@@ -3820,47 +3850,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name}"))
     }
 
-    #[test]
-    fn invalidated_chart_drops_series_and_stops_monitor() {
-        let mut world = World::new();
-        let root = world.spawn((Layout::column(),));
-        mount(&mut world, root);
-        let (stop, mut receiver) = tokio::sync::oneshot::channel();
-        let state = world.resource_mut::<State>().unwrap();
-        state.chart = Some(("current".into(), stop));
-        let parent = state.result;
-        render_chart(
-            &mut world,
-            DataChart {
-                query: DataSavedQuery {
-                    connection_id: "fixture".into(),
-                    query_id: "weekly".into(),
-                    version: 1,
-                },
-                refreshed_at_unix_ms: 0,
-                snapshot_id: "snapshot".into(),
-                points: vec![DataChartPoint {
-                    week: "2026-48".into(),
-                    signups: 3,
-                }],
-                truncated: false,
-            },
-        );
-        let plot = children_of(&world, parent)[0];
-        assert_eq!(
-            world.get::<WeeklyPlot>(plot).unwrap().0.series[0].values,
-            [3.0]
-        );
-        apply(&mut world, Update::ChartInvalidated("old".into()));
-        assert!(world.is_alive(plot));
-        apply(&mut world, Update::ChartInvalidated("current".into()));
-        assert!(!world.is_alive(plot));
-        assert!(children_of(&world, parent).is_empty());
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-    }
 }
 
 #[cfg(test)]
@@ -4013,5 +4002,33 @@ mod visual {
         app.update();
         crate::surfaces::select(app.world_mut(), crate::surfaces::SurfaceId::Data);
         crate::ui::visual_tests::render_sized_as(&mut app, "native-data-empty", 1280, 860, true);
+        let mut app = crate::ui::app();
+        populated(&mut app);
+        settle(&mut app);
+        open_connection_menu(app.world_mut());
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::ui::visual_tests::render_sized_as(
+            &mut app,
+            "native-data-connection-menu",
+            1280,
+            860,
+            true,
+        );
+        // The add form over an open connection: PostgreSQL wording, and a
+        // Cancel back to the connection.
+        let mut app = crate::ui::app();
+        populated(&mut app);
+        let w = app.world_mut();
+        action(w, &HostIntent::Command(BASE + 14));
+        action(w, &HostIntent::Command(BASE + 24));
+        settle(&mut app);
+        crate::ui::visual_tests::render_sized_as(
+            &mut app,
+            "native-data-form-postgres",
+            1280,
+            860,
+            true,
+        );
     }
 }

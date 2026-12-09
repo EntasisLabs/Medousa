@@ -25,7 +25,7 @@ undertaking or vault indexing.
 
 Workshop owners can list and register connections with `GET /v1/data/connections` and
 `POST /v1/data/connections`. The registration body uses `path` and `label` for a
-SQLite fixture, or `host`, `port`, `database`, `username`, `password`, and `label`
+SQLite database file on the workshop, read in place and read-only, or `host`, `port`, `database`, `username`, `password`, and `label`
 for SQL Server. PostgreSQL uses the same network fields plus `"dialect": "postgresql"`.
 Use the local workshop connection to submit network database credentials.
 The optional `trust_server_certificate` defaults to `false`. Setting it to `true`
@@ -36,6 +36,9 @@ Use `POST /v1/data/run` for objects, columns, preview, or a read-only query. For
 SQL Server and PostgreSQL, use the schema-qualified name returned by the objects operation when
 requesting columns or preview. Use `POST /v1/data/cancel` with the same connection
 and run IDs, or `DELETE /v1/data/connections/{id}` to remove a connection.
+`POST /v1/data/agent-grant` lets one workshop Bot run read-only queries on a
+connection of any dialect; the Bot sees completion status, never rows. Send
+`query` and `result_context` as `false` for that Bot to clear it.
 
 ## Authentication
 

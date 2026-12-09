@@ -477,9 +477,11 @@ destination's current execution policy.
 | `register_postgres(request)` | `POST /v1/data/connections` | `DataConnection` |
 | `run(&request)` | `POST /v1/data/run` | `DataResult` |
 | `cancel(&request)` | `POST /v1/data/cancel` | `DataChanged` |
+| `set_agent_grant(&grant)` | `POST /v1/data/agent-grant` | `DataChanged` |
 | `revoke(id)` | `DELETE /v1/data/connections/{id}` | `DataChanged` |
 
-Pass a `DataSqlServerRegisterRequest` or `DataPostgresRegisterRequest` over the
+Pass a `DataRegisterRequest` with the absolute path of a SQLite file on the
+workshop; it is read in place and read-only. Pass a `DataSqlServerRegisterRequest` or `DataPostgresRegisterRequest` over the
 local workshop connection. Set `trust_server_certificate` to `true` for a
 self-signed development server you control. Use the returned connection ID for
 operations and a fresh UUID per run. The

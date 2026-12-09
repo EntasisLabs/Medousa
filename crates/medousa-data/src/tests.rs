@@ -240,90 +240,34 @@ async fn agent_context_and_connection_revocations_are_independent() {
 }
 
 #[tokio::test]
-async fn saved_chart_refresh_checks_the_refresher_and_snapshot() {
+async fn registration_refuses_relative_paths_directories_and_non_databases() {
     let f = Fixture::new().await;
-    let agent = Caller::Agent(bot('a'));
-    let other = Caller::Agent(bot('b'));
-    grant(&f, true, true);
-    let saved = f.service.save_weekly(&agent, &f.id).await.unwrap();
-    assert_eq!(
-        f.service.save_weekly(&Caller::Owner, &f.id).await.unwrap(),
-        saved
-    );
-    let req = DataChartRefresh {
-        query: saved,
-        run_id: Uuid::new_v4().to_string(),
-    };
-    assert_eq!(
-        f.service.agent_refresh(&other, req.clone()).await,
-        Err(Error::Denied)
-    );
-    assert_eq!(f.service.agent_refresh(&agent, req.clone()).await, Ok(()));
-    let chart = f
-        .service
-        .refresh_chart(&Caller::Owner, req.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        chart.points.iter().map(|p| p.signups).collect::<Vec<_>>(),
-        [2, 1]
-    );
-    let check = DataChartCheck {
-        query: chart.query,
-        snapshot_id: chart.snapshot_id,
-    };
-    assert!(f.service.check_chart(&Caller::Owner, check.clone()).is_ok());
-    assert_eq!(
-        f.service.check_chart(&other, check.clone()).unwrap_err(),
-        Error::Denied
-    );
-    rusqlite::Connection::open(&f.path)
-        .unwrap()
-        .execute("INSERT INTO signups VALUES ('2026-12-02', 'new')", [])
-        .unwrap();
-    assert_eq!(
-        f.service.agent_refresh(&agent, req.clone()).await,
-        Err(Error::FixtureChanged)
-    );
-    f.service
-        .reload_fixture(&Caller::Owner, &f.id)
-        .await
-        .unwrap();
-    assert_eq!(
-        f.service.check_chart(&Caller::Owner, check).unwrap_err(),
-        Error::Missing
-    );
-    let chart = f
-        .service
-        .refresh_chart(&Caller::Owner, req.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        chart.points.iter().map(|p| p.signups).collect::<Vec<_>>(),
-        [3, 1]
-    );
-    grant(&f, true, false);
-    assert_eq!(
-        f.service.agent_refresh(&agent, req.clone()).await,
-        Err(Error::Denied)
-    );
-    f.service.revoke(&Caller::Owner, &f.id).unwrap();
-    assert_eq!(
-        f.service
-            .refresh_chart(&Caller::Owner, req.clone())
+    let refused = |path: PathBuf| async move {
+        Workbench::default()
+            .register(&Caller::Owner, registration(&path))
             .await
-            .err(),
-        Some(Error::Missing)
+            .unwrap_err()
+    };
+    assert_eq!(
+        refused(PathBuf::from("disposable.sqlite")).await,
+        Error::InvalidDatabase
     );
     assert_eq!(
-        f.service.agent_refresh(&agent, req).await,
-        Err(Error::Denied)
+        refused(f.path.parent().unwrap().to_owned()).await,
+        Error::InvalidDatabase
+    );
+    let text = f.path.with_file_name("notes.txt");
+    std::fs::write(&text, "not a database, just some notes for the team").unwrap();
+    assert_eq!(refused(text).await, Error::InvalidDatabase);
+    assert_eq!(
+        refused(f.path.with_file_name("missing.sqlite")).await,
+        Error::InvalidDatabase
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn source_resolution_refuses_links_sidecars_and_replacement() {
+async fn registration_refuses_a_symbolic_link_to_the_file() {
     let f = Fixture::new().await;
     let symlink = f.path.with_file_name("symlink.sqlite");
     std::os::unix::fs::symlink(&f.path, &symlink).unwrap();
@@ -332,52 +276,86 @@ async fn source_resolution_refuses_links_sidecars_and_replacement() {
             .register(&Caller::Owner, registration(&symlink))
             .await
             .unwrap_err(),
-        Error::InvalidFixture
-    );
-    let ancestor = f.path.with_file_name("alias");
-    std::os::unix::fs::symlink(f.path.parent().unwrap(), &ancestor).unwrap();
-    assert_eq!(
-        Workbench::default()
-            .register(
-                &Caller::Owner,
-                registration(&ancestor.join("disposable.sqlite"))
-            )
-            .await
-            .unwrap_err(),
-        Error::InvalidFixture
-    );
-    let sidecar = f.path.with_file_name("disposable.sqlite-wal");
-    std::fs::write(&sidecar, b"fixture sidecar").unwrap();
-    assert_eq!(
-        f.run(query("SELECT 1")).await.unwrap_err(),
-        Error::FixtureChanged
-    );
-    std::fs::remove_file(sidecar).unwrap();
-    let replacement = f.path.with_file_name("replacement.sqlite");
-    std::fs::copy(&f.path, &replacement).unwrap();
-    std::fs::rename(replacement, &f.path).unwrap();
-    assert_eq!(
-        f.run(query("SELECT 1")).await.unwrap_err(),
-        Error::FixtureChanged
+        Error::InvalidDatabase
     );
 }
 
 #[tokio::test]
-async fn revocation_interrupts_active_execution_and_cleans_snapshot() {
+async fn reads_are_live_and_several_files_can_be_open() {
     let f = Fixture::new().await;
-    let snapshot = f
-        .service
-        .0
-        .lock()
+    let count = |f: &Fixture| {
+        let f = f.service.clone();
+        let id = f.list(&Caller::Owner).unwrap().connections[0].id.clone();
+        async move {
+            f.run(
+                &Caller::Owner,
+                DataRunRequest {
+                    connection_id: id,
+                    run_id: Uuid::new_v4().to_string(),
+                    operation: query("SELECT count(*) FROM signups"),
+                },
+            )
+            .await
+            .unwrap()
+            .rows
+        }
+    };
+    assert_eq!(json!(count(&f).await), json!([[3]]));
+    rusqlite::Connection::open(&f.path)
         .unwrap()
-        .profiles
-        .first()
+        .execute("INSERT INTO signups VALUES ('2026-12-09', 'd')", [])
+        .unwrap();
+    assert_eq!(json!(count(&f).await), json!([[4]]));
+    // The same file, or another, can be added beside it.
+    assert!(
+        f.service
+            .register(&Caller::Owner, registration(&f.path))
+            .await
+            .is_ok()
+    );
+    assert_eq!(f.service.list(&Caller::Owner).unwrap().connections.len(), 2);
+    // A file that goes away fails its runs as a database, not a statement.
+    std::fs::remove_file(&f.path).unwrap();
+    assert_eq!(
+        f.run(query("SELECT 1")).await.unwrap_err(),
+        Error::InvalidDatabase
+    );
+}
+
+#[tokio::test]
+async fn a_wal_database_in_use_by_its_app_is_read_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.sqlite");
+    // The app keeps its connection open, so -wal and -shm stay beside the file.
+    let app = rusqlite::Connection::open(&path).unwrap();
+    app.pragma_update(None, "journal_mode", "WAL").unwrap();
+    app.execute_batch("CREATE TABLE events(at TEXT); INSERT INTO events VALUES ('one');")
+        .unwrap();
+    assert!(path.with_file_name("app.sqlite-wal").exists());
+    let service = Workbench::default();
+    let id = service
+        .register(&Caller::Owner, registration(&path))
+        .await
         .unwrap()
-        .fixture()
-        .unwrap()
-        .snapshot
-        .path()
-        .to_owned();
+        .id;
+    let count = || {
+        service.run(
+            &Caller::Owner,
+            DataRunRequest {
+                connection_id: id.clone(),
+                run_id: Uuid::new_v4().to_string(),
+                operation: query("SELECT count(*) FROM events"),
+            },
+        )
+    };
+    assert_eq!(json!(count().await.unwrap().rows), json!([[1]]));
+    app.execute("INSERT INTO events VALUES ('two')", []).unwrap();
+    assert_eq!(json!(count().await.unwrap().rows), json!([[2]]));
+}
+
+#[tokio::test]
+async fn revocation_interrupts_active_execution() {
+    let f = Fixture::new().await;
     let caller = Caller::Agent(bot('a'));
     grant(&f, true, true);
     let request = f.request(query(LONG));
@@ -396,7 +374,6 @@ async fn revocation_interrupts_active_execution_and_cleans_snapshot() {
             .unwrap_err(),
         Error::Denied
     );
-    assert!(!snapshot.exists());
     assert!(
         f.service
             .register(&Caller::Owner, registration(&f.path))
@@ -427,20 +404,23 @@ async fn connection_scope_is_preserved_with_different_backends_registered() {
     grant(&fixture, true, true);
     let agent = Caller::Agent(bot('a'));
     assert_eq!(service.list(&agent).unwrap().connections[0].id, fixture.id);
-    assert_eq!(
+    // A grant can name any connection; the one Bot grant moves with it.
+    let server_grant = |connection_id: &str| DataAgentGrant {
+        connection_id: connection_id.into(),
+        bot_id: bot('a'),
+        query: true,
+        result_context: true,
+    };
+    assert!(
         service
-            .set_agent_grant(
-                &owner,
-                DataAgentGrant {
-                    connection_id: server.id.clone(),
-                    bot_id: bot('a'),
-                    query: true,
-                    result_context: true,
-                }
-            )
-            .unwrap_err(),
-        Error::Unsupported,
+            .set_agent_grant(&owner, server_grant(&server.id))
+            .unwrap()
+            .changed
     );
+    assert_eq!(service.list(&agent).unwrap().connections[0].id, server.id);
+    service
+        .set_agent_grant(&owner, server_grant(&fixture.id))
+        .unwrap();
 
     let request = fixture.request(query(LONG));
     let run_id = request.run_id.clone();

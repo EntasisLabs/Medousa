@@ -8017,7 +8017,6 @@ version = "0.12.0"
 dependencies = [
  "chrono",
  "futures-util",
- "medousa-store",
  "medousa-types",
  "mssql-tds",
  "native-tls",

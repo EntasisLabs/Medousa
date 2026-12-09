@@ -307,26 +307,6 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
             request: Some("DataAgentGrant"),
             response: "DataChanged",
         },
-        "data.saved_queries.post" => WireBinding {
-            request: Some("DataConnectionRequest"),
-            response: "DataSavedQueries",
-        },
-        "data.saved_queries.put" => WireBinding {
-            request: Some("DataConnectionRequest"),
-            response: "DataSavedQuery",
-        },
-        "data.reload_fixture.post" => WireBinding {
-            request: Some("DataConnectionRequest"),
-            response: "DataChanged",
-        },
-        "data.chart.refresh.post" => WireBinding {
-            request: Some("DataChartRefresh"),
-            response: "DataChart",
-        },
-        "data.chart.check.post" => WireBinding {
-            request: Some("DataChartCheck"),
-            response: "DataChanged",
-        },
         "data.cancel.post" => WireBinding {
             request: Some("DataCancelRequest"),
             response: "DataChanged",

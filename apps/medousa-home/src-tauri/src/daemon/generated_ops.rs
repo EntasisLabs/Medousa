@@ -244,24 +244,14 @@ pub enum DaemonOperation {
     DataAgentGrantPost,
     #[serde(rename = "data.cancel.post")]
     DataCancelPost,
-    #[serde(rename = "data.chart.check.post")]
-    DataChartCheckPost,
-    #[serde(rename = "data.chart.refresh.post")]
-    DataChartRefreshPost,
     #[serde(rename = "data.connections.by_id.delete")]
     DataConnectionsByIdDelete,
     #[serde(rename = "data.connections.get")]
     DataConnectionsGet,
     #[serde(rename = "data.connections.post")]
     DataConnectionsPost,
-    #[serde(rename = "data.reload_fixture.post")]
-    DataReloadFixturePost,
     #[serde(rename = "data.run.post")]
     DataRunPost,
-    #[serde(rename = "data.saved_queries.post")]
-    DataSavedQueriesPost,
-    #[serde(rename = "data.saved_queries.put")]
-    DataSavedQueriesPut,
     #[serde(rename = "deliver.outbox.post")]
     DeliverOutboxPost,
     #[serde(rename = "deliver.poll.by_job_id.get")]
@@ -1241,15 +1231,10 @@ impl DaemonOperation {
             Self::CreateProjectsPost => "create.projects.post",
             Self::DataAgentGrantPost => "data.agent_grant.post",
             Self::DataCancelPost => "data.cancel.post",
-            Self::DataChartCheckPost => "data.chart.check.post",
-            Self::DataChartRefreshPost => "data.chart.refresh.post",
             Self::DataConnectionsByIdDelete => "data.connections.by_id.delete",
             Self::DataConnectionsGet => "data.connections.get",
             Self::DataConnectionsPost => "data.connections.post",
-            Self::DataReloadFixturePost => "data.reload_fixture.post",
             Self::DataRunPost => "data.run.post",
-            Self::DataSavedQueriesPost => "data.saved_queries.post",
-            Self::DataSavedQueriesPut => "data.saved_queries.put",
             Self::DeliverOutboxPost => "deliver.outbox.post",
             Self::DeliverPollByJobIdGet => "deliver.poll.by_job_id.get",
             Self::DeliveryStatusGet => "delivery.status.get",

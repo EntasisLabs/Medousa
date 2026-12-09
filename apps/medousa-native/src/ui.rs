@@ -265,6 +265,7 @@ pub fn app() -> App {
     // Before layout's scroll pass, so the canvas pans and zooms with the wheel.
     app.add_system_front(Schedule::Input, crate::create::take_wheel);
     app.add_system_front(Schedule::Input, crate::profile::take_wheel);
+    app.add_system_front(Schedule::Input, crate::data::take_escape);
     app.add_system(Schedule::Update, visual::reading_zoom);
     app.add_system(Schedule::Update, visual::sync_appearance);
     app.add_system(Schedule::Update, update);

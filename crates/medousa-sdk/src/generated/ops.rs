@@ -849,20 +849,6 @@ pub const DATA_CANCEL_POST: Operation = Operation {
     streaming: false,
 };
 
-pub const DATA_CHART_CHECK_POST: Operation = Operation {
-    id: "data.chart.check.post",
-    method: "POST",
-    path: "/v1/data/chart/check",
-    streaming: false,
-};
-
-pub const DATA_CHART_REFRESH_POST: Operation = Operation {
-    id: "data.chart.refresh.post",
-    method: "POST",
-    path: "/v1/data/chart/refresh",
-    streaming: false,
-};
-
 pub const DATA_CONNECTIONS_BY_ID_DELETE: Operation = Operation {
     id: "data.connections.by_id.delete",
     method: "DELETE",
@@ -884,31 +870,10 @@ pub const DATA_CONNECTIONS_POST: Operation = Operation {
     streaming: false,
 };
 
-pub const DATA_RELOAD_FIXTURE_POST: Operation = Operation {
-    id: "data.reload_fixture.post",
-    method: "POST",
-    path: "/v1/data/reload-fixture",
-    streaming: false,
-};
-
 pub const DATA_RUN_POST: Operation = Operation {
     id: "data.run.post",
     method: "POST",
     path: "/v1/data/run",
-    streaming: false,
-};
-
-pub const DATA_SAVED_QUERIES_POST: Operation = Operation {
-    id: "data.saved_queries.post",
-    method: "POST",
-    path: "/v1/data/saved-queries",
-    streaming: false,
-};
-
-pub const DATA_SAVED_QUERIES_PUT: Operation = Operation {
-    id: "data.saved_queries.put",
-    method: "PUT",
-    path: "/v1/data/saved-queries",
     streaming: false,
 };
 
@@ -4022,15 +3987,10 @@ pub static ALL: &[Operation] = &[
     CREATE_PROJECTS_POST,
     DATA_AGENT_GRANT_POST,
     DATA_CANCEL_POST,
-    DATA_CHART_CHECK_POST,
-    DATA_CHART_REFRESH_POST,
     DATA_CONNECTIONS_BY_ID_DELETE,
     DATA_CONNECTIONS_GET,
     DATA_CONNECTIONS_POST,
-    DATA_RELOAD_FIXTURE_POST,
     DATA_RUN_POST,
-    DATA_SAVED_QUERIES_POST,
-    DATA_SAVED_QUERIES_PUT,
     DELIVER_OUTBOX_POST,
     DELIVER_POLL_BY_JOB_ID_GET,
     DELIVERY_STATUS_GET,

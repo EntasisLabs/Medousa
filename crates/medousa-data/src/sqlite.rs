@@ -1,10 +1,8 @@
 use std::ffi::CString;
-use std::fs::{File, Metadata};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use medousa_store::store_root::{StorePath, StoreRoot};
 use medousa_types::data::{DataOperation, DataResult};
 use rusqlite::{
     Connection, OpenFlags, PrepFlags,
@@ -14,109 +12,60 @@ use rusqlite::{
     types::ValueRef,
 };
 use serde_json::{Value, json};
-use tempfile::{NamedTempFile, TempDir};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use super::{BYTES, Error, PREVIEW_ROWS, ROWS, SQL_BYTES, check_stop};
 
-const MAX_FIXTURE: u64 = 8 * 1024 * 1024;
+/// How long a read waits for a writer's lock before giving up. Short, so a
+/// busy database fails a run rather than holding the workbench's one slot.
+const BUSY_WAIT: Duration = Duration::from_millis(250);
 
-pub(super) struct Fixture {
-    source: PathBuf,
-    stamp: Stamp,
-    pub(super) snapshot: NamedTempFile,
-    pub(super) snapshot_id: String,
-    _directory: TempDir,
+/// A SQLite database file on the workshop, read in place. Every run opens it
+/// read-only, so results reflect what is in the file now, WAL included.
+pub(super) struct Database {
+    path: PathBuf,
 }
 
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn read(file: &File) -> Result<Self, Error> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let meta: Metadata = file.metadata().map_err(|_| Error::InvalidFixture)?;
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified().map_err(|_| Error::InvalidFixture)?,
-            #[cfg(unix)]
-            device: meta.dev(),
-            #[cfg(unix)]
-            inode: meta.ino(),
-            #[cfg(unix)]
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
-impl Fixture {
-    pub(super) fn new(source: PathBuf) -> Result<Self, Error> {
-        // This slice only enables source registration where file identity can
-        // be checked through the open handle with stable std APIs.
-        if !cfg!(unix) {
-            return Err(Error::Unavailable);
+impl Database {
+    /// Accept an absolute path to a regular SQLite file (not a symbolic link)
+    /// that SQLite can open read-only and list.
+    pub(super) fn open(path: PathBuf) -> Result<Self, Error> {
+        if !path.is_absolute() {
+            return Err(Error::InvalidDatabase);
         }
-        let file = open_source(&source)?;
-        let stamp = Stamp::read(&file)?;
-        if !(100..=MAX_FIXTURE).contains(&stamp.len) {
-            return Err(Error::InvalidFixture);
-        }
-        let mut bytes = Vec::new();
-        (&file)
-            .take(MAX_FIXTURE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::InvalidFixture)?;
-        // Require rollback-mode header, not a WAL database missing its WAL.
-        if bytes.len() as u64 != stamp.len
-            || !bytes.starts_with(b"SQLite format 3\0")
-            || bytes[18..20] != [1, 1]
-            || Stamp::read(&file)? != stamp
-        {
-            return Err(Error::InvalidFixture);
-        }
-        let temp_root = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|_| Error::Unavailable)?;
-        let directory = tempfile::tempdir_in(temp_root).map_err(|_| Error::Unavailable)?;
-        let mut snapshot =
-            NamedTempFile::new_in(directory.path()).map_err(|_| Error::Unavailable)?;
-        snapshot.write_all(&bytes).map_err(|_| Error::Unavailable)?;
-        let profile = Self {
-            source,
-            stamp,
-            snapshot,
-            snapshot_id: Uuid::new_v4().to_string(),
-            _directory: directory,
+        // SQLite refuses a symbolic link anywhere in a no-follow path, and
+        // ordinary folders can be links (macOS /tmp and /var). Resolve the
+        // folder once here; the file itself must still not be a link.
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Error::InvalidDatabase);
         };
-        profile.revalidate()?;
-        run(
-            profile.snapshot.path(),
-            DataOperation::Objects,
-            CancellationToken::new(),
-            Instant::now(),
-        )
-        .map_err(|_| Error::InvalidFixture)?;
-        Ok(profile)
-    }
-
-    pub(super) fn reload(&self) -> Result<Self, Error> {
-        let next = Self::new(self.source.clone())?;
-        #[cfg(unix)]
-        if (self.stamp.device, self.stamp.inode) != (next.stamp.device, next.stamp.inode) {
-            return Err(Error::FixtureChanged);
+        let path = folder
+            .canonicalize()
+            .map_err(|_| Error::InvalidDatabase)?
+            .join(name);
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| Error::InvalidDatabase)?;
+        if !meta.is_file() {
+            return Err(Error::InvalidDatabase);
         }
-        Ok(next)
+        let mut header = [0u8; 16];
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|_| Error::InvalidDatabase)?;
+        if &header != b"SQLite format 3\0" {
+            return Err(Error::InvalidDatabase);
+        }
+        let database = Self { path };
+        database
+            .run_read_only(
+                DataOperation::Objects,
+                CancellationToken::new(),
+                Instant::now(),
+            )
+            .map_err(|error| match error {
+                Error::Timeout | Error::Cancelled => error,
+                _ => Error::InvalidDatabase,
+            })?;
+        Ok(database)
     }
 
     pub(super) fn run_read_only(
@@ -126,41 +75,10 @@ impl Fixture {
         started: Instant,
     ) -> Result<DataResult, Error> {
         check_stop(&stop, started)?;
-        self.revalidate()?;
-        let result = run(self.snapshot.path(), operation, stop.clone(), started);
+        let result = run(&self.path, operation, stop.clone(), started);
         check_stop(&stop, started)?;
         result
     }
-
-    fn revalidate(&self) -> Result<(), Error> {
-        let current = open_source(&self.source)
-            .and_then(|f| Stamp::read(&f))
-            .map_err(|_| Error::FixtureChanged)?;
-        if current != self.stamp {
-            return Err(Error::FixtureChanged);
-        }
-        Ok(())
-    }
-}
-
-fn open_source(path: &Path) -> Result<File, Error> {
-    let parent = path.parent().ok_or(Error::InvalidFixture)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(Error::InvalidFixture)?;
-    let root = StoreRoot::open_nofollow(parent).map_err(|_| Error::InvalidFixture)?;
-    let leaf = StorePath::parse(name).map_err(|_| Error::InvalidFixture)?;
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar =
-            StorePath::parse(&format!("{name}{suffix}")).map_err(|_| Error::InvalidFixture)?;
-        match root.metadata(&sidecar) {
-            Err(error) if error.is_not_found() => {}
-            _ => return Err(Error::InvalidFixture),
-        }
-    }
-    root.open_regular_read_file(&leaf)
-        .map_err(|_| Error::InvalidFixture)
 }
 
 fn run(
@@ -169,12 +87,16 @@ fn run(
     stop: CancellationToken,
     started: Instant,
 ) -> Result<DataResult, Error> {
+    // A file that was moved, deleted or made unreadable since it was added
+    // is reported as such, not as a rejected statement.
     let db = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(reject)?;
-    db.busy_timeout(std::time::Duration::ZERO).map_err(reject)?;
+    .map_err(|_| Error::InvalidDatabase)?;
+    db.busy_timeout(BUSY_WAIT).map_err(reject)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
         .map_err(reject)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)

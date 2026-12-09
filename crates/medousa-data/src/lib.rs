@@ -1,5 +1,4 @@
 //! Workshop-owned connections and bounded read-only database operations.
-mod analytics;
 mod postgres;
 mod sql;
 mod sql_server;
@@ -7,7 +6,7 @@ mod sqlite;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use medousa_types::data::*;
 use tokio_util::sync::CancellationToken;
@@ -25,8 +24,8 @@ pub enum Error {
     Denied,
     Missing,
     Busy,
-    InvalidFixture,
-    FixtureChanged,
+    /// Not a SQLite database file SQLite can open read-only.
+    InvalidDatabase,
     InvalidRequest,
     Cancelled,
     Timeout,
@@ -55,7 +54,6 @@ struct State {
     profiles: Vec<Arc<Profile>>,
     active: Option<Active>,
     grant: Option<DataAgentGrant>,
-    saved: Option<DataSavedQuery>,
     registering: bool,
 }
 
@@ -66,8 +64,11 @@ struct Profile {
 
 /// Only the workbench sees connection ownership, grants, and run reservations.
 /// Each backend implements the operations it can perform with read-only access.
+// At most MAX_CONNECTIONS profiles, each behind an Arc: boxing the network
+// connections would save nothing that matters.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
-    Sqlite(sqlite::Fixture),
+    Sqlite(sqlite::Database),
     SqlServer(sql_server::Connection),
     Postgres(postgres::Connection),
 }
@@ -138,12 +139,12 @@ impl Workbench {
         if request.path.len() > 4096 {
             return Err(Error::InvalidRequest);
         }
-        let reservation = self.reserve_registration(Some(DataDialect::Sqlite))?;
+        let reservation = self.reserve_registration()?;
         let workbench = self.clone();
         tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
-            let fixture = sqlite::Fixture::new(PathBuf::from(request.path))?;
-            workbench.add_profile(label, Backend::Sqlite(fixture))
+            let database = sqlite::Database::open(PathBuf::from(request.path))?;
+            workbench.add_profile(label, Backend::Sqlite(database))
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -159,7 +160,7 @@ impl Workbench {
         }
         let label = validate_label(&request.label)?;
         let connection = sql_server::Connection::new(request)?;
-        let _reservation = self.reserve_registration(None)?;
+        let _reservation = self.reserve_registration()?;
         connection.probe().await?;
         self.add_profile(label, Backend::SqlServer(connection))
     }
@@ -174,19 +175,14 @@ impl Workbench {
         }
         let label = validate_label(&request.label)?;
         let connection = postgres::Connection::new(request)?;
-        let _reservation = self.reserve_registration(None)?;
+        let _reservation = self.reserve_registration()?;
         connection.probe().await?;
         self.add_profile(label, Backend::Postgres(connection))
     }
 
-    fn reserve_registration(&self, unique: Option<DataDialect>) -> Result<Registration, Error> {
+    fn reserve_registration(&self) -> Result<Registration, Error> {
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        if state.registering
-            || state.active.is_some()
-            || state.profiles.len() >= MAX_CONNECTIONS
-            || unique
-                .is_some_and(|dialect| state.profiles.iter().any(|p| p.public.dialect == dialect))
-        {
+        if state.registering || state.active.is_some() || state.profiles.len() >= MAX_CONNECTIONS {
             return Err(Error::Busy);
         }
         state.registering = true;
@@ -222,7 +218,6 @@ impl Workbench {
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
         state.authorize(caller, id)?;
         state.grant.take_if(|grant| grant.connection_id == id);
-        state.saved.take_if(|saved| saved.connection_id == id);
         if let Some(active) = &state.active
             && active.connection_id == id
         {
@@ -241,7 +236,7 @@ impl Workbench {
             return Err(Error::Denied);
         }
         let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        state.authorize(caller, &grant.connection_id)?.fixture()?;
+        state.authorize(caller, &grant.connection_id)?;
         let clearing = !grant.query && !grant.result_context;
         if clearing
             && !state
@@ -266,24 +261,23 @@ impl Workbench {
         if caller != &Caller::Owner {
             return Err(Error::Denied);
         }
-        self.execute(caller, request, None)
-            .await
-            .map(|(result, _)| result)
+        self.execute(caller, request).await
     }
 
-    async fn execute(
-        &self,
-        caller: &Caller,
-        request: DataRunRequest,
-        saved: Option<&DataSavedQuery>,
-    ) -> Result<(DataResult, Option<String>), Error> {
+    /// Run as a granted Bot. The Bot learns that its run finished, never the
+    /// rows: ordinary tool results can be recorded by the agent loop.
+    pub async fn agent_run(&self, caller: &Caller, request: DataRunRequest) -> Result<(), Error> {
+        if !matches!(caller, Caller::Agent(_)) {
+            return Err(Error::Denied);
+        }
+        self.execute(caller, request).await.map(|_| ())
+    }
+
+    async fn execute(&self, caller: &Caller, request: DataRunRequest) -> Result<DataResult, Error> {
         let run_id = parse_id(&request.run_id)?;
         let (profile, stopped) = {
             let mut state = self.0.lock().map_err(|_| Error::Unavailable)?;
             let profile = state.authorize_result(caller, &request.connection_id)?;
-            if saved.is_some_and(|reference| state.saved.as_ref() != Some(reference)) {
-                return Err(Error::Missing);
-            }
             if state.active.is_some() || state.registering {
                 return Err(Error::Busy);
             }
@@ -304,7 +298,6 @@ impl Workbench {
         let reservation = Execution(workbench.clone());
         tokio::spawn(async move {
             let _reservation = reservation;
-            let snapshot = profile.fixture().ok().map(|f| f.snapshot_id.clone());
             let result = profile
                 .run_read_only(request.operation, stopped.clone())
                 .await;
@@ -313,7 +306,7 @@ impl Workbench {
             if stopped.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            result.map(|result| (result, snapshot))
+            result
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -378,13 +371,6 @@ fn check_stop(stopped: &CancellationToken, started: Instant) -> Result<(), Error
 }
 
 impl Profile {
-    fn fixture(&self) -> Result<&sqlite::Fixture, Error> {
-        match &self.backend {
-            Backend::Sqlite(fixture) => Ok(fixture),
-            Backend::SqlServer(_) | Backend::Postgres(_) => Err(Error::Unsupported),
-        }
-    }
-
     async fn run_read_only(
         self: Arc<Self>,
         operation: DataOperation,
@@ -393,8 +379,9 @@ impl Profile {
         match &self.backend {
             Backend::Sqlite(_) => {
                 let started = Instant::now();
-                tokio::task::spawn_blocking(move || {
-                    self.fixture()?.run_read_only(operation, stop, started)
+                tokio::task::spawn_blocking(move || match &self.backend {
+                    Backend::Sqlite(database) => database.run_read_only(operation, stop, started),
+                    _ => Err(Error::Unavailable),
                 })
                 .await
                 .map_err(|_| Error::Unavailable)?
@@ -405,5 +392,5 @@ impl Profile {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
