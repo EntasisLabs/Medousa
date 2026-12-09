@@ -67,17 +67,17 @@ outputs. Opening one uses a full-window isolated preview with a **Close preview*
 button. Opening another starts a fresh document; closing the preview or leaving
 the conversation retires it. The saved presentation choice is not changed.
 
-HTML preview is enabled by default in Medousa on macOS:
+HTML preview is enabled by default in Medousa on macOS. From the `native-desktop` repository:
 
 ```bash
-cargo run --manifest-path apps/medousa-native/Cargo.toml
+./scripts/cargo-local.sh run --locked
 ```
 
 Medousa enables RNDR’s optional isolated artifact backend by default; RNDR’s own
 library defaults are unchanged. To build Medousa without native HTML preview:
 
 ```bash
-cargo run --manifest-path apps/medousa-native/Cargo.toml --no-default-features
+./scripts/cargo-local.sh run --locked --no-default-features
 ```
 
 The macOS backend uses private WebKit SPI and is **not App Store/public-API-only
@@ -104,7 +104,7 @@ not record document HTML or ordinary typed keys, and needs no global input
 monitoring permission. A wheel callback is **not** evidence that WebKit painted
 the destination; the probe alone does not establish a tile-cache failure.
 
-From the Medousa repository root:
+From the `native-desktop` repository root:
 
 ```sh
 scripts/native-artifact-probe.sh build

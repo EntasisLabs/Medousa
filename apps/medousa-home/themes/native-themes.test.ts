@@ -1,9 +1,9 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { COLOR_THEME_IDS, DEFAULT_COLOR_THEME } from "../src/lib/theme/themeRegistry";
 import { nativeThemeCatalog, syncNativeThemes } from "./native-themes";
-
-const NATIVE_THEMES = join(__dirname, "../../medousa-native/themes/medousa-themes.json");
 
 describe("native theme catalog", () => {
   it("carries every registered theme in both appearances", () => {
@@ -23,10 +23,16 @@ describe("native theme catalog", () => {
     }
   });
 
-  it("matches the file the native shell embeds", () => {
-    expect(
-      syncNativeThemes(NATIVE_THEMES, true),
-      "Run `npm run themes:native` in apps/medousa-home",
-    ).toBe(true);
+  it("exports and checks the catalog at a supplied path", () => {
+    const directory = mkdtempSync(join(tmpdir(), "medousa-themes-"));
+    try {
+      const output = join(directory, "medousa-themes.json");
+      expect(syncNativeThemes(output, true)).toBe(false);
+      expect(syncNativeThemes(output)).toBe(true);
+      expect(JSON.parse(readFileSync(output, "utf8"))).toEqual(nativeThemeCatalog());
+      expect(syncNativeThemes(output, true)).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true });
+    }
   });
 });

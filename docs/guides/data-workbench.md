@@ -72,10 +72,10 @@ Set `MEDOUSA_TEST_POSTGRES_HOST`, `MEDOUSA_TEST_POSTGRES_PORT`, `MEDOUSA_TEST_PO
 cargo test --locked -p medousa-data live_postgres_browse_switch_and_cancel -- --ignored
 ```
 
-To test the Native controls, point `MEDOUSA_DATA_SMOKE_ADDR` and `MEDOUSA_DATA_SMOKE_TOKEN_FILE` at a disposable local daemon with an empty Data View. Use the same PostgreSQL fixture environment.
+To test the Native controls, point `MEDOUSA_DATA_SMOKE_ADDR` and `MEDOUSA_DATA_SMOKE_TOKEN_FILE` at a disposable local daemon with an empty Data View. Use the same PostgreSQL fixture environment and run the test from the `native-desktop` repository.
 
 ```sh
-cargo test --locked --manifest-path apps/medousa-native/Cargo.toml headless_postgres_browses_switches_and_cancels -- --ignored
+./scripts/cargo-local.sh test --locked headless_postgres_browses_switches_and_cancels -- --ignored
 ```
 
 ## Let a Bot query a connection
@@ -141,7 +141,12 @@ The Bot learns whether a run finished, never the rows: results stay in Native fo
 cargo test --locked -p medousa-data
 cargo test --locked -p medousa --lib sdk_and_admitted_bot_share_the_workbench
 cargo test --locked -p medousa --lib checked_in_contract_artifacts_match_generation
-cargo test --locked --manifest-path apps/medousa-native/Cargo.toml bot_access_follows_the_grant_and_goes_with_its_connection
+```
+
+From the `native-desktop` repository:
+
+```sh
+./scripts/cargo-local.sh test --locked bot_access_follows_the_grant_and_goes_with_its_connection
 ```
 
 The loopback test mounts the production Data routes, drives them through the Rust SDK, and invokes the same typed Bot adapter against the same disposable service. It supplies identities at the authenticated middleware and turn-admission seams; it doesn't exercise credential pairing, model inference, or the Native window compositor.

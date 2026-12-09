@@ -1,13 +1,13 @@
 # Native workspace: focused views and mixed desktops
 
-The native app in `apps/medousa-native` is the RNDR desktop implementation under
+The native app in the `native-desktop` repository is the RNDR desktop implementation under
 active development. It is separate from the older `apps/rndr-home` preview and
 does not replace the installed Tauri app automatically.
 
 Start it from a developer checkout with the configured daemon already running:
 
 ```sh
-cargo run --manifest-path apps/medousa-native/Cargo.toml
+./scripts/cargo-local.sh run --locked
 ```
 
 The app attaches to the existing connection and credentials. It does not start or
