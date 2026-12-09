@@ -410,7 +410,18 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     // Raised, so its fill follows the theme; the fields sit in it as insets.
     visual::surface_filled(world, card, visual::Surface::Card, visual::raised());
     world.insert(card, Padding::symmetric(16., 18.));
-    let form_tabs = actions_row(world, card);
+    // The dialects sit in an inset track, so the one chosen reads as a
+    // segment of it rather than a loose link.
+    let form_tabs = visual::inset_well(
+        world,
+        card,
+        Layout {
+            gap: 2.,
+            padding: 2.,
+            ..Layout::row()
+        },
+        8.,
+    );
     let (_, label) = labeled_field(world, card, "Label", "", "Optional", false);
     let fields = Layout {
         width: Size::Fill,
@@ -469,12 +480,15 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     );
     let server_username_label = children_of(world, username_column)[0];
     let (_, server_password) = labeled_field(world, network_fields, "Password", "", "", true);
+    // The setting's name and what it does read as one, with its switch
+    // beside them, as in Settings.
     let trust_row = panel(
         world,
         network_fields,
         Layout {
             width: Size::Fill,
             height: Size::Hug,
+            gap: 16.,
             ..Layout::row()
         },
     );
@@ -485,9 +499,20 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             ..Default::default()
         },
     );
-    caption(
+    let trust_text = panel(
         world,
         trust_row,
+        Layout {
+            width: Size::Fill,
+            height: Size::Hug,
+            min_width: 0.,
+            gap: 2.,
+            ..Layout::column()
+        },
+    );
+    caption(
+        world,
+        trust_text,
         "Trust server certificate",
         Typography::Label,
     );
@@ -505,7 +530,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
     if let Some(semantics) = world.get_mut::<Semantics>(trust_server_certificate.root) {
         semantics.description = trust_help.into();
     }
-    let hint = caption(world, network_fields, trust_help, Typography::Caption);
+    let hint = caption(world, trust_text, trust_help, Typography::Caption);
     world.get_mut::<Label>(hint).unwrap().overflow = TextOverflow::Wrap;
     tertiary(world, hint);
     world.insert(network_fields, Hidden);
@@ -528,21 +553,40 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
             justify: Justify::End,
         },
     );
-    let mut props = ButtonProps::new("Cancel", HostIntent::Command(BASE + CANCEL_FORM));
-    props.variant = controls::ButtonVariant::Secondary;
-    let cancel_form =
-        controls::Button::mount(world, register, UiId(BASE + CANCEL_FORM), props).unwrap();
-    form_button(world, cancel_form);
-    world.insert(cancel_form.root, Hidden);
-    let mut props = ButtonProps::new("Connect", HostIntent::Command(BASE + 1));
-    props.variant = controls::ButtonVariant::Primary;
-    let h = controls::Button::mount(world, register, UiId(BASE + 1), props).unwrap();
-    form_button(world, h);
-    let mut props = ButtonProps::new("Connect", HostIntent::Command(BASE + 15));
-    props.variant = controls::ButtonVariant::Primary;
-    let connect = controls::Button::mount(world, register, UiId(BASE + 15), props).unwrap();
-    form_button(world, connect);
-    world.insert(connect.root, Hidden);
+    // The same centred buttons Settings uses: a quiet tile in a well for
+    // Cancel, the filled accent for the action the form is for.
+    use crate::settings::kit::command;
+    let cancel_button = command(
+        world,
+        register,
+        BASE + CANCEL_FORM,
+        controls::ButtonVariant::Secondary,
+        "Cancel",
+        "Cancel adding a connection".into(),
+        true,
+    );
+    // A secondary button sits in its well: show and hide the well.
+    let cancel_form = world.get::<Parent>(cancel_button).unwrap().entity;
+    world.insert(cancel_form, Hidden);
+    let register_button = command(
+        world,
+        register,
+        BASE + 1,
+        controls::ButtonVariant::Primary,
+        "Connect",
+        "Connect to the SQLite database".into(),
+        true,
+    );
+    let connect_button = command(
+        world,
+        register,
+        BASE + 15,
+        controls::ButtonVariant::Primary,
+        "Connect",
+        "Connect to the server".into(),
+        true,
+    );
+    world.insert(connect_button, Hidden);
     let workbench = panel(world, main, fill());
     world.insert(workbench, Hidden);
     let toolbar = panel(
@@ -764,9 +808,9 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         server_password,
         trust_server_certificate,
         form_tabs,
-        register_button: h.root,
-        connect_button: connect.root,
-        cancel_form: cancel_form.root,
+        register_button,
+        connect_button,
+        cancel_form,
         form_dialect: DataDialect::Sqlite,
         configuring: false,
         sql,
@@ -795,6 +839,7 @@ pub(crate) fn mount(world: &mut World, root: Entity) {
         dirty: true,
     });
     self::status(world, "");
+    apply_dialect_copy(world);
     redraw_explorer(world);
     empty_result(world, "Run a query, or pick a table to preview it.");
     redraw_messages(world);
@@ -944,8 +989,8 @@ pub(crate) fn action(world: &mut World, intent: &HostIntent) {
                     (s.server_port, s.server_password, s.trust_server_certificate);
                 if dialect != DataDialect::Sqlite {
                     set_text(world, port, dialect_copy(dialect).1);
-                    apply_dialect_copy(world);
                 }
+                apply_dialect_copy(world);
                 set_text(world, password, "");
                 let _ = trust.set_checked(world, false);
                 status(world, "");
@@ -1718,19 +1763,6 @@ fn labeled_field(
     (column, field)
 }
 
-fn form_button(world: &mut World, h: controls::ControlHandle) {
-    world.get_mut::<Layout>(h.root).unwrap().height = Size::Px(32.);
-    world.insert(
-        h.root,
-        crate::native_style::FitLabel {
-            label: h.label,
-            extra: 12.,
-            min: 96.,
-            max: 220.,
-        },
-    );
-}
-
 /// What the network form calls its login, and the port it suggests.
 fn dialect_copy(dialect: DataDialect) -> (&'static str, &'static str) {
     match dialect {
@@ -1739,15 +1771,27 @@ fn dialect_copy(dialect: DataDialect) -> (&'static str, &'static str) {
     }
 }
 
-/// Name the login field and hint the port for the form's dialect.
+/// Say what an unnamed connection is called, and name the login field and
+/// hint the port, for the form's dialect.
 fn apply_dialect_copy(world: &mut World) {
     let s = world.resource::<State>().unwrap();
-    let (label, field, port, dialect) = (
+    let (name, label, field, port, dialect) = (
+        s.label,
         s.server_username_label,
         s.server_username,
         s.server_port,
         s.form_dialect,
     );
+    if let Some(placeholder) = world.get_mut::<Placeholder>(name) {
+        placeholder.text = match dialect {
+            DataDialect::Sqlite => "Optional · defaults to the file name",
+            _ => "Optional · defaults to database @ host",
+        }
+        .into();
+    }
+    if dialect == DataDialect::Sqlite {
+        return;
+    }
     let (login, default_port) = dialect_copy(dialect);
     set_text(world, label, login);
     if let Some(semantics) = world.get_mut::<Semantics>(field) {
@@ -1947,20 +1991,6 @@ fn fill() -> Layout {
         ..Layout::column()
     }
 }
-fn actions_row(world: &mut World, parent: Entity) -> Entity {
-    let e = panel(
-        world,
-        parent,
-        Layout {
-            width: Size::Fill,
-            height: Size::Hug,
-            gap: 2.,
-            ..Layout::row()
-        },
-    );
-    world.insert(e, Wrap { line_gap: 2. });
-    e
-}
 fn caption(world: &mut World, parent: Entity, value: &str, style: Typography) -> Entity {
     let e = rndr_ui::text(world, parent, value, style).unwrap();
     world.get_mut::<Layout>(e).unwrap().width = Size::Fill;
@@ -1987,7 +2017,9 @@ fn section(world: &mut World, parent: Entity, title: &str) -> Entity {
     e
 }
 fn status(world: &mut World, text: &str) {
-    let e = world.resource::<State>().unwrap().status;
+    let s = world.resource_mut::<State>().unwrap();
+    s.dirty = true;
+    let e = s.status;
     set_text(world, e, text);
 }
 /// Change a label's words, keeping its resolved color and overflow.
@@ -2103,6 +2135,21 @@ fn sync_controls(world: &mut World) {
         set_parent(world, status, home);
     }
     world.get_mut::<Layout>(status).unwrap().width = Size::Fill;
+    // In the form a message wraps under the buttons, and takes no room when
+    // there is none; beside results it keeps to one line.
+    let empty = world
+        .get::<Label>(status)
+        .is_some_and(|l| l.text.is_empty());
+    world.get_mut::<Label>(status).unwrap().overflow = if showing_form {
+        TextOverflow::Wrap
+    } else {
+        TextOverflow::Ellipsis
+    };
+    if empty && showing_form {
+        world.insert(status, Hidden);
+    } else {
+        world.remove::<Hidden>(status);
+    }
     match identity {
         Some((label, dialect, n)) => {
             set_text(world, title, &visible(&label));

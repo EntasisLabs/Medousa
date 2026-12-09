@@ -887,7 +887,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/terminal-filled.svg"),
             include_str!("nav_icons/workspace-filled.svg"),
             include_str!("nav_icons/globe-filled.svg"),
-            include_str!("nav_icons/artifacts-filled.svg"),
+            include_str!("nav_icons/database-filled.svg"),
         ][index]
     } else {
         [
@@ -903,7 +903,7 @@ fn nav_raster(index: usize, px: u32, rgba: [u8; 4], filled: bool) -> rndr_render
             include_str!("nav_icons/terminal.svg"),
             include_str!("nav_icons/workspace.svg"),
             include_str!("nav_icons/globe.svg"),
-            include_str!("nav_icons/artifacts.svg"),
+            include_str!("nav_icons/database.svg"),
         ][index]
     };
     let color = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);
@@ -1135,7 +1135,8 @@ mod tests {
                             "Artifacts",
                             "Terminal",
                             "Workspace",
-                            "Browser"
+                            "Browser",
+                            "Data"
                         ][i]
                     )
                 );
