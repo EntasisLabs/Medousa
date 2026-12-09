@@ -54,6 +54,16 @@ impl super::turn_context::ToolRoundContextProvider for InteractiveStickyContext 
             .map_or(Ok(None), |inner| inner.context_for_next_round())
     }
 
+    fn work_context_projection(&self) -> medousa_runtime::turn_context::WorkContextFuture<'_> {
+        Box::pin(async move {
+            if let Some(inner) = &self.inner {
+                inner.work_context_projection().await
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
     fn replaces_previous_context(&self) -> bool {
         self.inner
             .as_ref()
@@ -139,6 +149,8 @@ pub struct InteractiveTurnStreamSink {
     text: std::sync::Mutex<ChronologicalTextState>,
     pending_slice_scratch: std::sync::Mutex<Option<TurnScratchpad>>,
     reactions: std::sync::Mutex<Vec<MessageReaction>>,
+    // Cancellation settles after the runtime returns its final tool receipts.
+    defer_cancellation_settlement: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -395,6 +407,14 @@ impl InteractiveTurnStreamSink {
             return false;
         }
 
+        if self
+            .defer_cancellation_settlement
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Suppress new activity without closing the stream while an
+            // in-flight tool may still return a receipt during unwind.
+            return true;
+        }
         let failure = crate::turn_failure::TurnFailure::cancelled();
         self.commit_active_segment(false).await;
         self.publish_failure(
@@ -1216,9 +1236,8 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
         output_receipt: Option<ArtifactReceiptMeta>,
         tool_round: usize,
     ) {
-        if self.emit_cancelled_if_needed().await {
-            return;
-        }
+        // Receipts describe work that already ran. Keep them even when Stop
+        // was requested; cancellation settlement follows runtime unwind.
         let safe_input = crate::settings_guard::redact_json_value(&tool_input);
         let safe_output = crate::settings_guard::redact_json_value(&tool_output);
         let input_receipt = input_receipt.or_else(|| {
@@ -1414,6 +1433,7 @@ pub async fn run_daemon_interactive_turn(
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         });
         let sink: SharedAgentStreamSink = interactive_sink.clone();
 
@@ -1464,6 +1484,11 @@ pub async fn run_agent_turn(
     context_telemetry: Option<Arc<InteractiveTurnStreamSink>>,
     project_state: Option<crate::daemon::state::AppState>,
 ) {
+    let cancellation_sink = context_telemetry.clone();
+    if let Some(sink) = &cancellation_sink {
+        sink.defer_cancellation_settlement
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let turn_correlation_id = continuation_scope
         .as_ref()
         .map(|scope| scope.turn_correlation_id.clone());
@@ -1492,22 +1517,28 @@ pub async fn run_agent_turn(
     tokio::pin!(scoped_turn);
     tokio::select! {
         () = cancellation.cancelled() => {
-            tracking_sink
-                .agent_error(0, "turn cancelled".to_string())
-                .await;
             // Let Coder unwind its bound shell before its Forge lease drops.
             // Dropping the future here can strand a PTY that still has access
             // to a principal-owned attached checkout.
             scoped_turn.await;
+            tracking_sink.agent_error(0, "turn cancelled".to_string()).await;
         }
         () = medousa_runtime::wait_for_turn_deadline(deadline) => {
             cancellation.cancel();
+            scoped_turn.await;
             tracking_sink
                 .agent_error(0, "turn execution deadline exceeded".to_string())
                 .await;
-            scoped_turn.await;
         }
         () = &mut scoped_turn => {}
+    }
+
+    if let Some(sink) = cancellation_sink {
+        sink.defer_cancellation_settlement
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if sink.emit_cancelled_if_needed().await {
+            *outcome.write().await = Some(TurnOutcome::Error);
+        }
     }
 
     if let Some(correlation_id) = turn_correlation_id {
@@ -1525,43 +1556,6 @@ pub async fn run_agent_turn(
     }
 }
 
-/// Transfer the UI's human lease when admitted Coder work takes over the
-/// undertaking workspace. Placement does not change execution custody.
-pub(crate) fn prepare_native_coder_handoff(
-    forge: &medousa_forge::forge::Forge,
-    work_id: &medousa_forge::model::WorkId,
-    session_id: &str,
-    turn_id: &str,
-) -> Result<(), medousa_forge::error::ForgeError> {
-    let item = forge.load(work_id)?;
-    let active_human = item
-        .active_attempt_ids()
-        .into_iter()
-        .filter_map(|attempt_id| item.attempt(attempt_id))
-        .find(|attempt| attempt.executor.kind == "human")
-        .and_then(|attempt| attempt.lease.clone());
-    let Some(lease) = active_human else {
-        return Ok(());
-    };
-    forge.append_command_log(
-        &lease,
-        &serde_json::json!({
-            "kind": "executor_handoff",
-            "from": "human",
-            "to": "medousa-coder",
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "at": chrono::Utc::now(),
-        }),
-    )?;
-    forge.interrupt_attempt(
-        &lease,
-        medousa_forge::model::RecoveryDisposition::RestartAllowed,
-        &medousa_forge::forge::Forge::system_actor(),
-    )?;
-    Ok(())
-}
-
 async fn run_agent_turn_inner(
     turn_id: &str,
     request: InteractiveTurnRequest,
@@ -1573,7 +1567,7 @@ async fn run_agent_turn_inner(
 ) {
     let session_id = request.session_id.trim().to_string();
     let prompt = request.prompt.trim().to_string();
-    let host_context = request
+    let mut host_context = request
         .host_context
         .as_ref()
         .map(crate::agent_runtime::host_context::bound_host_context);
@@ -1592,6 +1586,15 @@ async fn run_agent_turn_inner(
     );
 
     let active_execution = super::execution_context::active_turn_execution_context();
+    if let Some(context) = host_context.as_mut() {
+        crate::agent_runtime::host_context::resolve_folder_references(
+            context,
+            active_execution
+                .as_deref()
+                .map(|execution| execution.principal()),
+        )
+        .await;
+    }
     let bot_default_mode = active_execution
         .as_deref()
         .and_then(super::execution_context::TurnExecutionContext::bot_identity)
@@ -1719,32 +1722,6 @@ async fn run_agent_turn_inner(
                     return;
                 }
             }
-            let handoff_result = project_state
-                .as_ref()
-                .expect("Coder Forge authority checked above")
-                .forge_execution
-                .run(
-                    medousa_forge::execution::ExecutionClass::StoreIo,
-                    64 * 1024,
-                    {
-                        let forge = forge.clone();
-                        let work_id = work_id.clone();
-                        let session_id = session_id.clone();
-                        let turn_id = turn_id.to_string();
-                        move || {
-                            prepare_native_coder_handoff(&forge, &work_id, &session_id, &turn_id)
-                        }
-                    },
-                )
-                .await;
-            if let Err(err) = handoff_result {
-                sink.agent_error(
-                    1,
-                    format!("cannot hand the undertaking workspace to Coder: {err}"),
-                )
-                .await;
-                return;
-            }
             let executor = medousa_forge::model::ExecutorDescriptor {
                 kind: "medousa-coder".into(),
                 detail: serde_json::json!({
@@ -1845,7 +1822,7 @@ async fn run_agent_turn_inner(
                     &medousa_forge::forge::Forge::system_actor(),
                 )
             };
-            let (item, lease) = match begin_result {
+            let (_, lease) = match begin_result {
                 Ok(value) => value,
                 Err(err) => {
                     sink.agent_error(1, format!("cannot acquire Coder authority: {err}"))
@@ -1913,7 +1890,6 @@ async fn run_agent_turn_inner(
                     agent_rt.tool_catalog.clone(),
                     &authority,
                     entry.clone(),
-                    item.policy,
                 ),
             );
             if let Some(checkpoint) = recovery_plan.exact_checkpoint()
@@ -2105,16 +2081,27 @@ async fn run_agent_turn_inner(
         media_vision::TurnMediaVisionPlan::empty()
     };
 
+    let mut input_context = super::context_assembly::PromptLedger::new(&session_id, &prompt);
     let effective_prompt = merge_media_refs_into_prompt(
         &prompt,
         &session_id,
         &request.media_refs,
         &vision_plan.merge_options,
     );
+    input_context.observe(
+        "current_attachment_metadata",
+        medousa_runtime::context::ContextOwner::Chat,
+        &effective_prompt,
+    );
     let effective_prompt = crate::liquid_interactions::append_to_prompt(
         &effective_prompt,
         &session_id,
         &request.liquid_interactions,
+    );
+    input_context.observe(
+        "surface_interactions",
+        medousa_runtime::context::ContextOwner::Host,
+        &effective_prompt,
     );
     let effective_prompt = if request.code_project_setup_authorized
         && agent_mode.id == crate::daemon_api::AgentModeId::Coder
@@ -2127,6 +2114,11 @@ async fn run_agent_turn_inner(
         effective_prompt
     };
 
+    input_context.observe(
+        "project_setup_authority",
+        medousa_runtime::context::ContextOwner::UnitOfWork,
+        &effective_prompt,
+    );
     if has_vision_media
         && let Some(notice) = vision_plan.stream_notice(
             &active_inference_target.provider,
@@ -2140,6 +2132,18 @@ async fn run_agent_turn_inner(
         super::coder_turn_checkpoint::CoderTurnCheckpointController::initial_resume_state(
             coder_resume_checkpoint.clone(),
         );
+    if let Some(state) = &project_state {
+        crate::agent_mode_state::observe_runtime(
+            state,
+            session_id.to_string(),
+            crate::agent_mode_state::ObservedRuntime {
+                runtime: "medousa".into(),
+                mode: Some(agent_mode.id),
+                work_id: None,
+            },
+        )
+        .await;
+    }
     let event_log = if let Some(state) = project_state.as_ref() {
         state
             .interactive_turn_streams
@@ -2387,23 +2391,55 @@ async fn run_agent_turn_inner(
 
     let identity_user_id = speaker_profile_id.clone();
 
-    let mut context_appendices = mode_context_appendix.into_iter().collect::<Vec<_>>();
+    use super::context_assembly::ContextAppendix;
+    use medousa_runtime::context::ContextOwner;
+    let mut context_appendices = mode_context_appendix
+        .into_iter()
+        .map(|text| ContextAppendix {
+            source: "admitted_goal_and_work",
+            owner: ContextOwner::UnitOfWork,
+            text,
+        })
+        .collect::<Vec<_>>();
+    #[cfg(feature = "full-daemon")]
+    if agent_mode.id == crate::daemon_api::AgentModeId::Assistant
+        && let (Some(host), Some(turn)) = (
+            crate::daemon::work_units::local_work_unit_host(),
+            active_execution.as_deref(),
+        )
+    {
+        match host.assistant_turn_context(turn).await {
+            Ok(Some(text)) => context_appendices.push(ContextAppendix {
+                source: "assistant_work_units",
+                owner: ContextOwner::UnitOfWork,
+                text,
+            }),
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "active Work Unit context unavailable"),
+        }
+    }
     if let Some(context) = host_context.as_ref() {
-        context_appendices
-            .push(crate::agent_runtime::host_context::format_host_context_block(context));
+        context_appendices.push(ContextAppendix {
+            source: "host_evidence",
+            owner: ContextOwner::Host,
+            text: crate::agent_runtime::host_context::format_host_context_block(context),
+        });
     }
     #[cfg(feature = "full-daemon")]
-    if let Some(guidance) = crate::creative_jobs::turn_guidance().await {
-        context_appendices.push(guidance);
+    if let Some(text) = crate::creative_jobs::turn_guidance().await {
+        context_appendices.push(ContextAppendix {
+            source: "creative_work_guidance",
+            owner: ContextOwner::UnitOfWork,
+            text,
+        });
     }
-    let mode_context_appendix =
-        (!context_appendices.is_empty()).then(|| context_appendices.join("\n\n"));
     let prepared = turn_orchestrator::prepare_turn_prompt(PrepareTurnPromptParams {
         agent_mode,
-        mode_context_appendix: mode_context_appendix.as_deref(),
+        context_appendices: &context_appendices,
         session_id: &session_id,
         memory_session_id: &memory_session_id,
         prompt: &effective_prompt,
+        input_context,
         selected_context_pack_query: None,
         settings: &settings,
         verifier_route: verifier_route.as_ref(),
@@ -2463,27 +2499,19 @@ async fn run_agent_turn_inner(
 
     let resolved_prompt =
         truncate_text_for_budget(&prepared.resolved_prompt, MAX_REQUEST_PROMPT_CHARS);
-    let resolved_prompt_chars = resolved_prompt.chars().count();
-    let context_limit_tokens = final_route.as_ref().and_then(|route| {
-        crate::model_capability_registry::registry()
-            .resolve(&route.provider, &route.model)
-            .model
-            .and_then(|record| record.max_input_tokens)
-            .and_then(|limit| u32::try_from(limit).ok())
-    });
-    // Fallback targets can have smaller ceilings. Unknown metadata uses an
-    // explicit conservative 8k assumption, never the largest lane hard cap.
+    let resolved_prompt_for_accounting = resolved_prompt.clone();
+    // Use the same effective input budget as inference, including account-route
+    // estimates and output reserves for smaller fallback targets.
     let sticky_input_tokens = inference_targets
         .iter()
         .map(|target| {
-            crate::model_capability_registry::registry()
-                .resolve(&target.provider, &target.model)
-                .model
-                .and_then(|record| record.max_input_tokens)
-                .and_then(|limit| u32::try_from(limit).ok())
-                .unwrap_or(8_000)
+            super::context_usage::inference_window_policy(&target.provider, &target.model)
+                .input_budget()
         })
-        .chain(context_limit_tokens)
+        .chain(final_route.as_ref().map(|route| {
+            super::context_usage::inference_window_policy(&route.provider, &route.model)
+                .input_budget()
+        }))
         .min();
     let sticky_store = match agent_rt.runtime.as_ref() {
         stasis::prelude::RuntimeComposition::Surreal(runtime) => Some(
@@ -2517,7 +2545,7 @@ async fn run_agent_turn_inner(
             return;
         }
     };
-    let assembled = turn_orchestrator::assemble_local_turn(AssembleLocalTurnParams {
+    let mut assembled = turn_orchestrator::assemble_local_turn(AssembleLocalTurnParams {
         session_id: &session_id,
         settings: &settings,
         conversation: &conversation,
@@ -2580,10 +2608,14 @@ async fn run_agent_turn_inner(
 
     let compiled_policy = super::modes::compiled_system_policy_for_mode(&agent_mode);
     let system_prompt = &compiled_policy.rendered;
-    let tool_footprint = crate::agent_runtime::context_usage::measure_tool_schema_footprint(
-        &assembled.execution.tool_registry,
-    )
-    .await;
+    let tool_footprint = if assembled.execution.activation.enforce_no_tools {
+        crate::agent_runtime::context_usage::measure_tool_schema_footprint_for_tools(&[])
+    } else {
+        crate::agent_runtime::context_usage::measure_tool_schema_footprint(
+            &assembled.execution.tool_registry,
+        )
+        .await
+    };
     let tool_count = tool_footprint.tool_count;
     let tool_schema_chars = tool_footprint.total_chars;
     let context_limit_tokens = final_route.as_ref().and_then(|route| {
@@ -2593,21 +2625,78 @@ async fn run_agent_turn_inner(
             .and_then(|record| record.max_input_tokens)
             .and_then(|limit| u32::try_from(limit).ok())
     });
-    let context_report = crate::agent_runtime::context_usage::build_context_usage_report(
+    let context_compilation = crate::agent_runtime::context_usage::build_context_usage_report(
         crate::agent_runtime::context_usage::ContextUsageInput {
             system_prompt_chars: system_prompt.chars().count(),
-            user_prompt_chars: effective_prompt.chars().count(),
-            resolved_prompt_chars,
-            prompt_for_request_chars: assembled.execution.prompt_for_request.chars().count(),
-            ambient_chars: prepared.ambient_appendix.chars().count(),
+            session_id: &session_id,
+            prompt_ledger: &prepared.context_ledger,
+            resolved_prompt: &resolved_prompt_for_accounting,
+            prompt_for_request: &assembled.execution.prompt_for_request,
+            current_user_message: &assembled.execution.current_turn_user_message,
             sticky_chars,
             prior_build: &assembled.prior_build,
             tool_count,
             tool_schema_chars,
+            tool_schema_known: tool_footprint.known,
             context_limit_tokens,
         },
     );
-    let context_summary = crate::agent_runtime::context_usage::operator_summary(&context_report);
+    if !context_compilation.assembly_reconciled {
+        tracing::error!(target: "medousa::context_usage", turn_id = %turn_id,
+            decisions = ?context_compilation.decisions, "turn context attribution does not reconcile");
+    }
+    tracing::debug!(target: "medousa::context_usage", turn_id = %turn_id,
+        decisions = ?context_compilation.decisions, reconciled = context_compilation.reconciled,
+        "turn context decisions (assembly snapshot incomplete; first request pending)");
+    let coalescer = Arc::new(std::sync::Mutex::new(
+        crate::agent_runtime::context_usage::ContextUpdateCoalescer::default(),
+    ));
+    let final_telemetry = context_telemetry.clone();
+    assembled.execution.first_request_context =
+        medousa_runtime::request_context::FirstRequestContextConfig {
+            assembly: Some(context_compilation.decisions.clone()),
+            observer: None,
+            inference_observer: Some(Arc::new(move |footprint| {
+                let stream_sink = final_telemetry.clone();
+                let coalescer = coalescer.clone();
+                Box::pin(async move {
+                    let Some(report) =
+                        crate::agent_runtime::context_usage::inference_usage_report(&footprint)
+                    else {
+                        return;
+                    };
+                    tracing::debug!(target: "medousa::context_usage", ?footprint,
+                    "first assembled request footprint and owned context decisions");
+                    if let Some(stream_sink) = stream_sink {
+                        if let Some(cache) = &stream_sink.session_hooks.context_usage_by_session {
+                            cache
+                                .write()
+                                .await
+                                .insert(stream_sink.session_id.clone(), report.clone());
+                        }
+                        // Replace cached accounting on every inference, but publish only
+                        // meaningful work/selection changes, not token fluctuations.
+                        if !coalescer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .should_publish(&report)
+                        {
+                            return;
+                        }
+                        let operator_summary = Some(
+                            crate::agent_runtime::context_usage::operator_summary(&report),
+                        );
+                        stream_sink
+                            .publish_tracked(TurnStreamEventV3::ContextUsage {
+                                report,
+                                operator_summary,
+                            })
+                            .await;
+                    }
+                })
+            })),
+        };
+    let context_report = context_compilation.usage;
     tracing::info!(
         target: "medousa::context_usage",
         turn_id = %turn_id,
@@ -2642,26 +2731,13 @@ async fn run_agent_turn_inner(
         largest_tool_schema_chars = ?largest_tool_schema_chars,
         "turn prompt footprint constituents"
     );
-    if let Some(stream_sink) = context_telemetry {
-        if let Some(cache) = &stream_sink.session_hooks.context_usage_by_session {
-            let session_id = stream_sink.session_id.clone();
-            cache
-                .write()
-                .await
-                .insert(session_id, context_report.clone());
-        }
-        stream_sink
-            .publish_tracked(TurnStreamEventV3::ContextUsage {
-                report: context_report,
-                operator_summary: Some(context_summary),
-            })
-            .await;
-    }
+    // Assembly telemetry is incomplete: do not publish it as a competing HUD.
+    // The per-inference observer above owns replaceable user accounting.
 
     turn_orchestrator::execute_local_turn(sink, assembled.execution).await;
     if let Some(registry) = coder_registry {
         let _ = registry.flush_memory_queue().await;
-        registry.interrupt_shell_sessions().await;
+        registry.destroy_shell_sessions().await;
     }
     drop(coder_authority);
 }
@@ -2972,16 +3048,14 @@ mod coder_admission_tests {
 
 #[cfg(test)]
 mod coder_handoff_tests {
-    use super::*;
     use medousa_forge::{
-        error::ForgeError,
         forge::Forge,
         git::{CheckpointAuthor, GitEngine},
         model::{ExecutorDescriptor, WorkspaceMode},
     };
 
     #[test]
-    fn coder_handoff_releases_human_custody_in_each_workspace_mode() {
+    fn coder_shares_the_existing_folder_and_preserves_human_custody_in_each_workspace_mode() {
         for mode in [WorkspaceMode::Isolated, WorkspaceMode::AttachedCheckout] {
             let repo = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -3036,15 +3110,9 @@ mod coder_handoff_tests {
                 kind: "medousa-coder".into(),
                 detail: serde_json::json!({}),
             };
-            assert!(matches!(
-                forge.begin_collaborative_workspace_attempt(&item.id, coder.clone(), None, &actor,),
-                Err(ForgeError::WorkspaceBusy(_))
-            ));
-
-            prepare_native_coder_handoff(&forge, &item.id, "coder-session", "coder-turn").unwrap();
             let (current, lease) = forge
                 .begin_collaborative_workspace_attempt(&item.id, coder, None, &actor)
-                .expect("admitted Coder must take over the human workspace");
+                .expect("admitted Coder can work alongside the human editor");
             assert_eq!(
                 current.environment.as_ref().unwrap(),
                 item.environment.as_ref().unwrap()
@@ -3053,16 +3121,15 @@ mod coder_handoff_tests {
                 std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
                 "human edits\n"
             );
-            assert!(!current.active_attempt_ids().contains(&&human.attempt_id));
+            assert!(current.active_attempt_ids().contains(&&human.attempt_id));
             assert!(current.active_attempt_ids().contains(&&lease.attempt_id));
-            prepare_native_coder_handoff(&forge, &item.id, "other-session", "other-turn").unwrap();
-            assert!(
-                forge
-                    .load(&item.id)
-                    .unwrap()
-                    .active_attempt_ids()
-                    .contains(&&lease.attempt_id)
-            );
+            forge
+                .interrupt_attempt(
+                    &human,
+                    medousa_forge::model::RecoveryDisposition::RestartAllowed,
+                    &actor,
+                )
+                .unwrap();
             forge
                 .interrupt_attempt(
                     &lease,
@@ -3081,19 +3148,24 @@ mod coder_handoff_tests {
                     &actor,
                 )
                 .unwrap();
-            prepare_native_coder_handoff(&forge, &item.id, "coder-session", "coder-turn").unwrap();
-            assert!(matches!(
-                forge.begin_collaborative_workspace_attempt(
+            let (_, coder_lease) = forge
+                .begin_collaborative_workspace_attempt(
                     &item.id,
                     ExecutorDescriptor {
                         kind: "medousa-coder".into(),
-                        detail: serde_json::json!({})
+                        detail: serde_json::json!({}),
                     },
                     None,
                     &actor,
-                ),
-                Err(ForgeError::WorkspaceBusy(_))
-            ));
+                )
+                .unwrap();
+            forge
+                .interrupt_attempt(
+                    &coder_lease,
+                    medousa_forge::model::RecoveryDisposition::RestartAllowed,
+                    &actor,
+                )
+                .unwrap();
             assert!(
                 forge
                     .load(&item.id)
@@ -3156,6 +3228,7 @@ mod chronological_sink_tests {
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3190,6 +3263,114 @@ mod chronological_sink_tests {
             super::super::turn_event_log::project_turn_to_history(&event),
             Some(turn)
         );
+        sink.pipeline.cancel();
+    }
+
+    #[tokio::test]
+    async fn empty_cancelled_turn_settles_only_after_runtime_unwinds() {
+        let output = Arc::new(RecordingOutput::default());
+        let mut sink = sink(Arc::clone(&output));
+        let mut cancelled = BoundedDedupSet::new(4);
+        cancelled.insert(sink.turn_id.clone());
+        sink.session_hooks.cancelled_turns = Some(Arc::new(RwLock::new(cancelled)));
+        sink.defer_cancellation_settlement
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sink.agent_error(1, "turn cancelled".into()).await;
+        assert!(output.events.lock().unwrap().is_empty());
+        sink.defer_cancellation_settlement
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(sink.emit_cancelled_if_needed().await);
+        let events = output.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], TurnPipelineEnvelope::V3(envelope)
+            if matches!(envelope.event, TurnStreamEventV3::TurnCompleted {
+                outcome: TurnCompletionOutcomeV3::Cancelled, .. })));
+        drop(events);
+        sink.pipeline.cancel();
+    }
+
+    #[tokio::test]
+    async fn cancellation_keeps_late_tool_receipts_before_fatal_save_failure() {
+        let output = Arc::new(RecordingOutput::default());
+        let mut sink = sink(Arc::clone(&output));
+        // Force persistence to fail before any real store is touched.
+        sink.session_id = String::new();
+        let cancelled = Arc::new(RwLock::new(BoundedDedupSet::new(4)));
+        sink.session_hooks.cancelled_turns = Some(Arc::clone(&cancelled));
+        sink.defer_cancellation_settlement
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sink.content_chunk(1, "The tool is running.".into()).await;
+        sink.tool_run_started(
+            "late-run".into(),
+            "cognition_coder_read_batch".into(),
+            "Read source".into(),
+            Vec::new(),
+            1,
+        )
+        .await;
+        cancelled.write().await.insert(sink.turn_id.clone());
+        sink.agent_error(1, "turn cancelled".into()).await;
+        sink.tool_run_finished(
+            "late-run".into(),
+            "cognition_coder_read_batch".into(),
+            "succeeded".into(),
+            "Read source".into(),
+            Some("Source read".into()),
+            serde_json::json!({}),
+            serde_json::json!({"ok": true}),
+            None,
+            None,
+            1,
+        )
+        .await;
+        assert!(
+            !output
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event,
+            TurnPipelineEnvelope::V3(envelope)
+                if matches!(envelope.event, TurnStreamEventV3::TurnCompleted { .. })))
+        );
+        let parts = sink.parts.lock().unwrap().preview_parts();
+        assert!(parts.iter().any(|part| matches!(part,
+            TurnPart::ToolRun { status, output_summary: Some(summary), .. }
+                if status == "succeeded" && summary == "Source read")));
+        sink.defer_cancellation_settlement
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(sink.emit_cancelled_if_needed().await);
+        let events = output.events.lock().unwrap();
+        let terminal = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnPipelineEnvelope::V3(envelope) => match &envelope.event {
+                    TurnStreamEventV3::TurnCompleted {
+                        outcome,
+                        aggregate_text,
+                        debug_message,
+                        ..
+                    } => Some((outcome, aggregate_text, debug_message)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(*terminal[0].0, TurnCompletionOutcomeV3::Fatal);
+        assert_eq!(terminal[0].1, "The tool is running.");
+        assert!(
+            terminal[0]
+                .2
+                .as_deref()
+                .unwrap()
+                .contains("persistence failed")
+        );
+        assert!(events.iter().any(|event| matches!(event,
+            TurnPipelineEnvelope::V3(envelope)
+                if matches!(&envelope.event, TurnStreamEventV3::ToolFinished { tool_run_id, .. }
+                    if tool_run_id == "late-run"))));
+        drop(events);
         sink.pipeline.cancel();
     }
 

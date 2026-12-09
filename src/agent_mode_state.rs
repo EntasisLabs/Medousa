@@ -57,6 +57,8 @@ struct TaskModeLease {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SessionModeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed: Option<ObservedRuntime>,
     #[serde(default)]
     selected_mode: Option<AgentModeId>,
     #[serde(default)]
@@ -252,6 +254,81 @@ pub fn resolve_for_turn_with_fallback(
         Utc::now(),
         bot_default,
     )
+}
+
+/// Read the mode index once per sidebar page, including unexpired task overrides.
+#[cfg(feature = "full-daemon")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ObservedRuntime {
+    pub runtime: String,
+    pub mode: Option<AgentModeId>,
+    pub work_id: Option<String>,
+}
+
+pub(crate) struct SidebarBinding {
+    pub mode: Option<AgentModeId>,
+    pub work: Option<String>,
+    pub bound_runtime_id: Option<String>,
+    pub observed: Option<ObservedRuntime>,
+}
+
+#[cfg(feature = "full-daemon")]
+pub(crate) async fn observe_runtime(
+    state: &crate::daemon::state::AppState,
+    session: String,
+    observation: ObservedRuntime,
+) {
+    use medousa_forge::execution::{ExecutionClass, MAX_STORE_PAYLOAD_BYTES};
+    let result = state
+        .forge_execution
+        .run(
+            ExecutionClass::StoreIo,
+            MAX_STORE_PAYLOAD_BYTES,
+            move || {
+                let (_id, _mutation) = crate::session_deletion::acquire_mutation_for_str(&session)
+                    .map_err(std::io::Error::other)?;
+                let _guard = MODE_STATE_LOCK
+                    .lock()
+                    .map_err(|_| std::io::Error::other("session mode lock poisoned"))?;
+                let mut index = match std::fs::read(index_path()) {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ModeStateIndex::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                let entry = index.sessions.entry(session).or_default();
+                if entry.observed.as_ref() != Some(&observation) {
+                    entry.observed = Some(observation);
+                    write_index(&index).map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+    if let Err(error) = result {
+        tracing::debug!(%error, "could not save sidebar runtime");
+    }
+}
+
+pub(crate) fn sidebar_bindings(ids: &[String]) -> HashMap<String, SidebarBinding> {
+    let _guard = MODE_STATE_LOCK.lock().unwrap();
+    let index = read_index();
+    let now = Utc::now();
+    ids.iter()
+        .filter_map(|id| {
+            let state = index.sessions.get(id)?;
+            Some((
+                id.clone(),
+                SidebarBinding {
+                    mode: live_lease(state, now)
+                        .map(|lease| lease.mode)
+                        .or(state.selected_mode),
+                    work: state.bound_work_id.clone(),
+                    bound_runtime_id: state.bound_execution_runtime_id.clone(),
+                    observed: state.observed.clone(),
+                },
+            ))
+        })
+        .collect()
 }
 
 pub fn get_session_mode(session_id: &str) -> Result<SessionAgentModeResponse, String> {

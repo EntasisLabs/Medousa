@@ -182,14 +182,13 @@ impl WorkUnitHost {
                 bail!("provider work deadline must be within 24 hours");
             }
             let instruction_digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-            if let Some(saved) = store.provider_dispatch(&domain, &conversation, &request_id)? {
+            let saved_dispatch = store.provider_dispatch(&domain, &conversation, &request_id)?;
+            if let Some(saved) = &saved_dispatch {
                 let dispatch = &saved.dispatch;
                 if saved.closed_reason.is_some()
                     || dispatch.input != input
                     || dispatch.provider != provider
                     || dispatch.instructions != text
-                    || store.peer_coordination_scope_digest(&domain, &input.work_unit_id)?
-                        != dispatch.scope_digest
                 {
                     bail!("provider request differs from saved handoff authority");
                 }
@@ -243,7 +242,10 @@ impl WorkUnitHost {
                 conversation_id: conversation.clone(),
                 request_id: request_id.clone(),
                 provider,
-                scope_digest: store.peer_coordination_scope_digest(&domain, &input.work_unit_id)?,
+                scope_digest: match saved_dispatch {
+                    Some(saved) => saved.dispatch.scope_digest,
+                    None => store.peer_coordination_scope_digest(&domain, &input.work_unit_id)?,
+                },
                 completion_condition: store
                     .work_unit(&domain, &input.work_unit_id)?
                     .completion_condition,
@@ -278,10 +280,7 @@ impl WorkUnitHost {
                 &request.input.work_unit_id,
                 request.input.expected_scope_revision,
             )?;
-            if store.peer_coordination_scope_digest(&domain, &request.input.work_unit_id)?
-                != request.scope_digest
-                || request.input.deadline <= chrono::Utc::now()
-            {
+            if request.input.deadline <= chrono::Utc::now() {
                 bail!("provider work scope or deadline changed before dispatch");
             }
             let _checkout = request
@@ -415,8 +414,6 @@ impl WorkUnitHost {
                 let mut qualification = WorkProviderQualification::OutcomeOnly;
                 let mut review_decision = None;
                 if unit.scope_revision != request.input.expected_scope_revision
-                    || store.peer_coordination_scope_digest(&domain, &unit.work_unit_id)?
-                        != request.scope_digest
                 {
                     qualification = WorkProviderQualification::ScopeChanged;
                 } else if unit.state == WorkUnitState::Paused || unit.state.is_terminal() {
@@ -491,7 +488,6 @@ impl WorkUnitHost {
                             if unit.scope_revision != request.input.expected_scope_revision
                                 || unit.state.is_terminal() || unit.state == WorkUnitState::Paused
                                 || request.input.deadline <= chrono::Utc::now()
-                                || store.peer_coordination_scope_digest(&domain, &unit.work_unit_id)? != request.scope_digest
                             {
                                 bail!("provider review scope changed during publication; retain callback for reconciliation");
                             }

@@ -41,6 +41,7 @@ async fn set_and_list_session_display_name_via_handlers() {
     let list_res = list_session_history(
         Extension(RequestPrincipal::anonymous(TransportClass::Loopback)),
         axum::extract::Query(SessionHistoryListRequest {
+            include_sidebar: None,
             limit: Some(50),
             include_verification: None,
             q: None,

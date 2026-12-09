@@ -19,13 +19,47 @@ pub(super) enum MessageStatus {
     Failed,
     Uncertain,
 }
+/// Consecutive delivered wakes on an unchanged work state before the loop stops.
+pub(super) const NO_PROGRESS_WAKES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkDecisionQueue {
+    Queued,
+    /// Already waiting, running, or backing off.
+    Pending,
+    /// The Assistant saw this exact state repeatedly without changing it.
+    Stalled,
+}
 impl Message {
+    pub(super) fn session_event(
+        &self,
+        execution: &str,
+    ) -> stasis::domain::agent::envelope::AgentEnvelope {
+        use stasis::domain::agent::envelope::{
+            AGENT_ENVELOPE_SCHEMA_VERSION_V1, AgentEnvelope, AgentEnvelopeKind,
+        };
+        AgentEnvelope {
+            schema_version: AGENT_ENVELOPE_SCHEMA_VERSION_V1,
+            kind: AgentEnvelopeKind::MessageAppended,
+            envelope_id: self.id.clone(),
+            session_id: self.target_session.clone(),
+            thread_id: None,
+            turn_id: Some(execution.into()),
+            job_id: None,
+            correlation_id: self.root_id.clone(),
+            causation_id: self.source_turn.clone(),
+            participant_id: Some(self.source_session.clone()),
+            occurred_at: self.created_at,
+            payload: serde_json::json!({"message":self.body,"source_workshop":self.source_workshop}),
+        }
+    }
+
     pub(super) fn wake_grant(&self) -> medousa_types::wake::WakeGrant {
         let source = match self.wake_source.as_deref() {
             Some("process_completed") => medousa_types::wake::WakeSource::ProcessCompleted,
             Some("timed_out") => medousa_types::wake::WakeSource::ProcessTimedOut,
             Some("worker_result") => medousa_types::wake::WakeSource::WorkerResult,
-            Some("peer_terminal") => medousa_types::wake::WakeSource::PeerTerminal,
+            Some("work_unit" | "peer_terminal") => medousa_types::wake::WakeSource::PeerTerminal,
             Some("terminal_callback") => medousa_types::wake::WakeSource::TerminalCallback,
             Some("native_callback") => medousa_types::wake::WakeSource::NativeCallback,
             _ => medousa_types::wake::WakeSource::AgentInbox,
@@ -86,6 +120,11 @@ pub(super) struct Message {
     /// Wake to install on the recipient turn. Absent means normal agent communication.
     #[serde(default)]
     pub wake_source: Option<String>,
+    /// Execution recorded by the daemon when the work was dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_execution: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,6 +136,8 @@ pub(super) enum TransportRoute {
 
 #[derive(Debug)]
 pub(super) struct PendingMessage {
+    pub terminal_event: bool,
+    pub target_execution: Option<String>,
     pub id: String,
     pub profile_id: String,
     pub target_session: String,
@@ -164,6 +205,67 @@ impl MessageStore {
     ) -> Result<Message> {
         self.enqueue_inner(message, request_key, Some(may_open_channel))
     }
+    /// A lost ticket starts a fresh reconciliation against durable work state.
+    /// Never replay the prior model turn or claim another worker execution.
+    pub fn enqueue_work_decision(&self, message: Message) -> Result<WorkDecisionQueue> {
+        let connection = self.connection()?;
+        let mut rows = connection.prepare(
+            "SELECT payload FROM agent_messages WHERE profile_id=?1 AND source_turn=?2 AND target_session=?3 AND json_extract(payload,'$.wake_source')='work_unit' ORDER BY rowid DESC LIMIT 5",
+        )?;
+        let recent = rows
+            .query_map(
+                params![
+                    message.profile_id,
+                    message.source_turn,
+                    message.target_session
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|raw| decode(&raw?))
+            .collect::<Result<Vec<_>>>()?;
+        let previous = recent.first();
+        if let Some(last) = previous {
+            if last.status == MessageStatus::Queued && last.body != message.body {
+                // Refresh only an unclaimed decision. A running turn retains its admitted prompt.
+                connection.execute("UPDATE agent_messages SET payload=json_set(payload,'$.body',?2) WHERE id=?1 AND status='queued' AND length(CAST(json_set(payload,'$.body',?2) AS BLOB))<=65536", params![last.id, message.body])?;
+            }
+            if matches!(
+                last.status,
+                MessageStatus::Queued | MessageStatus::Delivering
+            ) {
+                return Ok(WorkDecisionQueue::Pending);
+            }
+            let unchanged: Vec<_> = recent
+                .iter()
+                .take_while(|prior| prior.body == message.body)
+                .collect();
+            // Assistant turns ran on this exact state and changed nothing.
+            if unchanged
+                .iter()
+                .filter(|prior| prior.status == MessageStatus::Delivered)
+                .count()
+                >= NO_PROGRESS_WAKES
+            {
+                return Ok(WorkDecisionQueue::Stalled);
+            }
+            if !unchanged.is_empty() {
+                let delay = chrono::Duration::seconds(30 << (unchanged.len() - 1));
+                if Utc::now() - last.created_at < delay {
+                    return Ok(WorkDecisionQueue::Pending);
+                }
+            }
+        }
+        let key = format!(
+            "work-decision:{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &message.body,
+                previous.as_ref().map(|p| &p.id)
+            ))?)
+        );
+        self.enqueue_event(message, &key)?;
+        Ok(WorkDecisionQueue::Queued)
+    }
+
     pub fn enqueue_event(&self, message: Message, request_key: &str) -> Result<Message> {
         if message.wake_source.is_none() {
             bail!("runtime event requires its wake source");
@@ -196,7 +298,9 @@ impl MessageStore {
         }
         message.id = format!("msg_{:x}", digest.finalize());
         if let Some(existing) = Self::find(&transaction, &message.id)? {
-            if existing.target_session != message.target_session
+            if existing.target_execution != message.target_execution
+                || existing.target_session != message.target_session
+                || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
                 || existing.in_reply_to != message.in_reply_to
                 || existing.source_workshop != message.source_workshop
@@ -206,14 +310,19 @@ impl MessageStore {
             }
             return Ok(existing);
         }
-        if message.source_session == message.target_session
+        if channel_admission.is_some()
+            && message.source_session == message.target_session
+            && message
+                .target_execution
+                .as_deref()
+                .is_none_or(|target| target == message.source_turn)
             && message.source_workshop == message.target_workshop
         {
             bail!(
                 "an agent cannot message its own chat. Allowed path: reply to the other chat, or return the result to the user in this chat."
             );
         }
-        if message.body.trim().is_empty() || message.body.len() > 8000 {
+        if message.body.trim().is_empty() || message.body.len() > super::MAX_MESSAGE_BODY_BYTES {
             bail!("message must contain 1–8000 UTF-8 bytes");
         }
         if request_key.is_empty() || request_key.len() > 160 {
@@ -298,6 +407,7 @@ impl MessageStore {
                 || existing.source_name != message.source_name
                 || existing.target_session != message.target_session
                 || existing.target_name != message.target_name
+                || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
                 || existing.root_id != message.root_id
                 || existing.in_reply_to != message.in_reply_to
@@ -393,7 +503,7 @@ impl MessageStore {
     }
     pub fn pending(&self) -> Result<Vec<PendingMessage>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT payload,(json_extract(payload,'$.target_workshop') IS NOT NULL AND NOT coalesce(json_extract(payload,'$.remote_inbound'),0)) FROM agent_messages WHERE status IN ('queued','delivering','uncertain') ORDER BY rowid LIMIT 64")?;
+        let mut statement = connection.prepare("SELECT payload,(json_extract(payload,'$.target_workshop') IS NOT NULL AND NOT coalesce(json_extract(payload,'$.remote_inbound'),0)) FROM agent_messages WHERE status IN ('queued','delivering','uncertain') AND NOT (status='uncertain' AND coalesce(json_extract(payload,'$.remote_inbound'),0)=0 AND coalesce(json_extract(payload,'$.wake_source'),'') IN ('worker_result','peer_terminal','work_unit')) ORDER BY rowid LIMIT 64")?;
         statement
             .query_map([], |row| {
                 let payload: String = row.get(0)?;
@@ -405,6 +515,8 @@ impl MessageStore {
             .map(|(payload, remote_outbound)| {
                 let message = decode(&payload)?;
                 Ok(PendingMessage {
+                    terminal_event: super::is_terminal_event(&message),
+                    target_execution: message.target_execution,
                     id: message.id,
                     profile_id: message.profile_id,
                     target_session: message.target_session,
@@ -538,26 +650,31 @@ impl MessageStore {
     }
     #[cfg(test)]
     pub fn inbox(&self, profile: &str, session: &str, turn: &str) -> Result<Vec<Message>> {
-        self.inbox_allowed(profile, session, turn, |_| true)
+        self.inbox_matching(profile, session, turn, false, |_| true)
     }
-    pub fn inbox_allowed(
+
+    pub fn inbox_matching(
         &self,
         profile: &str,
         session: &str,
         turn: &str,
+        pinned_only: bool,
         allowed: impl Fn(&Message) -> bool,
     ) -> Result<Vec<Message>> {
         let mut connection = self.connection()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut messages: Vec<Message> = {
-            let mut statement = transaction.prepare("SELECT payload FROM agent_messages WHERE profile_id=?1 AND target_session=?2 AND status='queued' AND (coalesce(json_extract(payload,'$.remote_inbound'),0)=1 OR json_extract(payload,'$.target_workshop') IS NULL) ORDER BY rowid LIMIT 8")?;
+            let mut statement = transaction.prepare("SELECT payload FROM agent_messages WHERE profile_id=?1 AND target_session=?2 AND status='queued' AND coalesce(json_extract(payload,'$.wake_source'),'') != 'work_unit' AND ((NOT ?4 AND json_extract(payload,'$.target_execution') IS NULL) OR json_extract(payload,'$.target_execution')=?3) AND (coalesce(json_extract(payload,'$.remote_inbound'),0)=1 OR json_extract(payload,'$.target_workshop') IS NULL) ORDER BY rowid LIMIT 64")?;
             statement
-                .query_map(params![profile, session], |row| row.get::<_, String>(0))?
+                .query_map(params![profile, session, turn, pinned_only], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .map(|raw| decode(&raw?))
                 .collect::<Result<_>>()?
         };
-        messages.retain(|message| allowed(message));
+        messages.retain(allowed);
+        messages.truncate(8);
         for message in &mut messages {
             message.status = MessageStatus::Delivered;
             message.receipt_acknowledged = false;
@@ -603,9 +720,83 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             observed_phase: None,
+            target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }
+    #[test]
+    fn work_decisions_wait_for_owner_admission_and_retry_changed_evidence_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        store.enqueue_work_decision(event.clone()).unwrap();
+        store.enqueue_work_decision(event.clone()).unwrap();
+        assert!(
+            store
+                .inbox("user:alice", "a", "ordinary-turn")
+                .unwrap()
+                .is_empty()
+        );
+        let pending = store.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        store
+            .outcome(
+                &pending[0].id,
+                MessageStatus::Failed,
+                Some("unavailable".into()),
+            )
+            .unwrap();
+        store.enqueue_work_decision(event.clone()).unwrap();
+        assert!(store.pending().unwrap().is_empty());
+        event.body.push_str("new receipt");
+        store.enqueue_work_decision(event).unwrap();
+        assert_eq!(store.pending().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unchanged_work_after_three_delivered_wakes_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        let ran = |store: &MessageStore| {
+            let pending = store.pending().unwrap();
+            assert_eq!(pending.len(), 1);
+            store
+                .outcome(&pending[0].id, MessageStatus::Delivered, None)
+                .unwrap();
+            // Skip the backoff window: age every prior wake.
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE agent_messages SET payload=json_set(payload,'$.created_at','2000-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        };
+        for _ in 0..NO_PROGRESS_WAKES {
+            assert_eq!(
+                store.enqueue_work_decision(event.clone()).unwrap(),
+                WorkDecisionQueue::Queued
+            );
+            ran(&store);
+        }
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Stalled
+        );
+        assert!(store.pending().unwrap().is_empty());
+        // Any change to the work state is progress and wakes again.
+        event.body.push_str(" new receipt");
+        assert_eq!(
+            store.enqueue_work_decision(event).unwrap(),
+            WorkDecisionQueue::Queued
+        );
+    }
+
     #[test]
     fn a_missing_recipient_turn_is_queued_again_instead_of_uncertain() {
         let dir = tempfile::tempdir().unwrap();
@@ -651,6 +842,41 @@ mod tests {
         );
     }
     #[test]
+    fn coder_clarification_is_read_only_by_the_addressed_assignment_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.sqlite3");
+        let store = MessageStore::new(path.clone());
+        let mut clarification = message("ses_a", "ses_peer_b", "turn_a");
+        clarification.target_execution = Some("medousa_coder_assignment_b".into());
+        let sent = store
+            .enqueue_agent(clarification.clone(), "clarify", true)
+            .unwrap();
+        drop(store);
+        let store = MessageStore::new(path);
+        assert!(
+            store
+                .inbox("user:alice", "ses_peer_b", "other_assignment")
+                .unwrap()
+                .is_empty()
+        );
+        let got = store
+            .inbox("user:alice", "ses_peer_b", "medousa_coder_assignment_b")
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        let event = got[0].session_event("medousa_coder_assignment_b");
+        assert_eq!(event.participant_id.as_deref(), Some("ses_a"));
+        assert_eq!(event.envelope_id, sent.id);
+        assert_eq!(event.payload["message"], clarification.body);
+        assert!(store.claim(&sent.id).unwrap().is_none());
+        assert!(
+            store
+                .inbox("user:alice", "ses_peer_b", "medousa_coder_assignment_b")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn busy_recipient_can_receive_without_a_second_wake() {
         let dir = tempfile::tempdir().unwrap();
         let store = MessageStore::new(dir.path().join("messages.sqlite3"));
@@ -694,6 +920,32 @@ mod tests {
             MessageStatus::Delivering
         );
         assert!(restarted.claim(&m.id).unwrap().is_none());
+    }
+    #[test]
+    fn addressed_worker_and_parent_each_consume_their_own_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("messages.sqlite3"));
+        let mut pinned = message("a", "a", "parent");
+        pinned.target_execution = Some("worker".into());
+        let pinned = store.enqueue(pinned, "clarification").unwrap();
+        let normal = store.enqueue(message("c", "a", "sender"), "hello").unwrap();
+        assert!(
+            store
+                .inbox_matching("user:alice", "a", "sibling", true, |_| true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .inbox_matching("user:alice", "a", "worker", true, |_| true)
+                .unwrap()[0]
+                .id,
+            pinned.id
+        );
+        assert_eq!(
+            store.inbox("user:alice", "a", "parent").unwrap()[0].id,
+            normal.id
+        );
     }
     #[test]
     fn simultaneous_retries_create_one_message() {
@@ -769,6 +1021,87 @@ mod tests {
         other_workshop.target_workshop = Some("unapproved-workshop".into());
         assert!(store.enqueue_agent(other_workshop, "other", false).is_err());
     }
+    #[test]
+    fn terminal_receipts_are_idempotent_across_restart_and_not_drained_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.sqlite3");
+        let event = super::super::terminal_message(
+            "user:alice",
+            "ses_owner",
+            "ses_owner",
+            "receipt_cancelled",
+            "cancelled".into(),
+            medousa_types::wake::WakeSource::WorkerResult,
+        );
+        let store = MessageStore::new(path.clone());
+        let saved = store
+            .enqueue_event(event.clone(), "terminal_worker_result")
+            .unwrap();
+        store.note_waiting(&saved.id).unwrap();
+        assert!(
+            store
+                .inbox_matching("user:alice", "ses_owner", "old-turn", false, |m| m
+                    .wake_source
+                    .is_none())
+                .unwrap()
+                .is_empty()
+        );
+        let restarted = MessageStore::new(path);
+        let same = restarted
+            .enqueue_event(event.clone(), "terminal_worker_result")
+            .unwrap();
+        assert_eq!(same.id, saved.id);
+        assert_eq!(restarted.pending().unwrap().len(), 1);
+        let claimed = restarted.claim(&saved.id).unwrap().unwrap();
+        assert_ne!(claimed.delivery_turn.as_deref(), Some("old-turn"));
+        assert!(restarted.claim(&saved.id).unwrap().is_none());
+        restarted.observe_phase(&saved.id, "done").unwrap();
+        let retried = restarted
+            .enqueue_event(event, "terminal_worker_result")
+            .unwrap();
+        assert_eq!(retried.status, MessageStatus::Delivered);
+        assert!(restarted.pending().unwrap().is_empty());
+        assert!(
+            restarted
+                .enqueue_agent(
+                    message("ses_owner", "ses_other", "receipt-turn"),
+                    "no-new-channel",
+                    false
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn terminal_unknown_admission_is_retained_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.sqlite3");
+        let store = MessageStore::new(path.clone());
+        let event = super::super::terminal_message(
+            "user:alice",
+            "ses_worker",
+            "ses_owner",
+            "receipt",
+            "result".into(),
+            medousa_types::wake::WakeSource::PeerTerminal,
+        );
+        let saved = store.enqueue_event(event, "terminal_peer").unwrap();
+        store.claim(&saved.id).unwrap().unwrap();
+        store
+            .outcome(
+                &saved.id,
+                MessageStatus::Uncertain,
+                Some("admission outcome unknown".into()),
+            )
+            .unwrap();
+        let store = MessageStore::new(path);
+        assert!(store.pending().unwrap().is_empty());
+        let retained = store.get(&saved.id).unwrap().unwrap();
+        assert_eq!(retained.status, MessageStatus::Uncertain);
+        assert_eq!(retained.error.as_deref(), Some("admission outcome unknown"));
+        assert!(store.claim(&saved.id).unwrap().is_none());
+    }
+
     #[test]
     fn process_notifications_do_not_authorize_chat_communication() {
         let dir = tempfile::tempdir().unwrap();

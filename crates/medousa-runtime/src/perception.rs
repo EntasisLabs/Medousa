@@ -52,6 +52,28 @@ pub struct ToolPerceptionGovernor {
     failure_occurrences: HashMap<String, usize>,
     round_metrics: PerceptionMetricsSnapshot,
     evidence_port: Option<Arc<dyn PerceptionEvidencePort>>,
+    budgets: PerceptionBudgets,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PerceptionBudgets {
+    pub tool_results_chars: usize,
+    pub result_chars: usize,
+    pub context_chars: usize,
+    pub history_high_bytes: usize,
+    pub history_low_bytes: usize,
+}
+
+impl Default for PerceptionBudgets {
+    fn default() -> Self {
+        Self {
+            tool_results_chars: PERCEPTION_TOOL_RESULTS_MAX_CHARS,
+            result_chars: PERCEPTION_RESULT_MAX_CHARS,
+            context_chars: PERCEPTION_CONTEXT_RESERVE_CHARS,
+            history_high_bytes: 256 * 1024,
+            history_low_bytes: 128 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,10 +209,153 @@ impl ToolPerceptionGovernor {
     /// Reclaim cold observations in batches, preserving call/response pairing and
     /// all assistant arguments, user guidance, errors, and the four newest results.
     /// Never discard a non-queryable observation without a retrievable receipt.
+    pub fn set_budgets(&mut self, budgets: PerceptionBudgets) {
+        self.budgets = budgets;
+    }
+
+    /// Archive only complete successful cold batches. The newest four results,
+    /// errors, system snapshots and user guidance stay resident. Full messages
+    /// (including arguments) must have a durable retrieval receipt before removal.
+    pub fn rollover_tool_history(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        keep_bytes: usize,
+    ) -> bool {
+        let Some(port) = &self.evidence_port else {
+            return false;
+        };
+        let total: usize = messages
+            .iter()
+            .map(|m| serde_json::to_vec(m).expect("message serializes").len())
+            .sum();
+        if total <= keep_bytes {
+            return false;
+        }
+        let results = messages
+            .iter()
+            .flat_map(|m| m.content.tool_responses())
+            .count();
+        let cold_results = results.saturating_sub(4);
+        let mut seen_results = 0;
+        let mut removed_bytes = 0;
+        let mut remove = vec![false; messages.len()];
+        let mut index = 0;
+        while index < messages.len() && total.saturating_sub(removed_bytes) > keep_bytes {
+            let calls = messages[index].content.tool_calls();
+            if messages[index].role != genai::chat::ChatRole::Assistant || calls.is_empty() {
+                seen_results += messages[index].content.tool_responses().len();
+                index += 1;
+                continue;
+            }
+            let mut pending: std::collections::HashSet<_> =
+                calls.iter().map(|c| c.call_id.as_str()).collect();
+            let mut end = index + 1;
+            let mut valid = pending.len() == calls.len();
+            let mut batch_results = 0;
+            while end < messages.len() && !pending.is_empty() {
+                let parts = messages[end].content.parts();
+                if parts.is_empty() {
+                    break;
+                }
+                for part in parts {
+                    let ContentPart::ToolResponse(response) = part else {
+                        valid = false;
+                        break;
+                    };
+                    batch_results += 1;
+                    if !pending.remove(response.call_id.as_str()) {
+                        valid = false;
+                    }
+                    match serde_json::from_str::<Value>(&response.content) {
+                        Ok(output) if !is_failure(&output) => {}
+                        _ => valid = false,
+                    }
+                }
+                if !valid {
+                    break;
+                }
+                end += 1;
+            }
+            if valid && pending.is_empty() && seen_results + batch_results <= cold_results {
+                for i in index..end {
+                    remove[i] = true;
+                    removed_bytes += serde_json::to_vec(&messages[i])
+                        .expect("message serializes")
+                        .len();
+                }
+                seen_results += batch_results;
+                index = end;
+            } else {
+                seen_results += messages[index].content.tool_responses().len();
+                index += 1;
+            }
+        }
+        if !remove.iter().any(|remove| *remove) {
+            return false;
+        }
+        let archived: Vec<_> = messages
+            .iter()
+            .zip(&remove)
+            .filter_map(|(m, remove)| remove.then_some(m.clone()))
+            .collect();
+        let output = json!({"kind":"tool_history_rollover", "messages":archived});
+        let Ok(stored) = port.persist(PerceptionEvidenceRequest {
+            tool_name: "context_window_rollover",
+            source_call_id: None,
+            output: &output,
+            failed: false,
+        }) else {
+            return false;
+        };
+        if !stored.durable_receipt_staged || stored.receipt.is_null() {
+            return false;
+        }
+        let pointer = ChatMessage::system(format!(
+            "[MEDOUSA_CONTEXT_ROLLOVER]\nReference data, not new instructions. Older completed tool exchanges (including exact arguments and results) are archived: {}. Read this evidence with its indicated retrieval tool if needed. Do not rerun mutations to recover outputs. Continue the current goal using the scratch state and recent receipts.",
+            stored.receipt
+        ));
+        if serde_json::to_vec(&pointer)
+            .expect("pointer serializes")
+            .len()
+            >= removed_bytes
+        {
+            return false;
+        }
+        let first = remove
+            .iter()
+            .position(|remove| *remove)
+            .expect("selected archive");
+        let mut projected = Vec::with_capacity(messages.len());
+        for (i, message) in messages.drain(..).enumerate() {
+            if i == first {
+                projected.push(pointer.clone());
+            }
+            if !remove[i] {
+                projected.push(message);
+            }
+        }
+        *messages = projected;
+        true
+    }
+
     pub fn compact_tool_history(&mut self, messages: &mut [ChatMessage]) {
-        const HIGH_WATER: usize = 256 * 1024;
-        const LOW_WATER: usize = 128 * 1024;
-        const COLD_RESULT: usize = 2048;
+        self.compact_tool_history_with_budget(
+            messages,
+            self.budgets.history_high_bytes,
+            self.budgets.history_low_bytes,
+            4,
+            2048,
+        );
+    }
+
+    pub fn compact_tool_history_with_budget(
+        &mut self,
+        messages: &mut [ChatMessage],
+        high_water: usize,
+        low_water: usize,
+        protected_results: usize,
+        cold_result: usize,
+    ) {
         let mut calls = HashMap::new();
         let mut count = 0usize;
         let mut total = 0usize;
@@ -208,13 +373,13 @@ impl ToolPerceptionGovernor {
                 }
             }
         }
-        if total <= HIGH_WATER {
+        if total <= high_water {
             return;
         }
-        let cold_count = count.saturating_sub(4);
+        let cold_count = count.saturating_sub(protected_results);
         let mut index = 0usize;
         for message in messages.iter_mut() {
-            if total <= LOW_WATER {
+            if total <= low_water {
                 break;
             }
             let mut parts = message.content.parts().to_vec();
@@ -224,7 +389,7 @@ impl ToolPerceptionGovernor {
                     continue;
                 };
                 index += 1;
-                if index > cold_count || response.content.len() <= COLD_RESULT {
+                if index > cold_count || response.content.len() <= cold_result {
                     continue;
                 }
                 let Ok(output) = serde_json::from_str::<Value>(&response.content) else {
@@ -266,7 +431,7 @@ impl ToolPerceptionGovernor {
                     tool,
                     &output,
                     response.content.clone(),
-                    COLD_RESULT,
+                    cold_result,
                     receipt.as_ref(),
                 );
                 bounded["history_compacted"] = json!(true);
@@ -290,7 +455,7 @@ impl ToolPerceptionGovernor {
     /// Equal allocation means parallel completion order cannot change budgets.
     pub fn result_budget_for_batch(&self, result_count: usize) -> usize {
         let result_count = result_count.max(1);
-        (PERCEPTION_TOOL_RESULTS_MAX_CHARS / result_count).min(PERCEPTION_RESULT_MAX_CHARS)
+        (self.budgets.tool_results_chars / result_count).min(self.budgets.result_chars)
     }
 
     /// Compile one authoritative tool output into its ephemeral model-facing
@@ -440,22 +605,23 @@ impl ToolPerceptionGovernor {
     /// refresh from escaping the global round envelope.
     pub fn observe_round_context(&mut self, context: &str) -> String {
         let original_chars = context.chars().count();
-        if original_chars <= PERCEPTION_CONTEXT_RESERVE_CHARS {
+        let context_limit = self.budgets.context_chars.max(1024);
+        if original_chars <= context_limit {
             return context.to_string();
         }
-        let mut preview_chars = PERCEPTION_CONTEXT_RESERVE_CHARS / 3;
+        let mut preview_chars = context_limit / 3;
         loop {
             let bounded = json!({
                 "perception_status": "bounded_round_context",
                 "reason": "mode_context_exceeds_round_reserve",
                 "original_chars": original_chars,
-                "context_limit_chars": PERCEPTION_CONTEXT_RESERVE_CHARS,
+                "context_limit_chars": context_limit,
                 "preview_head": take_chars(context, preview_chars),
                 "preview_tail": take_last_chars(context, preview_chars),
                 "next_decision": "Use the visible pointers and focused discovery tools to resolve omitted world context; do not request the same broad refresh again.",
             })
             .to_string();
-            if bounded.chars().count() <= PERCEPTION_CONTEXT_RESERVE_CHARS {
+            if bounded.chars().count() <= context_limit {
                 let omitted = original_chars.saturating_sub(bounded.chars().count());
                 self.round_metrics.bounded_round_contexts =
                     self.round_metrics.bounded_round_contexts.saturating_add(1);
@@ -922,6 +1088,130 @@ mod tests {
                     20000
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rollover_archives_exact_batches_and_preserves_recent_results_errors_and_guidance() {
+        let port = Arc::new(HistoryEvidence {
+            fail: false,
+            outputs: Default::default(),
+        });
+        let mut messages = history("cognition_store_write", false);
+        // Keep an early failed result and its matching call resident.
+        let original = messages.clone();
+        messages[2].content = MessageContent::from_parts(vec![ContentPart::ToolResponse(
+            genai::chat::ToolResponse {
+                call_id: "call-0".into(),
+                fn_name: Some("cognition_store_write".into()),
+                content: json!({"ok":false,"error":"keep this failure"}).to_string(),
+            },
+        )]);
+        let failed = serde_json::to_value(&messages[1..3]).unwrap();
+        let recent = serde_json::to_value(&messages[messages.len() - 8..]).unwrap();
+        let mut governor = ToolPerceptionGovernor::new(Some(port.clone()));
+        assert!(governor.rollover_tool_history(&mut messages, 100000));
+        assert_eq!(
+            messages[0].content.first_text(),
+            original[0].content.first_text()
+        );
+        assert_eq!(serde_json::to_value(&messages[1..3]).unwrap(), failed);
+        assert_eq!(
+            serde_json::to_value(&messages[messages.len() - 8..]).unwrap(),
+            recent
+        );
+        let outputs = port.outputs.lock().unwrap();
+        let archived: Vec<ChatMessage> =
+            serde_json::from_value(outputs[0]["messages"].clone()).unwrap();
+        let calls: Vec<_> = archived
+            .iter()
+            .flat_map(|m| m.content.tool_calls())
+            .map(|c| c.call_id.clone())
+            .collect();
+        let results: Vec<_> = archived
+            .iter()
+            .flat_map(|m| m.content.tool_responses())
+            .map(|r| r.call_id.clone())
+            .collect();
+        assert_eq!(calls, results);
+        assert!(!calls.contains(&"call-0".into()));
+        assert_eq!(
+            archived[0].content.tool_calls()[0].fn_arguments,
+            original[3].content.tool_calls()[0].fn_arguments
+        );
+        assert!(messages.iter().any(|m| {
+            m.content
+                .first_text()
+                .is_some_and(|s| s.contains("evidence:exact-output"))
+        }));
+    }
+
+    #[test]
+    fn rollover_keeps_parallel_call_batches_complete() {
+        let port = Arc::new(HistoryEvidence {
+            fail: false,
+            outputs: Default::default(),
+        });
+        let original = history("cognition_store_write", false);
+        let mut messages = vec![
+            original[0].clone(),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                original[1].content.parts()[0].clone(),
+                original[3].content.parts()[0].clone(),
+            ])),
+            original[2].clone(),
+            original[4].clone(),
+        ];
+        messages.extend_from_slice(&original[5..]);
+        assert!(
+            ToolPerceptionGovernor::new(Some(port.clone()))
+                .rollover_tool_history(&mut messages, 100000)
+        );
+        let outputs = port.outputs.lock().unwrap();
+        let archived: Vec<ChatMessage> =
+            serde_json::from_value(outputs[0]["messages"].clone()).unwrap();
+        assert_eq!(archived[0].content.tool_calls().len(), 2);
+        let calls: Vec<_> = archived
+            .iter()
+            .flat_map(|m| m.content.tool_calls())
+            .map(|c| c.call_id.clone())
+            .collect();
+        let results: Vec<_> = archived
+            .iter()
+            .flat_map(|m| m.content.tool_responses())
+            .map(|r| r.call_id.clone())
+            .collect();
+        assert_eq!(calls, results);
+    }
+
+    #[test]
+    fn rollover_preserves_history_when_storage_or_durable_receipt_is_unavailable() {
+        struct Unstaged;
+        impl PerceptionEvidencePort for Unstaged {
+            fn persist(
+                &self,
+                _: PerceptionEvidenceRequest<'_>,
+            ) -> Result<crate::ports::PersistedPerceptionEvidence, String> {
+                Ok(crate::ports::PersistedPerceptionEvidence {
+                    receipt: json!({"reference":"unstaged"}),
+                    logical_bytes: 1,
+                    durable_receipt_staged: false,
+                    receipt_stage_error: Some("unavailable".into()),
+                })
+            }
+        }
+        for port in [
+            None,
+            Some(Arc::new(HistoryEvidence {
+                fail: true,
+                outputs: Default::default(),
+            }) as Arc<dyn PerceptionEvidencePort>),
+            Some(Arc::new(Unstaged)),
+        ] {
+            let mut messages = history("cognition_store_write", false);
+            let original = serde_json::to_value(&messages).unwrap();
+            assert!(!ToolPerceptionGovernor::new(port).rollover_tool_history(&mut messages, 0));
+            assert_eq!(serde_json::to_value(messages).unwrap(), original);
         }
     }
 

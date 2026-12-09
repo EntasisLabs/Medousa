@@ -1713,6 +1713,28 @@ async fn start_item(
     .await
 }
 
+fn assignment_starting_branch(
+    forge: &Forge,
+    repo: &FsPath,
+    mode: medousa_forge::model::WorkspaceMode,
+) -> ApiResult<String> {
+    if mode == medousa_forge::model::WorkspaceMode::Isolated
+        && let Some(branch) = forge.git().suggested_base_ref(repo).map_err(map_err)?
+    {
+        return Ok(branch);
+    }
+    forge
+        .git()
+        .current_branch(repo)
+        .map_err(map_err)?
+        .ok_or_else(|| {
+            request_error(
+                StatusCode::BAD_REQUEST,
+                "repository has no checked-out local branch",
+            )
+        })
+}
+
 pub(crate) async fn create_owned_undertaking(
     state: &AppState,
     owner: String,
@@ -1736,22 +1758,11 @@ pub(crate) async fn create_owned_undertaking(
                             .map_err(map_err)?
                         {
                             Some(reference) => reference,
-                            None => context
-                                .forge
-                                .git()
-                                .suggested_base_ref(&repo_path)
-                                .map_err(map_err)?
-                                .or(context
-                                    .forge
-                                    .git()
-                                    .current_branch(&repo_path)
-                                    .map_err(map_err)?)
-                                .ok_or_else(|| {
-                                    request_error(
-                                        StatusCode::BAD_REQUEST,
-                                        "repository has no usable starting branch",
-                                    )
-                                })?,
+                            None => assignment_starting_branch(
+                                &context.forge,
+                                &repo_path,
+                                input.workspace_mode,
+                            )?,
                         },
                     };
                     start_item_from_setup_context(
@@ -6770,6 +6781,69 @@ struct ReviewDiffHunk {
     new_start: usize,
     new_count: usize,
     lines: Vec<ReviewDiffLine>,
+    /// "Why this change?": the agent turn and tool call that produced this
+    /// hunk, or `unknown`. Absent when the evidence predates capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ReviewHunkProvenance>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReviewProvenanceSource {
+    session_id: String,
+    turn_id: String,
+    tool_call_id: String,
+    tool: String,
+    attempt_id: String,
+    recorded_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReviewHunkProvenance {
+    /// `attributed`, `partial`, or `unknown`.
+    status: medousa_forge::provenance::HunkAttributionStatus,
+    /// `replay` (exact), `range_overlap` (approximate), or `none`.
+    method: medousa_forge::provenance::AttributionMethod,
+    /// The last recorded edit that touched this hunk.
+    #[serde(flatten)]
+    source: Option<ReviewProvenanceSource>,
+    /// Every recorded edit that touched this hunk, in edit order.
+    contributors: Vec<ReviewProvenanceSource>,
+    /// Changed lines no recorded edit explains.
+    unknown_lines: u32,
+}
+
+fn review_hunk_provenance(
+    sealed: &medousa_forge::provenance::SealedProvenance,
+    path: &str,
+    hunk: &ReviewDiffHunk,
+) -> ReviewHunkProvenance {
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+    for line in &hunk.lines {
+        match line.kind.as_str() {
+            "addition" => added.extend(line.new_line.map(|n| n as u32)),
+            "deletion" => deleted.extend(line.old_line.map(|n| n as u32)),
+            _ => {}
+        }
+    }
+    let attribution = sealed.attribute_lines(path, &added, &deleted);
+    let view = |index: u32| {
+        sealed.source(index).map(|source| ReviewProvenanceSource {
+            session_id: source.author.session_id.clone(),
+            turn_id: source.author.turn_id.clone(),
+            tool_call_id: source.author.tool_call_id.clone(),
+            tool: source.author.tool.clone(),
+            attempt_id: source.attempt_id.clone(),
+            recorded_at: source.recorded_at,
+        })
+    };
+    ReviewHunkProvenance {
+        status: attribution.status,
+        method: attribution.method,
+        source: attribution.source.and_then(view),
+        contributors: attribution.contributors.iter().filter_map(|i| view(*i)).collect(),
+        unknown_lines: attribution.unknown_lines,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6885,8 +6959,26 @@ fn review_file_diff(
             )
             .map_err(map_err)?
     };
-    let (hunks, hunks_truncated) =
+    let (mut hunks, hunks_truncated) =
         parse_review_hunks_bounded(&String::from_utf8_lossy(&patch), MAX_REVIEW_DIFF_LINES);
+    let sealed_provenance = review
+        .attempt_id
+        .as_deref()
+        .map(|value| medousa_forge::model::AttemptId::from(value.to_string()))
+        .and_then(
+            |attempt_id| match forge.read_sealed_provenance(&item, &attempt_id) {
+                Ok(provenance) => provenance,
+                Err(error) => {
+                    tracing::warn!(error = %error, "sealed edit provenance is unavailable");
+                    None
+                }
+            },
+        );
+    if let Some(sealed) = sealed_provenance.as_ref() {
+        for hunk in &mut hunks {
+            hunk.provenance = Some(review_hunk_provenance(sealed, &changed.path, hunk));
+        }
+    }
     let truncated =
         baseline_bytes.truncated || reviewed_bytes.truncated || patch_truncated || hunks_truncated;
     let mut changed_lines = Vec::new();
@@ -6975,6 +7067,7 @@ fn parse_review_hunks_bounded(patch: &str, max_lines: usize) -> (Vec<ReviewDiffH
                 new_start,
                 new_count,
                 lines: Vec::new(),
+                provenance: None,
             });
             continue;
         }
@@ -8992,20 +9085,15 @@ fn task_executable_available(executable: &str) -> bool {
         return false;
     };
     std::env::split_paths(&search_path).any(|directory| {
-        let candidate = directory.join(executable);
-        if candidate.is_file() {
-            return true;
-        }
+        let found = directory.join(executable).is_file();
         #[cfg(windows)]
-        {
-            return ["exe", "cmd", "bat", "com"].into_iter().any(|extension| {
+        let found = found
+            || ["exe", "cmd", "bat", "com"].into_iter().any(|extension| {
                 directory
                     .join(format!("{executable}.{extension}"))
                     .is_file()
             });
-        }
-        #[cfg(not(windows))]
-        false
+        found
     })
 }
 
@@ -12123,6 +12211,42 @@ mod source_tests {
     }
 
     #[test]
+    fn current_assignment_selects_the_checked_out_topic_branch() {
+        use medousa_forge::model::WorkspaceMode;
+        let repo = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let forge = Forge::open(store.path()).unwrap();
+        for args in [
+            &["init", "-b", "main", "--template="][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+            &["switch", "-c", "topic"],
+        ] {
+            assert!(
+                std::process::Command::new(forge.git().binary())
+                    .current_dir(repo.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_eq!(
+            assignment_starting_branch(&forge, repo.path(), WorkspaceMode::AttachedCheckout)
+                .unwrap(),
+            "topic"
+        );
+    }
+
+    #[test]
     fn operator_project_creation_does_not_require_a_chat_session() {
         let command = StartCodeProjectCommand::new(
             None,
@@ -12246,6 +12370,7 @@ mod source_tests {
                         content: "A".into(),
                     },
                 ],
+                provenance: None,
             },
             ReviewDiffHunk {
                 old_start: 3,
@@ -12266,12 +12391,94 @@ mod source_tests {
                         content: "C".into(),
                     },
                 ],
+                provenance: None,
             },
         ];
         let with_both = apply_hunks_except(baseline, &hunks, usize::MAX).unwrap();
         assert_eq!(with_both, "A\nb\nC\n");
         let skip_first = apply_hunks_except(baseline, &hunks, 0).unwrap();
         assert_eq!(skip_first, "a\nb\nC\n");
+    }
+
+    #[test]
+    fn review_hunk_provenance_maps_context_hunks_onto_sealed_lines() {
+        use medousa_forge::provenance::{
+            AttributionMethod, EditAuthor, FileProvenance, LineAttribution, ProvenanceSource,
+            SealedProvenance,
+        };
+        let sealed = SealedProvenance {
+            schema_version: 1,
+            sources: vec![ProvenanceSource {
+                author: EditAuthor {
+                    session_id: "session-a".into(),
+                    turn_id: "7".into(),
+                    tool_call_id: "call-1".into(),
+                    tool: "cognition_store_write".into(),
+                },
+                attempt_id: "attempt-1".into(),
+                recorded_at: chrono::Utc::now(),
+            }],
+            files: vec![FileProvenance {
+                path: "src/lib.rs".into(),
+                method: AttributionMethod::Replay,
+                added: vec![
+                    LineAttribution { start: 2, end: 2, source: Some(0) },
+                    LineAttribution { start: 4, end: 4, source: None },
+                ],
+                deleted: vec![LineAttribution { start: 2, end: 2, source: Some(0) }],
+                hunks: Vec::new(),
+            }],
+            rejected_records: 0,
+            truncated: false,
+        };
+        let line = |kind: &str, old_line, new_line| ReviewDiffLine {
+            kind: kind.into(),
+            old_line,
+            new_line,
+            content: String::new(),
+        };
+        let hunk = |lines| ReviewDiffHunk {
+            old_start: 1,
+            old_count: 3,
+            new_start: 1,
+            new_count: 4,
+            lines,
+            provenance: None,
+        };
+        let attributed = review_hunk_provenance(
+            &sealed,
+            "src/lib.rs",
+            &hunk(vec![
+                line("context", Some(1), Some(1)),
+                line("deletion", Some(2), None),
+                line("addition", None, Some(2)),
+                line("context", Some(3), Some(3)),
+            ]),
+        );
+        let json = serde_json::to_value(&attributed).unwrap();
+        assert_eq!(json["status"], "attributed");
+        assert_eq!(json["turn_id"], "7");
+        assert_eq!(json["tool_call_id"], "call-1");
+        assert_eq!(json["unknown_lines"], 0);
+        let partial = review_hunk_provenance(
+            &sealed,
+            "src/lib.rs",
+            &hunk(vec![
+                line("addition", None, Some(2)),
+                line("addition", None, Some(4)),
+            ]),
+        );
+        let json = serde_json::to_value(&partial).unwrap();
+        assert_eq!(json["status"], "partial");
+        assert_eq!(json["unknown_lines"], 1);
+        let unknown = serde_json::to_value(review_hunk_provenance(
+            &sealed,
+            "src/other.rs",
+            &hunk(vec![line("addition", None, Some(1))]),
+        ))
+        .unwrap();
+        assert_eq!(unknown["status"], "unknown");
+        assert!(unknown.get("turn_id").is_none());
     }
 
     #[test]

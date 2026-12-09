@@ -1,9 +1,9 @@
-//! A bounded, capability-confined registry of scope and intent. Native content,
+//! A capability-confined registry of scope and intent. Native content,
 //! execution, grants, scheduling, and delivery remain owned by their adapters.
 //!
 //! Call synchronous methods through the daemon's ForgeExecutionService. Each
 //! mutation uses a cross-process writer lock, revision check, and atomic synced
-//! snapshot; a command receipt and its effects are published together.
+//! database transaction. A command receipt and its effects commit together.
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -40,6 +40,7 @@ mod events;
 mod provider_chains;
 mod provider_dispatch;
 mod providers;
+mod storage;
 pub use coordinator::{COORDINATOR_ACTOR, CoordinatorInbox, CoordinatorInboxPage};
 pub use coordinator_wakes::{coordinator_session, coordinator_turn_id};
 use medousa_types::work_coordinator::WorkCoordinatorWakeRecord;
@@ -50,9 +51,12 @@ pub use provider_dispatch::PROVIDER_DISPATCH_ACTOR;
 #[cfg(test)]
 mod tests;
 
+// Compatibility bound for the v1 import and small v2 discovery header.
+const LEGACY_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+/// Byte budget for adapter snapshots and transport. Independent of registry storage.
 pub const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub const MAX_COMMAND_BYTES: usize = 32 * 1024;
-const MAX_RECORDS: usize = 4096;
+const MAX_CHARGED_UNITS: usize = 4096;
 const MAX_SCOPE_MEMBERS: usize = 128;
 const SCHEMA_VERSION: u16 = 1;
 
@@ -61,6 +65,7 @@ type Result<T> = std::result::Result<T, PersistenceError>;
 #[derive(Clone)]
 pub struct WorkGraphStore {
     transaction: FileTransaction,
+    databases: storage::DatabaseCache,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,12 +87,18 @@ struct Snapshot {
     provider_dispatches: BTreeMap<String, WorkProviderDispatchRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     coordinator_wakes: BTreeMap<String, WorkCoordinatorWakeRecord>,
+    // Filled only while importing or reading a v1 snapshot.
     commands: BTreeMap<String, CommittedCommand>,
+    #[serde(skip)]
+    journal: Option<storage::Journal>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommittedCommand {
+    /// Actual parent revision when an owner decision spanned unrelated commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted_revision: Option<u64>,
     digest: String,
     receipt: WorkGraphReceipt,
     command: WorkGraphCommand,
@@ -138,6 +149,30 @@ fn text(value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
+/// Blocker wording drifts between turns. Compare content words, ignoring
+/// identifiers, counts and filler, so a rephrased blocker keeps its audit.
+fn same_blocker(prior: &str, next: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "still", "again", "can", "cannot", "not",
+        "from", "into", "are", "was", "has", "have", "been", "because", "until", "while",
+    ];
+    let words = |text: &str| -> std::collections::BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.len() >= 3 && !w.chars().any(|c| c.is_ascii_digit()))
+            .filter(|w| !FILLER.contains(&w.as_str()))
+            .collect()
+    };
+    let (a, b) = (words(prior), words(next));
+    if a.is_empty() || b.is_empty() {
+        return prior.trim().eq_ignore_ascii_case(next.trim());
+    }
+    let shared = a.intersection(&b).count();
+    let smaller = a.len().min(b.len());
+    // Similar overall, or one reason fully restates the other with more detail.
+    shared * 2 >= a.union(&b).count() || (smaller >= 2 && shared == smaller)
+}
+
 fn reference_key(reference: &ResourceRef) -> Result<String> {
     identifier(&reference.id)?;
     digest(&("medousa-resource-v1", reference))
@@ -154,6 +189,7 @@ fn work_reference(domain: &UserDomainRef, id: &str) -> ResourceRef {
 impl WorkGraphStore {
     pub fn open(root: &Path) -> Result<Self> {
         Ok(Self {
+            databases: Default::default(),
             transaction: FileTransaction::new(Arc::new(StoreRoot::open_or_create_nofollow(root)?)),
         })
     }
@@ -161,6 +197,7 @@ impl WorkGraphStore {
     /// Fault injection shares the same publication boundaries as production.
     pub fn with_faults(root: &Path, faults: Arc<dyn TransactionFaults>) -> Result<Self> {
         Ok(Self {
+            databases: Default::default(),
             transaction: FileTransaction::with_faults(
                 Arc::new(StoreRoot::open_or_create_nofollow(root)?),
                 faults,
@@ -179,32 +216,31 @@ impl WorkGraphStore {
     }
 
     fn load(&self, domain: &UserDomainRef) -> Result<Snapshot> {
+        self.read_state(domain, true)
+    }
+
+    /// Header-only v2 reads keep the MVCC transaction for indexed lookups.
+    fn read_state(&self, domain: &UserDomainRef, all_rows: bool) -> Result<Snapshot> {
         let bytes = match self
             .transaction
             .root()
-            .read_limited(&Self::path(domain, "json")?, MAX_SNAPSHOT_BYTES as u64)
+            .read_limited(&Self::path(domain, "json")?, LEGACY_SNAPSHOT_BYTES)
         {
             Ok(bytes) => bytes,
             Err(StoreRootError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                return Ok(Snapshot {
-                    schema_version: SCHEMA_VERSION,
-                    domain: domain.clone(),
-                    revision: 0,
-                    resources: BTreeMap::new(),
-                    relationships: BTreeMap::new(),
-                    work_units: BTreeMap::new(),
-                    reservations: BTreeMap::new(),
-                    subscriptions: BTreeMap::new(),
-                    provider_requests: BTreeMap::new(),
-                    provider_dispatches: BTreeMap::new(),
-                    coordinator_wakes: BTreeMap::new(),
-                    commands: BTreeMap::new(),
-                });
+                return self.unpublished_domain(domain);
             }
             Err(e) => return Err(e.into()),
         };
+        let header: storage::Header = storage::decode(&bytes)?;
+        if header.domain != *domain {
+            return Err(storage::corrupt("work graph domain mismatch"));
+        }
+        if header.schema_version == storage::VERSION {
+            return self.load_database(domain, all_rows);
+        }
         let mut snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| {
             error(
                 PersistenceErrorKind::Corruption,
@@ -254,6 +290,18 @@ impl WorkGraphStore {
         provenance: RecordProvenance,
         check: impl FnOnce(&WorkGraphMutation) -> Result<()>,
     ) -> Result<WorkGraphReceipt> {
+        self.apply_checked_from_turn(domain, command, provenance, None, check)
+    }
+
+    /// Only the host supplies the admitted execution identity used to count blocker audits.
+    pub fn apply_checked_from_turn(
+        &self,
+        domain: &UserDomainRef,
+        command: WorkGraphCommand,
+        provenance: RecordProvenance,
+        turn: Option<&str>,
+        check: impl FnOnce(&WorkGraphMutation) -> Result<()>,
+    ) -> Result<WorkGraphReceipt> {
         identifier(&command.command_id)?;
         identifier(&provenance.actor_id)?;
         if provenance.evidence.len() > MAX_SCOPE_MEMBERS {
@@ -285,8 +333,14 @@ impl WorkGraphStore {
                 format!("work graph writer unavailable: {e}"),
             )
         })?;
-        let mut snapshot = self.load(domain)?;
-        if let Some(committed) = snapshot.commands.get(&command.command_id) {
+        // A resource observation only depends on the previous value of that
+        // identity. Full graph mutations use a consistent view of current rows.
+        let observation = match &command.mutation {
+            WorkGraphMutation::RecordResource { reference, .. } => Some(reference_key(reference)?),
+            _ => None,
+        };
+        let mut snapshot = self.read_state(domain, observation.is_none())?;
+        if let Some(committed) = snapshot.committed_command(&command.command_id)? {
             if committed.digest != request_digest {
                 return Err(error(
                     PersistenceErrorKind::Conflict,
@@ -302,7 +356,31 @@ impl WorkGraphStore {
             receipt.replayed = true;
             return Ok(receipt);
         }
-        if snapshot.revision != command.expected_revision {
+        // An owner deciding its own unit can commit across unrelated graph updates.
+        // Preserve the exact fence on the unit and every piece of cited evidence.
+        let unchanged_owner_decision = if let WorkGraphMutation::SetState {
+            work_unit_id,
+            evidence,
+            ..
+        } = &command.mutation
+            && turn.is_some()
+            && provenance.source == RecordSource::ModelInferred
+            && command.expected_revision < snapshot.revision
+            && snapshot
+                .work_units
+                .get(work_unit_id)
+                .is_some_and(|u| u.owner_turn.is_some() && u.revision <= command.expected_revision)
+        {
+            evidence.iter().all(|reference| {
+                reference_key(reference)
+                    .ok()
+                    .and_then(|key| snapshot.resources.get(&key))
+                    .is_some_and(|resource| resource.revision <= command.expected_revision)
+            })
+        } else {
+            false
+        };
+        if snapshot.revision != command.expected_revision && !unchanged_owner_decision {
             return Err(error(
                 PersistenceErrorKind::Conflict,
                 format!(
@@ -312,44 +390,118 @@ impl WorkGraphStore {
             ));
         }
         check(&command.mutation)?;
+        self.prepare_database(&mut snapshot)?;
+        if let Some(key) = observation
+            && let Some(row) = snapshot.indexed_row("resources", &key)?
+        {
+            snapshot.resources.insert(key, row);
+        }
         snapshot.revision = snapshot.revision.checked_add(1).ok_or_else(|| {
             error(
                 PersistenceErrorKind::Overloaded,
                 "work graph revision exhausted",
             )
         })?;
-        snapshot.mutate(command.mutation.clone(), provenance.clone())?;
+        snapshot.mutate(command.mutation.clone(), provenance.clone(), turn)?;
         let receipt = WorkGraphReceipt {
             command_id: command.command_id.clone(),
             revision: snapshot.revision,
             committed_at: Utc::now(),
             replayed: false,
         };
-        snapshot.commands.insert(
-            command.command_id.clone(),
-            CommittedCommand {
-                digest: request_digest,
-                receipt: receipt.clone(),
-                command,
-                provenance,
-            },
-        );
+        let entry = CommittedCommand {
+            admitted_revision: unchanged_owner_decision.then_some(receipt.revision - 1),
+            digest: request_digest,
+            receipt: receipt.clone(),
+            command,
+            provenance,
+        };
         snapshot.validate()?;
-        let bytes = serde_json::to_vec(&snapshot)
-            .map_err(|e| error(PersistenceErrorKind::Serialization, e.to_string()))?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err(error(
-                PersistenceErrorKind::Overloaded,
-                "domain registry is full; no records or replay receipts were discarded",
-            ));
-        }
-        self.transaction
-            .replace_snapshot_json(&Self::path(domain, "json")?, &snapshot)?;
+        self.commit_record(&snapshot, &entry)?;
         Ok(receipt)
     }
 
+    pub fn assistant_members_ready(&self, domain: &UserDomainRef, id: &str) -> Result<bool> {
+        let snapshot = self.load(domain)?;
+        let unit = snapshot
+            .work_units
+            .get(id)
+            .ok_or_else(|| invalid("unknown work unit"))?;
+        let mut ready = true;
+        for member in unit.scope.children.iter().chain(&unit.scope.depends_on) {
+            let child = snapshot
+                .work_units
+                .get(member)
+                .ok_or_else(|| invalid("missing work member"))?;
+            if matches!(
+                child.state,
+                WorkUnitState::Failed | WorkUnitState::Cancelled | WorkUnitState::NeedsAttention
+            ) {
+                return Ok(true); // the owning Assistant must reconcile the dependency
+            }
+            if !snapshot.member_ready(&unit.scope, member, Utc::now())? {
+                ready = false;
+            }
+        }
+        Ok(ready)
+    }
+    /// Active responsibilities owned by the exact chat, most recently updated first.
+    pub fn active_assistant_units(
+        &self,
+        domain: &UserDomainRef,
+        session: &medousa_types::SessionId,
+        limit: usize,
+    ) -> Result<Vec<WorkUnit>> {
+        let mut units: Vec<_> = self
+            .load(domain)?
+            .work_units
+            .into_values()
+            .filter(|unit| {
+                unit.owner_turn.is_some()
+                    && unit.origin.as_ref().is_some_and(|s| {
+                        s.authority_id == domain.authority_id && &s.session_id == session
+                    })
+                    && matches!(
+                        unit.state,
+                        WorkUnitState::Active | WorkUnitState::Waiting | WorkUnitState::Accepted
+                    )
+            })
+            .collect();
+        units.sort_by_key(|u| std::cmp::Reverse(u.updated_at));
+        units.truncate(limit);
+        Ok(units)
+    }
+
+    /// Match the exact accepted human request, never an unrelated active chat goal.
+    pub fn assistant_unit_for_turn(
+        &self,
+        domain: &UserDomainRef,
+        origin: &medousa_types::SessionRef,
+        turn: &str,
+    ) -> Result<Option<String>> {
+        let snapshot = self.load(domain)?;
+        let mut matching = snapshot.work_units.values().filter(|unit| {
+            unit.origin.as_ref() == Some(origin)
+                && unit.owner_turn.as_deref() == Some(turn)
+                && !unit.state.is_terminal()
+        });
+        let id = matching.next().map(|unit| unit.work_unit_id.clone());
+        if matching.next().is_some() {
+            return Err(invalid(
+                "multiple outcomes for this request; select the intended work_unit_id",
+            ));
+        }
+        Ok(id)
+    }
     pub fn work_unit(&self, domain: &UserDomainRef, id: &str) -> Result<WorkUnit> {
-        self.inspect_work_unit(domain, id).map(|(unit, _, _)| unit)
+        identifier(id)?;
+        let state = self.read_state(domain, false)?;
+        let row = if state.journal.is_some() {
+            state.indexed_row("work_units", id)?
+        } else {
+            state.work_units.get(id).cloned()
+        };
+        row.ok_or_else(|| invalid("work unit is not recorded in this domain"))
     }
 
     pub fn peer_coordination_scope_digest(
@@ -389,7 +541,7 @@ impl WorkGraphStore {
         domain: &UserDomainRef,
         id: &str,
         scope_revision: u64,
-        scope_digest: &str,
+        _observed_scope_digest: &str,
     ) -> Result<std::fs::File> {
         let lock = self
             .transaction
@@ -402,11 +554,8 @@ impl WorkGraphStore {
             )
         })?;
         self.admit_peer_coordination(domain, id, scope_revision)?;
-        if self.peer_coordination_scope_digest(domain, id)? != scope_digest {
-            return Err(invalid(
-                "work resource revisions changed during registration",
-            ));
-        }
+        // The registration still owns this scope. Resource versions are observations
+        // for the stage context and may have advanced since the plan was prepared.
         Ok(lock)
     }
 
@@ -488,7 +637,7 @@ impl WorkGraphStore {
         if let Some(anchor) = &query.anchor {
             reference_key(anchor)?;
         }
-        let snapshot = self.load(domain)?;
+        let snapshot = self.read_state(domain, false)?;
         let mut cursor_query = query.clone();
         cursor_query.cursor = None;
         let query_digest = digest(&(domain, cursor_query))?;
@@ -509,130 +658,7 @@ impl WorkGraphStore {
             }
             None => None,
         };
-        let mut rows: Vec<(String, WorkGraphItem)> = match query.collection {
-            WorkGraphCollection::Resources => snapshot
-                .resources
-                .iter()
-                .filter(|(_, r)| query.anchor.as_ref().is_none_or(|a| &r.reference == a))
-                .map(|(k, r)| (k.clone(), WorkGraphItem::Resource(r.clone())))
-                .collect(),
-            WorkGraphCollection::Relationships => snapshot
-                .relationships
-                .iter()
-                .filter(|(_, r)| {
-                    query.anchor.as_ref().is_none_or(|a| match query.direction {
-                        RelationshipDirection::Incoming => &r.to == a,
-                        RelationshipDirection::Outgoing => &r.from == a,
-                        RelationshipDirection::Both => &r.from == a || &r.to == a,
-                    })
-                })
-                .map(|(k, r)| (k.clone(), WorkGraphItem::Relationship(r.clone())))
-                .collect(),
-            WorkGraphCollection::WorkUnits => snapshot
-                .work_units
-                .iter()
-                .filter(|(_, unit)| {
-                    query.anchor.as_ref().is_none_or(|a| {
-                        unit.scope.resources.contains(a)
-                            || &work_reference(domain, &unit.work_unit_id) == a
-                            || (a.authority_id == domain.authority_id
-                                && a.kind == ResourceKind::Session
-                                && unit.conversations.iter().any(|session| {
-                                    session.authority_id == a.authority_id
-                                        && session.session_id.as_str() == a.id
-                                }))
-                            || (a.authority_id == domain.authority_id
-                                && a.kind == ResourceKind::WorkUnit
-                                && (unit.scope.children.contains(&a.id)
-                                    || unit.scope.depends_on.contains(&a.id)))
-                    })
-                })
-                .map(|(k, r)| (k.clone(), WorkGraphItem::WorkUnit(r.clone())))
-                .collect(),
-            WorkGraphCollection::Events => {
-                if query.anchor.is_some() {
-                    return Err(invalid(
-                        "event history is domain-scoped; anchor is not supported",
-                    ));
-                }
-                let mut events: Vec<_> = snapshot
-                    .commands
-                    .values()
-                    .map(|c| {
-                        (
-                            format!("{:020}", c.receipt.revision),
-                            WorkGraphItem::Event(WorkGraphEvent {
-                                command: c.command.clone(),
-                                provenance: c.provenance.clone(),
-                                receipt: c.receipt.clone(),
-                            }),
-                        )
-                    })
-                    .collect();
-                events.sort_by(|a, b| a.0.cmp(&b.0));
-                events
-            }
-            WorkGraphCollection::BudgetReservations => snapshot
-                .reservations
-                .iter()
-                .filter(|(_, reservation)| {
-                    query.anchor.as_ref().is_none_or(|anchor| {
-                        &reservation.execution == anchor
-                            || (anchor.authority_id == domain.authority_id
-                                && anchor.kind == ResourceKind::WorkUnit
-                                && reservation.charged_units.contains(&anchor.id))
-                    })
-                })
-                .map(|(id, reservation)| {
-                    (
-                        id.clone(),
-                        WorkGraphItem::BudgetReservation(reservation.clone()),
-                    )
-                })
-                .collect(),
-            WorkGraphCollection::ProviderRequests => snapshot
-                .provider_requests
-                .iter()
-                .filter(|(_, record)| {
-                    query.anchor.as_ref().is_none_or(|anchor| {
-                        anchor == &work_reference(domain, &record.request.input.work_unit_id)
-                    })
-                })
-                .map(|(id, record)| (id.clone(), WorkGraphItem::ProviderRequest(record.clone())))
-                .collect(),
-            WorkGraphCollection::ProviderDispatches => snapshot
-                .provider_dispatches
-                .iter()
-                .filter(|(_, record)| {
-                    query.anchor.as_ref().is_none_or(|anchor| {
-                        anchor == &work_reference(domain, &record.dispatch.input.work_unit_id)
-                    })
-                })
-                .map(|(id, record)| (id.clone(), WorkGraphItem::ProviderDispatch(record.clone())))
-                .collect(),
-            WorkGraphCollection::CoordinatorWakes => snapshot
-                .coordinator_wakes
-                .iter()
-                .filter(|(_, record)| {
-                    query.anchor.as_ref().is_none_or(|anchor| {
-                        anchor == &work_reference(domain, &record.wake.input.work_unit_id)
-                    })
-                })
-                .map(|(id, record)| (id.clone(), WorkGraphItem::CoordinatorWake(record.clone())))
-                .collect(),
-            WorkGraphCollection::Subscriptions => snapshot
-                .subscriptions
-                .iter()
-                .filter(|(_, subscription)| {
-                    query.anchor.as_ref().is_none_or(|anchor| {
-                        anchor == &work_reference(domain, &subscription.input.work_unit_id)
-                            || subscription.input.resources.contains(anchor)
-                    })
-                })
-                .map(|(id, record)| (id.clone(), WorkGraphItem::Subscription(record.clone())))
-                .collect(),
-        };
-        rows.retain(|(k, _)| after.as_ref().is_none_or(|a| k > a));
+        let mut rows = snapshot.query_page(&query, after.as_deref(), limit + 1)?;
         let has_more = rows.len() > limit;
         rows.truncate(limit);
         let next_cursor = if has_more {
@@ -660,6 +686,24 @@ impl WorkGraphStore {
 }
 
 impl Snapshot {
+    fn empty(domain: &UserDomainRef) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            domain: domain.clone(),
+            revision: 0,
+            resources: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            work_units: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+            provider_requests: BTreeMap::new(),
+            provider_dispatches: BTreeMap::new(),
+            coordinator_wakes: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            journal: None,
+        }
+    }
+
     fn require_resource(&self, reference: &ResourceRef, live: bool) -> Result<()> {
         let record = self
             .resources
@@ -794,7 +838,12 @@ impl Snapshot {
         }
     }
 
-    fn mutate(&mut self, mutation: WorkGraphMutation, provenance: RecordProvenance) -> Result<()> {
+    fn mutate(
+        &mut self,
+        mutation: WorkGraphMutation,
+        provenance: RecordProvenance,
+        turn: Option<&str>,
+    ) -> Result<()> {
         let now = Utc::now();
         match mutation {
             WorkGraphMutation::RegisterCoordinatorWake { wake } => {
@@ -953,6 +1002,7 @@ impl Snapshot {
                 );
             }
             WorkGraphMutation::AcceptWork {
+                owner_turn,
                 work_unit_id,
                 intent,
                 kind,
@@ -993,6 +1043,8 @@ impl Snapshot {
                     work_unit_id.clone(),
                     WorkUnit {
                         work_unit_id: work_unit_id.clone(),
+                        owner_turn,
+                        assignments: vec![],
                         intent,
                         kind,
                         scope,
@@ -1001,6 +1053,7 @@ impl Snapshot {
                         completion_condition,
                         state: WorkUnitState::Accepted,
                         state_reason: None,
+                        blocker_audit: None,
                         state_evidence: vec![],
                         contact,
                         conversations: origin.iter().cloned().collect(),
@@ -1014,6 +1067,65 @@ impl Snapshot {
                 );
                 self.extend_budget_charges(&work_unit_id)?;
             }
+            WorkGraphMutation::BindAssignment {
+                work_unit_id,
+                origin,
+                owner_turn,
+                assignment,
+                intent,
+            } => {
+                if provenance.source != RecordSource::SystemEvent
+                    || assignment.channel.authority_id != self.domain.authority_id
+                {
+                    return Err(invalid(
+                        "handoff requires a native assignment in this workshop",
+                    ));
+                }
+                identifier(&owner_turn)?;
+                identifier(&assignment.assignment_id)?;
+                self.validate_session(&origin)?;
+                if !self.work_units.contains_key(&work_unit_id) {
+                    self.mutate(WorkGraphMutation::AcceptWork {
+                        owner_turn: None,
+                        work_unit_id: work_unit_id.clone(),
+                        intent: intent.ok_or_else(|| invalid("requested work unit does not exist"))?,
+                        completion_condition: "The assigning Assistant has verified the full requested outcome against the original request and reconciled the assignments.".into(),
+                        kind: WorkUnitKind::Finite, scope: WorkScope::default(), budget: None,
+                        contact: WorkContactPreference::ReturnToOrigin, origin: Some(origin.clone()),
+                    }, provenance.clone(), turn)?;
+                }
+                if self
+                    .charged_ancestors(&work_unit_id)
+                    .iter()
+                    .any(|id| self.work_units[id].budget.is_some())
+                {
+                    return Err(invalid(
+                        "peer execution is unmetered; this work unit has an explicit budget",
+                    ));
+                }
+                let revision = self.revision;
+                let unit = self.active_unit(&work_unit_id)?;
+                if unit.origin.as_ref() != Some(&origin)
+                    || unit.kind != WorkUnitKind::Finite
+                    || unit.state == WorkUnitState::Paused
+                {
+                    return Err(invalid(
+                        "handoff requires this Assistant's open finite work unit",
+                    ));
+                }
+                if !unit.assignments.contains(&assignment) {
+                    if unit.assignments.len() >= MAX_SCOPE_MEMBERS {
+                        return Err(invalid("work unit assignment limit reached"));
+                    }
+                    unit.assignments.push(assignment);
+                }
+                unit.owner_turn.get_or_insert(owner_turn);
+                unit.state = WorkUnitState::Active;
+                unit.state_reason = None;
+                unit.blocker_audit = None;
+                unit.revision = revision;
+                unit.updated_at = now;
+            }
             WorkGraphMutation::SetScope {
                 work_unit_id,
                 scope,
@@ -1022,6 +1134,7 @@ impl Snapshot {
                 let revision = self.revision;
                 let unit = self.active_unit(&work_unit_id)?;
                 unit.scope = scope;
+                unit.blocker_audit = None;
                 unit.scope_revision = revision;
                 unit.readiness = None;
                 unit.revision = revision;
@@ -1050,19 +1163,8 @@ impl Snapshot {
                     return Err(invalid("accepted state is established by admission"));
                 }
                 if state == WorkUnitState::Satisfied {
-                    if provenance.source != RecordSource::SystemEvent
-                        && (self
-                            .provider_requests
-                            .values()
-                            .any(|record| record.request.input.work_unit_id == work_unit_id)
-                            || self
-                                .provider_dispatches
-                                .values()
-                                .any(|record| record.dispatch.input.work_unit_id == work_unit_id))
-                    {
-                        return Err(invalid(
-                            "provider work requires native outcome qualification; a model state claim cannot satisfy it",
-                        ));
+                    if provenance.source != RecordSource::SystemEvent {
+                        self.provider_completion_review(&work_unit_id, &evidence)?;
                     }
                     if self.budget_usage(&work_unit_id).concurrent_executions != 0 {
                         return Err(invalid("satisfaction requires settled execution custody"));
@@ -1111,7 +1213,36 @@ impl Snapshot {
                 }
                 let revision = self.revision;
                 let unit = self.active_unit(&work_unit_id)?;
-                unit.state = state;
+                unit.state = if unit.owner_turn.is_some()
+                    && state == WorkUnitState::NeedsAttention
+                    && provenance.source == RecordSource::ModelInferred
+                {
+                    let turn = turn.ok_or_else(|| {
+                        invalid("a blocker audit requires the assigning Assistant turn")
+                    })?;
+                    let prior = unit
+                        .blocker_audit
+                        .as_ref()
+                        .filter(|_| {
+                            unit.state_reason
+                                .as_deref()
+                                .is_some_and(|prior| same_blocker(prior, &reason))
+                        });
+                    let attempts =
+                        prior.map_or(1, |p| (p.attempts + u8::from(p.last_turn != turn)).min(3));
+                    unit.blocker_audit = Some(WorkBlockerAudit {
+                        attempts,
+                        last_turn: turn.to_owned(),
+                    });
+                    if attempts < 3 {
+                        WorkUnitState::Active
+                    } else {
+                        WorkUnitState::NeedsAttention
+                    }
+                } else {
+                    unit.blocker_audit = None;
+                    state
+                };
                 unit.readiness = None;
                 unit.state_reason = Some(reason);
                 unit.state_evidence = evidence;
@@ -1278,28 +1409,9 @@ impl Snapshot {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.commands.len() as u64 != self.revision {
+        if self.journal.is_none() && self.commands.len() as u64 != self.revision {
             return Err(invalid(
                 "work graph revision does not match committed history",
-            ));
-        }
-        if [
-            self.resources.len(),
-            self.relationships.len(),
-            self.work_units.len(),
-            self.reservations.len(),
-            self.subscriptions.len(),
-            self.provider_requests.len(),
-            self.provider_dispatches.len(),
-            self.coordinator_wakes.len(),
-            self.commands.len(),
-        ]
-        .iter()
-        .any(|n| *n > MAX_RECORDS)
-        {
-            return Err(error(
-                PersistenceErrorKind::Overloaded,
-                "domain record capacity reached",
             ));
         }
         for (key, resource) in &self.resources {
@@ -1416,11 +1528,20 @@ impl Snapshot {
             return Err(invalid("work composition or dependency cycle"));
         }
         for (id, command) in &self.commands {
+            let expected = command.command.expected_revision;
+            if let Some(admitted) = command.admitted_revision
+                && (admitted <= expected
+                    || command.provenance.source != RecordSource::ModelInferred
+                    || !matches!(&command.command.mutation, WorkGraphMutation::SetState { work_unit_id, .. }
+                        if self.work_units.get(work_unit_id).is_some_and(|u| u.owner_turn.is_some())))
+            {
+                return Err(invalid("invalid owner decision revision"));
+            }
             if id != &command.receipt.command_id
                 || id != &command.command.command_id
                 || command.receipt.revision == 0
                 || command.receipt.revision > self.revision
-                || command.command.expected_revision.checked_add(1)
+                || command.admitted_revision.unwrap_or(expected).checked_add(1)
                     != Some(command.receipt.revision)
                 || command.receipt.replayed
                 || command.digest != digest(&(&command.command, &command.provenance))?

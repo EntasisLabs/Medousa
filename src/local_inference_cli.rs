@@ -10,9 +10,9 @@ use medousa_types::{
     LocalModelsResponse, ModelDownloadProgress,
 };
 
-use crate::DEFAULT_MEDOUSA_LOCAL_BASE_URL;
-use crate::daemon_api::resolve_daemon_url;
-use crate::local_inference::DEFAULT_LOCAL_ENGINE_BIND;
+use medousa_types::daemon_api::resolve_daemon_url;
+use medousa_types::llm_defaults::DEFAULT_MEDOUSA_LOCAL_BASE_URL;
+use medousa_types::local::DEFAULT_LOCAL_ENGINE_BIND;
 
 fn local_models_client(daemon_url: &str) -> BlockingLocalModelsClient {
     BlockingLocalModelsClient::new(daemon_url.trim_end_matches('/'))
@@ -374,7 +374,7 @@ pub fn print_doctor_local_inference(daemon_url: &str, daemon_healthy: bool, verb
                 "embedded_inference={} ram_gb={:.1}",
                 if hardware.engine_available {
                     "available"
-                } else if crate::local_inference::medousa_local_binary_available() {
+                } else if medousa_host::medousa_local_binary_available() {
                     "package_not_running"
                 } else {
                     "not_installed"

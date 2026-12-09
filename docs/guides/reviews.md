@@ -81,7 +81,10 @@ For a local workshop, install **GitHub reviews** in **Settings → Packages**.
 For a remote workshop, install the package on that daemon's machine with
 `medousa pull review-github`.
 
-Open **Settings → Accounts** and choose **Sign in with GitHub**. Medousa opens
+Open **Settings → Accounts**. In Medousa-Native, expand the **GitHub** card,
+then choose **Sign in with GitHub** or **Add account**. The card is there even
+before the package is installed: on a local workshop **Set up GitHub** installs
+**GitHub reviews**, then the same card offers sign-in. Medousa opens
 your browser and shows a short authorization code. Enter that code on GitHub and
 approve access. Medousa finishes connecting automatically. The connected
 account is selected for reviews automatically. With several saved accounts, use

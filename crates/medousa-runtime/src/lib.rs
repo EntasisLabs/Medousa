@@ -8,19 +8,24 @@
 pub mod budget;
 pub mod checkpoint;
 pub mod completion_fsm;
+pub mod context;
+pub mod context_hud;
 pub mod credentialed_ai;
 pub mod execution_boundary;
 pub mod execution_policy;
 pub mod inference_usage;
+pub mod inference_window;
 pub mod loop_gate;
 pub mod loop_state;
 pub mod perception;
 pub mod ports;
+pub mod request_context;
 pub mod system_one;
 pub mod tool_loop;
 pub mod turn_context;
 pub mod turn_control;
 pub mod turn_presentation;
+pub mod windowed_client;
 pub mod work_environment;
 
 /// Maximum user prompt admitted to one foreground production turn.

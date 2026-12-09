@@ -417,3 +417,37 @@ fn fix_round_registration_rejects_reused_native_assignments_and_unbounded_intent
             .unwrap()
     );
 }
+
+#[test]
+fn sidebar_links_exact_owner_runtime_and_child_after_return() {
+    use medousa_types::work_handoff::PeerHandoffState;
+    let (_dir, store, _, requests) = fixture();
+    let request = &requests[0];
+    let authority = &request.owner_session.authority_id;
+    let ids = std::collections::HashSet::from([request.owner_session.session_id.to_string()]);
+    assert!(
+        store
+            .sidebar_bindings("owner", authority, "runtime", &ids)
+            .unwrap()
+            .is_empty()
+    );
+    complete(&store, request, "returned".into());
+    let rows = store
+        .sidebar_bindings("owner", authority, "runtime", &ids)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, PeerHandoffState::AwaitingSenderReview);
+    assert_eq!(rows[0].binding.execution_session, request.execution_session);
+    assert!(
+        store
+            .sidebar_bindings("other", authority, "runtime", &ids)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .sidebar_bindings("owner", authority, "different", &ids)
+            .unwrap()
+            .is_empty()
+    );
+}

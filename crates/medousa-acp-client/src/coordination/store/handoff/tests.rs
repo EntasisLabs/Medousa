@@ -1,4 +1,5 @@
 use super::*;
+use medousa_types::work_unit::WorkContactPreference;
 use medousa_types::{ContextManifest, ConversationRangeSelection, ResolvedConversationRange};
 
 fn fixture(
@@ -16,6 +17,19 @@ fn fixture_with_admission(
     path: &std::path::Path,
     policy: PeerHandoffPolicy,
     admission: PeerHandoffAdmission,
+) -> (
+    CoordinationStore,
+    PeerHandoffRecord,
+    ExternalPeerAssignmentBinding,
+) {
+    fixture_with_route(path, policy, admission, None)
+}
+
+fn fixture_with_route(
+    path: &std::path::Path,
+    policy: PeerHandoffPolicy,
+    admission: PeerHandoffAdmission,
+    route: Option<NativeCoderRoute>,
 ) -> (
     CoordinationStore,
     PeerHandoffRecord,
@@ -85,6 +99,8 @@ fn fixture_with_admission(
     proposal.proposal_id = super::super::proposals::proposal_identity(&proposal).unwrap();
     store.record_proposal(&proposal).unwrap();
     let record = PeerHandoffRecord {
+        work_unit_id: None,
+        origin_turn: None,
         session_title: None,
         request: request.clone(),
         policy,
@@ -98,7 +114,9 @@ fn fixture_with_admission(
         sender_bot_id: None,
         expires_at: proposal.expires_at,
     };
-    store.record_handoff(&record).unwrap();
+    store
+        .record_handoff_snapshot(&record, false, route)
+        .unwrap();
     let binding = ExternalPeerAssignmentBinding {
         assignment_id: request.assignment_id.clone(),
         owner_principal_id: "owner".into(),
@@ -133,11 +151,55 @@ fn fixture_with_admission(
     (store, record, binding)
 }
 #[test]
+fn native_route_survives_reopen_and_conflicting_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let route = NativeCoderRoute {
+        provider: "openai-codex".into(),
+        model: "sol".into(),
+        response_depth_mode: "deep".into(),
+        reasoning_effort: "high".into(),
+        stage_routing: medousa_types::StageRoutingMatrix::default_for("openai-codex", "sol"),
+    };
+    let (_, record, _) = fixture_with_route(
+        root.path(),
+        PeerHandoffPolicy::default(),
+        PeerHandoffAdmission::Delegate,
+        Some(route.clone()),
+    );
+    let store = CoordinationStore::open(root.path()).unwrap();
+    assert!(
+        !store
+            .record_handoff_snapshot(&record, false, Some(route.clone()))
+            .unwrap()
+    );
+    let mut changed = route.clone();
+    changed.model = "different".into();
+    assert!(
+        store
+            .record_handoff_snapshot(&record, false, Some(changed))
+            .is_err()
+    );
+    let request = &record.request;
+    let saved = store
+        .handoff_with_route(&request.channel, &request.assignment_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, (record.clone(), Some(route)));
+    // An older daemon can still deserialize the unmodified public handoff.
+    let path = object_path(&request.channel, "handoff", &request.assignment_id).unwrap();
+    let legacy: PeerHandoffRecord = store.read(&path).unwrap();
+    assert_eq!(legacy, record);
+}
+
+#[test]
 fn aged_proposal_handoff_callbacks_use_the_fresh_approved_execution_window() {
     let root = tempfile::tempdir().unwrap();
     let (store, record, binding) = fixture_with_admission(
         root.path(),
-        PeerHandoffPolicy::default(),
+        PeerHandoffPolicy {
+            wake_on_accepted: true,
+            ..Default::default()
+        },
         PeerHandoffAdmission::Propose,
     );
     assert!(record.expires_at < chrono::Utc::now());
@@ -341,11 +403,23 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
         .unwrap()
         .unwrap();
     assert_eq!(view.state, PeerHandoffState::AwaitingSenderReview);
+    let assignment_status = || {
+        store
+            .assistant_assignment(&binding.channel.authority_id, &binding.assignment_id)
+            .unwrap()
+            .assignment
+            .status
+    };
+    assert_eq!(
+        assignment_status(),
+        medousa_types::assistant_assignment::AssistantAssignmentStatus::AwaitingReview
+    );
     assert_eq!(view.responsible_session, record.request.owner_session);
     let OwnerEventPayload::AssignmentTerminal { receipt, .. } = event.payload else {
         unreachable!()
     };
     let decision = PeerHandoffReview {
+        reviewed_at: None,
         receipt_id: receipt.receipt_id,
         verdict: PeerHandoffVerdict::Accept,
         reason: "Checked the result".into(),
@@ -391,9 +465,13 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
             .state,
         PeerHandoffState::Accepted
     );
+    assert_eq!(
+        assignment_status(),
+        medousa_types::assistant_assignment::AssistantAssignmentStatus::Completed
+    );
 }
 #[test]
-fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_independent() {
+fn legacy_transfer_keeps_the_sender_responsible_before_and_after_worker_admission() {
     let root = tempfile::tempdir().unwrap();
     let policy = PeerHandoffPolicy {
         responsibility: HandoffResponsibility::Transfer,
@@ -421,7 +499,7 @@ fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_indepen
             .unwrap()
             .unwrap()
             .responsible_session,
-        binding.execution_session
+        record.request.owner_session
     );
     terminal(&store, &binding);
     assert_eq!(
@@ -430,11 +508,11 @@ fn ownership_transfers_only_after_native_acceptance_and_callbacks_remain_indepen
             .unwrap()
             .unwrap()
             .state,
-        PeerHandoffState::Accepted
+        PeerHandoffState::AwaitingSenderReview
     );
 }
 #[test]
-fn silent_callbacks_are_internal_and_exact_attempts_reconcile_after_restart() {
+fn silent_handoffs_return_to_the_origin_and_reconcile_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let (store, record, binding) = fixture(
         root.path(),
@@ -447,7 +525,7 @@ fn silent_callbacks_are_internal_and_exact_attempts_reconcile_after_restart() {
     store.record_handoff_acceptance(&binding).unwrap();
     let event = terminal(&store, &binding);
     let session = CoordinationStore::handoff_wake_session(&record).unwrap();
-    assert_ne!(session, record.request.owner_session);
+    assert_eq!(session, record.request.owner_session);
     let lease = store.try_handoff_event_lease(&event).unwrap().unwrap();
     assert!(store.try_handoff_event_lease(&event).unwrap().is_none());
     let OwnerEventIntakeClaim::Started(attempt) =
@@ -506,7 +584,13 @@ fn silent_callbacks_are_internal_and_exact_attempts_reconcile_after_restart() {
 #[test]
 fn handoff_retry_cannot_change_review_policy_or_sender_and_revocation_blocks_wakes() {
     let root = tempfile::tempdir().unwrap();
-    let (store, record, binding) = fixture(root.path(), PeerHandoffPolicy::default());
+    let (store, record, binding) = fixture(
+        root.path(),
+        PeerHandoffPolicy {
+            wake_on_accepted: true,
+            ..Default::default()
+        },
+    );
     assert!(!store.record_handoff(&record).unwrap());
     let mut changed = record.clone();
     changed.policy.completion = HandoffCompletion::WorkerResult;
@@ -526,7 +610,13 @@ fn handoff_retry_cannot_change_review_policy_or_sender_and_revocation_blocks_wak
 #[test]
 fn only_definitively_rejected_attempts_can_retry_and_stale_turns_cannot_reenter() {
     let root = tempfile::tempdir().unwrap();
-    let (store, record, binding) = fixture(root.path(), PeerHandoffPolicy::default());
+    let (store, record, binding) = fixture(
+        root.path(),
+        PeerHandoffPolicy {
+            wake_on_accepted: true,
+            ..Default::default()
+        },
+    );
     store.record_peer(&binding).unwrap();
     store.record_handoff_acceptance(&binding).unwrap();
     let event = store.handoff_acceptance(&record).unwrap().unwrap();
@@ -578,6 +668,7 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
         panic!()
     };
     let mut review = PeerHandoffReview {
+        reviewed_at: None,
         receipt_id: receipt.receipt_id,
         verdict: PeerHandoffVerdict::ChangesRequested,
         reason: "Missing checks".into(),
@@ -606,6 +697,7 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
             .unwrap()
     );
     review.verdict = PeerHandoffVerdict::Accept;
+    review.reason = "Verified the revisions".into();
     assert!(
         store
             .review_handoff(
@@ -615,14 +707,41 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
                 "owner",
                 &review
             )
-            .is_err()
+            .unwrap()
     );
     let view = store
         .handoff_view(&binding.channel, &binding.assignment_id)
         .unwrap()
         .unwrap();
-    assert_eq!(view.state, PeerHandoffState::ChangesRequested);
-    assert_eq!(view.review.unwrap().turn_id, "first");
+    assert_eq!(view.state, PeerHandoffState::Accepted);
+    assert_eq!(view.review.unwrap().turn_id, "retry");
+    let events = store
+        .assistant_assignment_events(
+            &binding.channel.authority_id,
+            &binding.assignment_id,
+            10,
+            None,
+        )
+        .unwrap();
+    use medousa_types::assistant_assignment::AssistantAssignmentStatus as Status;
+    let returned = events
+        .iter()
+        .find(|event| event.native_sequence == 2)
+        .unwrap();
+    assert_eq!(returned.status, Status::AwaitingReview);
+    let reviewed: Vec<_> = events
+        .iter()
+        .filter(|event| event.native_sequence > 2)
+        .map(|event| (event.status, event.actor_id.as_str()))
+        .collect();
+    let sender = record.request.owner_session.session_id.as_str();
+    assert_eq!(
+        reviewed,
+        [
+            (Status::ChangesRequested, sender),
+            (Status::Completed, sender)
+        ]
+    );
 }
 
 #[test]

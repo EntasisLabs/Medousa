@@ -51,3 +51,21 @@ keeping the selected memory.
 
 The reader interprets the saved record for display without changing the memory.
 Records it cannot interpret retain their summary and original-record view.
+
+## Context during long runs
+
+Medousa keeps the selected conversation history stable while tools run. When
+you use ChatGPT sign-in, Medousa uses the model’s reported input usage to budget
+the next step. Fresh notes, instructions, and tool results still count toward it.
+
+During long Coder runs, Medousa can archive older completed tool exchanges and
+give the model a reference to the details. Recent results and errors stay
+available. If the next step still exceeds the input budget, Medousa tries again
+with fewer older chat exchanges. It can then keep working in the same turn,
+with the results of tools it already ran.
+
+If the required material still exceeds the budget, Medousa saves a checkpoint
+when storage is available. Send **continue** in the same chat to pick up the
+work. If the workspace changed in the meantime, Coder checks its current state
+before proceeding. If checkpoint storage is unavailable, the run reports an
+explicit context error.

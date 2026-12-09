@@ -294,6 +294,11 @@ export const loadCodeSourceEditor = catalogLoader(
   "editor",
   () => import("$lib/components/work/CodeSourceEditor.svelte"),
 );
+export const loadFolderEditor = catalogLoader(
+  "code-work",
+  "folders",
+  () => import("$lib/components/code/FolderEditor.svelte"),
+);
 export const loadLmeScriptEditor = () =>
   import("$lib/components/lme/LmeScriptEditor.svelte");
 export const loadLmeAgentEditor = () =>

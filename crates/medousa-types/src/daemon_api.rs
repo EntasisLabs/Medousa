@@ -344,9 +344,11 @@ pub struct EnqueueResponse {
     pub accepted_at_utc: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct SessionHistoryListRequest {
+    /// Include operator-scoped session context and live activity.
+    pub include_sidebar: Option<bool>,
     pub limit: Option<usize>,
     /// When `false`, omit verification trust fields from each session row (smaller payloads).
     pub include_verification: Option<bool>,
@@ -1277,7 +1279,24 @@ pub struct ArtifactCommandRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct VerificationRunRecord {
+    pub verification_id: String,
+    pub session_id: String,
+    pub pack_id: String,
+    pub artifact_id: String,
+    pub selector: String,
+    pub source: String,
+    pub is_verified: bool,
+    pub confidence_score: f32,
+    pub created_at_utc: DateTime<Utc>,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ArtifactCommandResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifications: Vec<VerificationRunRecord>,
     pub selected_context_pack_query: Option<String>,
     pub rendered_output: String,
 }
@@ -2123,6 +2142,9 @@ pub struct ContextUsageLayer {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ContextUsageReport {
+    /// Derived from the same compiled request and authoritative work state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud: Option<crate::context_hud::UserContextProjection>,
     pub layers: Vec<ContextUsageLayer>,
     pub total_tokens_estimate: u32,
     pub total_chars: u32,
@@ -3062,6 +3084,15 @@ impl Default for VaultWriteRequest {
             auto_workshop_tags: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct VaultMoveRequest {
+    /// Stable daemon vault identity, not the mutable active-root selection.
+    pub root_id: String,
+    pub from_path: String,
+    pub to_path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

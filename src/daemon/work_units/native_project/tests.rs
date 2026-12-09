@@ -118,6 +118,7 @@ fn pin(fx: &Fixture, r: &ResourceRecord) {
     mutate(
         fx,
         WorkGraphMutation::AcceptWork {
+            owner_turn: None,
             work_unit_id: "maintenance".into(),
             intent: "Keep metadata current".into(),
             kind: WorkUnitKind::Maintenance,

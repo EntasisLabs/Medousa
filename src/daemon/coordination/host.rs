@@ -1,6 +1,6 @@
 //! Daemon-composed terminal inbox recovery. Never launches or reattaches a peer
-//! process from a disk claim. Owner turns remain explicitly approved and may
-//! only prepare follow-up proposals; they cannot dispatch peer work.
+//! process from a disk claim. Assistant-owned work resumes in its originating
+//! chat with the current session authority.
 use super::{LocalPeerDispatcher, MAX_CONTEXT_BYTES, OwnerIntakeResult};
 use crate::{daemon::state::AppState, request_principal::RequestPrincipal};
 use anyhow::{Result, bail};
@@ -61,6 +61,7 @@ async fn run_host(host: Arc<LocalPeerDispatcher>, mut shutdown: watch::Receiver<
     let mut worker_keys = HashMap::new();
     let mut cursor: Option<String> = None;
     let mut work_cursor: Option<String> = None;
+    let mut review_cursor: Option<String> = None;
     let mut intake_cursor: Option<String> = None;
     let mut work_workers = tokio::task::JoinSet::new();
     let mut intake_workers = tokio::task::JoinSet::new();
@@ -72,7 +73,8 @@ async fn run_host(host: Arc<LocalPeerDispatcher>, mut shutdown: watch::Receiver<
         tokio::select! {
             changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } },
             _ = interval.tick() => { recover_work = true; },
-            _ = host.wake.notified() => { cursor = None; work_cursor = None; intake_cursor = None; recover_work = true; },
+            _ = host.wake.notified() => { recover_work = true; },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if intake_cursor.is_some() && intake_workers.is_empty() => { recover_work = true; },
             finished = work_workers.join_next(), if !work_workers.is_empty() => {
                 match finished {
                     Some(Ok(Err(error))) => tracing::warn!(%error, "work coordination retained for reconciliation"),
@@ -113,6 +115,24 @@ async fn run_host(host: Arc<LocalPeerDispatcher>, mut shutdown: watch::Receiver<
                     None => {},
                 }
             },
+        }
+        if recover_work && crate::daemon::work_units::local_work_unit_host().is_some() {
+            let after = review_cursor.clone();
+            match host.work_io(move |native, work, _| {
+                let authority = crate::workshop_authority::current().map_err(anyhow::Error::msg)?;
+                let page = native.pending_review_projections(after.as_deref(), 8)?;
+                for (_, assignment) in &page {
+                    if assignment.channel.authority_id == *authority
+                        && let Err(error) = native.project_handoff_review(&assignment.channel, &assignment.assignment_id, |record, review| work.publish_assignment_review(record, review))
+                    {
+                        tracing::warn!(%error, assignment = %assignment.assignment_id, "saved review awaiting Work Unit publication");
+                    }
+                }
+                Ok(page.last().filter(|_| page.len() == 8).map(|(cursor, _)| cursor.clone()))
+            }).await {
+                Ok(next) => review_cursor = next,
+                Err(error) => tracing::warn!(%error, "saved review recovery scan failed"),
+            }
         }
         if recover_work && work_workers.is_empty() {
             let native = host.store.clone();
@@ -156,6 +176,13 @@ async fn run_host(host: Arc<LocalPeerDispatcher>, mut shutdown: watch::Receiver<
                     intake_cursor = page.next_cursor;
                     // Two slots are reserved for each recovery family, so a
                     // backlog of native stages cannot starve provider callbacks.
+                    for (domain, id) in page.assistant_units {
+                        let host = host.clone();
+                        intake_workers.spawn(async move {
+                            host.resume_assistant_work(domain, id).await?;
+                            Ok(super::work::WorkCoordinationProgress::ProviderIntake)
+                        });
+                    }
                     for inbox in page.inboxes {
                         let host = host.clone();
                         intake_workers

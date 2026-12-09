@@ -1007,6 +1007,103 @@ mod tests {
         }
     }
 
+    fn approved_proposal(
+        store: &store::CoordinationStore,
+        request: &ExternalPeerAssignmentRequest,
+    ) -> medousa_types::coordination::PeerAssignmentProposal {
+        use medousa_types::coordination::*;
+        let mut proposal = PeerAssignmentProposal {
+            proposal_id: String::new(),
+            request: request.clone(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            continue_owner: false,
+        };
+        proposal.proposal_id = store::proposals::proposal_identity(&proposal).unwrap();
+        store.record_proposal(&proposal).unwrap();
+        store
+            .decide_proposal(
+                &request.channel,
+                &PeerProposalDecision {
+                    proposal_id: proposal.proposal_id.clone(),
+                    owner_principal_id: request.owner_principal_id.clone(),
+                    approved: true,
+                },
+            )
+            .unwrap();
+        proposal
+    }
+
+    #[test]
+    fn an_approval_that_can_no_longer_start_leaves_the_inbox() {
+        let (_temp, store, request) = persisted_fixture();
+        let proposal = approved_proposal(&store, &request);
+        let inbox = |store: &store::CoordinationStore| {
+            store
+                .proposal_inbox(&request.owner_principal_id, &request.owner_session, None)
+                .unwrap()
+                .len()
+        };
+        let now = chrono::Utc::now();
+        assert_eq!(inbox(&store), 1);
+        // The fixture's grant runs for an hour: lapsed only once it has run out.
+        assert!(!store.approval_lapsed(&proposal, now).unwrap());
+        assert!(
+            store
+                .approval_lapsed(&proposal, now + chrono::Duration::hours(2))
+                .unwrap()
+        );
+        assert!(
+            store
+                .withdraw_approved_proposal(
+                    &request.channel,
+                    &proposal.proposal_id,
+                    &request.owner_principal_id,
+                )
+                .unwrap()
+        );
+        assert_eq!(inbox(&store), 0);
+        assert!(store.require_assignment_grant(&request, now).is_err());
+        // The decision itself is never rewritten.
+        assert!(store.proposal_decision(&proposal).unwrap().unwrap().approved);
+        // Withdrawing twice changes nothing.
+        assert!(
+            !store
+                .withdraw_approved_proposal(
+                    &request.channel,
+                    &proposal.proposal_id,
+                    &request.owner_principal_id,
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn started_work_is_not_withdrawn() {
+        let (_temp, store, request) = persisted_fixture();
+        let proposal = approved_proposal(&store, &request);
+        store.claim_assignment(&request).unwrap();
+        store
+            .record_peer(&ExternalPeerAssignmentBinding {
+                assignment_id: request.assignment_id.clone(),
+                owner_principal_id: request.owner_principal_id.clone(),
+                channel: request.channel.clone(),
+                target: request.target.clone(),
+                execution_session: request.execution_session.clone(),
+                agent_session_id: "accepted-peer".into(),
+            })
+            .unwrap();
+        assert!(
+            store
+                .withdraw_approved_proposal(
+                    &request.channel,
+                    &proposal.proposal_id,
+                    &request.owner_principal_id,
+                )
+                .is_err()
+        );
+        assert!(store.require_assignment_grant(&request, chrono::Utc::now()).is_ok());
+    }
+
     #[test]
     fn dispatched_proposals_restore_terminal_history_without_a_selected_id() {
         use medousa_types::coordination::*;

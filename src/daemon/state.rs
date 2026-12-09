@@ -50,6 +50,7 @@ impl AgentTurnJobRecord {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub local_credentials: Arc<medousa_local_credential::LocalCredentialSet>,
     pub platform: Arc<MedousaPlatformRuntime>,
     /// Daemon-owned outbound worker identities and credentials.
     pub daemon_workers: Arc<crate::daemon_worker::DaemonWorkerPairing>,
@@ -68,7 +69,6 @@ pub struct AppState {
     pub last_agent_turn_latency_ms: Arc<RwLock<Option<u64>>>,
     pub agent_tool_registry_count: usize,
     pub agent_turn_jobs: Arc<RwLock<HashMap<String, AgentTurnJobRecord>>>,
-    pub default_runtime_config: session_mapping::IngestSessionRuntimeConfig,
     pub cancelled_ingest_streams: Arc<RwLock<BoundedDedupSet>>,
     pub cancelled_interactive_turns: Arc<RwLock<BoundedDedupSet>>,
     pub turn_tickets: TurnTicketRegistry,
@@ -122,7 +122,8 @@ pub struct AppState {
     /// Dormant at boot — KV opens on first world query or Forge index.
     pub detamu: Arc<crate::daemon::detamu_host::DetamuHandle>,
     /// Durable provider-hosted conversation ledger and transport bindings.
-    pub external_conversations: Arc<crate::daemon::external_conversations::ExternalConversationStore>,
+    pub external_conversations:
+        Arc<crate::daemon::external_conversations::ExternalConversationStore>,
 }
 
 impl AppState {

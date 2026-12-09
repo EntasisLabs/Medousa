@@ -222,7 +222,28 @@ impl CoordinationStore {
         if view.assignment.status.is_terminal() {
             return Ok(());
         }
+        if view.assignment.references.receipt_id.as_deref() == Some(&receipt.receipt_id)
+            && view.assignment.status != AssistantAssignmentStatus::Unknown
+        {
+            return Ok(());
+        }
         let status = match receipt.outcome {
+            _ if self
+                .handoff(&receipt.binding.channel, &receipt.binding.assignment_id)?
+                .is_some_and(|r| r.work_unit_id.is_some()) =>
+            {
+                AssistantAssignmentStatus::AwaitingReview
+            }
+            PeerAssignmentOutcome::Completed
+                if self
+                    .proposal_for_assignment(
+                        &receipt.binding.channel,
+                        &receipt.binding.assignment_id,
+                    )?
+                    .is_some() =>
+            {
+                AssistantAssignmentStatus::AwaitingReview
+            }
             PeerAssignmentOutcome::Completed => AssistantAssignmentStatus::Completed,
             PeerAssignmentOutcome::Failed => AssistantAssignmentStatus::Failed,
             PeerAssignmentOutcome::Cancelled => AssistantAssignmentStatus::Cancelled,
@@ -240,7 +261,9 @@ impl CoordinationStore {
                 causation_id: Some(receipt.binding.agent_session_id.clone()),
                 detail: Some(receipt.result.clone()),
                 next_action: Some(
-                    if status.is_terminal() {
+                    if status == AssistantAssignmentStatus::AwaitingReview {
+                        "Review the worker report with cognition_peer_review"
+                    } else if status.is_terminal() {
                         "inspect receipt or continue owner"
                     } else {
                         "reconcile interrupted peer"
@@ -498,7 +521,78 @@ impl CoordinationStore {
                 }
             }
         }
-        Ok(events.into_values().collect())
+        for review in self.sender_review_events(&view.assignment)? {
+            if after
+                .is_none_or(|cursor| (review.native_sequence, review.event_id.as_str()) > cursor)
+            {
+                events.insert((review.native_sequence, review.event_id.clone()), review);
+            }
+        }
+        // Legacy worker receipts used Completed for a successful execution.
+        // Project that observation as a return for assignments with a sender.
+        if matches!(
+            view.assignment.status,
+            AssistantAssignmentStatus::AwaitingReview | AssistantAssignmentStatus::ChangesRequested
+        ) || view
+            .terminal_event_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("sender-review:"))
+        {
+            for event in events.values_mut().filter(|event| {
+                event.native_sequence == 2 && event.status == AssistantAssignmentStatus::Completed
+            }) {
+                event.status = AssistantAssignmentStatus::AwaitingReview;
+                event.next_action =
+                    Some("Review the worker report with cognition_peer_review".into());
+            }
+        }
+        Ok(events.into_values().take(limit).collect())
+    }
+
+    fn sender_review_events(
+        &self,
+        assignment: &AssistantAssignment,
+    ) -> Result<Vec<AssistantAssignmentEvent>> {
+        let Some(channel_id) = &assignment.source.coordination_channel_id else {
+            return Ok(Vec::new());
+        };
+        if assignment.execution.kind != AssistantAssignmentKind::ExternalPeer {
+            return Ok(Vec::new());
+        }
+        let channel = CoordinationChannelRef {
+            authority_id: assignment.source.authority_id.clone(),
+            channel_id: channel_id.clone(),
+        };
+        Ok(self
+            .assignment_reviews(&channel, &assignment.assignment_id)?
+            .into_iter()
+            .map(|review| {
+                let accepted =
+                    review.verdict == medousa_types::work_handoff::PeerHandoffVerdict::Accept;
+                let sequence = if accepted { 4 } else { 3 };
+                AssistantAssignmentEvent {
+                    event_id: format!("sender-review:{}:{sequence}", assignment.assignment_id),
+                    assignment_id: assignment.assignment_id.clone(),
+                    native_sequence: sequence,
+                    status: if accepted {
+                        AssistantAssignmentStatus::Completed
+                    } else {
+                        AssistantAssignmentStatus::ChangesRequested
+                    },
+                    actor_id: review.sender_session.session_id.to_string(),
+                    correlation_id: assignment.assignment_id.clone(),
+                    causation_id: Some(review.turn_id),
+                    detail: Some(review.reason),
+                    next_action: (!accepted)
+                        .then(|| "Continue the assignment with the requested revisions".into()),
+                    references: AssistantAssignmentReferencePatch {
+                        receipt_id: Some(review.receipt_id),
+                        ..Default::default()
+                    },
+                    observed_at: review.reviewed_at.unwrap_or(assignment.created_at),
+                }
+            })
+            .collect())
     }
 
     fn fold_assistant_assignment(
@@ -548,7 +642,7 @@ impl CoordinationStore {
             }
             Err(error) => return Err(error),
         };
-        let terminal_event_id = terminal.as_ref().map(|event| event.event_id.clone());
+        let mut terminal_event_id = terminal.as_ref().map(|event| event.event_id.clone());
 
         // Native sequence orders non-terminal observations. The separately
         // claimed first terminal always wins, regardless of delivery order.
@@ -569,6 +663,35 @@ impl CoordinationStore {
             // write; do not claim a completed or still-running execution here.
             origin.status = AssistantAssignmentStatus::Unknown;
             origin.next_action = Some("reconcile native terminal observation".into());
+        }
+        if origin.execution.kind == AssistantAssignmentKind::ExternalPeer
+            && matches!(
+                origin.status,
+                AssistantAssignmentStatus::AwaitingReview | AssistantAssignmentStatus::Completed
+            )
+            && let Some(channel_id) = &origin.source.coordination_channel_id
+        {
+            let channel = CoordinationChannelRef {
+                authority_id: origin.source.authority_id.clone(),
+                channel_id: channel_id.clone(),
+            };
+            if self
+                .proposal_for_assignment(&channel, &origin.assignment_id)?
+                .is_some()
+            {
+                origin.status = AssistantAssignmentStatus::AwaitingReview;
+                origin.next_action =
+                    Some("Review the worker report with cognition_peer_review".into());
+                terminal_event_id = None;
+                for review in self.sender_review_events(&origin)? {
+                    apply_assignment_event(&mut origin, &review).map_err(anyhow::Error::msg)?;
+                    origin.actor_id = review.actor_id.clone();
+                    if review.status.is_terminal() {
+                        terminal_event_id = Some(review.event_id.clone());
+                    }
+                    events.insert((review.native_sequence, review.event_id.clone()), review);
+                }
+            }
         }
         Ok(AssistantAssignmentView {
             assignment: origin,

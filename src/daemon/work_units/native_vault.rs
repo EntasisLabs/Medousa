@@ -469,6 +469,7 @@ mod tests {
             &graph,
             &domain,
             WorkGraphMutation::AcceptWork {
+                owner_turn: None,
                 work_unit_id: "docs".into(),
                 intent: "Maintain release docs".into(),
                 kind: WorkUnitKind::Maintenance,

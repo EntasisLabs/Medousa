@@ -72,8 +72,9 @@ async fn remote_spawn_acknowledges_local_queue_while_target_discovery_is_blocked
         submissions: AtomicUsize::new(0),
     });
     let authority = seed_request.source_execution.authority_id.clone();
-    let service = install_delegation_runtime(runtime, authority, session_store, host.clone())
-        .expect("install delegation runtime");
+    let service =
+        install_delegation_runtime(runtime.clone(), authority, session_store, host.clone())
+            .expect("install delegation runtime");
     let placement = WorkshopPlacementRequest {
         parent_runtime_id: "runtime-source".into(),
         requested: ExecutionTargetSelection::Exact {
@@ -94,6 +95,20 @@ async fn remote_spawn_acknowledges_local_queue_while_target_discovery_is_blocked
 
     assert_eq!(queued["worker_queued"], true);
     assert_eq!(queued["worker_spawned"], false);
+    let job = runtime
+        .get_job(queued["stasis_job_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending: PendingDelegationSpawn = serde_json::from_str(&job.payload_ref).unwrap();
+    assert_eq!(
+        pending.callback_profile_id.as_deref(),
+        Some("profile-source")
+    );
+    assert_eq!(
+        pending.return_route().callback_profile_id,
+        Some("profile-source")
+    );
     tokio::time::timeout(Duration::from_secs(2), entered)
         .await
         .expect("background driver entered discovery");
@@ -133,10 +148,13 @@ async fn cancelling_queued_spawn_during_discovery_prevents_late_submit() {
         .await
         .expect("background discovery started");
 
+    let callbacks = Arc::new(super::tests::RecordingCallbackQueue::default());
+    *service.delivery.callback_queue.write().unwrap() = Some(callbacks.clone());
     let cancelled = with_source_turn_context(service.cancel(work_id))
         .await
         .expect("cancel queued spawn");
     assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(callbacks.delivered.lock().unwrap().len(), 1);
     host.release.notify_one();
     tokio::time::timeout(Duration::from_secs(2), returned)
         .await
@@ -491,6 +509,7 @@ fn pending_job(job_id: &str) -> (NewJob, DelegatedTaskRequest) {
         placement: placement_request(false),
         grant: request.grant.clone(),
         source_execution: request.source_execution.clone(),
+        callback_profile_id: None,
         context: request.context.clone(),
         deadline_at: None,
         lifetime_policy_version: 1,
@@ -632,4 +651,143 @@ async fn with_source_turn_context<F: Future>(future: F) -> F::Output {
     .expect("source turn context");
     crate::agent_runtime::execution_context::with_turn_execution_context(Arc::new(context), future)
         .await
+}
+
+#[cfg(feature = "full-daemon")]
+#[tokio::test]
+async fn remote_results_queue_fresh_callbacks_without_duplicate_inline_delivery() {
+    use super::session_results::NativeSessionWait;
+    use crate::session_store::{SessionStore, TranscriptAppend};
+    use medousa_runtime::ports::SessionEventsPort;
+    use stasis::domain::agent::envelope::AgentEnvelopeKind;
+
+    let runtime = Arc::new(RuntimeComposition::InMemory(InMemoryRuntime::new()));
+    let request = request_for("delegation-job-abc", "delegation-turn-abc");
+    let transcripts = Arc::new(MemorySessionStore::default());
+    let mut source = request.source_execution;
+    source.execution_id = medousa_types::ExecutionId::parse("source-turn").unwrap();
+    let human = medousa_types::ConversationTurn::plain(
+        "user",
+        "Start B and C".into(),
+        Utc::now(),
+        vec![],
+        None,
+    );
+    transcripts
+        .append_transcript_batch(
+            &source.session_id,
+            &[TranscriptAppend::native(human, Some(source.clone()))],
+        )
+        .await
+        .unwrap();
+    let peer = Arc::new(RetryAfterCheckpointTransport {
+        target: DelegationTarget {
+            route_ref: "route-c".into(),
+            peer_device_id: "remote-daemon".into(),
+            label: None,
+        },
+        agent_selectable: true,
+        discoveries: AtomicUsize::new(0),
+        submissions: AtomicUsize::new(1),
+        submitted_targets: Mutex::new(Vec::new()),
+    });
+    let service = install_delegation_runtime(
+        runtime.clone(),
+        source.authority_id,
+        transcripts.clone(),
+        peer,
+    )
+    .unwrap();
+    let callbacks = Arc::new(super::tests::RecordingCallbackQueue::default());
+    *service.delivery.callback_queue.write().unwrap() = Some(callbacks.clone());
+    with_source_turn_context(async {
+        let a = crate::execution_context::active_turn_execution_context().unwrap();
+        let handle = a.handle();
+        let b = NativeSessionWait::open(&runtime, "local", "ses_source", "request-b", "ses_b")
+            .await
+            .unwrap();
+        a.session_waits
+            .track(b.id.clone(), "request-b".into(), b.store.clone());
+        let c = service
+            .enqueue_spawn(pending_worker(), placement_request(false))
+            .await
+            .unwrap();
+        assert_eq!(c["worker_queued"], true);
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if !callbacks.delivered.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let queued = callbacks.delivered.lock().unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].0, "profile-source");
+            assert_eq!(queued[0].1, "ses_source");
+            assert_eq!(queued[0].3, "done");
+        }
+        // The profile-owned remote worker must not also enter the old loop's
+        // inline result stream. Explicit wait adapters still work for callers
+        // that deliberately track one (B below).
+        assert!(a.receive(false).await.unwrap().is_empty());
+        let result = serde_json::json!({"text":"B finished"});
+        let next = a.receive(true);
+        tokio::pin!(next);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut next)
+                .await
+                .is_err()
+        );
+        b.settle(AgentEnvelopeKind::TurnCompleted, "b-done", result.clone())
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["request_id"], "request-b");
+        assert_eq!(next[0]["result"], "B finished");
+        let reopened =
+            NativeSessionWait::open(&runtime, "local", "ses_source", "request-b", "ses_b")
+                .await
+                .unwrap();
+        reopened
+            .settle(AgentEnvelopeKind::TurnCompleted, "b-done", result)
+            .await
+            .unwrap();
+        a.session_waits
+            .track(reopened.id, "request-b".into(), reopened.store);
+        assert!(a.receive(true).await.unwrap().is_empty());
+        for (request, kind, status) in [
+            ("failed", AgentEnvelopeKind::Failed, "Failed"),
+            ("cancelled", AgentEnvelopeKind::Cancelled, "Cancelled"),
+        ] {
+            let wait = NativeSessionWait::open(&runtime, "local", "ses_source", request, "ses_b")
+                .await
+                .unwrap();
+            a.session_waits
+                .track(wait.id.clone(), request.into(), wait.store.clone());
+            wait.settle(kind, request, serde_json::json!({"text":request}))
+                .await
+                .unwrap();
+            let got = a.receive(true).await.unwrap();
+            assert_eq!(
+                got[0]["status"].as_str().unwrap().to_lowercase(),
+                status.to_lowercase()
+            );
+        }
+        assert_eq!(
+            crate::execution_context::active_turn_execution_context()
+                .unwrap()
+                .handle(),
+            handle
+        );
+        assert_eq!(a.route().model(), "model-a");
+    })
+    .await;
 }

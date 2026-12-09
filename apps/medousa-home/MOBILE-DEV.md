@@ -28,8 +28,12 @@ Build the Rust toolchain + daemon once (same as desktop):
 ```bash
 # rustup — https://rustup.rs
 cargo build -p medousa --bin medousa_daemon
-# optional: cargo install --path . --bin medousa
+# Optional launcher install:
+# cargo install --path crates/medousa-cli --locked --bin medousa
 ```
+
+`cargo build -p medousa` builds the daemon. The launcher builds from
+`medousa-cli` and uses the daemon executable for engine management commands.
 
 Copy config from your Linux box if you already have keys and vault:
 
@@ -107,7 +111,7 @@ Foreground / debug:
 
 ```bash
 medousa daemon --public
-# or: cargo run -p medousa --bin medousa -- start daemon --public
+# or: cargo run -p medousa-cli --bin medousa -- start daemon --public
 ```
 
 The CLI prints something like:

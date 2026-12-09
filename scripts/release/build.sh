@@ -186,28 +186,36 @@ if [[ -n "${TARGET}" ]]; then
   CARGO_BUILD_ARGS+=(--target "${TARGET}")
 fi
 
-ROOT_BINS=()
+stage_bin() {
+  local bin="$1"
+  local src="$2"
+  local dst="${BIN_DIR}/$(medousa_binary_filename "${bin}" "${TARGET}")"
+  medousa_validate_native_binary "${src}" "${TARGET}"
+  cp -f "${src}" "${dst}"
+  chmod +x "${dst}" 2>/dev/null || true
+  medousa_log "  ${bin}"
+}
+
 if [[ "${NEED_ENGINE}" -eq 1 ]]; then
-  if [[ -n "${MEDOUSA_PREBUILT_LAUNCHER:-}" && -f "${MEDOUSA_PREBUILT_LAUNCHER}" ]]; then
-    medousa_log "reusing prebuilt launcher: ${MEDOUSA_PREBUILT_LAUNCHER}"
-  else
-    ROOT_BINS+=(medousa)
-  fi
   if [[ -n "${MEDOUSA_PREBUILT_DAEMON:-}" && -f "${MEDOUSA_PREBUILT_DAEMON}" ]]; then
     medousa_log "reusing prebuilt daemon: ${MEDOUSA_PREBUILT_DAEMON}"
+    stage_bin medousa_daemon "${MEDOUSA_PREBUILT_DAEMON}"
   else
-    ROOT_BINS+=(medousa_daemon)
+    # Build the engine and terminal clients independently.
+    cargo build -p medousa "${CARGO_BUILD_ARGS[@]}" --bin medousa_daemon
+    src="$(medousa_find_release_binary medousa_daemon "${TARGET}")"
+    [[ -n "${src}" ]] || { echo "error: expected binary missing: medousa_daemon" >&2; exit 1; }
+    stage_bin medousa_daemon "${src}"
   fi
-  ROOT_BINS+=(medousa_cli medousa_tui)
-fi
-
-if [[ ${#ROOT_BINS[@]} -gt 0 ]]; then
-  medousa_log "cargo build (root): ${ROOT_BINS[*]}"
-  BIN_ARGS=()
-  for bin in "${ROOT_BINS[@]}"; do
-    BIN_ARGS+=(--bin "${bin}")
-  done
-  cargo build "${CARGO_BUILD_ARGS[@]}" "${BIN_ARGS[@]}"
+  CLIENT_ARGS=(--release --locked --no-default-features --target "${TARGET}" -p medousa-cli -p medousa-tui)
+  if [[ "${WITH_IROH}" -eq 1 ]]; then
+    CLIENT_ARGS+=(--features medousa-cli/iroh-transport)
+  fi
+  CLIENT_BINS=(--bin medousa_cli --bin medousa_tui)
+  if [[ ! -f "${MEDOUSA_PREBUILT_LAUNCHER:-}" ]]; then
+    CLIENT_BINS+=(--bin medousa)
+  fi
+  cargo build "${CLIENT_ARGS[@]}" "${CLIENT_BINS[@]}"
 fi
 
 build_adapter_manifest() {
@@ -245,29 +253,9 @@ build_workspace_package() {
 MAIN_RELEASE="$(medousa_cargo_release_dir "${TARGET}")"
 WA_RELEASE="$(medousa_whatsapp_cargo_release_dir "${TARGET}")"
 
-stage_bin() {
-  local bin="$1"
-  local src="$2"
-  local dst="${BIN_DIR}/$(medousa_binary_filename "${bin}" "${TARGET}")"
-  medousa_validate_native_binary "${src}" "${TARGET}"
-  cp -f "${src}" "${dst}"
-  chmod +x "${dst}" 2>/dev/null || true
-  medousa_log "  ${bin}"
-}
-
 medousa_log "staging release binaries → ${BIN_DIR}"
 
 if [[ "${NEED_ENGINE}" -eq 1 ]]; then
-  if [[ -n "${MEDOUSA_PREBUILT_DAEMON:-}" && -f "${MEDOUSA_PREBUILT_DAEMON}" ]]; then
-    stage_bin medousa_daemon "${MEDOUSA_PREBUILT_DAEMON}"
-  else
-    src="$(medousa_find_release_binary medousa_daemon "${TARGET}" || true)"
-    [[ -n "${src}" ]] || {
-      echo "error: expected binary missing: medousa_daemon" >&2
-      exit 1
-    }
-    stage_bin medousa_daemon "${src}"
-  fi
   if [[ -n "${MEDOUSA_PREBUILT_LAUNCHER:-}" && -f "${MEDOUSA_PREBUILT_LAUNCHER}" ]]; then
     stage_bin medousa "${MEDOUSA_PREBUILT_LAUNCHER}"
   else

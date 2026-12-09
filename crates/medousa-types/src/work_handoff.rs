@@ -33,7 +33,7 @@ impl Default for PeerHandoffPolicy {
         Self {
             responsibility: HandoffResponsibility::Retain,
             completion: HandoffCompletion::SenderReview,
-            wake_on_accepted: true,
+            wake_on_accepted: false,
             wake_on_terminal: true,
             contact: WorkContactPreference::ReturnToOrigin,
         }
@@ -68,6 +68,9 @@ impl PeerHandoffAdmission {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PeerHandoffIntent {
+    /// Existing outcome to continue. Direct delegation creates one from the human request by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_unit_id: Option<String>,
     pub request_key: String,
     pub instructions: String,
     pub forge_work_id: String,
@@ -90,6 +93,11 @@ pub struct PeerHandoffIntent {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PeerHandoffRecord {
+    /// Existing outcome to continue. Direct delegation creates one from the human request by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_turn: Option<String>,
     pub request: ExternalPeerAssignmentRequest,
     /// Optional executor label, persisted with the exact handoff before dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +171,8 @@ pub struct PeerHandoffReviewInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct PeerHandoffReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub receipt_id: String,
     pub verdict: PeerHandoffVerdict,
     pub reason: String,

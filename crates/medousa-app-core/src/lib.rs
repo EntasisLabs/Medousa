@@ -46,3 +46,5 @@ pub use vault_buffer::{
     NoteBufferFact, VaultBufferCommand, VaultBufferCore, VaultBufferCoreError, VaultBufferRevision,
     VaultBufferSnapshot, VaultBufferUpdate,
 };
+
+pub mod session_sidebar;

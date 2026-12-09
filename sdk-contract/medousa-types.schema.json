@@ -1838,6 +1838,63 @@
           "string",
           "null"
         ]
+      },
+      "verifications": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/VerificationRunRecord"
+        }
+      }
+    },
+    "definitions": {
+      "VerificationRunRecord": {
+        "type": "object",
+        "required": [
+          "artifact_id",
+          "confidence_score",
+          "created_at_utc",
+          "is_verified",
+          "output_path",
+          "pack_id",
+          "selector",
+          "session_id",
+          "source",
+          "verification_id"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "confidence_score": {
+            "type": "number",
+            "format": "float"
+          },
+          "created_at_utc": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "is_verified": {
+            "type": "boolean"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "verification_id": {
+            "type": "string"
+          }
+        }
       }
     }
   },
@@ -9246,6 +9303,28 @@
                 ]
               },
               "title": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
                 "type": "string"
               }
             }
@@ -19979,6 +20058,442 @@
       }
     }
   },
+  "DataAgentGrant": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataAgentGrant",
+    "description": "Two independent opt-ins for one Bot on the named workshop connection, of any dialect. One Bot grant at a time: a new grant replaces it.",
+    "type": "object",
+    "required": [
+      "bot_id",
+      "connection_id",
+      "query",
+      "result_context"
+    ],
+    "properties": {
+      "bot_id": {
+        "$ref": "#/definitions/BotId"
+      },
+      "connection_id": {
+        "type": "string"
+      },
+      "query": {
+        "type": "boolean"
+      },
+      "result_context": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "BotId": {
+        "description": "Stable daemon-issued identity for one durable Bot profile.",
+        "type": "string"
+      }
+    }
+  },
+  "DataCancelRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataCancelRequest",
+    "type": "object",
+    "required": [
+      "connection_id",
+      "run_id"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "DataChanged": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataChanged",
+    "type": "object",
+    "required": [
+      "changed"
+    ],
+    "properties": {
+      "changed": {
+        "type": "boolean"
+      }
+    }
+  },
+  "DataConnection": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataConnection",
+    "type": "object",
+    "required": [
+      "dialect",
+      "id",
+      "label"
+    ],
+    "properties": {
+      "dialect": {
+        "$ref": "#/definitions/DataDialect"
+      },
+      "id": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      }
+    },
+    "definitions": {
+      "DataDialect": {
+        "type": "string",
+        "enum": [
+          "sqlite",
+          "sql_server",
+          "postgresql"
+        ]
+      }
+    }
+  },
+  "DataConnections": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataConnections",
+    "type": "object",
+    "required": [
+      "connections"
+    ],
+    "properties": {
+      "agent_grant": {
+        "description": "The workshop's one Bot grant, if any. Reported to the owner only.",
+        "anyOf": [
+          {
+            "$ref": "#/definitions/DataAgentGrant"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "connections": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/DataConnection"
+        }
+      }
+    },
+    "definitions": {
+      "BotId": {
+        "description": "Stable daemon-issued identity for one durable Bot profile.",
+        "type": "string"
+      },
+      "DataAgentGrant": {
+        "description": "Two independent opt-ins for one Bot on the named workshop connection, of any dialect. One Bot grant at a time: a new grant replaces it.",
+        "type": "object",
+        "required": [
+          "bot_id",
+          "connection_id",
+          "query",
+          "result_context"
+        ],
+        "properties": {
+          "bot_id": {
+            "$ref": "#/definitions/BotId"
+          },
+          "connection_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "boolean"
+          },
+          "result_context": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DataConnection": {
+        "type": "object",
+        "required": [
+          "dialect",
+          "id",
+          "label"
+        ],
+        "properties": {
+          "dialect": {
+            "$ref": "#/definitions/DataDialect"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "DataDialect": {
+        "type": "string",
+        "enum": [
+          "sqlite",
+          "sql_server",
+          "postgresql"
+        ]
+      }
+    }
+  },
+  "DataRegisterRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataRegisterRequest",
+    "description": "Request body accepted by the existing connection registration operation.",
+    "anyOf": [
+      {
+        "$ref": "#/definitions/DataSqliteRegisterRequest"
+      },
+      {
+        "$ref": "#/definitions/DataSqlServerRegisterRequest"
+      },
+      {
+        "$ref": "#/definitions/DataNetworkRegistration"
+      }
+    ],
+    "definitions": {
+      "DataNetworkRegistration": {
+        "description": "Explicit dialect discriminator for newer network backends.",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "database",
+              "dialect",
+              "host",
+              "label",
+              "password",
+              "port",
+              "username"
+            ],
+            "properties": {
+              "database": {
+                "type": "string"
+              },
+              "dialect": {
+                "type": "string",
+                "enum": [
+                  "postgresql"
+                ]
+              },
+              "host": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "password": {
+                "type": "string"
+              },
+              "port": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0.0
+              },
+              "trust_server_certificate": {
+                "description": "Skip server certificate verification for this connection. Encryption is still required.",
+                "type": "boolean"
+              },
+              "username": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "DataSqlServerRegisterRequest": {
+        "type": "object",
+        "required": [
+          "database",
+          "host",
+          "label",
+          "password",
+          "port",
+          "username"
+        ],
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0.0
+          },
+          "trust_server_certificate": {
+            "description": "Skip server certificate verification for this connection. Encryption is still required.",
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DataSqliteRegisterRequest": {
+        "type": "object",
+        "required": [
+          "label",
+          "path"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path to the SQLite database file on the workshop. It is read in place, read-only.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "DataResult": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataResult",
+    "type": "object",
+    "required": [
+      "columns",
+      "elapsed_ms",
+      "rows",
+      "truncated"
+    ],
+    "properties": {
+      "columns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "elapsed_ms": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0.0
+      },
+      "rows": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": true
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    }
+  },
+  "DataRunRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "DataRunRequest",
+    "type": "object",
+    "required": [
+      "connection_id",
+      "operation",
+      "run_id"
+    ],
+    "properties": {
+      "connection_id": {
+        "type": "string"
+      },
+      "operation": {
+        "$ref": "#/definitions/DataOperation"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "DataOperation": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "objects"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "object"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "columns"
+                ]
+              },
+              "object": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "object"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "preview"
+                ]
+              },
+              "object": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "sql"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "query"
+                ]
+              },
+              "sql": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
   "DecideAgentModeProposalRequest": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "DecideAgentModeProposalRequest",
@@ -20750,6 +21265,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -21040,6 +21577,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentPendingProposal": {
         "type": "object",
         "required": [
@@ -21102,6 +21673,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -21763,6 +22344,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -21794,6 +22409,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -22368,6 +22993,16 @@
           "$ref": "#/definitions/LayoutPreset"
         }
       },
+      "nav": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/EnvironmentNavigation"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "profileId": {
         "type": "string"
       },
@@ -22503,6 +23138,40 @@
           "rail",
           "compact"
         ]
+      },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "EnvironmentTheme": {
         "type": "object",
@@ -23106,6 +23775,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -23137,6 +23840,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -23789,6 +24502,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -23820,6 +24567,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -25278,6 +26035,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -25309,6 +26100,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -26027,6 +26828,40 @@
           "compact"
         ]
       },
+      "EnvironmentNavigation": {
+        "description": "Profile-scoped rail shortcuts shared by native and web shells. Bot identities remain daemon Bot IDs; names/avatars are resolved from the Bot service.",
+        "type": "object",
+        "properties": {
+          "botAccents": {
+            "default": {},
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "botPins": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeHidden": {
+            "description": "Hidden native-only destinations (create/reviews/terminal).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nativeOrder": {
+            "description": "Native shell order override; empty follows the shared active preset.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EnvironmentSpec": {
         "type": "object",
         "required": [
@@ -26058,6 +26893,16 @@
             "items": {
               "$ref": "#/definitions/LayoutPreset"
             }
+          },
+          "nav": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EnvironmentNavigation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profileId": {
             "type": "string"
@@ -28018,6 +28863,538 @@
       }
     }
   },
+  "FolderBrowseResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderBrowseResponse",
+    "type": "object",
+    "required": [
+      "entries",
+      "path",
+      "truncated"
+    ],
+    "properties": {
+      "entries": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderEntry"
+        }
+      },
+      "parent": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderEntry": {
+        "type": "object",
+        "required": [
+          "ignored",
+          "kind",
+          "name",
+          "path"
+        ],
+        "properties": {
+          "ignored": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderEntryKind"
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      },
+      "FolderEntryKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory",
+          "symlink",
+          "other"
+        ]
+      }
+    }
+  },
+  "FolderChangeBatch": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderChangeBatch",
+    "type": "object",
+    "required": [
+      "changes",
+      "reset"
+    ],
+    "properties": {
+      "changes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderChange"
+        }
+      },
+      "reset": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderChange": {
+        "type": "object",
+        "required": [
+          "kind",
+          "path"
+        ],
+        "properties": {
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderChangeKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FolderChangeKind": {
+        "type": "string",
+        "enum": [
+          "changed",
+          "created",
+          "removed",
+          "renamed"
+        ]
+      }
+    }
+  },
+  "FolderCreateRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderCreateRequest",
+    "type": "object",
+    "required": [
+      "kind",
+      "path"
+    ],
+    "properties": {
+      "content": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "kind": {
+        "$ref": "#/definitions/FolderCreateKind"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "FolderCreateKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory"
+        ]
+      }
+    }
+  },
+  "FolderFileResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderFileResponse",
+    "anyOf": [
+      {
+        "type": "object",
+        "required": [
+          "content",
+          "digest",
+          "encoding",
+          "line_ending",
+          "readonly"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "encoding": {
+            "$ref": "#/definitions/FolderEncoding"
+          },
+          "line_ending": {
+            "$ref": "#/definitions/FolderLineEnding"
+          },
+          "readonly": {
+            "type": "boolean"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "required": [
+          "binary"
+        ],
+        "properties": {
+          "binary": {
+            "type": "boolean"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "required": [
+          "too_large"
+        ],
+        "properties": {
+          "too_large": {
+            "type": "boolean"
+          }
+        }
+      }
+    ],
+    "definitions": {
+      "FolderEncoding": {
+        "type": "string",
+        "enum": [
+          "utf-8",
+          "utf-8-bom"
+        ]
+      },
+      "FolderLineEnding": {
+        "type": "string",
+        "enum": [
+          "none",
+          "lf",
+          "crlf",
+          "cr",
+          "mixed"
+        ]
+      }
+    }
+  },
+  "FolderIndexResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderIndexResponse",
+    "type": "object",
+    "required": [
+      "paths",
+      "truncated"
+    ],
+    "properties": {
+      "paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    }
+  },
+  "FolderMoveRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderMoveRequest",
+    "type": "object",
+    "required": [
+      "destination",
+      "path"
+    ],
+    "properties": {
+      "destination": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderPathResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderPathResponse",
+    "type": "object",
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "FolderRegisterRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRegisterRequest",
+    "type": "object",
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "label": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderRoot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRoot",
+    "type": "object",
+    "required": [
+      "git",
+      "id",
+      "label",
+      "path"
+    ],
+    "properties": {
+      "git": {
+        "type": "boolean"
+      },
+      "id": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "FolderRootsResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderRootsResponse",
+    "type": "object",
+    "required": [
+      "roots"
+    ],
+    "properties": {
+      "roots": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderRoot"
+        }
+      }
+    },
+    "definitions": {
+      "FolderRoot": {
+        "type": "object",
+        "required": [
+          "git",
+          "id",
+          "label",
+          "path"
+        ],
+        "properties": {
+          "git": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "FolderSearchResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderSearchResponse",
+    "type": "object",
+    "required": [
+      "matches",
+      "truncated"
+    ],
+    "properties": {
+      "matches": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderSearchMatch"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderSearchMatch": {
+        "type": "object",
+        "required": [
+          "column",
+          "line",
+          "path",
+          "preview"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "line": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "path": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "FolderTreeResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderTreeResponse",
+    "type": "object",
+    "required": [
+      "entries",
+      "truncated"
+    ],
+    "properties": {
+      "entries": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/FolderEntry"
+        }
+      },
+      "truncated": {
+        "type": "boolean"
+      }
+    },
+    "definitions": {
+      "FolderEntry": {
+        "type": "object",
+        "required": [
+          "ignored",
+          "kind",
+          "name",
+          "path"
+        ],
+        "properties": {
+          "ignored": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/definitions/FolderEntryKind"
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      },
+      "FolderEntryKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "directory",
+          "symlink",
+          "other"
+        ]
+      }
+    }
+  },
+  "FolderWriteRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderWriteRequest",
+    "type": "object",
+    "required": [
+      "content",
+      "expected_digest",
+      "path"
+    ],
+    "properties": {
+      "content": {
+        "type": "string"
+      },
+      "expected_digest": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "FolderWriteResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "FolderWriteResponse",
+    "type": "object",
+    "required": [
+      "digest"
+    ],
+    "properties": {
+      "digest": {
+        "type": "string"
+      }
+    }
+  },
   "HealthResponse": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "HealthResponse",
@@ -29322,6 +30699,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -30022,6 +31421,17 @@
             "description": "`chars / 4` — documented estimator; not tokenizer-exact.",
             "type": "string"
           },
+          "hud": {
+            "description": "Derived from the same compiled request and authoritative work state.",
+            "anyOf": [
+              {
+                "$ref": "#/definitions/UserContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "layers": {
             "type": "array",
             "items": {
@@ -30215,6 +31625,73 @@
             "type": "boolean"
           },
           "value": {
+            "type": "string"
+          }
+        }
+      },
+      "UserContextProjection": {
+        "type": "object",
+        "required": [
+          "accounting",
+          "deferred_items",
+          "pressure"
+        ],
+        "properties": {
+          "accounting": {
+            "type": "string"
+          },
+          "deferred_items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "pressure": {
+            "type": "string"
+          },
+          "work": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WorkContextProjection": {
+        "type": "object",
+        "required": [
+          "blockers",
+          "decisions",
+          "phase",
+          "work_id"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "phase": {
+            "description": "Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_id": {
             "type": "string"
           }
         }
@@ -32906,7 +34383,7 @@
             "kind": "return_to_origin"
           },
           "responsibility": "retain",
-          "wake_on_accepted": true,
+          "wake_on_accepted": false,
           "wake_on_terminal": true
         },
         "allOf": [
@@ -32944,6 +34421,13 @@
         "type": "integer",
         "format": "uint64",
         "minimum": 0.0
+      },
+      "work_unit_id": {
+        "description": "Existing outcome to continue. Direct delegation creates one from the human request by default.",
+        "type": [
+          "string",
+          "null"
+        ]
       }
     },
     "additionalProperties": false,
@@ -33017,7 +34501,7 @@
             ]
           },
           "wake_on_accepted": {
-            "default": true,
+            "default": false,
             "type": "boolean"
           },
           "wake_on_terminal": {
@@ -33542,7 +35026,7 @@
             ]
           },
           "wake_on_accepted": {
-            "default": true,
+            "default": false,
             "type": "boolean"
           },
           "wake_on_terminal": {
@@ -33569,6 +35053,12 @@
           "expires_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "origin_turn": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "policy": {
             "$ref": "#/definitions/PeerHandoffPolicy"
@@ -33598,6 +35088,13 @@
           },
           "source_digest": {
             "type": "string"
+          },
+          "work_unit_id": {
+            "description": "Existing outcome to continue. Direct delegation creates one from the human request by default.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": false
@@ -33617,6 +35114,13 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "reviewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "sender_session": {
             "$ref": "#/definitions/SessionRef"
@@ -34367,7 +35871,7 @@
             ]
           },
           "wake_on_accepted": {
-            "default": true,
+            "default": false,
             "type": "boolean"
           },
           "wake_on_terminal": {
@@ -34392,6 +35896,13 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "reviewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "sender_session": {
             "$ref": "#/definitions/SessionRef"
@@ -38570,6 +40081,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -39365,6 +40898,17 @@
       }
     },
     "definitions": {
+      "AgentModeId": {
+        "description": "Behavioral runtime profile for an agent turn.\n\nThis is distinct from [`TurnTicketMode`], which selects interactive versus background delivery. Agent modes preserve one Medousa identity while changing context, tools, lane policy, and completion behavior.",
+        "type": "string",
+        "enum": [
+          "general",
+          "assistant",
+          "teacher",
+          "instant",
+          "coder"
+        ]
+      },
       "SessionHistorySummary": {
         "type": "object",
         "required": [
@@ -39438,6 +40982,16 @@
           "session_id": {
             "type": "string"
           },
+          "sidebar": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SessionSidebar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "turns": {
             "type": "integer",
             "format": "uint",
@@ -39449,6 +41003,120 @@
             "minimum": 0.0
           }
         }
+      },
+      "SessionSidebar": {
+        "description": "Presentation metadata scoped to one workshop and the requesting operator.",
+        "type": "object",
+        "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SessionSidebarActivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assignment_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/AgentModeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "running_children": {
+            "default": 0,
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "runtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_state": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkUnitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SessionSidebarActivity": {
+        "type": "string",
+        "enum": [
+          "running",
+          "waiting",
+          "blocked",
+          "needs_decision",
+          "awaiting_review",
+          "changes_requested"
+        ]
+      },
+      "WorkUnitState": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "active",
+          "waiting",
+          "needs_attention",
+          "paused",
+          "satisfied",
+          "failed",
+          "cancelled"
+        ]
       }
     }
   },
@@ -40415,6 +42083,28 @@
                 ]
               },
               "title": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
                 "type": "string"
               }
             }
@@ -42105,6 +43795,28 @@
           {
             "type": "object",
             "required": [
+              "folder_id",
+              "kind",
+              "path"
+            ],
+            "properties": {
+              "folder_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "folder_file"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "kind",
               "title",
               "work_id"
@@ -42688,6 +44400,17 @@
           "estimator": {
             "description": "`chars / 4` — documented estimator; not tokenizer-exact.",
             "type": "string"
+          },
+          "hud": {
+            "description": "Derived from the same compiled request and authoritative work state.",
+            "anyOf": [
+              {
+                "$ref": "#/definitions/UserContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "layers": {
             "type": "array",
@@ -43586,6 +45309,73 @@
           }
         ]
       },
+      "UserContextProjection": {
+        "type": "object",
+        "required": [
+          "accounting",
+          "deferred_items",
+          "pressure"
+        ],
+        "properties": {
+          "accounting": {
+            "type": "string"
+          },
+          "deferred_items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "pressure": {
+            "type": "string"
+          },
+          "work": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WorkContextProjection": {
+        "type": "object",
+        "required": [
+          "blockers",
+          "decisions",
+          "phase",
+          "work_id"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "phase": {
+            "description": "Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_id": {
+            "type": "string"
+          }
+        }
+      },
       "WorkerAckKind": {
         "type": "string",
         "enum": [
@@ -43705,6 +45495,17 @@
           "estimator": {
             "description": "`chars / 4` — documented estimator; not tokenizer-exact.",
             "type": "string"
+          },
+          "hud": {
+            "description": "Derived from the same compiled request and authoritative work state.",
+            "anyOf": [
+              {
+                "$ref": "#/definitions/UserContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "layers": {
             "type": "array",
@@ -44632,6 +46433,73 @@
           }
         ]
       },
+      "UserContextProjection": {
+        "type": "object",
+        "required": [
+          "accounting",
+          "deferred_items",
+          "pressure"
+        ],
+        "properties": {
+          "accounting": {
+            "type": "string"
+          },
+          "deferred_items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "pressure": {
+            "type": "string"
+          },
+          "work": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WorkContextProjection": {
+        "type": "object",
+        "required": [
+          "blockers",
+          "decisions",
+          "phase",
+          "work_id"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "phase": {
+            "description": "Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_id": {
+            "type": "string"
+          }
+        }
+      },
       "WorkerAckKind": {
         "type": "string",
         "enum": [
@@ -45459,6 +47327,17 @@
             "description": "`chars / 4` — documented estimator; not tokenizer-exact.",
             "type": "string"
           },
+          "hud": {
+            "description": "Derived from the same compiled request and authoritative work state.",
+            "anyOf": [
+              {
+                "$ref": "#/definitions/UserContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "layers": {
             "type": "array",
             "items": {
@@ -45610,6 +47489,73 @@
             "type": "boolean"
           },
           "value": {
+            "type": "string"
+          }
+        }
+      },
+      "UserContextProjection": {
+        "type": "object",
+        "required": [
+          "accounting",
+          "deferred_items",
+          "pressure"
+        ],
+        "properties": {
+          "accounting": {
+            "type": "string"
+          },
+          "deferred_items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "pressure": {
+            "type": "string"
+          },
+          "work": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WorkContextProjection": {
+        "type": "object",
+        "required": [
+          "blockers",
+          "decisions",
+          "phase",
+          "work_id"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "phase": {
+            "description": "Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_id": {
             "type": "string"
           }
         }
@@ -46406,6 +48352,17 @@
             "description": "`chars / 4` — documented estimator; not tokenizer-exact.",
             "type": "string"
           },
+          "hud": {
+            "description": "Derived from the same compiled request and authoritative work state.",
+            "anyOf": [
+              {
+                "$ref": "#/definitions/UserContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "layers": {
             "type": "array",
             "items": {
@@ -46624,6 +48581,73 @@
             ]
           }
         ]
+      },
+      "UserContextProjection": {
+        "type": "object",
+        "required": [
+          "accounting",
+          "deferred_items",
+          "pressure"
+        ],
+        "properties": {
+          "accounting": {
+            "type": "string"
+          },
+          "deferred_items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "pressure": {
+            "type": "string"
+          },
+          "work": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkContextProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "WorkContextProjection": {
+        "type": "object",
+        "required": [
+          "blockers",
+          "decisions",
+          "phase",
+          "work_id"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "phase": {
+            "description": "Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "work_id": {
+            "type": "string"
+          }
+        }
       },
       "WorkerAckKind": {
         "type": "string",
@@ -47117,6 +49141,28 @@
         "type": "boolean"
       },
       "path": {
+        "type": "string"
+      }
+    }
+  },
+  "VaultMoveRequest": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "VaultMoveRequest",
+    "type": "object",
+    "required": [
+      "from_path",
+      "root_id",
+      "to_path"
+    ],
+    "properties": {
+      "from_path": {
+        "type": "string"
+      },
+      "root_id": {
+        "description": "Stable daemon vault identity, not the mutable active-root selection.",
+        "type": "string"
+      },
+      "to_path": {
         "type": "string"
       }
     }
@@ -47903,6 +49949,23 @@
           }
         }
       },
+      "WorkAssignmentRef": {
+        "description": "A native handoff bound to the outcome accepted by the assigning Assistant.",
+        "type": "object",
+        "required": [
+          "assignment_id",
+          "channel"
+        ],
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "channel": {
+            "$ref": "#/definitions/CoordinationChannelRef"
+          }
+        },
+        "additionalProperties": false
+      },
       "WorkBudgetDisposition": {
         "oneOf": [
           {
@@ -48433,8 +50496,53 @@
                   }
                 ]
               },
+              "owner_turn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "scope": {
                 "$ref": "#/definitions/WorkScope"
+              },
+              "work_unit_id": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "description": "Native admission, committed before dispatch. All assignments for an outcome share the origin session even when they use different repositories.",
+            "type": "object",
+            "required": [
+              "assignment",
+              "operation",
+              "origin",
+              "owner_turn",
+              "work_unit_id"
+            ],
+            "properties": {
+              "assignment": {
+                "$ref": "#/definitions/WorkAssignmentRef"
+              },
+              "intent": {
+                "description": "Present for implicit creation from the admitted user request.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "bind_assignment"
+                ]
+              },
+              "origin": {
+                "$ref": "#/definitions/SessionRef"
+              },
+              "owner_turn": {
+                "type": "string"
               },
               "work_unit_id": {
                 "type": "string"

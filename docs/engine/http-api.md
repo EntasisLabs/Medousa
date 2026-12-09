@@ -10,9 +10,37 @@ SDK: [`docs/sdk/api-reference.md`](../sdk/api-reference.md).
 Generated publication: [`sdk-contract/openapi.json`](../../sdk-contract/openapi.json) (operation IDs from the declared router; regenerate with `UPDATE_API_CONTRACT=1 cargo test -p medousa --lib daemon::contract::tests::checked_in_contract_artifacts_match_generation`). Rust/Python helpers and Home transports expand those generated operation tables. Endpoint-shaped Tauri command names remain shims; their paths come from generated ops.  
 Component notes: [component-daemon.md](../../architecture/component-daemon.md).
 
-Subsystem guides: [interactive-streaming](interactive-streaming.md) · [artifacts](artifacts.md) · [vault](vault.md) · [calendar](calendar.md) · [workspace](workspace.md) · [forge](forge.md) · [coordination](coordination.md) · [external conversations](external-conversations.md) · [agent-tools](agent-tools.md) · [runtime-config](runtime-config.md) · [extensions](extensions.md)
+Subsystem guides: [interactive-streaming](interactive-streaming.md) · [artifacts](artifacts.md) · [vault](vault.md) · [plain folders](folders.md) · [calendar](calendar.md) · [workspace](workspace.md) · [forge](forge.md) · [coordination](coordination.md) · [external conversations](external-conversations.md) · [agent-tools](agent-tools.md) · [runtime-config](runtime-config.md) · [extensions](extensions.md)
 
 ---
+
+## Plain folders
+
+See the [plain folders API](folders.md#routes-and-permissions) for the
+`/v1/folders` route table and the root, directory browse, tree, and file
+operations. These endpoints edit the daemon's filesystem without a Forge
+undertaking or vault indexing.
+
+## Data Workbench
+
+Workshop owners can list and register connections with `GET /v1/data/connections` and
+`POST /v1/data/connections`. The registration body uses `path` and `label` for a
+SQLite database file on the workshop, read in place and read-only, or `host`, `port`, `database`, `username`, `password`, and `label`
+for SQL Server. PostgreSQL uses the same network fields plus `"dialect": "postgresql"`.
+Use the local workshop connection to submit network database credentials.
+The optional `trust_server_certificate` defaults to `false`. Setting it to `true`
+keeps encryption required and skips certificate verification for that connection.
+Responses identify the connection with an opaque ID, label, and dialect.
+
+Use `POST /v1/data/run` for objects, columns, preview, or a read-only query. For
+SQL Server and PostgreSQL, use the schema-qualified name returned by the objects operation when
+requesting columns or preview. Use `POST /v1/data/cancel` with the same connection
+and run IDs, or `DELETE /v1/data/connections/{id}` to remove a connection.
+`POST /v1/data/agent-grant` lets one workshop Bot run read-only queries on a
+connection of any dialect; the Bot sees completion status, never rows. Send
+`query` and `result_context` as `false` for that Bot to clear it.
+`GET /v1/data/connections` reports the current grant to the owner as
+`agent_grant`; the field is absent when no Bot has access.
 
 ## Authentication
 
@@ -148,6 +176,7 @@ for the protocol and surface-scoping rules.
 | POST | `/v1/sessions` | `CreateSessionRequest` → `CreateSessionResponse` | `sessions().create` / `MedousaClient.createSession` (TypeScript) |
 | GET | `/v1/sessions` | `SessionHistoryListResponse` (`origin_surface`, `has_code_work` on each summary) | `sessions().list` |
 | GET | `/v1/sessions/search?q=&limit=` | Profile-scoped transcript matches with role, timestamp, and excerpt | `sessions().search_transcripts` |
+| GET | `/v1/sessions?include_sidebar=true` | Optional operator-scoped runtime, role, governed project/branch/worktree, parent session, observed activity, child counts and Work Unit state. Supports the same search and cursor as the ordinary catalog. | `sessions().list_page` |
 | POST | `/v1/sessions/derive` | `DeriveSessionRequest` → `DeriveSessionResponse` | `sessions().derive` |
 | GET | `/v1/sessions/{session_id}/history?limit=&cursor=` | `SessionHistoryResponse` | `sessions().history` / `sessions().history_page` |
 | PUT | `/v1/sessions/{session_id}/name` | `SessionSetDisplayNameRequest` | `sessions().set_display_name` |
@@ -351,6 +380,28 @@ See [artifacts.md](artifacts.md), [runtime-config.md](runtime-config.md).
 | GET/DELETE | `/v1/environment/spec/pending` | `environment().get_pending` / `dismiss_pending` |
 | POST | `/v1/environment/spec/pending/apply` | `environment().apply_pending` |
 | GET (SSE) | `/v1/environment/spec/stream` | `environment().stream_spec` |
+
+Navigation preferences live in the optional profile-scoped `EnvironmentSpec.nav`
+object, persisted and streamed with the spec, not in a device-local preference file:
+
+```json
+{"nav":{"botPins":["bot-id"],"botAccents":{"bot-id":"#6588CC"},"nativeOrder":["home","terminal","chat"],"nativeHidden":["reviews"]}}
+```
+
+`botPins` is an ordered list of daemon Bot IDs (off by default); shells resolve
+current names/avatars through the Bot service and open the Bot's canonical session.
+`botAccents` contains optional `#RRGGBB` colors, retained when a Bot is unpinned.
+Both collections are limited to 256 entries. Shared app destination visibility/order
+continues to use the active layout preset's `surfaces` list. `nativeOrder` is an
+optional native-shell order override; `nativeHidden` may hide native-only Create,
+Reviews, and Terminal destinations where no shared surface exists. These fields do
+not register fictitious shared surfaces or components. Web shells preserve them.
+
+Clients should read the current spec before editing and preserve unrelated fields.
+The full-spec PUT has **no compare-and-swap precondition**; simultaneous writers can
+still conflict. Serialize local mutations per workshop/profile and refresh before
+retrying a save whose acknowledgment was lost. Never carry an asynchronous result
+across workshop/profile switches.
 
 Patch ops (`remove_custom_surface`, `remove_component`, etc.) are **agent-tool only** via `cognition_environment_patch`. Integrators replace the full spec with `PUT /v1/environment/spec` (same as Home).
 
@@ -852,7 +903,7 @@ Custody of intentional work episodes over a git target (vault or any repo). Dist
 | GET | `/v1/forge/items/{id}/workspace-state` | Restore editor tabs, drafts, and groups |
 | PUT | `/v1/forge/items/{id}/workspace-state` | Persist lease-bound editor recovery state |
 | GET | `/v1/forge/items/{id}/review` | Structured review synthesis, attribution, timeline, and comments |
-| GET | `/v1/forge/items/{id}/review/file?path=…` | Compare one file between exact baseline and reviewed revisions |
+| GET | `/v1/forge/items/{id}/review/file?path=…` | Compare one file between exact baseline and reviewed revisions; hunks carry optional `provenance` (turn, tool call, or `unknown`) — see [Forge](forge.md#why-this-change-per-hunk-edit-provenance) |
 | POST | `/v1/forge/items/{id}/review/file` | Reopen and restore one baseline text file while preserving reviewed evidence |
 | GET, POST | `/v1/forge/items/{id}/review/comments` | List or add line-anchored review comments |
 | PATCH, DELETE | `/v1/forge/items/{id}/review/comments/{comment_id}` | Resolve/edit or delete a review comment |
@@ -1070,6 +1121,14 @@ hard/inactivity policy expires; access sessions are short-lived and rotate.
 | PUT | `/pair/{pairing_id}/policy` — `admin.identity`; replace hard/inactivity expiration and expire the current access session |
 | DELETE | `/pair/{pairing_id}` — `admin.identity`, or the paired bearer revoking itself |
 
+Outbound daemon worker queries, mesh messages and pairing removal also renew an
+expired paired bearer through the existing challenge/refresh routes. Renewal
+proves the saved device key, verifies the issued credential with the pinned
+workshop key, persists it privately, and retries the same rejected request once.
+Only `401` with `code: "invalid_credential"` starts this flow; permission denials
+are not renewed. Concurrent renewals share a rotation, and removed or revoked
+pairings are never recreated automatically.
+
 `POST /qr/rotate` accepts `profileId` or `profile_id`. That owner stays on the
 active invite: `GET /qr`, `GET /qr/image`, `GET /qr.png`, and `medousa pair qr`
 keep the `p` parameter when a used or expired invite is replaced. A completed
@@ -1077,6 +1136,56 @@ pairing stores the same profile on the device record. An explicit rotate that
 omits the profile mints an unbound invite.
 
 Cookbook: [mobile-and-lan.md](../cookbook/mobile-and-lan.md)
+
+### Imported peer attachment locators
+
+Successful inbound auto-imports on `POST /v1/peer/messages` clear the raw
+`attachment` and retain an `attachmentResult` with recipient-local `artifactIds`
+and vault-relative `vaultPaths`. These arrays contain only successfully written
+items, using the actual IDs and paths returned by import (including renamed
+collision targets), not the source bundle identifiers or paths mentioned in the
+message body. Counts and the human-readable `summary` remain available. A
+partially successful import exposes only its successful items. Failed imports
+and outbound copies expose empty locator arrays. Older inbox records without
+these additive fields deserialize as empty arrays; clients must not reconstruct
+locators from their summary or body.
+
+`ShareImportResult` also serializes `vaultNotePathMap` as source/recipient path
+pairs and `artifactIdMap` as source/recipient ID pairs. Both include every
+successful write, including unchanged identities; skipped or failed items have
+no mapping. Reading a locator still requires the normal authenticated access to
+the recipient workshop; it is not an additional filesystem or execution grant.
+
+### Daemon-owned peer connections
+
+Native clients send peer commands only to their selected daemon. The daemon owns
+its canonical signing identity, outbound pairing credentials, session refresh,
+LAN/Iroh transport, signed envelopes and local message history. Embedding that
+daemon in a mobile application changes packaging, not authority. These routes
+are native-only and require `admin.identity`; a paired peer cannot administer
+another daemon's connections. Responses never expose outbound session tokens.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/v1/peers/connections` | Public connection summaries and inbound trust state |
+| GET | `/v1/peers/snapshot` | Daemon-local peer conversations and imported attachment locators |
+| POST | `/v1/peers/pair` | Pair outward using `{invite,url,name}`; requires a signed Medousa invite, uses daemon identity and peer role |
+| POST | `/v1/peers/send` | Send `{workshopId,body}` through the daemon's authenticated connection |
+| POST | `/v1/peers/share` | Export and send `{id,item,artifact,mode}` (`share`, `ask`, `bring`); optional `device` and `pairing` fence stale selections |
+| POST | `/v1/peers/forget` | Remove exact `{id,device,pairing}` outbound credentials or revoke exact inbound trust |
+| POST | `/v1/peers/policy` | Update exact inbound `{device,pairing,expires,idle}` trust; null clears a limit |
+| POST | `/v1/peers/attachment` | Read a text preview using `{messageId,sinkKind,workshopId,item,artifact}`; validates stored recipient-local import locators |
+| POST | `/v1/peers/read` | Mark a stored message read using `{messageId,sinkKind,workshopId}` |
+| GET | `/pair/discover` | Owner-only LAN discovery alias; `/v1/lan/workshops` remains the canonical client route |
+
+Snapshot messages use `sinkKind: "host"`; source selectors must have an empty or
+omitted `workshopId`. Remote message selectors and client-supplied attachment
+claims are rejected. A lost mutation acknowledgement is an unknown outcome and
+is not retried automatically on another transport. Forgetting an outbound
+connection does not revoke trust retained by the destination daemon. Existing
+client-only portal credentials are not silently copied: pair outward from the
+daemon explicitly. Unified browsing of remote daemon resources remains separate
+from this connection ownership foundation.
 
 ### Peer execution policy administration
 

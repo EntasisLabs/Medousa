@@ -111,6 +111,16 @@ impl AgentPermissionRequestStore {
             })
     }
 
+    pub(crate) fn pending_handles(&self) -> std::collections::HashSet<(String, String)> {
+        self.records
+            .lock()
+            .expect("agent permission records")
+            .values()
+            .filter(|r| r.status == AgentPermissionRequestStatus::Pending)
+            .map(|r| (r.agent_session_id.clone(), r.session_id.clone()))
+            .collect()
+    }
+
     pub fn list_pending(&self, limit: usize) -> Vec<AgentPermissionRequestRecord> {
         let mut rows: Vec<_> = self
             .records

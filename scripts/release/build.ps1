@@ -96,11 +96,14 @@ if ($Target) {
 # here makes cargo look in the default package and fail with
 # "no bin target named `medousa_telegram` in default-run packages".
 Write-MedousaLog "phase 1/2: cargo build (root workspace, release)..."
-Invoke-MedousaCargo @cargoBuildArgs `
-    --bin medousa `
-    --bin medousa_cli `
-    --bin medousa_daemon `
-    --bin medousa_tui
+# Build the engine and terminal clients independently.
+Invoke-MedousaCargo @cargoBuildArgs --bin medousa_daemon -p medousa
+$daemonSrc = Find-MedousaReleaseBinary -Bin medousa_daemon -Target $Target
+if (-not $daemonSrc) { throw "expected binary missing: medousa_daemon" }
+Copy-Item -Force $daemonSrc (Join-Path $binDir (Get-MedousaBinaryFilename -Name medousa_daemon -Target $Target))
+$clientArgs = @("--locked", "--release", "--no-default-features", "--target", $Target, "-p", "medousa-cli", "-p", "medousa-tui")
+if ($cargoFeatures -contains "iroh-transport") { $clientArgs += @("--features", "medousa-cli/iroh-transport") }
+Invoke-MedousaCargo @clientArgs --bin medousa --bin medousa_cli --bin medousa_tui
 
 $adapterManifests = @(
     @{ Label = "medousa_telegram"; Manifest = $MEDOUSA_TELEGRAM_MANIFEST },
@@ -138,7 +141,8 @@ $waRelease = Get-MedousaWhatsappCargoReleaseDir $Target
 Write-MedousaLog "phase 1/2: staging release binaries -> $binDir"
 $stageBins = $MedousaBinaries + @("medousa-code", "medousa-session", "medousa-computer")
 foreach ($bin in $stageBins) {
-    if ($bin -eq "medousa_local") { continue }
+    # Daemon was already staged before terminal feature compilation.
+    if ($bin -eq "medousa_local" -or $bin -eq "medousa_daemon") { continue }
     $src = Find-MedousaReleaseBinary -Bin $bin -Target $Target
     if (-not $src) {
         throw "expected binary missing: $bin (searched under $mainRelease and $waRelease)"

@@ -35,7 +35,10 @@ use std::{
     },
     time::Duration,
 };
+mod session;
+
 const VERSION: u32 = 1;
+static STORE_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LOCAL_DELEGATED_EXECUTOR: once_cell::sync::OnceCell<
     Arc<dyn crate::mesh::DelegatedTaskExecutor>,
 > = once_cell::sync::OnceCell::new();
@@ -82,12 +85,24 @@ impl Default for Store {
         }
     }
 }
+#[derive(Clone)]
 struct Identity {
     device_id: String,
     key: SigningKey,
 }
+#[derive(Clone, Default)]
+struct PeerRoutes(Arc<std::sync::OnceLock<Arc<crate::pairing::PairingService>>>);
+
+impl std::fmt::Debug for PeerRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerRoutes")
+            .field("active", &self.0.get().is_some())
+            .finish()
+    }
+}
 #[derive(Debug, Clone)]
 pub struct DaemonWorkerPairing {
+    peers: PeerRoutes,
     root: PathBuf,
     client: reqwest::Client,
 }
@@ -99,6 +114,7 @@ impl Default for DaemonWorkerPairing {
 impl DaemonWorkerPairing {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            peers: PeerRoutes::default(),
             root,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -122,27 +138,24 @@ impl DaemonWorkerPairing {
         if label.is_empty() || label.chars().count() > 80 {
             bail!("worker name must be between 1 and 80 characters")
         }
-        let mut store = self.load()?;
-        let Some(connection) = store.connections.iter_mut().find(|x| x.summary.id == id) else {
-            return Ok(None);
-        };
-        connection.summary.label = label.to_string();
-        let summary = connection.summary.clone();
-        self.save(&store)?;
-        Ok(Some(summary))
+        self.update_store(|store| {
+            let Some(connection) = store.connections.iter_mut().find(|x| x.summary.id == id) else {
+                return Ok(None);
+            };
+            connection.summary.label = label.to_string();
+            Ok(Some(connection.summary.clone()))
+        })
     }
     pub fn remove(&self, id: &str) -> Result<bool> {
-        let mut s = self.load()?;
-        let n = s.connections.len();
-        s.connections.retain(|x| {
-            x.summary.id != id
-                && !x.summary.label.eq_ignore_ascii_case(id)
-                && !x.summary.workshop_device_id.starts_with(id)
-        });
-        if n != s.connections.len() {
-            self.save(&s)?;
-        }
-        Ok(n != s.connections.len())
+        self.update_store(|store| {
+            let n = store.connections.len();
+            store.connections.retain(|x| {
+                x.summary.id != id
+                    && !x.summary.label.eq_ignore_ascii_case(id)
+                    && !x.summary.workshop_device_id.starts_with(id)
+            });
+            Ok(n != store.connections.len())
+        })
     }
     pub async fn revoke_and_remove(&self, id: &str) -> Result<Option<DaemonWorkerConnection>> {
         let pairing = self.clone();
@@ -159,17 +172,19 @@ impl DaemonWorkerPairing {
         let Some(stored) = stored else {
             return Ok(None);
         };
-        let (status, body) = worker_request(
-            &self.client,
-            &stored.summary.daemon_url,
-            stored.summary.iroh_ticket.as_deref(),
-            Method::DELETE,
-            &format!("/pair/{}", stored.summary.pairing_id),
-            Some(&stored.session_token),
-            None,
-        )
-        .await
-        .context("revoke destination worker credential")?;
+        let transport = DaemonWorkerTransport::new(self.root.clone(), self.client.clone());
+        let (identity, _) = transport.all_async().await?;
+        let (status, body) = transport
+            .request_authenticated(
+                &stored,
+                &identity,
+                Method::DELETE,
+                &format!("/pair/{}", stored.summary.pairing_id),
+                None,
+                64 * 1024,
+            )
+            .await
+            .context("revoke destination worker credential")?;
         if !(200..300).contains(&status) && status != 404 {
             bail!(
                 "destination rejected worker credential revocation: HTTP {status}: {}",
@@ -180,22 +195,42 @@ impl DaemonWorkerPairing {
         let pairing = self.clone();
         let remove_id = summary.id.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut store = pairing.load()?;
-            store
-                .connections
-                .retain(|connection| connection.summary.id != remove_id);
-            pairing.save(&store)
+            pairing.update_store(|store| {
+                store
+                    .connections
+                    .retain(|connection| connection.summary.id != remove_id);
+                Ok(())
+            })
         })
         .await
         .context("join worker credential removal")??;
         Ok(Some(summary))
     }
 
+    pub fn install_peer_routes(&self, service: Arc<crate::pairing::PairingService>) -> Result<()> {
+        self.peers
+            .0
+            .set(service)
+            .map_err(|_| anyhow::anyhow!("peer routes already installed"))
+    }
+
+    fn routed_transport(&self) -> DaemonWorkerTransport {
+        let mut transport = DaemonWorkerTransport::new(self.root.clone(), self.client.clone());
+        transport.peers = self.peers.clone();
+        transport
+    }
+
     pub fn transport(&self) -> Arc<dyn DelegatedTaskTransport> {
-        Arc::new(DaemonWorkerTransport::new(
-            self.root.clone(),
-            self.client.clone(),
-        ))
+        Arc::new(self.routed_transport())
+    }
+
+    pub(crate) fn message_connections(&self) -> Result<Vec<DaemonWorkerConnection>> {
+        Ok(self
+            .routed_transport()
+            .routes()?
+            .into_iter()
+            .map(|(_, entry)| entry.summary)
+            .collect())
     }
 
     /// Read the result of an existing handoff using its exact saved pairing.
@@ -205,18 +240,19 @@ impl DaemonWorkerPairing {
         origin: &crate::peer_coordination_mesh::RemotePeerOriginAssociation,
     ) -> Result<crate::peer_coordination_mesh::RemotePeerCompletionResponse, DelegatedTaskError>
     {
-        let transport = DaemonWorkerTransport::new(self.root.clone(), self.client.clone());
-        let (identity, connections) = transport.all_async().await?;
-        if identity.device_id != origin.source_device_id {
-            return Err(DelegatedTaskError::conflict(
-                "saved completion source identity no longer matches pairing",
-            ));
-        }
-        let stored = connections
+        let transport = self.routed_transport();
+        let (identity, stored) = transport
+            .routes_async()
+            .await?
             .into_iter()
-            .find(|connection| connection.summary.workshop_device_id == origin.target_device_id)
+            .find(|(identity, stored)| {
+                identity.device_id == origin.source_device_id
+                    && stored.summary.workshop_device_id == origin.target_device_id
+            })
             .ok_or_else(|| {
-                DelegatedTaskError::conflict("completion workshop is no longer paired")
+                DelegatedTaskError::conflict(
+                    "completion workshop is no longer paired to the original source",
+                )
             })?;
         let query = crate::peer_coordination_mesh::RemotePeerCompletionQuery {
             schema_version: crate::peer_coordination_mesh::PEER_COMPLETION_QUERY_SCHEMA_VERSION,
@@ -359,15 +395,16 @@ impl DaemonWorkerPairing {
         let pairing = self.clone();
         let stored_summary = summary.clone();
         tokio::task::spawn_blocking(move || {
-            let mut store = pairing.load()?;
-            store
-                .connections
-                .retain(|connection| connection.summary.id != stored_summary.id);
-            store.connections.push(Stored {
-                summary: stored_summary,
-                session_token: token,
-            });
-            pairing.save(&store)
+            pairing.update_store(|store| {
+                store
+                    .connections
+                    .retain(|connection| connection.summary.id != stored_summary.id);
+                store.connections.push(Stored {
+                    summary: stored_summary,
+                    session_token: token,
+                });
+                Ok(())
+            })
         })
         .await
         .context("join worker credential store")??;
@@ -388,12 +425,30 @@ impl DaemonWorkerPairing {
         }
         Ok(s)
     }
+    fn update_store<T>(&self, update: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        let _guard = STORE_MUTATION_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("worker credential store lock poisoned"))?;
+        let mut store = self.load()?;
+        let before = serde_json::to_vec(&store)?;
+        let result = update(&mut store)?;
+        if serde_json::to_vec(&store)? != before {
+            self.save(&store)?;
+        }
+        Ok(result)
+    }
     fn save(&self, s: &Store) -> Result<()> {
         private_dir(&self.root)?;
-        private_write(
-            &self.root.join("workers.json"),
-            &serde_json::to_vec_pretty(s)?,
-        )
+        // Readers must see a complete generation, and a crash must not truncate
+        // every saved pairing while rotating one worker's access token.
+        use std::io::Write as _;
+        let mut staged = tempfile::NamedTempFile::new_in(&self.root)?;
+        staged.write_all(&serde_json::to_vec_pretty(s)?)?;
+        staged.as_file().sync_all()?;
+        staged.persist(self.root.join("workers.json"))?;
+        #[cfg(unix)]
+        fs::File::open(&self.root)?.sync_all()?;
+        Ok(())
     }
     fn identity(&self) -> Result<Identity> {
         private_dir(&self.root)?;
@@ -416,9 +471,9 @@ impl DaemonWorkerPairing {
 }
 /// Prepared only by the admitted host I/O path; credentials never enter model output.
 pub(crate) struct AgentMessageRoute {
+    transport: DaemonWorkerTransport,
     stored: Stored,
     identity: Identity,
-    client: reqwest::Client,
 }
 impl DaemonWorkerPairing {
     pub(crate) fn agent_message_route(
@@ -426,16 +481,17 @@ impl DaemonWorkerPairing {
         connection_id: &str,
         client: reqwest::Client,
     ) -> Result<AgentMessageRoute> {
-        let stored = self
-            .load()?
-            .connections
+        let mut transport = self.routed_transport();
+        transport.client = client;
+        let (identity, stored) = transport
+            .routes()?
             .into_iter()
-            .find(|stored| stored.summary.id == connection_id)
+            .find(|(_, stored)| stored.summary.id == connection_id)
             .context("agent message workshop connection was removed")?;
         Ok(AgentMessageRoute {
+            transport,
             stored,
-            identity: self.identity()?,
-            client,
+            identity,
         })
     }
 }
@@ -451,15 +507,12 @@ impl AgentMessageRoute {
         path: &str,
         payload: P,
     ) -> Result<R> {
-        static SEQUENCE: once_cell::sync::Lazy<AtomicU64> = once_cell::sync::Lazy::new(|| {
-            AtomicU64::new(Utc::now().timestamp_millis().max(0) as u64)
-        });
         let hash = payload_hash_hex(&payload)?;
         let envelope = sign_envelope(
             &self.identity.key,
             &self.identity.device_id,
             &self.stored.summary.workshop_device_id,
-            SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            self.transport.next_sequence(&self.stored).await?,
             MeshCapability::Message,
             &hash,
             chrono::Duration::seconds(DEFAULT_ENVELOPE_TTL_SECS),
@@ -470,13 +523,11 @@ impl AgentMessageRoute {
         }
         let (status, response) = tokio::time::timeout(
             Duration::from_secs(6),
-            worker_request_bounded(
-                &self.client,
-                &self.stored.summary.daemon_url,
-                self.stored.summary.iroh_ticket.as_deref(),
+            self.transport.request_authenticated(
+                &self.stored,
+                &self.identity,
                 Method::POST,
                 path,
-                Some(&self.stored.session_token),
                 Some(&body),
                 256 * 1024,
             ),
@@ -502,20 +553,21 @@ impl AgentMessageRoute {
 
 #[derive(Debug)]
 pub struct DaemonWorkerTransport {
+    peers: PeerRoutes,
     root: PathBuf,
     client: reqwest::Client,
-    seq: AtomicU64,
 }
 impl DaemonWorkerTransport {
     pub fn new(root: PathBuf, client: reqwest::Client) -> Self {
         Self {
             root,
             client,
-            seq: AtomicU64::new(Utc::now().timestamp_millis().max(0) as u64),
+            peers: PeerRoutes::default(),
         }
     }
     fn all(&self) -> Result<(Identity, Vec<Stored>)> {
         let p = DaemonWorkerPairing {
+            peers: self.peers.clone(),
             root: self.root.clone(),
             client: self.client.clone(),
         };
@@ -534,26 +586,66 @@ impl DaemonWorkerTransport {
             .map_err(|error| DelegatedTaskError::transport(error.to_string()))
     }
 
-    fn target(&self, t: &DelegationTarget) -> Result<(Identity, Stored)> {
-        let (i, s) = self.all()?;
-        Ok((
-            i,
-            s.into_iter()
-                .find(|x| {
-                    x.summary.id == t.route_ref && x.summary.workshop_device_id == t.peer_device_id
-                })
-                .context("worker route is not paired by this daemon")?,
-        ))
+    fn routes(&self) -> Result<Vec<(Identity, Stored)>> {
+        let (identity, workers) = self.all()?;
+        let mut routes: Vec<_> = workers
+            .into_iter()
+            .map(|entry| (identity.clone(), entry))
+            .collect();
+        if let Some(service) = self.peers.0.get() {
+            let identity = Identity {
+                device_id: service.device_id().to_owned(),
+                key: service.identity().signing_key().clone(),
+            };
+            for (summary, session_token) in crate::peer_connections::delegation_routes(service)? {
+                routes.push((
+                    identity.clone(),
+                    Stored {
+                        summary,
+                        session_token,
+                    },
+                ));
+            }
+        }
+        Ok(routes)
     }
+
+    async fn routes_async(&self) -> Result<Vec<(Identity, Stored)>, DelegatedTaskError> {
+        let mut transport = Self::new(self.root.clone(), self.client.clone());
+        transport.peers = self.peers.clone();
+        crate::peer_connections::store_io(move || transport.routes())
+            .await
+            .map_err(|error| DelegatedTaskError::transport(error.to_string()))
+    }
+
     async fn target_async(
         &self,
         target: DelegationTarget,
     ) -> Result<(Identity, Stored), DelegatedTaskError> {
-        let transport = Self::new(self.root.clone(), self.client.clone());
-        tokio::task::spawn_blocking(move || transport.target(&target))
+        self.routes_async()
+            .await?
+            .into_iter()
+            .find(|(_, entry)| {
+                entry.summary.id == target.route_ref
+                    && entry.summary.workshop_device_id == target.peer_device_id
+            })
+            .ok_or_else(|| DelegatedTaskError::conflict("workshop route is no longer paired"))
+    }
+
+    async fn next_sequence(&self, stored: &Stored) -> Result<u64, DelegatedTaskError> {
+        if stored.summary.id.starts_with("peer:") {
+            let destination = stored.summary.workshop_device_id.clone();
+            return crate::peer_connections::store_io(move || {
+                crate::mesh::registry::allocate_outbound_seq(&destination)
+            })
             .await
-            .map_err(|error| DelegatedTaskError::internal(error.to_string()))?
-            .map_err(|error| DelegatedTaskError::transport(error.to_string()))
+            .map_err(|e| DelegatedTaskError::conflict(e.to_string()));
+        }
+        static SEQUENCE: std::sync::LazyLock<AtomicU64> =
+            std::sync::LazyLock::new(
+                || AtomicU64::new(Utc::now().timestamp_millis().max(0) as u64),
+            );
+        Ok(SEQUENCE.fetch_add(1, Ordering::Relaxed))
     }
 
     async fn exchange<P: Serialize, R: Serialize + DeserializeOwned>(
@@ -580,7 +672,7 @@ impl DaemonWorkerTransport {
             &i.key,
             &i.device_id,
             &s.summary.workshop_device_id,
-            self.seq.fetch_add(1, Ordering::Relaxed),
+            self.next_sequence(s).await?,
             MeshCapability::TaskRequest,
             &hash,
             chrono::Duration::seconds(DEFAULT_ENVELOPE_TTL_SECS),
@@ -591,18 +683,9 @@ impl DaemonWorkerTransport {
         };
         let body = serde_json::to_vec(&request)
             .map_err(|error| DelegatedTaskError::internal(error.to_string()))?;
-        let (status, response) = worker_request_bounded(
-            &self.client,
-            &s.summary.daemon_url,
-            s.summary.iroh_ticket.as_deref(),
-            Method::POST,
-            path,
-            Some(&s.session_token),
-            Some(&body),
-            response_limit,
-        )
-        .await
-        .map_err(|e| DelegatedTaskError::transport(e.to_string()))?;
+        let (status, response) = self
+            .request_authenticated(s, i, Method::POST, path, Some(&body), response_limit)
+            .await?;
         if !(200..300).contains(&status) {
             return Err(classify_destination_http_failure(status, &response));
         }
@@ -667,9 +750,8 @@ impl DelegatedTaskTransport for DaemonWorkerTransport {
     async fn authorized_targets(
         &self,
     ) -> Result<Vec<AuthorizedDelegationTarget>, DelegatedTaskError> {
-        let (_, s) = self.all_async().await?;
         let mut out = vec![];
-        for x in s {
+        for (_, x) in self.routes_async().await? {
             let t = DelegationTarget {
                 route_ref: x.summary.id,
                 peer_device_id: x.summary.workshop_device_id,
@@ -691,9 +773,8 @@ impl DelegatedTaskTransport for DaemonWorkerTransport {
         &self,
         terminal: bool,
     ) -> Result<Vec<serde_json::Value>, DelegatedTaskError> {
-        let (i, s) = self.all_async().await?;
         let mut out = vec![];
-        for x in s {
+        for (i, x) in self.routes_async().await? {
             let target = serde_json::json!({"route_ref":x.summary.id,"execution_runtime_id":x.summary.workshop_device_id,"label":x.summary.label});
             let req = ActiveWorkInventoryProbeRequest {
                 schema_version: ACTIVE_WORK_INVENTORY_SCHEMA_VERSION,
@@ -865,6 +946,19 @@ impl DelegatedTaskTransport for DaemonWorkerTransport {
         }
         Ok(o)
     }
+    async fn destination_work_id(
+        &self,
+        target: &DelegationTarget,
+        turn_id: &str,
+    ) -> Result<String, DelegatedTaskError> {
+        let identity = if target.route_ref == "local" {
+            self.all_async().await?.0
+        } else {
+            self.target_async(target.clone()).await?.0
+        };
+        Ok(delegated_work_id(&identity.device_id, turn_id))
+    }
+
     async fn control(
         &self,
         t: &DelegationTarget,
@@ -1369,7 +1463,12 @@ mod tests {
         let mut summary = sample();
         summary.daemon_url = base;
         summary.daemon_public_key = remote_public;
+        let temp = tempfile::tempdir().unwrap();
         let mut route = AgentMessageRoute {
+            transport: DaemonWorkerTransport::new(
+                temp.path().to_path_buf(),
+                reqwest::Client::new(),
+            ),
             stored: Stored {
                 summary,
                 session_token: "test-message-token".into(),
@@ -1378,7 +1477,6 @@ mod tests {
                 device_id: "worker-source".into(),
                 key: local_key,
             },
-            client: reqwest::Client::new(),
         };
         let payload =
             serde_json::json!({"schema_version":1,"request":{"action":"discover","query":null}});

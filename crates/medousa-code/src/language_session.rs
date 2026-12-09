@@ -234,6 +234,12 @@ impl LanguageSessionHandle {
         mutable.updated_at_ms = now_millis();
     }
 
+    /// Whether the server still reports unfinished work, such as indexing.
+    pub async fn busy(&self) -> bool {
+        let mutable = self.record.mutable.lock().await;
+        mutable.progress.values().any(|progress| !progress.done)
+    }
+
     async fn record_progress(&self, value: &Value) {
         let token = progress_token(value.pointer("/params/token").unwrap_or(&Value::Null));
         let payload = value.pointer("/params/value").unwrap_or(&Value::Null);

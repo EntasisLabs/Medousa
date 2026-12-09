@@ -311,18 +311,23 @@ jobs:
           cache-on-failure: true
           shared-key: release-daemon-${{ matrix.name }}
 
-      - name: Build medousa + medousa_daemon
+      - name: Build daemon and launcher separately
         run: |
-          cargo build --release -p medousa --bin medousa --bin medousa_daemon \
-            --features iroh-transport --target "${{ matrix.target }}"
+          cargo build --release -p medousa --bin medousa_daemon \
+            --no-default-features --features full-daemon,iroh-transport --target "${{ matrix.target }}"
+          EXT=""
+          [[ "${{ matrix.target }}" == *-pc-windows-msvc ]] && EXT=".exe"
+          mkdir -p dist/daemon
+          cp -f "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/medousa_daemon${EXT}" "dist/daemon/medousa_daemon-${{ matrix.target }}${EXT}"
+          cargo build --release -p medousa-cli --bin medousa \
+            --no-default-features --features iroh-transport --target "${{ matrix.target }}"
 
-      - name: Stage daemon + launcher binaries
+      - name: Stage launcher binary
         run: |
           EXT=""
           [[ "${{ matrix.target }}" == *-pc-windows-msvc ]] && EXT=".exe"
           REL="${CARGO_TARGET_DIR}/${{ matrix.target }}/release"
           mkdir -p dist/daemon
-          cp -f "${REL}/medousa_daemon${EXT}" "dist/daemon/medousa_daemon-${{ matrix.target }}${EXT}"
           cp -f "${REL}/medousa${EXT}" "dist/daemon/medousa-${{ matrix.target }}${EXT}"
 
       - name: Upload daemon artifact
@@ -458,7 +463,7 @@ jobs:
           if [[ -f "${LAUNCHER}" ]]; then
             export MEDOUSA_PREBUILT_LAUNCHER="${GITHUB_WORKSPACE}/${LAUNCHER}"
           fi
-          # Compile CLI+TUI (+ launcher only if not prebuilt). Never adapters/mcp here.
+          # Build the client binaries and any missing engine executables.
           ./scripts/release/build.sh \
             --target "${{ matrix.target }}" \
             --without-local-brain \

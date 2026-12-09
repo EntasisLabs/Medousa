@@ -3,6 +3,24 @@ use super::*;
 use medousa_types::{AuthorityId, coordination::ExternalPeerRuntime};
 
 impl CoordinationStore {
+    /// Held by the daemon executing this native turn through its durable receipt.
+    /// Reacquiring after a crash proves that this process-owned Coder has stopped.
+    pub fn try_native_execution_lock(
+        &self,
+        binding: &ExternalPeerAssignmentBinding,
+    ) -> Result<Option<std::fs::File>> {
+        let lock = self.root.open_lock_file(&object_path(
+            &binding.channel,
+            "native-execution-lock",
+            &binding.assignment_id,
+        )?)?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => Ok(Some(lock)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn native_coder_scope(authority: &AuthorityId) -> CoordinationChannelRef {
         CoordinationChannelRef {
             authority_id: authority.clone(),

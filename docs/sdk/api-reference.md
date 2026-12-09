@@ -169,6 +169,7 @@ scoped to the authenticated principal on the connected workshop.
 |--------|------|-------|
 | `create(request)` | `POST /v1/sessions` | `CreateSessionRequest` → `CreateSessionResponse` |
 | `list(limit)` | `GET /v1/sessions?limit=` | `SessionHistoryListResponse` |
+| `list_page(request)` | `GET /v1/sessions?include_sidebar=true&q=&cursor=` | Rust async and blocking. Python accepts `include_sidebar=True` on `list`. TypeScript accepts `includeSidebar: true` on `sessions` and `sessionsPage`. |
 | `search_transcripts(query, limit)` | `GET /v1/sessions/search?q=&limit=` | `SessionTranscriptSearchResponse` |
 | `derive(request, idempotency_key)` | `POST /v1/sessions/derive` | `DeriveSessionResponse` |
 | `history(session_id)` | `GET /v1/sessions/{id}/history` | `SessionHistoryResponse` |
@@ -455,6 +456,7 @@ destination's current execution policy.
 | `set_active_root(request)` | `PUT /v1/vault/active` | `VaultSetActiveRootRequest` |
 | `list_notes(query)` | `GET /v1/vault/notes` | `VaultNotesListResponse` |
 | `create_note(request)` | `POST /v1/vault/notes` | `VaultWriteRequest` |
+| `move_note(request)` | `POST /v1/vault/move` | `VaultMoveRequest` → `VaultWriteResponse`; root-qualified journaled rename/move |
 | `get_note(path)` | `GET /v1/vault/notes/{path}` | `VaultNoteContentResponse` |
 | `update_note(path, request)` | `PUT /v1/vault/notes/{path}` | `VaultWriteRequest` |
 | `delete_note(path)` | `DELETE /v1/vault/notes/{path}` | `VaultDeleteResponse` |
@@ -464,6 +466,27 @@ destination's current execution policy.
 | `backlinks(query)` | `GET /v1/vault/backlinks` | `VaultBacklinksResponse` |
 
 ---
+
+## `data()`
+
+| Rust method | HTTP | Response type |
+|-------------|------|---------------|
+| `connections()` | `GET /v1/data/connections` | `DataConnections` |
+| `register(&request)` | `POST /v1/data/connections` | `DataConnection` |
+| `register_sql_server(&request)` | `POST /v1/data/connections` | `DataConnection` |
+| `register_postgres(request)` | `POST /v1/data/connections` | `DataConnection` |
+| `run(&request)` | `POST /v1/data/run` | `DataResult` |
+| `cancel(&request)` | `POST /v1/data/cancel` | `DataChanged` |
+| `set_agent_grant(&grant)` | `POST /v1/data/agent-grant` | `DataChanged` |
+| `revoke(id)` | `DELETE /v1/data/connections/{id}` | `DataChanged` |
+
+Pass a `DataRegisterRequest` with the absolute path of a SQLite file on the
+workshop; it is read in place and read-only. Pass a `DataSqlServerRegisterRequest` or `DataPostgresRegisterRequest` over the
+local workshop connection. Set `trust_server_certificate` to `true` for a
+self-signed development server you control. Use the returned connection ID for
+operations and a fresh UUID per run. The
+[Data Workbench guide](../guides/data-workbench.md) covers login, TLS, and result
+limits.
 
 ## `calendar()`
 
@@ -491,6 +514,12 @@ destination's current execution policy.
 | `dismiss_pending(profile_id?)` | `DELETE /v1/environment/spec/pending` | — |
 | `apply_pending(profile_id?)` | `POST /v1/environment/spec/pending/apply` | `EnvironmentSpecResponse` |
 | `stream_spec(...)` | SSE `GET /v1/environment/spec/stream` | `EnvironmentStreamEvent` |
+
+`EnvironmentSpec.nav` is optional `EnvironmentNavigation` metadata shared by shells:
+ordered `botPins`, hex-color `botAccents`, and optional `nativeOrder`/`nativeHidden`
+for native-only rail destinations. Preserve it when replacing unrelated canvas
+configuration. See [the navigation contract](../engine/http-api.md#environment-canvas)
+for limits, profile/workshop scope, and the full-spec PUT concurrency caveat.
 
 Incremental patch ops (`remove_custom_surface`, `remove_component`, etc.) are agent-internal via `cognition_environment_patch`. SDK integrators use `put_spec` for full spec replace.
 

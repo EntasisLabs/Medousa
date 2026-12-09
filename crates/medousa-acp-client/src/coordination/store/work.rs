@@ -39,6 +39,19 @@ impl CoordinationStore {
         )?)? == Some(true))
     }
 
+    pub fn plan_for_work_generation(
+        &self,
+        domain: &medousa_types::work_unit::UserDomainRef,
+        id: &str,
+        revision: u64,
+    ) -> Result<Option<WorkCoordinationPlan>> {
+        self.work_optional(&object_path(
+            &Self::work_domain_scope(domain),
+            "work-generation",
+            &format!("{id}:{revision}"),
+        )?)
+    }
+
     fn work_create<T: Serialize + DeserializeOwned + PartialEq>(
         &self,
         path: &StorePath,
@@ -259,21 +272,43 @@ impl CoordinationStore {
                 "work registration has no recovery/publication headroom; retained records were not evicted"
             );
         }
-        // Each stage and each work generation can belong to only one plan.
+        for id in &stage_ids {
+            if self
+                .work_optional::<WorkCoordinationPlan>(&object_path(
+                    &input.channel,
+                    "work-stage",
+                    id,
+                )?)?
+                .is_some_and(|existing| existing != *plan)
+            {
+                bail!("work stage already belongs to another plan");
+            }
+        }
+        // Each stage belongs permanently to its original plan.
         // Publish indexes first: a torn registration blocks standalone dispatch.
         let unit_scope = Self::work_domain_scope(&plan.domain);
         self.create(
             &object_path(&unit_scope, "work-controlled", &input.work_unit_id)?,
             &true,
         )?;
-        self.create(
-            &object_path(
-                &unit_scope,
-                "work-generation",
-                &format!("{}:{}", input.work_unit_id, input.expected_scope_revision),
-            )?,
-            plan,
+        let generation = object_path(
+            &unit_scope,
+            "work-generation",
+            &format!("{}:{}", input.work_unit_id, input.expected_scope_revision),
         )?;
+        if let Some(prior) = self.work_optional::<WorkCoordinationPlan>(&generation)?
+            && prior != *plan
+        {
+            if !self.work_projection_recorded(&prior)? {
+                bail!("another plan is still executing for this work scope");
+            }
+            // The caller holds graph custody. Keep old stages and results immutable,
+            // but allow a newly approved review of the same scope and a newer HEAD.
+            self.root
+                .atomic_write(&generation, &serde_json::to_vec(plan)?)?;
+        } else {
+            self.create(&generation, plan)?;
+        }
         for id in stage_ids {
             self.create(&object_path(&input.channel, "work-stage", id)?, plan)?;
         }
@@ -468,6 +503,14 @@ impl CoordinationStore {
     ) -> Result<bool> {
         self.validate_work_result(plan, result)?;
         self.work_create(&Self::work_round_path(plan, "work-result")?, result)
+    }
+
+    pub fn work_projection_recorded(&self, plan: &WorkCoordinationPlan) -> Result<bool> {
+        Ok(self.work_optional::<bool>(&object_path(
+            &plan.input.channel,
+            "work-projected",
+            &plan.input.coordination_id,
+        )?)? == Some(true))
     }
 
     pub fn record_work_projection(&self, plan: &WorkCoordinationPlan) -> Result<bool> {

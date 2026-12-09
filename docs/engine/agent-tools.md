@@ -26,6 +26,44 @@ See [agent-browser-host.md](../../architecture/agent-browser-host.md) for search
 
 ---
 
+## Batch stop (full daemon)
+
+For a user-requested batch stop, use one `cognition_runtime_mutate` call rather
+than a loop over `workshop.cancel` and `job.cancel`:
+
+```json
+{"action":"runtime.stop","scope":"chat","request_key":"stop-request-unique-key"}
+```
+
+Fetch its typed parameters with `cognition_schema types=["runtime.stop"]`.
+`chat` uses the admitted chat and authenticated profile, never a model-supplied
+session/owner. `project` requires `project_id` (the Forge work ID) and
+`admin.runtime`; it selects durable workers linked to that project and their
+jobs. `workshop` also requires `admin.runtime` and includes active durable jobs
+across the workshop. Workers, peers, anonymous and external-agent principals
+cannot use this owner control.
+
+The caller is always excluded, including its active synthesis/host-resume
+cohort. Children of an interactive caller are still eligible. The first call
+persists a frozen target set. Retry with the **same request key and parameters**
+to finish that batch; a new key takes a new snapshot. A key cannot be reused for
+a different scope/project. Each target receives a status/error and the receipt
+includes a failed count. A partial failure is not an all-clear.
+
+Worker stop fences suppress execution admission, restart recovery and automatic
+result intake without falsely setting `synthesis_delivered`. Live worker and
+intake cancellation tokens are signalled; pending job continuations are
+abandoned before job cancellation. Worker persistence is flushed before success
+is reported. Completed results remain available as results, not acknowledged
+messages. Cancellation is cooperative: `stop_requested` is not evidence that
+all processes have exited, nor does it undo tools already executed.
+
+This is a batch of existing work, **not a permanent workshop pause**: it does
+not disable recurring schedules, prohibit future explicit requests, terminate
+unmanaged shell processes, or cancel unrelated native Forge executor assignments.
+Use the dedicated controls for those resources. Building the source does not
+enable the action in an already-running daemon; it must be deployed separately.
+
 ## Discover domains
 
 `cognition_tools_discover` returns grouped tool catalogs. Domains include:
@@ -234,6 +272,16 @@ local disk. Keep generated images under the authorized root rather than `/tmp`.
 There is no special terminal escape sequence or base64-printing requirement:
 the terminal creates the file; the native tool opens it for the model.
 
+Successful image views also retain the binary PNG reference on the tool run,
+including receipts below the large-JSON threshold. Native chat renders that
+output inline using the authenticated `GET /v1/media/{media_id}?session_id=…`
+read path. This path accepts exact binary-image `art:` IDs from the specified
+session as well as uploaded-media IDs; it does not resolve cross-session or
+shortened artifact IDs. Non-image artifacts remain references, not embedded HTML.
+Older image-view runs saved without a binary reference cannot be paired safely
+with an image from the artifact index; view the file again after updating the
+daemon to publish a durable reference.
+
 Invoke `cognition_image_view` directly on externally supplied tool surfaces.
 Generic wrappers such as `multi_tool_use.parallel` may preserve the JSON receipt
 but drop binary image attachments. That wrapper is not a daemon tool or part of
@@ -246,7 +294,7 @@ that the model saw pixels.
 On the ChatGPT Responses route, verified tool images use standard `input_image`
 message content, not images nested inside `function_call_output.output` arrays.
 The transient observation keeps its originating tool-call ID and untrusted-content
-label; it is not saved as a new principal chat turn. A successful receipt or an
+label. Schema and tool-discovery calls keep the current pixels available for the next inference. Other tool rounds replace the observation. A successful receipt or an
 image in a mocked HTTP payload alone does not establish visual understanding.
 The opt-in `live_generated_image_transport_probe` exercises the native image tool,
 artifact hydration, and real provider response against generated pixels whose

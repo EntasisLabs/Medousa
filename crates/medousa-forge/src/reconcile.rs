@@ -30,6 +30,10 @@ pub trait LivenessProbe {
 /// interruption — environments and dirty work are preserved untouched.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcileReport {
+    /// Items that could not be reconciled. Ownership is incomplete on this
+    /// boot, so the orphan scan is skipped if this list is nonempty.
+    #[serde(default)]
+    pub item_errors: Vec<(WorkId, String)>,
     /// Operations completed (rolled forward) from their journal records.
     pub rolled_forward: Vec<RolledForward>,
     /// Running attempts whose lease belonged to a prior boot: interrupted,
@@ -72,20 +76,33 @@ impl Forge {
     pub fn reconcile_on_boot(&self, probe: &dyn LivenessProbe) -> Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
         for work_id in self.store.list_item_ids()? {
-            let events = self.store.replay(&work_id)?;
-            if events.is_empty() {
-                continue;
+            if let Err(err) = self.reconcile_stored_item(&work_id, probe, &mut report) {
+                report.item_errors.push((work_id, err.to_string()));
             }
-            // Clear the snapshot cache so every fold below starts from the
-            // authoritative log.
-            let snapshot = self.store.snapshot_path(&work_id);
-            if snapshot.exists() {
-                std::fs::remove_file(&snapshot)?;
-            }
-            self.reconcile_item(&work_id, &events, probe, &mut report)?;
         }
-        report.orphaned_worktrees = self.scan_orphaned_worktrees()?;
+        if report.item_errors.is_empty() {
+            report.orphaned_worktrees = self.scan_orphaned_worktrees()?;
+        }
         Ok(report)
+    }
+
+    fn reconcile_stored_item(
+        &self,
+        work_id: &WorkId,
+        probe: &dyn LivenessProbe,
+        report: &mut ReconcileReport,
+    ) -> Result<()> {
+        let events = self.store.replay(work_id)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Clear the snapshot cache so recovery folds the authoritative log.
+        match std::fs::remove_file(self.store.snapshot_path(work_id)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        self.reconcile_item(work_id, &events, probe, report)
     }
 
     fn reconcile_item(
@@ -664,17 +681,22 @@ impl Forge {
     /// Forge worktrees on disk that no live item owns. Reported, never
     /// auto-deleted.
     fn scan_orphaned_worktrees(&self) -> Result<Vec<PathBuf>> {
+        use std::collections::{HashMap, HashSet};
         let mut orphaned = Vec::new();
-        let root = self.store.root().join("worktrees");
-        if !root.exists() {
-            return Ok(orphaned);
-        }
-        let live: std::collections::HashSet<String> = self
-            .store
-            .list_item_ids()?
-            .iter()
-            .filter_map(|id| self.load(id).ok())
-            .flat_map(|item| {
+        let mut live = HashSet::new();
+        let mut adjacent: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for id in self.store.list_item_ids()? {
+            let item = self.load(&id)?;
+            let crate::model::WorkTarget::Git(target) = &item.target;
+            if item.workspace_mode == crate::model::WorkspaceMode::Isolated
+                && let Some(parent) = target.repo_path.parent()
+            {
+                adjacent
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(Self::worktree_prefix(&id, &target.repo_path));
+            }
+            live.extend(
                 item.environment
                     .into_iter()
                     .chain(
@@ -682,10 +704,30 @@ impl Forge {
                             .into_iter()
                             .filter_map(|attempt| attempt.environment),
                     )
-                    .map(|env| env.worktree.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+                    .map(|env| env.worktree),
+            );
+        }
+        // A crash can leave a reserved sibling before Git or the event journal
+        // records it. Inspect names only in parents that contain our projects.
+        for (parent, prefixes) in adjacent {
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some((prefix, _)) = name.to_str().and_then(|name| name.rsplit_once('.')) else {
+                    continue;
+                };
+                if prefixes.contains(prefix) && !live.contains(&entry.path()) {
+                    orphaned.push(entry.path());
+                }
+            }
+        }
+        let root = self.store.root().join("worktrees");
+        if !root.exists() {
+            return Ok(orphaned);
+        }
         for repo_dir in std::fs::read_dir(&root)? {
             let repo_dir = repo_dir?;
             if !repo_dir.file_type()?.is_dir() {
@@ -694,7 +736,7 @@ impl Forge {
             for wt in std::fs::read_dir(repo_dir.path())? {
                 let wt = wt?;
                 let path = wt.path();
-                if !live.contains(&path.to_string_lossy().into_owned()) {
+                if !live.contains(&path) {
                     orphaned.push(path);
                 }
             }
@@ -781,16 +823,18 @@ mod tests {
 
     fn fixture() -> Fx {
         let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
         let forge_tmp = TempDir::new().unwrap();
         let git = crate::git::isolated_git();
-        git.run(repo_tmp.path(), &["init", "-b", "main"]).unwrap();
-        fs::write(repo_tmp.path().join("a.txt"), "a\n").unwrap();
-        git.run(repo_tmp.path(), &["add", "-A"]).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git.run(&repo, &["add", "-A"]).unwrap();
         let baseline = git
-            .commit_checkpoint(repo_tmp.path(), "init", &CheckpointAuthor::default())
+            .commit_checkpoint(&repo, "init", &CheckpointAuthor::default())
             .unwrap();
         Fx {
-            repo: repo_tmp.path().to_path_buf(),
+            repo,
             forge_root: forge_tmp.path().to_path_buf(),
             git,
             baseline,
@@ -820,6 +864,37 @@ mod tests {
             instance: "boot-new".into(),
             alive_pids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unreadable_snapshot_does_not_block_recovery_of_later_items() {
+        let fx = fixture();
+        let forge = reopened(&fx.forge_root);
+        let mut items = ["one", "two"].map(|title| {
+            forge
+                .register(title, "b", &fx.repo, "main", "user-1", &actor())
+                .unwrap()
+        });
+        items.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        let [broken, healthy] = items;
+        forge.provision(&healthy.id, &actor()).unwrap();
+        forge
+            .begin_attempt(&healthy.id, executor(), Some(u32::MAX), &actor())
+            .unwrap();
+        // A directory in place of the cache makes removal fail even as root.
+        let snapshot = forge.store.snapshot_path(&broken.id);
+        fs::remove_file(&snapshot).unwrap();
+        fs::create_dir(&snapshot).unwrap();
+        let report = forge.reconcile_on_boot(&probe()).unwrap();
+        assert_eq!(report.item_errors.len(), 1);
+        assert_eq!(report.item_errors[0].0, broken.id);
+        assert_eq!(report.interrupted_attempts.len(), 1);
+        assert_eq!(forge.load(&healthy.id).unwrap().state, WorkState::Ready);
+
+        fs::remove_dir(snapshot).unwrap();
+        let retry = forge.reconcile_on_boot(&probe()).unwrap();
+        assert!(retry.item_errors.is_empty());
+        assert!(retry.interrupted_attempts.is_empty());
     }
 
     #[test]
@@ -1117,6 +1192,20 @@ mod tests {
         let report = forge.reconcile_on_boot(&probe()).unwrap();
         assert_eq!(report.orphaned_worktrees, vec![ghost.clone()]);
         assert!(!report.orphaned_worktrees.contains(&env.worktree));
+        // Sibling worktrees are identified by a prefix for this exact item,
+        // including directories reserved just before a crash.
+        let parent = env.worktree.parent().unwrap();
+        let reserved = parent.join(format!(
+            "{}.unfinished",
+            Forge::worktree_prefix(&item.id, &fx.repo.canonicalize().unwrap())
+        ));
+        let unrelated = parent.join(".medousa-worktree-other.unrelated");
+        fs::create_dir(&reserved).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        let report = forge.reconcile_on_boot(&probe()).unwrap();
+        assert!(report.orphaned_worktrees.contains(&reserved));
+        assert!(!report.orphaned_worktrees.contains(&unrelated));
+        assert!(reserved.is_dir());
         // Reported, not deleted.
         assert!(ghost.exists());
         assert!(env.worktree.exists());

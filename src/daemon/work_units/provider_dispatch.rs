@@ -142,12 +142,7 @@ impl WorkUnitHost {
                             &dispatch.input.work_unit_id,
                             dispatch.input.expected_scope_revision,
                         )?;
-                        if self
-                            .store
-                            .peer_coordination_scope_digest(domain, &dispatch.input.work_unit_id)?
-                            != dispatch.scope_digest
-                            || native.work_is_controlled(domain, &dispatch.input.work_unit_id)?
-                        {
+                        if native.work_is_controlled(domain, &dispatch.input.work_unit_id)? {
                             bail!(
                                 "provider chain scope or native custody changed during admission"
                             );
@@ -203,13 +198,6 @@ impl WorkUnitHost {
                         &dispatch.input.work_unit_id,
                         dispatch.input.expected_scope_revision,
                     )?;
-                    if self
-                        .store
-                        .peer_coordination_scope_digest(domain, &dispatch.input.work_unit_id)?
-                        != dispatch.scope_digest
-                    {
-                        bail!("provider handoff scope changed during admission");
-                    }
                     if native.work_is_controlled(domain, &dispatch.input.work_unit_id)? {
                         bail!("native work custody changed during provider handoff admission");
                     }
@@ -270,11 +258,7 @@ impl WorkUnitHost {
         let unit = self.store.work_unit(domain, &dispatch.input.work_unit_id)?;
         let stale = dispatch.input.deadline <= chrono::Utc::now()
             || unit.state.is_terminal()
-            || unit.scope_revision != dispatch.input.expected_scope_revision
-            || self
-                .store
-                .peer_coordination_scope_digest(domain, &unit.work_unit_id)?
-                != dispatch.scope_digest;
+            || unit.scope_revision != dispatch.input.expected_scope_revision;
         if stale {
             self.close_provider_dispatch_with(
                 domain,
@@ -366,12 +350,7 @@ impl WorkUnitHost {
         let unit = self.store.work_unit(domain, &dispatch.input.work_unit_id)?;
         let reason = if dispatch.input.deadline <= chrono::Utc::now() {
             Some("provider handoff deadline expired")
-        } else if unit.scope_revision != dispatch.input.expected_scope_revision
-            || self
-                .store
-                .peer_coordination_scope_digest(domain, &unit.work_unit_id)?
-                != dispatch.scope_digest
-        {
+        } else if unit.scope_revision != dispatch.input.expected_scope_revision {
             Some("provider handoff scope changed")
         } else if unit.state.is_terminal() {
             Some("provider handoff work is terminal")
@@ -542,6 +521,7 @@ mod tests {
                         &domain(),
                         "work".into(),
                         WorkGraphMutation::AcceptWork {
+                            owner_turn: None,
                             work_unit_id: "unit".into(),
                             intent: "Execute and assess the result".into(),
                             kind: WorkUnitKind::Finite,

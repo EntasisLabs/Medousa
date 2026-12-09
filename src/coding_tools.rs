@@ -312,12 +312,32 @@ fn decode_daemon_response_bytes(status: reqwest::StatusCode, bytes: &[u8]) -> St
     )))
 }
 
+pub(crate) async fn destroy_turn_shell_session(session_id: &str) -> StasisResult<()> {
+    let response = daemon_post(
+        &format!("/v1/sessions/shell/{session_id}/signal"),
+        json!({ "signal": "destroy" }),
+    )
+    .await?;
+    if response.get("terminated").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(StasisError::PortFailure(
+            "host did not confirm PTY termination".into(),
+        ))
+    }
+}
+
 async fn create_bound_shell_session(
     work_id: Option<&str>,
     lease_id: Option<&str>,
     lease_generation: Option<u64>,
     attempt_id: Option<&str>,
 ) -> StasisResult<Value> {
+    let turn_owner = if let Ok(state) = CODER_SHELL_STATE.try_with(Clone::clone) {
+        state.lock().await.owner_path.clone()
+    } else {
+        None
+    };
     let mut created = daemon_post(
         "/v1/sessions/shell",
         json!({
@@ -326,7 +346,8 @@ async fn create_bound_shell_session(
             "lease_generation": lease_generation,
             "attempt_id": attempt_id,
             "cwd": Value::Null,
-            "argv": agent_shell_argv(),
+            "argv": agent_shell_argv(&std::env::var("SHELL").unwrap_or_default()),
+            "turn_owner": turn_owner,
         }),
     )
     .await?;
@@ -336,20 +357,23 @@ async fn create_bound_shell_session(
         state.lock().await.owned_sessions.insert(session_id.clone());
     }
     if !cfg!(windows) {
-        let mut readiness = ShellCommand::new(String::new(), Some(AGENT_SHELL_READY), 0);
-        // Read from creation, including a marker emitted before WS attachment.
-        // A wait window only yields the transport; the turn owns cancellation.
-        loop {
-            let cursor = readiness.next_sequence;
-            observe_session_input(&session_id, None, 1_000, Some(cursor), &mut readiness).await?;
-            if readiness.output.exit_code() == Some(0) {
-                created["next_sequence"] = Value::from(readiness.next_sequence);
-                break;
-            }
-            if readiness.completed() {
-                return Err(StasisError::PortFailure(
-                    "shell exited before startup completed".into(),
-                ));
+        match wait_for_agent_shell(&session_id).await {
+            Ok(sequence) => created["next_sequence"] = Value::from(sequence),
+            Err(error) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    destroy_turn_shell_session(&session_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        if let Ok(state) = CODER_SHELL_STATE.try_with(Clone::clone) {
+                            state.lock().await.forget_confirmed_session(&session_id);
+                        }
+                    }
+                    _ => tracing::warn!(%session_id, "failed shell startup cleanup unconfirmed"),
+                }
+                return Err(error);
             }
         }
     }
@@ -359,16 +383,40 @@ async fn create_bound_shell_session(
 // Only agent-created sessions use this profile. Home's human Terminal still
 // opens the configured login shell through the unchanged session API.
 const AGENT_SHELL_READY: &str = "__MEDOUSA_SHELL_READY__";
+const AGENT_SHELL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn agent_shell_argv() -> Vec<String> {
+async fn wait_for_agent_shell(session_id: &str) -> StasisResult<u64> {
+    // Replay from creation so a fast shell can become ready before attachment.
+    let mut readiness = ShellCommand::new(String::new(), Some(AGENT_SHELL_READY), 0);
+    let deadline = tokio::time::Instant::now() + AGENT_SHELL_STARTUP_TIMEOUT;
+    loop {
+        let cursor = readiness.next_sequence;
+        let observe = observe_session_input(session_id, None, 1_000, Some(cursor), &mut readiness);
+        tokio::time::timeout_at(deadline, observe).await.map_err(|_| {
+            StasisError::PortFailure(format!(
+                "shell startup timed out after {} seconds before command submission. Check the workshop shell login profile for prompts or stalled commands.",
+                AGENT_SHELL_STARTUP_TIMEOUT.as_secs(),
+            ))
+        })??;
+        if readiness.output.exit_code() == Some(0) {
+            return Ok(readiness.next_sequence);
+        }
+        if readiness.completed() {
+            return Err(StasisError::PortFailure(
+                "shell exited before startup completed".into(),
+            ));
+        }
+    }
+}
+
+fn agent_shell_argv(shell: &str) -> Vec<String> {
     if cfg!(windows) {
         return Vec::new();
     }
-    // Match the human session's Bash/Zsh login initialization once so GUI
-    // launches retain version-manager PATH entries, then shed interactive hooks.
-    let shell = std::env::var("SHELL").unwrap_or_default();
+    // Load login PATH exports without inviting interactive plugins to prompt
+    // before the agent can observe readiness or send its first command.
     let (program, flags) = if shell.ends_with("/bash") || shell.ends_with("/zsh") {
-        (shell.as_str(), "-lic")
+        (shell, "-lc")
     } else {
         ("/bin/sh", "-c")
     };
@@ -1707,6 +1755,16 @@ impl CognitionShellSessionRunTool {
             .filter(|session_id| !session_id.trim().is_empty())
         {
             Some(session_id) => session_id.to_string(),
+            None if poll => {
+                return Err(StasisError::PortFailure(
+                    "poll requires an existing session_id".into(),
+                ));
+            }
+            None if command.is_none() && raw_input.is_none() => {
+                return Err(StasisError::PortFailure(
+                    "provide command or input to start a shell session".into(),
+                ));
+            }
             None => {
                 let created = create_bound_shell_session(
                     work_id.as_deref(),
@@ -2097,6 +2155,43 @@ struct CoderShellStatusOutput {
     session: ExternalJson,
 }
 
+/// Keep the first-open behavior of readiness, but let overlapping probes see
+/// the same ready PTY. The ordinary state lock stays available to I/O and cleanup.
+async fn coder_readiness_session(
+    state: &tokio::sync::Mutex<CoderShellState>,
+    work_id: Option<&str>,
+    list: impl Future<Output = StasisResult<Value>>,
+    create: impl Future<Output = StasisResult<Value>>,
+) -> StasisResult<Value> {
+    let gate = state.lock().await.readiness_gate.clone();
+    let _probe = gate.lock().await;
+    let preferred = {
+        let state = state.lock().await;
+        state
+            .preferred_session
+            .as_ref()
+            .filter(|id| state.owned_sessions.contains(*id) && !state.busy_sessions.contains(*id))
+            .cloned()
+    };
+    if let Some(id) = preferred {
+        let response = list.await?;
+        let sessions = response["sessions"].as_array().ok_or_else(|| {
+            StasisError::PortFailure("session host did not return a session list".into())
+        })?;
+        if let Some(session) = sessions.iter().find(|session| {
+            session["session_id"].as_str() == Some(&id)
+                && session["work_id"].as_str() == work_id
+                && session["exited"].as_bool() == Some(false)
+        }) {
+            return Ok(session.clone());
+        }
+    }
+    let session = create.await?;
+    let id = daemon_session_id(&session)?;
+    state.lock().await.preferred_session = Some(id);
+    Ok(session)
+}
+
 #[medousa_tool(id = COGNITION_CODER_SHELL_STATUS_ID)]
 impl CognitionCoderShellStatusTool {
     /// Report shell readiness for the active Coder worktree.
@@ -2124,14 +2219,25 @@ impl CognitionCoderShellStatusTool {
         let lease_id = input.lease_id.into_option();
         let lease_generation = input.lease_generation.into_option();
         let attempt_id = input.attempt_id.into_option();
-        let created = create_bound_shell_session(
+        let create = create_bound_shell_session(
             work_id.as_deref(),
             lease_id.as_deref(),
             lease_generation,
             attempt_id.as_deref(),
-        )
-        .await?;
-        let session_id = created
+        );
+        let session = match CODER_SHELL_STATE.try_with(Clone::clone) {
+            Ok(state) => {
+                coder_readiness_session(
+                    &state,
+                    work_id.as_deref(),
+                    daemon_get("/v1/sessions/shell"),
+                    create,
+                )
+                .await?
+            }
+            Err(_) => create.await?,
+        };
+        let session_id = session
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_string);
@@ -2139,7 +2245,7 @@ impl CognitionCoderShellStatusTool {
             ok: true,
             surface: "coder_pty".to_string(),
             session_id,
-            session: ExternalJson::new(created),
+            session: ExternalJson::new(session),
         })
     }
 }
@@ -2599,6 +2705,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn agent_login_loads_profiles_without_interactive_startup() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".zprofile"),
+            "export MEDOUSA_TEST_PROFILE=loaded\n",
+        )
+        .unwrap();
+        // An interactive Zsh would enter the plugin hook before running -c.
+        std::fs::write(home.path().join(".zshrc"), "exit 42\n").unwrap();
+        for (shell, check) in [
+            ("/bin/bash", "shopt -q login_shell"),
+            ("/bin/zsh", r#"test "$MEDOUSA_TEST_PROFILE" = loaded"#),
+        ] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let argv = agent_shell_argv(shell);
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..argv.len() - 1])
+                .arg(format!("case $- in *i*) exit 42;; esac; {check}"))
+                .env("HOME", home.path())
+                .env("ZDOTDIR", home.path())
+                .env_remove("BASH_ENV")
+                .env_remove("MEDOUSA_TEST_PROFILE")
+                .status()
+                .unwrap();
+            assert!(result.success(), "{shell} agent login: {result}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn one_shot_scripts_preserve_quoting_and_isolate_exit_and_syntax_errors() {
         for (command, expected_code, expected_text) in [
             ("printf '%s' \"quotes ' and $HOME\"", 0, "quotes ' and"),
@@ -2647,6 +2785,66 @@ mod tests {
         }))
         .unwrap();
         assert!(poll.command.is_none());
+    }
+
+    #[tokio::test]
+    async fn poll_and_empty_calls_without_a_session_fail_before_opening_a_shell() {
+        for (input, message) in [
+            (
+                json!({"poll": true, "session_id": " "}),
+                "poll requires an existing session_id",
+            ),
+            (json!({}), "provide command or input"),
+        ] {
+            let input = serde_json::from_value(input).unwrap();
+            let error = with_coder_shell_state(
+                Default::default(),
+                CognitionShellSessionRunTool.invoke_typed(input),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_reuses_only_a_live_owned_shell_and_coalesces_concurrent_opens() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let state = Arc::new(tokio::sync::Mutex::new(CoderShellState::default()));
+        let spawns = AtomicUsize::new(0);
+        let probe = |sessions: Value| {
+            coder_readiness_session(
+                &state,
+                Some("work"),
+                async move { Ok(json!({ "sessions": sessions })) },
+                async {
+                    tokio::task::yield_now().await;
+                    let id = format!("pty-{}", spawns.fetch_add(1, Ordering::Relaxed));
+                    state.lock().await.owned_sessions.insert(id.clone());
+                    Ok(json!({ "session_id": id }))
+                },
+            )
+        };
+        let live = json!([{"session_id":"pty-0", "work_id":"work", "exited":false}]);
+        let (first, second) = tokio::join!(probe(live.clone()), probe(live));
+        assert_eq!(first.unwrap()["session_id"], "pty-0");
+        assert_eq!(second.unwrap()["session_id"], "pty-0");
+        let replacement = probe(json!([
+            {"session_id":"pty-0", "work_id":"work", "exited":true},
+            {"session_id":"other", "work_id":"work", "exited":false}
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(replacement["session_id"], "pty-1");
+        state.lock().await.busy_sessions.insert("pty-1".into());
+        let available = probe(json!([{"session_id":"pty-1", "work_id":"work", "exited":false}]))
+            .await
+            .unwrap();
+        assert_eq!(available["session_id"], "pty-2");
+        assert_eq!(spawns.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ pub const TYPED_TOOL_CONTRACTS: &[&str] = &[
     "cognition_environment_wiki",
     "cognition_feed_publish",
     "cognition_feed_subscribe",
+    "cognition_data",
     "cognition_grapheme_request_secret",
     "cognition_identity_mutate",
     "cognition_identity_query",

@@ -316,17 +316,13 @@ fn operation_object(spec: &OperationSpec) -> Value {
     }
     let mut responses = BTreeMap::new();
     for response in &spec.responses {
-        responses.insert(
-            response.status.to_string(),
-            json!({
-                "description": spec.operation_id,
-                "content": {
-                    response.media_type.clone(): {
-                        "schema": schema_object(&response.schema)
-                    }
-                }
-            }),
-        );
+        let mut object = json!({ "description": spec.operation_id });
+        if response.status != 204 {
+            object["content"] = json!({
+                response.media_type.clone(): { "schema": schema_object(&response.schema) }
+            });
+        }
+        responses.insert(response.status.to_string(), object);
     }
     let mut op = json!({
         "operationId": spec.operation_id,
@@ -397,7 +393,9 @@ fn collect_schema(
         refs.push(&body.schema);
     }
     for response in &spec.responses {
-        refs.push(&response.schema);
+        if response.status != 204 {
+            refs.push(&response.schema);
+        }
     }
     if let Some(stream) = &spec.stream {
         refs.push(&stream.item_schema);
@@ -669,6 +667,21 @@ mod tests {
                 .contains("\"stream_transport\": \"websocket\"")
         );
         assert!(artifacts.rust_ops.contains("streaming: false"));
+    }
+
+    #[test]
+    fn no_content_response_does_not_publish_a_schema() {
+        let mut spec = liveness();
+        spec.responses[0].status = 204;
+        spec.responses[0].schema = SchemaRef::named("UnusedResponse");
+        let mut registry = ContractRegistry::new();
+        registry.register(spec).unwrap();
+        let openapi = generate_openapi(&registry, &BTreeMap::new());
+        let doc: Value = serde_json::from_str(&openapi).unwrap();
+        let response = &doc["paths"]["/health"]["get"]["responses"]["204"];
+        assert_eq!(response["description"], "liveness.get");
+        assert!(response.get("content").is_none());
+        assert!(doc["components"]["schemas"].get("UnusedResponse").is_none());
     }
 
     #[test]

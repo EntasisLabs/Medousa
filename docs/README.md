@@ -8,6 +8,7 @@ This folder is for **engineers, operators, and teams** who want the same runtime
 Doc conventions: [CONTRIBUTING-DOCS.md](CONTRIBUTING-DOCS.md)
 
 Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
+Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.md#batch-stop-full-daemon).
 
 ## The two-layer product
 
@@ -25,7 +26,11 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 | Guide | You want to… |
 |-------|----------------|
 | [Getting started](guides/getting-started.md) | Download → welcome → first chat |
-| [Models and agent sources](guides/models-and-agent-sources.md) | Choose runtimes, models, legacy or registered ChatGPT sign-in, Teacher learning actions, and reply narration in chat |
+| [Native workshops](guides/native-workshops.md) | Connect concurrent daemons, identify chat sources, and choose independent view destinations without a global switch |
+| [Native workspace: focused views and mixed desktops](guides/native-workspace.md) | Device-local workspace wallpaper, effects and shell materials, optional daemon-backed bot avatar shortcuts, + navigation customization, bot profiles, a live collaboration panel for delegated assignments, tool activity with intent and results, copyable chat tables and code blocks with wrapping, and mixed-content Workspace desktops with retained panes, split groups, tab transfer, zoom, and saved layouts; usable first-send chat, saved workshop defaults, Enter-to-send, provider-first model selection, nested chat history with workshop, activity time and turn counts, vault note lifecycle/search/roots, and project editing, language results, changes, tasks with ownership- and version-checked saves, a dedicated tabbed Terminal with a session sidebar, evidence-bound Forge Reviews, Calendar, and trusted-peer text messaging |
+| [Open a plain folder in native Code](guides/native-workspace.md#open-a-plain-folder-no-undertaking) | Edit and save workshop text files without creating an undertaking |
+| [Data Workbench preview](guides/data-workbench.md) | Browse SQLite files, SQL Server, or PostgreSQL in Native, and let a Bot query one |
+| [Models and agent sources](guides/models-and-agent-sources.md) | Choose runtimes, models, ChatGPT provider sign-in in both desktop apps, Teacher learning actions, and reply narration in chat |
 | [Bots](guides/bots.md) | Create Bots, continue their memory, and exchange messages between native agent chats across paired workshops |
 | [Spotlight Activity](guides/spotlight-activity.md) | Follow workshop tasks, agents, code commands, and scheduled runs |
 | [Spotlight conversations](guides/spotlight-conversations.md) | Address conversations, attach screenshots and resources, and make wireframes without leaving Spotlight |
@@ -34,15 +39,18 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 | [Packages](guides/packages.md) | Optional computer, coding, model, channel, and MCP capabilities |
 | [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedules, specialists, and Activity |
 | [Phone pairing](guides/phone-pairing.md) | Name paired workshops, refresh stale connections, and add optional portals |
+| [RNDR iPhone live chat](guides/rndr-ios-live-chat.md) | Pair a test workshop over Iroh and qualify send and resume on cellular |
+| [RNDR iPhone fixture chat](guides/rndr-ios-fixture-chat.md) | Run the developer simulator demo and exercise chat recovery |
 | [Siri and Shortcuts](guides/siri-and-shortcuts.md) | Continue the selected chat by voice or from an iPhone shortcut |
 | [Medousa Live on iPhone](guides/medousa-live-ios.md) | Continuous in-app voice, controls, requirements, and preview limits |
 | [Medousa Live in CarPlay](guides/medousa-carplay.md) | Development companion controls, setup, and qualification limits |
-| [Peers & Nearby](guides/peers-and-nearby.md) | LAN / tunnel workshops |
+| [Peers & Nearby](guides/peers-and-nearby.md) | LAN / tunnel workshops and paired-worker session renewal |
 | [SSH targets](guides/ssh-targets.md) | Connect named servers and open workshop or SSH terminals from Spotlight |
 | [Memory & identity](guides/memory-and-identity.md) | Teach who you are |
+| [Your profile in the native app](guides/profile.md) | Open your profile from the rail avatar, tell Medousa about you, and browse recent memories |
 | [Notes and vaults](guides/notes-and-vaults.md) | Switch linked vaults, search across them, and discuss notes with separate context |
 | [Files](guides/files.md) | Open and edit files; preview images, PDFs, and spreadsheets |
-| [Context](guides/context.md) | Browse saved session memory and its sources |
+| [Context](guides/context.md) | Browse saved session memory and see how long runs continue under context pressure |
 | [Chat sticky notes](guides/chat-sticky-notes.md) | Keep corrections, exact details, and follow-ups hot across turns |
 | [Agent work in chat](guides/agent-work-in-chat.md) | Follow agent exchanges from the composer or inline handoffs, with explicit approval boundaries |
 | [Channels](guides/channels.md) | Telegram, Discord, Slack, WhatsApp |
@@ -52,7 +60,7 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 | [VS Code](guides/vscode.md) | Medousa chat, editor context, and workshop sessions in VS Code |
 | [Neovim](guides/neovim.md) | Keyboard-first coding room with contextual chat and safe code application |
 | [Obsidian](guides/obsidian.md) | Vault-native Medousa chat and bounded note context |
-| [Browser](guides/browser.md) | Choose governed workshop worlds, review activity, or use the Chromium companion |
+| [Browser](guides/browser.md) | Use the native macOS device browser, choose governed workshop worlds, review activity, or use the Chromium companion |
 | [Web in Medousa](guides/web-in-medousa.md) | Choose a workshop or device browser, take control, and keep identities separate |
 | [Secure credential handoff](guides/secure-credential-handoff.md) | Give OpenShell or Grapheme an API key without putting it in chat |
 | [Desktop companion](guides/desktop-companion.md) | Floating pet for addressed conversations, approvals, notes, Web, and views |
@@ -62,9 +70,9 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 | [Chat drawings and generated images](guides/chat-media-and-images.md) | Draw, generate, refine, revisit images, and inspect terminal-produced files |
 | [Coding runtimes](guides/coding-runtimes.md) | Choose a preferred coder, ordered fallbacks, and follow assigned work |
 | [Interactive recipes](guides/interactive-recipes.md) | Follow guided recipes/procedures with durable step timers |
-| [Saved artifacts](guides/artifacts.md) | Find and show earlier HTML artifacts in chat |
-| [Undertakings & ForgeLens](guides/undertakings.md) | Governed work, chat review, comments, commits, pull requests |
-| [Delegation approvals](guides/delegation-approvals.md) | Follow in-chat task receipts, the slim work/decision line, workshop activity, and explicit delegation approvals |
+| [Saved artifacts](guides/artifacts.md) | Find and show earlier HTML artifacts in chat; native preview support |
+| [Undertakings & ForgeLens](guides/undertakings.md) | Cross-repository Work Units, current checkout and isolated assignments, Assistant review, comments, commits, pull requests |
+| [Delegation approvals](guides/delegation-approvals.md) | Follow in-chat task receipts, the slim work/decision line, workshop activity counts, worker result delivery, and explicit delegation approvals |
 | Full index | [guides/README.md](guides/README.md) |
 
 ---
@@ -77,7 +85,7 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 |-------|----------------|
 | [Install & self-host](cookbook/install-and-self-host.md) | `install.sh`, setup, doctor, data paths |
 | [Configuration reference](configuration-reference.md) | **All env vars** — LLM, MCP, Locus, grapheme, channels |
-| [CLI & workspace](cookbook/cli-and-workspace.md) | `medousa` commands, TUI, `start daemon --inference` |
+| [CLI & workspace](cookbook/cli-and-workspace.md) | Daemon control with the CLI and TUI, launcher commands, `start daemon --inference` |
 | [Channels & chat commands](cookbook/channels-and-chat.md) | Discord, Telegram, Slack, WhatsApp, slash commands |
 | [Skills & specialties](cookbook/skills-and-specialties.md) | Manuscripts, Hermes/Cursor/OpenClaw import |
 | [Build from source](cookbook/build-from-source.md) | Cargo, Tauri dev, release builds, iPhone dev |
@@ -106,6 +114,9 @@ Coder runtime: [Usage attribution and batch edits](engine/coder-efficiency.md).
 | [Interactive streaming](engine/interactive-streaming.md) | Two-step turn + SSE events |
 | [Artifacts](engine/artifacts.md) | Agent tools + HTTP commands |
 | [Vault](engine/vault.md) | Notes API + cognition vault tools |
+| [Plain folders](guides/plain-folders.md) | Native folder editor and disposable dry-run checklist |
+
+| [Plain folders](engine/folders.md) | Daemon-side folder registration and direct-to-disk file operations |
 | [Calendar](engine/calendar.md) | Personal `.ics` API + cognition calendar tools |
 | [Workspace](engine/workspace.md) | Work board, feed, SSE |
 | [Review providers](engine/review-providers.md) | Optional repository-host packages and the unified hosted-review API |

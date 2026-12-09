@@ -47,6 +47,10 @@ pub enum TurnResourceReference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<HostContextSelection>,
     },
+    FolderFile {
+        folder_id: String,
+        path: String,
+    },
     CodeProject {
         work_id: String,
         title: String,

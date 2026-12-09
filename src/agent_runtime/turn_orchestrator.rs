@@ -21,15 +21,18 @@ use stasis::ports::outbound::ai_chat_client::StreamDelta;
 use crate::channel_delivery;
 use crate::daemon_api::TurnSurfaceContext;
 use crate::engine_context::{EngineExecutionLane, RecallReadiness};
-use crate::session::ConversationTurn;
-use crate::stage_routing::StageRoute;
-use crate::tools::TuiRuntime;
-use crate::tui::settings::{
+use crate::runtime::settings::{
     OPERATOR_RETRY_LIMIT_MAX, OPERATOR_RETRY_LIMIT_MIN, OPERATOR_ROUND_LIMIT_MAX,
     OPERATOR_ROUND_LIMIT_MIN, RuntimeSettings, parse_usize_with_bounds,
 };
+use crate::session::ConversationTurn;
+use crate::stage_routing::StageRoute;
+use crate::tools::TuiRuntime;
 use medousa_types::MessageReaction;
 use stasis::ports::outbound::memory::memory_models::MemoryAvecState;
+
+use super::context_assembly::{PromptLedger, UnitOfWorkContext};
+use medousa_runtime::context::ContextOwner;
 
 use super::continuation::{
     build_continuation_prior_messages, build_continuation_prompt, collect_tool_names,
@@ -125,17 +128,22 @@ pub struct PreparedTurnPrompt {
     pub handoff_vibe_signature: String,
     pub handoff_model_avec: MemoryAvecState,
     pub ambient_appendix: String,
+    pub context_ledger: PromptLedger,
 }
 
 pub struct PrepareTurnPromptParams<'a> {
     pub agent_mode: super::modes::ResolvedAgentMode,
-    /// Immutable, daemon-compiled context for the selected mode.
-    pub mode_context_appendix: Option<&'a str>,
+    /// Immutable producer-owned appendices. Keep host evidence separate from
+    /// admitted work context even though both retain their original placement.
+    pub context_appendices: &'a [super::context_assembly::ContextAppendix],
     pub session_id: &'a str,
     /// Stable memory continuity scope. This differs from `session_id` only for
     /// a daemon-resolved Bot turn.
     pub memory_session_id: &'a str,
     pub prompt: &'a str,
+    /// Source spans for admission-time attachments and surface controls, before
+    /// retrieval adds any further context. Must describe `prompt` unchanged.
+    pub input_context: PromptLedger,
     pub selected_context_pack_query: Option<&'a str>,
     pub settings: &'a RuntimeSettings,
     pub verifier_route: Option<&'a StageRoute>,
@@ -158,6 +166,8 @@ pub struct PrepareTurnPromptParams<'a> {
 }
 
 pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> PreparedTurnPrompt {
+    let mut context_ledger = params.input_context;
+    context_ledger.observe("input_projection", ContextOwner::Host, params.prompt);
     let verifier_policy =
         verifier_policy_from_settings_and_route(params.settings, params.verifier_route);
     let (mut resolved_prompt, pack_note, verification_state) = resolve_prompt_with_context_pack(
@@ -167,6 +177,7 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         &verifier_policy,
     );
 
+    context_ledger.observe("context_pack", ContextOwner::Host, &resolved_prompt);
     let recall_probe =
         cheap_memory_recall_probe(params.tui_rt, params.memory_session_id, params.prompt).await;
     let manuscript_ctx = params
@@ -194,7 +205,9 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
     .await;
 
     resolved_prompt = append_memory_recall_hint(&resolved_prompt, &recall_probe);
+    context_ledger.observe("memory_recall", ContextOwner::Host, &resolved_prompt);
     resolved_prompt = append_manuscript_hint(&resolved_prompt, manuscript_ctx.as_ref());
+    context_ledger.observe("identity_manuscript", ContextOwner::Host, &resolved_prompt);
     if let Some(ids) = params.additional_manuscript_ids {
         for id in ids {
             let trimmed = id.trim();
@@ -206,6 +219,11 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
             }
             if let Ok(ctx) = crate::identity_manuscript::build_manuscript_context(trimmed) {
                 resolved_prompt = append_manuscript_hint(&resolved_prompt, Some(&ctx));
+                context_ledger.observe(
+                    "additional_manuscript",
+                    ContextOwner::Host,
+                    &resolved_prompt,
+                );
             }
         }
     }
@@ -215,6 +233,7 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         .filter(|value| !value.is_empty())
     {
         resolved_prompt = format!("{resolved_prompt}\n\n{bot_profile_appendix}");
+        context_ledger.observe("bot_profile", ContextOwner::Host, &resolved_prompt);
     }
     if let Some(world_prompt_appendix) = params
         .world_prompt_appendix
@@ -222,20 +241,26 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         .filter(|value| !value.is_empty())
     {
         resolved_prompt = format!("{resolved_prompt}\n\n{world_prompt_appendix}");
+        context_ledger.observe("world_references", ContextOwner::Host, &resolved_prompt);
     }
     if let Some(ids) = params.suggested_capability_ids {
         resolved_prompt = append_suggested_capabilities_hint(&resolved_prompt, ids);
+        context_ledger.observe(
+            "suggested_capabilities",
+            ContextOwner::Tool,
+            &resolved_prompt,
+        );
     }
     resolved_prompt = append_voice_preset_hint(
         &resolved_prompt,
         params.voice_preset_id,
         params.voice_appendix,
     );
+    context_ledger.observe("voice", ContextOwner::Host, &resolved_prompt);
     resolved_prompt = append_identity_context_hint(&resolved_prompt, &identity_probe);
-    resolved_prompt = crate::agent_runtime::turn_worker::append_active_workers_hint(
-        &resolved_prompt,
-        params.session_id,
-    );
+    context_ledger.observe("identity", ContextOwner::Host, &resolved_prompt);
+    resolved_prompt = UnitOfWorkContext::append_workers(&resolved_prompt, params.session_id);
+    context_ledger.observe("active_work", ContextOwner::UnitOfWork, &resolved_prompt);
     let recall_readiness = derive_recall_readiness(
         verification_state,
         recall_probe.attempted,
@@ -249,6 +274,7 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         recall_readiness,
     );
     resolved_prompt = compiler_output.compiled_prompt.clone();
+    context_ledger.observe("compiler_metadata", ContextOwner::Host, &resolved_prompt);
     let ambient_block = super::ambient_context::build_ambient_context(
         super::ambient_context::AmbientContextInput {
             session_id: params.session_id,
@@ -264,8 +290,14 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         format!("{}\n\n{environment_extras}", ambient_block.appendix)
     };
     resolved_prompt = format!("{resolved_prompt}\n\n{ambient_appendix}");
-    if let Some(mode_context_appendix) = params.mode_context_appendix {
-        resolved_prompt = format!("{resolved_prompt}\n\n{mode_context_appendix}");
+    context_ledger.observe("ambient", ContextOwner::Host, &resolved_prompt);
+    for appendix in params.context_appendices {
+        resolved_prompt = if appendix.owner == ContextOwner::UnitOfWork {
+            UnitOfWorkContext::append_admitted_snapshot(&resolved_prompt, &appendix.text)
+        } else {
+            format!("{resolved_prompt}\n\n{}", appendix.text)
+        };
+        context_ledger.observe(appendix.source, appendix.owner, &resolved_prompt);
     }
 
     let handoff_model_avec = super::vibe_signature::default_handoff_model_avec();
@@ -288,6 +320,7 @@ pub async fn prepare_turn_prompt(params: PrepareTurnPromptParams<'_>) -> Prepare
         handoff_vibe_signature,
         handoff_model_avec,
         ambient_appendix,
+        context_ledger,
     }
 }
 
@@ -311,6 +344,7 @@ pub struct LocalTurnExecutionParams {
     pub activation: TurnActivationDecision,
     pub pipeline: MedousaToolLoopPipeline,
     pub no_tools_pipeline: PromptExecutionPipeline,
+    pub first_request_context: medousa_runtime::request_context::FirstRequestContextConfig,
     pub prior_messages: Vec<ChatMessage>,
     pub prompt_for_request: String,
     pub original_prompt: String,
@@ -517,8 +551,8 @@ pub async fn assemble_local_turn(params: AssembleLocalTurnParams<'_>) -> Assembl
         .map(|target| target.model.as_str())
         .or_else(|| params.final_route.map(|route| route.model.as_str()))
         .unwrap_or(&execution_model);
-    crate::media_vision::append_recent_history_images(
-        &mut prior_build.messages,
+    super::context_assembly::ChatContext::append_history_media(
+        &mut prior_build,
         params.session_id,
         params.conversation,
         &params.media_refs,
@@ -559,6 +593,7 @@ pub async fn assemble_local_turn(params: AssembleLocalTurnParams<'_>) -> Assembl
             activation: activation.clone(),
             pipeline: pipeline_selection.pipeline.clone(),
             no_tools_pipeline,
+            first_request_context: Default::default(),
             prior_messages: prior_build.messages.clone(),
             prompt_for_request,
             original_prompt: params.prompt.to_string(),
@@ -956,6 +991,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         mut activation,
         pipeline: default_pipeline,
         no_tools_pipeline,
+        first_request_context,
         prior_messages,
         prompt_for_request,
         original_prompt,
@@ -1302,9 +1338,59 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
             }
         }
         let prompt_stream = stream_bridge.attempt();
+        let prefix_messages = messages.len().saturating_sub(1);
+        let sticky_count = usize::from(messages.last().is_some_and(|message| {
+            message.role == genai::chat::ChatRole::System
+                && message.content.first_text().is_some_and(|text| {
+                    text.starts_with(medousa_runtime::turn_context::STICKY_CONTEXT_PREFIX)
+                })
+        }));
+        let mut chat_request = ChatRequest::new(messages);
+        let policy = super::context_usage::inference_window_policy(&provider, &model);
+        let prefix_len = prefix_messages.saturating_sub(sticky_count);
+        let window_report = match medousa_runtime::context::ContextCoordinator::compile_inference(
+            &mut chat_request,
+            &policy,
+            1,
+            prefix_len,
+            first_request_context.assembly.as_ref(),
+            &mut medousa_runtime::perception::ToolPerceptionGovernor::default(),
+        ) {
+            Ok(report) => report,
+            Err(overflow) => {
+                let error = serde_json::to_string(&overflow).expect("overflow serializes");
+                mark_active_turn_checkpoint(
+                    active_turn_checkpoint_sink.as_ref(),
+                    super::coder_turn_checkpoint::ActiveTurnCheckpointStatus::RecoverableFailure,
+                    super::coder_turn_checkpoint::SafeCheckpointBoundary::RecoverableFailure,
+                    &error,
+                    &orchestration_state,
+                );
+                sink.agent_error(turn_id, error).await;
+                stream_bridge.drain().await;
+                emit_orchestration_summary(&sink, &orchestration_state).await;
+                return;
+            }
+        };
+        let selected_prefix = prefix_len.saturating_sub(window_report.deferred_history_messages);
+        let mut footprint = medousa_runtime::inference_usage::RequestFootprint::new(
+            &chat_request,
+            Some(model.clone()),
+            Some(reasoning_effort.clone()),
+        )
+        .with_first_request_context(
+            &chat_request,
+            1,
+            selected_prefix,
+            first_request_context.assembly.as_ref(),
+        );
+        footprint = footprint.with_inference_window(window_report);
+        if let Some(observer) = &first_request_context.observer {
+            observer(footprint).await;
+        }
         let prompt_only_result = match super::execution_context::await_turn_boundary(
             no_tools_pipeline.complete_chat_stream(
-                ChatRequest::new(messages),
+                chat_request,
                 prompt_ctx.clone(),
                 Some(prompt_stream.sender()),
             ),
@@ -1456,6 +1542,9 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
             Some(handoff_model_avec),
             handoff_continuity_bundle.clone(),
         )));
+    let mut runtime_ports = runtime_ports;
+    runtime_ports.session_events = super::execution_context::active_turn_execution_context()
+        .map(|turn| turn as Arc<dyn medousa_runtime::ports::SessionEventsPort>);
     let runtime_ports = match evidence_undertaking_id.clone() {
         Some(undertaking_id) => runtime_ports.with_perception_evidence(Arc::new(
             super::perception_governor::DaemonPerceptionEvidencePort::for_coder_undertaking(
@@ -1553,6 +1642,8 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 .and_then(|scope| scope.channel_surface.as_deref()),
             client_registry.clone(),
         );
+        let attempt_pipeline =
+            attempt_pipeline.with_first_request_context(first_request_context.clone());
         let mut target_completion_gate_config = completion_gate_config.clone();
         target_completion_gate_config.runtime_ports = target_completion_gate_config
             .runtime_ports
@@ -1584,9 +1675,11 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 &target.provider,
                 &target.model,
             );
+            let mut target_request = request.clone();
+            target_request.context.model_hint = Some(target.model.clone());
             let attempt_result = attempt_pipeline
                 .execute_with_stream_prior_messages_max_rounds(
-                    request.clone(),
+                    target_request,
                     target_prior_messages,
                     Some(attempt_stream.sender()),
                     loop_max_rounds,
@@ -1704,7 +1797,10 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 emit_orchestration_summary(&sink, &orchestration_state).await;
                 return;
             }
-            if response.termination_reason == "cognition_turn_checkpoint" {
+            if matches!(
+                response.termination_reason.as_str(),
+                "cognition_turn_checkpoint" | "context_window_checkpoint"
+            ) {
                 let tool_names = collect_tool_names(&combined_invocations);
                 stream_bridge.drain().await;
                 sink.tool_invoked(

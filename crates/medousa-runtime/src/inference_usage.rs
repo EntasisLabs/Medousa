@@ -16,7 +16,7 @@ pub struct RequestSection {
     pub bytes: usize,
 }
 
-fn section(value: &impl Serialize) -> RequestSection {
+pub(crate) fn section(value: &impl Serialize) -> RequestSection {
     // Stream into the digest rather than allocating another copy of a large
     // tool result or base64 observation just to measure it.
     struct HashWriter {
@@ -47,6 +47,19 @@ fn section(value: &impl Serialize) -> RequestSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestFootprint {
     pub tools: RequestSection,
+    /// Actual filtered tool catalog on this inference, not an assembly guess.
+    #[serde(default)]
+    pub tool_count: Option<usize>,
+    /// Text-only estimate and explicitly unknown protocol/media parts. Kept
+    /// separate from serialized bytes and provider-reported/billed tokens.
+    #[serde(default)]
+    pub content_cost: Option<crate::context::ContextCost>,
+    /// Present only at the actual first ChatRequest boundary, not assembly time.
+    #[serde(default)]
+    pub first_request_context: Option<crate::request_context::FirstRequestContextReport>,
+    /// Recomputed on every inference, including resumed loops.
+    #[serde(default)]
+    pub inference_window: Option<crate::inference_window::InferenceWindowReport>,
     pub system: RequestSection,
     pub messages: Vec<RequestSection>,
     pub model: Option<String>,
@@ -59,13 +72,60 @@ impl RequestFootprint {
         model: Option<String>,
         reasoning_effort: Option<String>,
     ) -> Self {
+        let mut content_cost = crate::context::ContextCost::messages(&request.messages)
+            .saturating_add(crate::context::ContextCost::text(
+                request
+                    .system
+                    .as_ref()
+                    .map_or(0, |system| system.chars().count()),
+            ));
+        for tool in request.tools.iter().flatten() {
+            let serialized = serde_json::to_string(tool).expect("GenAI tool serializes");
+            content_cost = content_cost.saturating_add(crate::context::ContextCost::text(
+                serialized.chars().count(),
+            ));
+        }
         Self {
             tools: section(&request.tools),
+            tool_count: request.tools.as_ref().map(Vec::len),
+            content_cost: Some(content_cost),
+            first_request_context: None,
+            inference_window: None,
             system: section(&request.system),
             messages: request.messages.iter().map(section).collect(),
             model,
             reasoning_effort,
         }
+    }
+
+    pub fn with_first_request_context(
+        mut self,
+        request: &ChatRequest,
+        system_messages: usize,
+        prefix_messages: usize,
+        assembly: Option<&crate::context::ContextDecisionReport>,
+    ) -> Self {
+        self.first_request_context = Some(crate::request_context::compile_first_request(
+            request,
+            system_messages,
+            prefix_messages,
+            assembly,
+            self.content_cost
+                .expect("new request has measured content cost"),
+        ));
+        self
+    }
+
+    pub fn with_inference_window(
+        mut self,
+        report: crate::inference_window::InferenceWindowReport,
+    ) -> Self {
+        if let Some(first) = &mut self.first_request_context {
+            first.decisions = report.decisions.clone();
+            first.reconciled = report.reconciled;
+        }
+        self.inference_window = Some(report);
+        self
     }
 
     fn compare(&self, previous: &Self) -> RequestChange {
@@ -272,6 +332,13 @@ impl InferenceObservation {
         self.persist();
     }
 
+    pub fn window_rejected(&mut self) {
+        if let Some(usage) = self.usage.as_mut() {
+            usage.outcome = "window_rejected".into();
+        }
+        self.persist();
+    }
+
     pub fn failed(&mut self, malformed: bool) {
         self.fail_with(malformed, None);
     }
@@ -375,6 +442,27 @@ mod tests {
             assert!(usage.generated.requested_batch_operations.is_none());
         }
         assert_eq!(ledger.0.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn request_cost_keeps_media_protocol_and_legacy_unknown_without_inventing_usage() {
+        let request = ChatRequest::new(vec![ChatMessage::user(
+            genai::chat::MessageContent::from_parts(vec![
+                ContentPart::Text("αβ🦀".into()),
+                ContentPart::from_binary_base64("image/png", "AAAA", None),
+            ]),
+        )]);
+        let footprint = RequestFootprint::new(&request, None, None);
+        let cost = footprint.content_cost.unwrap();
+        assert_eq!(cost.text_chars, 3);
+        assert_eq!(cost.unknown_parts, 1);
+        assert_eq!(cost.tokens_estimate(), 1);
+        assert!(footprint.messages[0].bytes > cost.text_chars);
+        let mut legacy = serde_json::to_value(&footprint).unwrap();
+        legacy.as_object_mut().unwrap().remove("content_cost");
+        let restored: RequestFootprint = serde_json::from_value(legacy).unwrap();
+        assert!(restored.content_cost.is_none());
+        assert!(ReportedTokens::default().input.is_none());
     }
 
     #[test]

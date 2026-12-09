@@ -10,6 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use medousa_types::*;
+use medousa_types::{data::*, folders::*};
 use schemars::schema::RootSchema;
 use schemars::schema_for;
 
@@ -657,6 +658,30 @@ fn main() {
         "DisconnectMcpOAuthResponse"
     );
 
+    // Plain folders
+    export_type!(schemas, FolderRoot, "FolderRoot");
+    export_type!(schemas, FolderRootsResponse, "FolderRootsResponse");
+    export_type!(schemas, FolderRegisterRequest, "FolderRegisterRequest");
+    export_type!(schemas, DataConnection, "DataConnection");
+    export_type!(schemas, DataConnections, "DataConnections");
+    export_type!(schemas, DataRegistration, "DataRegisterRequest");
+    export_type!(schemas, DataAgentGrant, "DataAgentGrant");
+    export_type!(schemas, DataRunRequest, "DataRunRequest");
+    export_type!(schemas, DataCancelRequest, "DataCancelRequest");
+    export_type!(schemas, DataResult, "DataResult");
+    export_type!(schemas, DataChanged, "DataChanged");
+    export_type!(schemas, FolderBrowseResponse, "FolderBrowseResponse");
+    export_type!(schemas, FolderIndexResponse, "FolderIndexResponse");
+    export_type!(schemas, FolderSearchResponse, "FolderSearchResponse");
+    export_type!(schemas, FolderChangeBatch, "FolderChangeBatch");
+    export_type!(schemas, FolderTreeResponse, "FolderTreeResponse");
+    export_type!(schemas, FolderFileResponse, "FolderFileResponse");
+    export_type!(schemas, FolderWriteRequest, "FolderWriteRequest");
+    export_type!(schemas, FolderWriteResponse, "FolderWriteResponse");
+    export_type!(schemas, FolderCreateRequest, "FolderCreateRequest");
+    export_type!(schemas, FolderMoveRequest, "FolderMoveRequest");
+    export_type!(schemas, FolderPathResponse, "FolderPathResponse");
+
     // Vault
     export_type!(schemas, VaultRootsResponse, "VaultRootsResponse");
     export_type!(schemas, VaultAddRootRequest, "VaultAddRootRequest");
@@ -667,6 +692,7 @@ fn main() {
     );
     export_type!(schemas, VaultNotesListResponse, "VaultNotesListResponse");
     export_type!(schemas, VaultWriteRequest, "VaultWriteRequest");
+    export_type!(schemas, VaultMoveRequest, "VaultMoveRequest");
     export_type!(schemas, VaultWriteResponse, "VaultWriteResponse");
     export_type!(
         schemas,

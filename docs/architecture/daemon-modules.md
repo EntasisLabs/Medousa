@@ -1,8 +1,26 @@
 # Daemon crate layout (`medousa::daemon`)
 
-The `medousa_daemon` binary is a thin launcher (~500 lines). HTTP handlers live in the library under `src/daemon/`.
+The `medousa_daemon` binary owns process composition, startup recovery and shutdown. HTTP handlers live in the library under `src/daemon/`.
 
 Turn spine and lifecycle: [`medousa-engine` crate](../../crates/medousa-engine/) — see [component-engine.md](../../architecture/component-engine.md).
+
+## Shared runtime and terminal boundary
+
+`agent_runtime::runtime::MedousaAgentRuntime` is the concrete shared service
+bundle. `runtime::agent_services` constructs it and `runtime::settings` owns its
+settings. `tools::TuiRuntime`, `events::TuiEvent` and the terminal settings module
+are compatibility names, not alternate runtime/store authorities.
+
+The default `full-daemon` profile excludes Ratatui and direct TUI dependencies.
+The `medousa`, `medousa_cli`, and `medousa_tui` clients build separately from the
+daemon. Local engine maintenance runs through a command mode in
+`medousa_daemon`. The launcher owns the setup wizard and passes choices to the
+daemon over standard input.
+
+The platform owns its best-effort headless event drain; process recovery,
+scheduler/task shutdown, durable turn ordering and store drains remain owned by
+the existing launcher/services. The [daemon dependency check](../../scripts/ci/check-daemon-dependencies.py)
+verifies the shipped daemon profiles and the extended Grapheme capabilities.
 
 ## Daemon HTTP modules
 

@@ -163,6 +163,11 @@ impl MedousaClient {
     }
 
     #[cfg(feature = "async")]
+    pub fn data(&self) -> crate::data::DataApi<'_> {
+        crate::data::DataApi(self)
+    }
+
+    #[cfg(feature = "async")]
     pub fn calendar(&self) -> CalendarApi<'_> {
         CalendarApi { client: self }
     }

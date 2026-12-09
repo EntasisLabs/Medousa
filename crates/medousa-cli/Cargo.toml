@@ -1,0 +1,46 @@
+[package]
+name = "medousa-cli"
+version = "0.12.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Command-line client for the Medousa daemon"
+default-run = "medousa_cli"
+
+[[bin]]
+name = "medousa_cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "medousa"
+path = "src/medousa.rs"
+
+[features]
+iroh-transport = ["dep:medousa-iroh-http"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+dirs = "5"
+image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+medousa-adapter-common = { path = "../medousa-adapter-common" }
+medousa-host = { path = "../medousa-host" }
+medousa-install-support = { path = "../medousa-install-support" }
+medousa-iroh-http = { path = "../medousa-iroh-http", optional = true }
+medousa-local-credential = { path = "../medousa-local-credential" }
+medousa-sdk = { path = "../medousa-sdk", default-features = false, features = ["blocking"] }
+medousa-types = { path = "../medousa-types" }
+qrcode = "0.14"
+ratatui = "0.30.0"
+ratatui-image = { version = "11.0.2", default-features = false, features = ["crossterm"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "time"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"

@@ -508,11 +508,17 @@ impl BlockingRecurringApi<'_> {
 #[cfg(feature = "blocking")]
 impl BlockingSessionsApi<'_> {
     pub fn list(&self, limit: usize) -> Result<SessionHistoryListResponse, SdkError> {
-        self.http.get(&op_path_query(
-            &ops::SESSIONS_GET,
-            &[],
-            &[("limit", limit.to_string())],
-        )?)
+        self.list_page(&medousa_types::SessionHistoryListRequest {
+            limit: Some(limit),
+            ..Default::default()
+        })
+    }
+
+    pub fn list_page(
+        &self,
+        request: &medousa_types::SessionHistoryListRequest,
+    ) -> Result<SessionHistoryListResponse, SdkError> {
+        self.http.get(&crate::op::session_list_path(request)?)
     }
 
     pub fn search_transcripts(

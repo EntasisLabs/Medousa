@@ -39,6 +39,31 @@ pub fn terminal_receipt_id(binding: &ExternalPeerAssignmentBinding) -> String {
 }
 
 impl CoordinationStore {
+    /// Boot-time repair includes assignments whose owner already acknowledged the result.
+    pub fn completed_external_receipts(
+        &self,
+        active_sessions: &std::collections::HashSet<String>,
+    ) -> Result<Vec<ExternalPeerAssignmentReceipt>> {
+        let mut matches = Vec::new();
+        for entry in self
+            .root
+            .list_root_utf8()?
+            .into_iter()
+            .filter(|e| e.name.starts_with("r1-"))
+        {
+            let path = StorePath::parse(&entry.name)?;
+            let candidate: ExternalPeerAssignmentReceipt = self.read(&path)?;
+            let b = &candidate.binding;
+            if candidate.outcome == PeerAssignmentOutcome::Completed
+                && active_sessions.contains(&b.agent_session_id)
+                && object_path(&b.channel, "receipt", &b.assignment_id)? == path
+            {
+                matches.push(self.receipt(&b.channel, &b.assignment_id)?);
+            }
+        }
+        Ok(matches)
+    }
+
     pub(crate) fn peer_owner_event_by_id(
         &self,
         channel: &CoordinationChannelRef,

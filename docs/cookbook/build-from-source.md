@@ -191,6 +191,6 @@ Clone on Mac, engine on LAN, install to device:
 | `crates/medousa-sdk/` | Rust SDK (`MedousaClient`) |
 | `crates/medousa-types/` | Shared HTTP DTOs |
 | `src/bin/medousa_daemon.rs` | Medousa Engine |
-| `src/bin/medousa.rs` | CLI launcher |
+| `crates/medousa-cli/src/medousa.rs` | CLI launcher |
 | `architecture/` | Plans & component docs |
 | `docs/` | Integrator & operator documentation |

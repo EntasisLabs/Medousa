@@ -1,6 +1,6 @@
 //! Approval binds a persisted snapshot, not a mutable client request. Async
 //! hosts must admit storage calls and authenticate the deciding operator.
-use super::{CoordinationStore, object_path};
+use super::{CoordinationStore, MAX_RECORD_BYTES, object_path};
 use anyhow::{Result, bail};
 use medousa_types::coordination::*;
 use sha2::{Digest, Sha256};
@@ -27,7 +27,113 @@ pub fn proposal_identity(proposal: &PeerAssignmentProposal) -> Result<String> {
     Ok(format!("peer_proposal_{:x}", digest.finalize()))
 }
 
+pub struct SidebarAssignment {
+    pub binding: ExternalPeerAssignmentBinding,
+    pub parent: String,
+    pub title: String,
+    pub work: String,
+    pub source_sequence: Option<u64>,
+    pub state: medousa_types::work_handoff::PeerHandoffState,
+}
+
 impl CoordinationStore {
+    /// Visit compact, authenticated bindings in a single index pass. Never return
+    /// proposal payloads, grants, or receipts to the session catalog.
+    pub fn sidebar_bindings(
+        &self,
+        owner: &str,
+        authority: &medousa_types::AuthorityId,
+        runtime_id: &str,
+        sessions: &std::collections::HashSet<String>,
+    ) -> Result<Vec<SidebarAssignment>> {
+        let mut rows = Vec::new();
+        for entry in self
+            .root
+            .list_root_utf8()?
+            .into_iter()
+            .filter(|e| e.name.starts_with("p1-"))
+        {
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+            if index.owner != owner
+                || &index.owner_session.authority_id != authority
+                || &index.channel.authority_id != authority
+            {
+                continue;
+            }
+            if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
+                != entry.name
+            {
+                bail!("proposal index identity mismatch");
+            }
+            self.require_owner(&index.channel, owner)?;
+            let proposal = self.proposal(&index.channel, &index.proposal_id)?;
+            let req = &proposal.request;
+            if req.owner_session != index.owner_session
+                || req.owner_principal_id != owner
+                || req.channel != index.channel
+                || &req.target.authority_id != authority
+                || req.target.execution_runtime_id != runtime_id
+            {
+                continue;
+            }
+            if !sessions.contains(req.owner_session.session_id.as_str())
+                && !sessions.contains(req.execution_session.session_id.as_str())
+            {
+                continue;
+            }
+            let receipt = self.receipt_if_recorded(&req.channel, &req.assignment_id)?;
+            let Some(binding) = self
+                .peer_if_recorded(&req.channel, &req.assignment_id)?
+                .or_else(|| receipt.as_ref().map(|r| r.binding.clone()))
+            else {
+                continue;
+            };
+            if receipt.as_ref().is_some_and(|r| r.binding != binding) {
+                continue;
+            }
+            if binding.execution_session != req.execution_session
+                || binding.execution_session == req.owner_session
+                || &binding.execution_session.authority_id != authority
+                || binding.target != req.target
+                || binding.owner_principal_id != owner
+                || binding.channel != req.channel
+                || binding.assignment_id != req.assignment_id
+            {
+                continue;
+            }
+            let handoff = self.handoff(&req.channel, &req.assignment_id)?;
+            if handoff
+                .as_ref()
+                .is_some_and(|h| h.request != *req || h.source.session != req.owner_session)
+            {
+                continue;
+            }
+            let review = self
+                .assignment_reviews(&req.channel, &req.assignment_id)?
+                .pop();
+            let title = handoff
+                .as_ref()
+                .and_then(|h| h.session_title.as_deref())
+                .unwrap_or(&req.instructions)
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect();
+            rows.push(SidebarAssignment {
+                binding,
+                parent: req.owner_session.session_id.to_string(),
+                title,
+                work: req.forge_work_id.clone(),
+                source_sequence: handoff.map(|h| h.source.entry_seq),
+                state: super::handoff::review_state(receipt.as_ref(), review.as_ref(), true),
+            });
+        }
+        Ok(rows)
+    }
+
     /// Exact selected-assignment projection, including a terminal receipt.
     /// Source shadows use their immutable source association, never a caller
     /// supplied execution session or channel.
@@ -231,6 +337,14 @@ impl CoordinationStore {
             let binding = self.peer_if_recorded(&index.channel, &proposal.request.assignment_id)?;
             let receipt =
                 self.receipt_if_recorded(&index.channel, &proposal.request.assignment_id)?;
+            // An approval that can no longer start leaves the inbox like a denial.
+            if decision.is_some()
+                && binding.is_none()
+                && receipt.is_none()
+                && self.approval_lapsed(&proposal, chrono::Utc::now())?
+            {
+                continue;
+            }
             page.insert(
                 proposal.proposal_id.clone(),
                 PeerProposalReviewRecord {
@@ -301,6 +415,14 @@ impl CoordinationStore {
             let binding = self.peer_if_recorded(&index.channel, &proposal.request.assignment_id)?;
             let receipt =
                 self.receipt_if_recorded(&index.channel, &proposal.request.assignment_id)?;
+            // An approval that can no longer start leaves the inbox like a denial.
+            if decision.is_some()
+                && binding.is_none()
+                && receipt.is_none()
+                && self.approval_lapsed(&proposal, chrono::Utc::now())?
+            {
+                continue;
+            }
             page.insert(
                 proposal.proposal_id.clone(),
                 PeerProposalReviewRecord {
@@ -451,6 +573,56 @@ impl CoordinationStore {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Whether an approved proposal can no longer start: its execution grant
+    /// was withdrawn or has run out. An approval without a compiled grant has
+    /// not lapsed; Start finishes compiling it.
+    pub fn approval_lapsed(
+        &self,
+        proposal: &PeerAssignmentProposal,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let request = &proposal.request;
+        let revocation = object_path(&request.channel, "revocation", &request.execution_grant_id)?;
+        match self.root.read_limited(&revocation, MAX_RECORD_BYTES) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(error.into()),
+        }
+        let path = object_path(&request.channel, "grant", &request.execution_grant_id)?;
+        match self.root.metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.is_not_found() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let grant: ExternalPeerAssignmentGrant = self.read(&path)?;
+        Ok(grant.request == *request && grant.expires_at <= now)
+    }
+
+    /// Take back an approval whose work has not started. The decision stays
+    /// as recorded; the execution grant is revoked, so nothing can start it,
+    /// and the proposal leaves the inbox. A grant the approval never compiled
+    /// is compiled first, so a later Start cannot issue a fresh one.
+    pub fn withdraw_approved_proposal(
+        &self,
+        channel: &CoordinationChannelRef,
+        proposal_id: &str,
+        owner: &str,
+    ) -> Result<bool> {
+        let proposal = self.require_approved_proposal(channel, proposal_id, owner)?;
+        let assignment = &proposal.request.assignment_id;
+        if self.peer_if_recorded(channel, assignment)?.is_some()
+            || self.receipt_if_recorded(channel, assignment)?.is_some()
+        {
+            bail!("this work has already started; stop it from its thread");
+        }
+        let expires_at = self.proposal_execution_deadline(&proposal)?;
+        self.approve_assignment(&ExternalPeerAssignmentGrant {
+            request: proposal.request.clone(),
+            expires_at,
+        })?;
+        self.revoke_assignment_grant(channel, &proposal.request.execution_grant_id)
     }
 
     pub fn require_approved_proposal(

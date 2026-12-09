@@ -835,6 +835,48 @@ pub const CREATE_PROJECTS_POST: Operation = Operation {
     streaming: false,
 };
 
+pub const DATA_AGENT_GRANT_POST: Operation = Operation {
+    id: "data.agent_grant.post",
+    method: "POST",
+    path: "/v1/data/agent-grant",
+    streaming: false,
+};
+
+pub const DATA_CANCEL_POST: Operation = Operation {
+    id: "data.cancel.post",
+    method: "POST",
+    path: "/v1/data/cancel",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_BY_ID_DELETE: Operation = Operation {
+    id: "data.connections.by_id.delete",
+    method: "DELETE",
+    path: "/v1/data/connections/{id}",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_GET: Operation = Operation {
+    id: "data.connections.get",
+    method: "GET",
+    path: "/v1/data/connections",
+    streaming: false,
+};
+
+pub const DATA_CONNECTIONS_POST: Operation = Operation {
+    id: "data.connections.post",
+    method: "POST",
+    path: "/v1/data/connections",
+    streaming: false,
+};
+
+pub const DATA_RUN_POST: Operation = Operation {
+    id: "data.run.post",
+    method: "POST",
+    path: "/v1/data/run",
+    streaming: false,
+};
+
 pub const DELIVER_OUTBOX_POST: Operation = Operation {
     id: "deliver.outbox.post",
     method: "POST",
@@ -1071,6 +1113,97 @@ pub const FEEDS_STREAM_GET: Operation = Operation {
     method: "GET",
     path: "/v1/feeds/stream",
     streaming: true,
+};
+
+pub const FOLDERS_BROWSE_GET: Operation = Operation {
+    id: "folders.browse.get",
+    method: "GET",
+    path: "/v1/folders/browse",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_DELETE: Operation = Operation {
+    id: "folders.by_id.delete",
+    method: "DELETE",
+    path: "/v1/folders/{id}",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_FILE_DELETE: Operation = Operation {
+    id: "folders.by_id.file.delete",
+    method: "DELETE",
+    path: "/v1/folders/{id}/file",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_FILE_GET: Operation = Operation {
+    id: "folders.by_id.file.get",
+    method: "GET",
+    path: "/v1/folders/{id}/file",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_FILE_PATCH: Operation = Operation {
+    id: "folders.by_id.file.patch",
+    method: "PATCH",
+    path: "/v1/folders/{id}/file",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_FILE_POST: Operation = Operation {
+    id: "folders.by_id.file.post",
+    method: "POST",
+    path: "/v1/folders/{id}/file",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_FILE_PUT: Operation = Operation {
+    id: "folders.by_id.file.put",
+    method: "PUT",
+    path: "/v1/folders/{id}/file",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_INDEX_GET: Operation = Operation {
+    id: "folders.by_id.index.get",
+    method: "GET",
+    path: "/v1/folders/{id}/index",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_SEARCH_GET: Operation = Operation {
+    id: "folders.by_id.search.get",
+    method: "GET",
+    path: "/v1/folders/{id}/search",
+    streaming: false,
+};
+
+pub const FOLDERS_BY_ID_STREAM_GET: Operation = Operation {
+    id: "folders.by_id.stream.get",
+    method: "GET",
+    path: "/v1/folders/{id}/stream",
+    streaming: true,
+};
+
+pub const FOLDERS_BY_ID_TREE_GET: Operation = Operation {
+    id: "folders.by_id.tree.get",
+    method: "GET",
+    path: "/v1/folders/{id}/tree",
+    streaming: false,
+};
+
+pub const FOLDERS_GET: Operation = Operation {
+    id: "folders.get",
+    method: "GET",
+    path: "/v1/folders",
+    streaming: false,
+};
+
+pub const FOLDERS_POST: Operation = Operation {
+    id: "folders.post",
+    method: "POST",
+    path: "/v1/folders",
+    streaming: false,
 };
 
 pub const FORGE_EVIDENCE_BY_EVIDENCE_ID_COMMANDS_GET: Operation = Operation {
@@ -2487,6 +2620,13 @@ pub const PAIR_CODE_GET: Operation = Operation {
     streaming: false,
 };
 
+pub const PAIR_DISCOVER_GET: Operation = Operation {
+    id: "pair.discover.get",
+    method: "GET",
+    path: "/pair/discover",
+    streaming: false,
+};
+
 pub const PAIR_HEARTBEAT_GET: Operation = Operation {
     id: "pair.heartbeat.get",
     method: "GET",
@@ -2571,6 +2711,13 @@ pub const PEER_MESSAGES_UNREAD_COUNT_GET: Operation = Operation {
     streaming: false,
 };
 
+pub const PEERS_ATTACHMENT_POST: Operation = Operation {
+    id: "peers.attachment.post",
+    method: "POST",
+    path: "/v1/peers/attachment",
+    streaming: false,
+};
+
 pub const PEERS_BY_DEVICE_ID_EXECUTION_POLICY_GET: Operation = Operation {
     id: "peers.by_device_id.execution_policy.get",
     method: "GET",
@@ -2585,6 +2732,13 @@ pub const PEERS_BY_DEVICE_ID_EXECUTION_POLICY_PUT: Operation = Operation {
     streaming: false,
 };
 
+pub const PEERS_CONNECTIONS_GET: Operation = Operation {
+    id: "peers.connections.get",
+    method: "GET",
+    path: "/v1/peers/connections",
+    streaming: false,
+};
+
 pub const PEERS_EXECUTION_POLICIES_GET: Operation = Operation {
     id: "peers.execution_policies.get",
     method: "GET",
@@ -2596,6 +2750,55 @@ pub const PEERS_EXECUTION_POLICY_AUDIT_GET: Operation = Operation {
     id: "peers.execution_policy_audit.get",
     method: "GET",
     path: "/v1/peers/execution-policy-audit",
+    streaming: false,
+};
+
+pub const PEERS_FORGET_POST: Operation = Operation {
+    id: "peers.forget.post",
+    method: "POST",
+    path: "/v1/peers/forget",
+    streaming: false,
+};
+
+pub const PEERS_PAIR_POST: Operation = Operation {
+    id: "peers.pair.post",
+    method: "POST",
+    path: "/v1/peers/pair",
+    streaming: false,
+};
+
+pub const PEERS_POLICY_POST: Operation = Operation {
+    id: "peers.policy.post",
+    method: "POST",
+    path: "/v1/peers/policy",
+    streaming: false,
+};
+
+pub const PEERS_READ_POST: Operation = Operation {
+    id: "peers.read.post",
+    method: "POST",
+    path: "/v1/peers/read",
+    streaming: false,
+};
+
+pub const PEERS_SEND_POST: Operation = Operation {
+    id: "peers.send.post",
+    method: "POST",
+    path: "/v1/peers/send",
+    streaming: false,
+};
+
+pub const PEERS_SHARE_POST: Operation = Operation {
+    id: "peers.share.post",
+    method: "POST",
+    path: "/v1/peers/share",
+    streaming: false,
+};
+
+pub const PEERS_SNAPSHOT_GET: Operation = Operation {
+    id: "peers.snapshot.get",
+    method: "GET",
+    path: "/v1/peers/snapshot",
     streaming: false,
 };
 
@@ -3313,6 +3516,13 @@ pub const VAULT_GIT_WORKTREES_GET: Operation = Operation {
     streaming: false,
 };
 
+pub const VAULT_MOVE_POST: Operation = Operation {
+    id: "vault.move.post",
+    method: "POST",
+    path: "/v1/vault/move",
+    streaming: false,
+};
+
 pub const VAULT_NOTES_BY_NOTE_PATH_DELETE: Operation = Operation {
     id: "vault.notes.by_note_path.delete",
     method: "DELETE",
@@ -3775,6 +3985,12 @@ pub static ALL: &[Operation] = &[
     CREATE_PROJECTS_BY_ID_TRANSACTIONS_POST,
     CREATE_PROJECTS_GET,
     CREATE_PROJECTS_POST,
+    DATA_AGENT_GRANT_POST,
+    DATA_CANCEL_POST,
+    DATA_CONNECTIONS_BY_ID_DELETE,
+    DATA_CONNECTIONS_GET,
+    DATA_CONNECTIONS_POST,
+    DATA_RUN_POST,
     DELIVER_OUTBOX_POST,
     DELIVER_POLL_BY_JOB_ID_GET,
     DELIVERY_STATUS_GET,
@@ -3809,6 +4025,19 @@ pub static ALL: &[Operation] = &[
     FEEDS_BY_FEED_ID_TAIL_GET,
     FEEDS_GET,
     FEEDS_STREAM_GET,
+    FOLDERS_BROWSE_GET,
+    FOLDERS_BY_ID_DELETE,
+    FOLDERS_BY_ID_FILE_DELETE,
+    FOLDERS_BY_ID_FILE_GET,
+    FOLDERS_BY_ID_FILE_PATCH,
+    FOLDERS_BY_ID_FILE_POST,
+    FOLDERS_BY_ID_FILE_PUT,
+    FOLDERS_BY_ID_INDEX_GET,
+    FOLDERS_BY_ID_SEARCH_GET,
+    FOLDERS_BY_ID_STREAM_GET,
+    FOLDERS_BY_ID_TREE_GET,
+    FOLDERS_GET,
+    FOLDERS_POST,
     FORGE_EVIDENCE_BY_EVIDENCE_ID_COMMANDS_GET,
     FORGE_EVIDENCE_BY_EVIDENCE_ID_PATCH_GET,
     FORGE_EVIDENCE_BY_EVIDENCE_ID_RECEIPTS_GET,
@@ -4011,6 +4240,7 @@ pub static ALL: &[Operation] = &[
     PAIR_BY_PAIRING_ID_DELETE,
     PAIR_BY_PAIRING_ID_POLICY_PUT,
     PAIR_CODE_GET,
+    PAIR_DISCOVER_GET,
     PAIR_HEARTBEAT_GET,
     PAIR_HEARTBEAT_POST,
     PAIR_INIT_POST,
@@ -4023,10 +4253,19 @@ pub static ALL: &[Operation] = &[
     PEER_MESSAGES_GET,
     PEER_MESSAGES_POST,
     PEER_MESSAGES_UNREAD_COUNT_GET,
+    PEERS_ATTACHMENT_POST,
     PEERS_BY_DEVICE_ID_EXECUTION_POLICY_GET,
     PEERS_BY_DEVICE_ID_EXECUTION_POLICY_PUT,
+    PEERS_CONNECTIONS_GET,
     PEERS_EXECUTION_POLICIES_GET,
     PEERS_EXECUTION_POLICY_AUDIT_GET,
+    PEERS_FORGET_POST,
+    PEERS_PAIR_POST,
+    PEERS_POLICY_POST,
+    PEERS_READ_POST,
+    PEERS_SEND_POST,
+    PEERS_SHARE_POST,
+    PEERS_SNAPSHOT_GET,
     PROMPT_STASHES_BY_STASH_ID_DELETE,
     PROMPT_STASHES_GET,
     PROMPT_STASHES_POST,
@@ -4129,6 +4368,7 @@ pub static ALL: &[Operation] = &[
     VAULT_GIT_RESTORE_POST,
     VAULT_GIT_STATUS_GET,
     VAULT_GIT_WORKTREES_GET,
+    VAULT_MOVE_POST,
     VAULT_NOTES_BY_NOTE_PATH_DELETE,
     VAULT_NOTES_BY_NOTE_PATH_GET,
     VAULT_NOTES_BY_NOTE_PATH_PUT,

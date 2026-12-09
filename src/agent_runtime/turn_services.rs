@@ -6,19 +6,18 @@ use stasis::application::orchestration::prompt_pipeline::PromptExecutionPipeline
 use stasis::application::orchestration::tool_loop_pipeline::ToolCallMode;
 use stasis::ports::outbound::ai_chat_client::AiChatClient;
 
+use super::context_assembly::contribution;
+use super::context_assembly::{ChatContext, ToolContext};
 use crate::learning_artifacts::{
     DEFAULT_LEARNING_RECALL_BLOCK_CHARS, DEFAULT_SCRIPT_RECALL_BLOCK_CHARS,
-    build_grapheme_script_recall_block, build_runtime_learnings_block,
 };
+use crate::runtime::settings::RuntimeSettings;
 use crate::session::ConversationTurn;
 use crate::stage_routing::StageRoute;
-use crate::tool_bootstrap::{DEFAULT_TOOL_HINTS_BLOCK_CHARS, build_tool_hints_block};
+use crate::tool_bootstrap::DEFAULT_TOOL_HINTS_BLOCK_CHARS;
 use crate::tools::TuiRuntime;
-use crate::tui::settings::RuntimeSettings;
-use crate::turn_slice::{
-    DEFAULT_SLICE_BLOCK_CHARS, DEFAULT_SLICE_HOT_LINE_CHARS, build_tool_slices_block,
-    format_cold_history_line, prior_turn_content,
-};
+use crate::turn_slice::{DEFAULT_SLICE_BLOCK_CHARS, format_cold_history_line, prior_turn_content};
+use medousa_runtime::context::{ContextCoordinator, ContextCost, ContextOwner, Retention};
 
 pub(crate) fn requested_tool_allowlist(
     tools: Option<&[String]>,
@@ -54,6 +53,8 @@ pub struct PriorMessageBuild {
     pub learning_recall_chars: usize,
     pub tool_hints_chars: usize,
     pub total_chars: usize,
+    /// Actual included spans, distinct from legacy selection counters.
+    pub context: ContextCoordinator,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +110,7 @@ pub fn select_pipeline_for_turn_with_registry_and_allowlist(
     use stasis::application::orchestration::tool_registry::ToolRegistry;
 
     use crate::agent_runtime::turn_worker::AllowlistToolRegistry;
-    use crate::tui::runtime_services::build_tool_loop_pipeline_for_target;
+    use crate::runtime::agent_services::build_tool_loop_pipeline_for_target;
 
     let registry: Arc<dyn ToolRegistry> = match tool_allowlist {
         // Explicitly empty means result-only, not an implicit public API grant.
@@ -164,6 +165,70 @@ pub fn parse_tool_call_mode(value: &str) -> ToolCallMode {
     }
 }
 
+/// In-memory renderers have no retrieval failure; native recall producers pass
+/// their observed read outcomes through record_auxiliary_outcome below.
+fn record_auxiliary_omission(
+    context: &mut ContextCoordinator,
+    session_id: &str,
+    id: &str,
+    rendered: Option<&str>,
+    budget: usize,
+) {
+    use medousa_runtime::context::{ContextDecision, ContextOmissionReason};
+    if rendered.is_some_and(|text| !text.trim().is_empty()) {
+        return;
+    }
+    let reason = if budget == 0 {
+        ContextOmissionReason::BudgetExcluded
+    } else if rendered.is_none() {
+        ContextOmissionReason::Unavailable
+    } else {
+        ContextOmissionReason::NoResult
+    };
+    let mut item = contribution(
+        id,
+        ContextOwner::Tool,
+        session_id,
+        ContextCost::default(),
+        Retention::Flexible,
+        Some(budget),
+    );
+    item.decision = ContextDecision::Omitted {
+        reason,
+        source_text_chars: None,
+    };
+    context.include(item);
+}
+
+/// Keep successfully rendered spans even on partial retrieval failure. Record
+/// the unmeasured missing portion separately, never charge invented lengths or
+/// relabel successful empty reads as unavailable. Budget precedence is unchanged.
+fn record_auxiliary_outcome(
+    context: &mut ContextCoordinator,
+    session_id: &str,
+    id: &str,
+    outcome: &crate::learning_artifacts::RecallBlock,
+    budget: usize,
+) {
+    let has_text = !outcome.text.trim().is_empty();
+    record_auxiliary_omission(
+        context,
+        session_id,
+        id,
+        (outcome.unavailable_reads == 0 || has_text).then_some(outcome.text.as_str()),
+        budget,
+    );
+    if outcome.unavailable_reads > 0 && has_text {
+        record_auxiliary_omission(
+            context,
+            session_id,
+            &format!("{id}_unavailable_reads"),
+            None,
+            budget,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // prior-message windows travel together
 pub fn build_prior_messages(
     tool_catalog: &crate::typed_tools::ToolCatalog,
@@ -175,18 +240,14 @@ pub fn build_prior_messages(
     cold_window_turns: usize,
     limits: PriorMessageLimits,
 ) -> PriorMessageBuild {
-    let mut selected: Vec<&ConversationTurn> = turns
-        .iter()
-        .filter(|turn| !crate::turn_failure::is_error_turn_excluded_from_model_context(turn))
-        .collect();
-
-    if current_user_persisted
-        && let Some(last) = selected.last()
-        && last.role == "user"
-    {
-        selected.pop();
-    }
-
+    let selected = ChatContext::prior_turns(turns, current_user_persisted);
+    let tool_context = ToolContext {
+        catalog: tool_catalog,
+        session_id,
+        prompt: current_prompt,
+        turns,
+    };
+    let mut context = ContextCoordinator::with_legacy_history_limit(limits.max_prior_total_chars);
     let mut accepted: Vec<ChatMessage> = Vec::new();
     let mut total_chars = 0usize;
 
@@ -204,28 +265,80 @@ pub fn build_prior_messages(
         .copied()
         .collect();
 
-    let mut hot_remaining = limits
-        .hot_window_char_budget
-        .min(limits.max_prior_total_chars);
+    let mut hot_remaining = context.history_allocation(limits.hot_window_char_budget);
     for turn in &hot_turns {
+        let content = prior_turn_content(turn, limits.max_single_prior_message_chars);
         if hot_remaining == 0 {
-            break;
+            context.include(
+                contribution(
+                    "prior_conversation",
+                    ContextOwner::Chat,
+                    session_id,
+                    ContextCost::text(content.chars().count()),
+                    Retention::Flexible,
+                    Some(0),
+                )
+                .project_text(0),
+            );
+            continue;
         }
-
-        let bounded = prior_turn_content(turn, limits.max_single_prior_message_chars);
-        let bounded = truncate_text_for_budget(&bounded, hot_remaining);
+        let bounded = truncate_text_for_budget(&content, hot_remaining);
         if bounded.trim().is_empty() {
+            context.include(
+                contribution(
+                    "prior_conversation",
+                    ContextOwner::Chat,
+                    session_id,
+                    ContextCost::text(content.chars().count()),
+                    Retention::Flexible,
+                    Some(hot_remaining),
+                )
+                .project_text(0),
+            );
             continue;
         }
 
         let bounded_chars = bounded.chars().count();
         hot_remaining = hot_remaining.saturating_sub(bounded_chars);
         total_chars = total_chars.saturating_add(bounded_chars);
+        context.account_history_selection(bounded_chars);
         match turn.role.as_str() {
             "user" => accepted.push(ChatMessage::user(bounded)),
             "assistant" | "agent" => accepted.push(ChatMessage::assistant(bounded)),
-            _ => {}
+            _ => {
+                context.include(
+                    contribution(
+                        "unsupported_history_role",
+                        ContextOwner::Chat,
+                        session_id,
+                        ContextCost::text(content.chars().count()),
+                        Retention::Flexible,
+                        Some(
+                            limits
+                                .hot_window_char_budget
+                                .min(limits.max_prior_total_chars),
+                        ),
+                    )
+                    .project_text(0),
+                );
+                continue;
+            }
         }
+        context.include(
+            contribution(
+                "prior_conversation",
+                ContextOwner::Chat,
+                session_id,
+                ContextCost::text(content.chars().count()),
+                Retention::Flexible,
+                Some(
+                    limits
+                        .hot_window_char_budget
+                        .min(limits.max_prior_total_chars),
+                ),
+            )
+            .project_text(bounded_chars),
+        );
     }
 
     let cold_lines = cold_turns
@@ -254,80 +367,166 @@ pub fn build_prior_messages(
         })
         .collect::<Vec<_>>();
 
-    let cold_summary = if cold_lines.is_empty() {
+    let cold_source = if cold_lines.is_empty() {
         String::new()
     } else {
-        let cold_budget = limits
-            .cold_window_char_budget
-            .min(limits.max_prior_total_chars.saturating_sub(total_chars));
-        truncate_text_for_budget(
-            &format!("[MEDOUSA_COLD_HISTORY_SUMMARY]\n{}", cold_lines.join("\n")),
-            cold_budget,
-        )
+        format!("[MEDOUSA_COLD_HISTORY_SUMMARY]\n{}", cold_lines.join("\n"))
     };
+    let cold_budget = context.history_allocation(limits.cold_window_char_budget);
+    let cold_summary = truncate_text_for_budget(&cold_source, cold_budget);
     let cold_summary_chars = cold_summary.chars().count();
     if !cold_summary.trim().is_empty() {
         total_chars = total_chars.saturating_add(cold_summary_chars);
+        context.account_history_selection(cold_summary_chars);
         accepted.push(ChatMessage::assistant(cold_summary));
+    }
+    if !cold_source.is_empty() {
+        context.include(
+            contribution(
+                "cold_history",
+                ContextOwner::Chat,
+                session_id,
+                ContextCost::text(cold_source.chars().count()),
+                Retention::Flexible,
+                Some(cold_budget),
+            )
+            .project_text(cold_summary_chars),
+        );
+    }
+
+    if cold_source.is_empty() {
+        for turn in &cold_turns {
+            let mut item = contribution(
+                "cold_history_candidate",
+                ContextOwner::Chat,
+                session_id,
+                ContextCost::default(),
+                Retention::Flexible,
+                Some(limits.cold_summary_line_chars),
+            );
+            item.decision = medousa_runtime::context::ContextDecision::Omitted {
+                reason: if limits.cold_summary_line_chars == 0 {
+                    medousa_runtime::context::ContextOmissionReason::BudgetExcluded
+                } else {
+                    medousa_runtime::context::ContextOmissionReason::NoResult
+                },
+                source_text_chars: Some(turn.content.chars().count()),
+            };
+            context.include(item);
+        }
     }
 
     let (tool_slices_chars, script_recall_chars, learning_recall_chars, tool_hints_chars) =
         if limits.include_auxiliary_history {
-            let slice_budget = limits
-                .hot_window_char_budget
-                .min(DEFAULT_SLICE_BLOCK_CHARS)
-                .min(limits.max_prior_total_chars.saturating_sub(total_chars));
-            let tool_slices_block = build_tool_slices_block(
-                turns,
-                &hot_turns,
-                slice_budget,
-                DEFAULT_SLICE_HOT_LINE_CHARS,
-            );
+            let slice_budget = context
+                .history_allocation(limits.hot_window_char_budget.min(DEFAULT_SLICE_BLOCK_CHARS));
+            let tool_slices_block = tool_context.slices(&hot_turns, slice_budget);
             let tool_slices_chars = tool_slices_block.chars().count();
+            record_auxiliary_omission(
+                &mut context,
+                session_id,
+                "tool_slices",
+                Some(&tool_slices_block),
+                slice_budget,
+            );
             if !tool_slices_block.trim().is_empty() {
                 total_chars = total_chars.saturating_add(tool_slices_chars);
+                context.account_history_selection(tool_slices_chars);
                 accepted.push(ChatMessage::assistant(tool_slices_block));
+                context.include(contribution(
+                    "tool_slices",
+                    ContextOwner::Tool,
+                    session_id,
+                    ContextCost::text(tool_slices_chars),
+                    Retention::Flexible,
+                    Some(slice_budget),
+                ));
             }
 
-            let script_budget = limits
-                .hot_window_char_budget
-                .min(DEFAULT_SCRIPT_RECALL_BLOCK_CHARS)
-                .min(limits.max_prior_total_chars.saturating_sub(total_chars));
-            let script_recall_block =
-                build_grapheme_script_recall_block(current_prompt, script_budget);
+            let script_budget = context.history_allocation(
+                limits
+                    .hot_window_char_budget
+                    .min(DEFAULT_SCRIPT_RECALL_BLOCK_CHARS),
+            );
+            let scripts = tool_context.scripts(script_budget);
+            record_auxiliary_outcome(
+                &mut context,
+                session_id,
+                "grapheme_scripts",
+                &scripts,
+                script_budget,
+            );
+            let script_recall_block = scripts.text;
             let script_recall_chars = script_recall_block.chars().count();
             if !script_recall_block.trim().is_empty() {
                 total_chars = total_chars.saturating_add(script_recall_chars);
+                context.account_history_selection(script_recall_chars);
                 accepted.push(ChatMessage::assistant(script_recall_block));
+                context.include(contribution(
+                    "grapheme_scripts",
+                    ContextOwner::Tool,
+                    session_id,
+                    ContextCost::text(script_recall_chars),
+                    Retention::Flexible,
+                    Some(script_budget),
+                ));
             }
 
-            let learning_budget = limits
-                .hot_window_char_budget
-                .min(DEFAULT_LEARNING_RECALL_BLOCK_CHARS)
-                .min(limits.max_prior_total_chars.saturating_sub(total_chars));
-            let learning_recall_block =
-                build_runtime_learnings_block(current_prompt, learning_budget);
+            let learning_budget = context.history_allocation(
+                limits
+                    .hot_window_char_budget
+                    .min(DEFAULT_LEARNING_RECALL_BLOCK_CHARS),
+            );
+            let learnings = tool_context.learnings(learning_budget);
+            record_auxiliary_outcome(
+                &mut context,
+                session_id,
+                "runtime_learnings",
+                &learnings,
+                learning_budget,
+            );
+            let learning_recall_block = learnings.text;
             let learning_recall_chars = learning_recall_block.chars().count();
             if !learning_recall_block.trim().is_empty() {
                 total_chars = total_chars.saturating_add(learning_recall_chars);
+                context.account_history_selection(learning_recall_chars);
                 accepted.push(ChatMessage::assistant(learning_recall_block));
+                context.include(contribution(
+                    "runtime_learnings",
+                    ContextOwner::Tool,
+                    session_id,
+                    ContextCost::text(learning_recall_chars),
+                    Retention::Flexible,
+                    Some(learning_budget),
+                ));
             }
 
-            let hints_budget = limits
-                .hot_window_char_budget
-                .min(DEFAULT_TOOL_HINTS_BLOCK_CHARS)
-                .min(limits.max_prior_total_chars.saturating_sub(total_chars));
-            let tool_hints_block = build_tool_hints_block(
-                tool_catalog,
+            let hints_budget = context.history_allocation(
+                limits
+                    .hot_window_char_budget
+                    .min(DEFAULT_TOOL_HINTS_BLOCK_CHARS),
+            );
+            let tool_hints_block = tool_context.hints(hints_budget);
+            let tool_hints_chars = tool_hints_block.chars().count();
+            record_auxiliary_omission(
+                &mut context,
                 session_id,
-                current_prompt,
-                turns,
+                "tool_hints",
+                Some(&tool_hints_block),
                 hints_budget,
             );
-            let tool_hints_chars = tool_hints_block.chars().count();
             if !tool_hints_block.trim().is_empty() {
                 total_chars = total_chars.saturating_add(tool_hints_chars);
+                context.account_history_selection(tool_hints_chars);
                 accepted.push(ChatMessage::assistant(tool_hints_block));
+                context.include(contribution(
+                    "tool_hints",
+                    ContextOwner::Tool,
+                    session_id,
+                    ContextCost::text(tool_hints_chars),
+                    Retention::Flexible,
+                    Some(hints_budget),
+                ));
             }
             (
                 tool_slices_chars,
@@ -336,6 +535,26 @@ pub fn build_prior_messages(
                 tool_hints_chars,
             )
         } else {
+            for id in [
+                "tool_slices",
+                "grapheme_scripts",
+                "runtime_learnings",
+                "tool_hints",
+            ] {
+                let mut item = contribution(
+                    id,
+                    ContextOwner::Tool,
+                    session_id,
+                    ContextCost::default(),
+                    Retention::Flexible,
+                    None,
+                );
+                item.decision = medousa_runtime::context::ContextDecision::Omitted {
+                    reason: medousa_runtime::context::ContextOmissionReason::Disabled,
+                    source_text_chars: None,
+                };
+                context.include(item);
+            }
             (0, 0, 0, 0)
         };
 
@@ -353,6 +572,7 @@ pub fn build_prior_messages(
         learning_recall_chars,
         tool_hints_chars,
         total_chars,
+        context,
     }
 }
 
@@ -467,6 +687,11 @@ pub fn build_prompt_pipeline_for_target(
 ) -> PromptExecutionPipeline {
     let chat_client: Arc<dyn AiChatClient> =
         Arc::new(crate::build_genai_chat_client(provider, model, base_url));
+    let policy = super::context_usage::inference_window_policy(provider, model);
+    let chat_client = Arc::new(medousa_runtime::windowed_client::WindowedChatClient::new(
+        chat_client,
+        policy,
+    ));
     PromptExecutionPipeline::new(chat_client)
 }
 
@@ -704,6 +929,682 @@ mod tests {
         assert!(!gated.enforce_no_tools);
         assert_eq!(gated.tool_call_mode, ToolCallMode::Auto);
         assert_eq!(gated.reason, "cheap_recall_first_no_verified_context");
+    }
+
+    #[test]
+    fn baseline_history_assembly_parity_matrix() {
+        // Frozen phase-1 reference: the 4def4274 text-selection algorithm.
+        // Domain rendering helpers are intentionally unchanged. Auxiliary pool
+        // formula parity is separately verified in the portable coordinator.
+        fn baseline(
+            turns: &[ConversationTurn],
+            persisted: bool,
+            hot: usize,
+            cold: usize,
+            limits: PriorMessageLimits,
+        ) -> (Vec<genai::chat::ChatMessage>, usize) {
+            let mut selected = turns
+                .iter()
+                .filter(|turn| {
+                    !crate::turn_failure::is_error_turn_excluded_from_model_context(turn)
+                })
+                .collect::<Vec<_>>();
+            if persisted && selected.last().is_some_and(|turn| turn.role == "user") {
+                selected.pop();
+            }
+            let hot_turns = selected.iter().rev().take(hot).copied().collect::<Vec<_>>();
+            let cold_turns = selected
+                .iter()
+                .rev()
+                .skip(hot)
+                .take(cold)
+                .copied()
+                .collect::<Vec<_>>();
+            let mut remaining = limits
+                .hot_window_char_budget
+                .min(limits.max_prior_total_chars);
+            let mut used = 0usize;
+            let mut messages = Vec::new();
+            for turn in &hot_turns {
+                if remaining == 0 {
+                    break;
+                }
+                let content =
+                    super::prior_turn_content(turn, limits.max_single_prior_message_chars);
+                let bounded = super::truncate_text_for_budget(&content, remaining);
+                if bounded.trim().is_empty() {
+                    continue;
+                }
+                let chars = bounded.chars().count();
+                remaining = remaining.saturating_sub(chars);
+                used = used.saturating_add(chars);
+                match turn.role.as_str() {
+                    "user" => messages.push(genai::chat::ChatMessage::user(bounded)),
+                    "agent" | "assistant" => {
+                        messages.push(genai::chat::ChatMessage::assistant(bounded))
+                    }
+                    _ => {}
+                }
+            }
+            let lines = cold_turns
+                .iter()
+                .rev()
+                .filter_map(|turn| {
+                    super::format_cold_history_line(turn, limits.cold_summary_line_chars).or_else(
+                        || match turn.role.as_str() {
+                            "user" | "assistant" | "agent" => {
+                                let line = super::truncate_text_for_budget(
+                                    &turn.content,
+                                    limits.cold_summary_line_chars,
+                                );
+                                if line.trim().is_empty() {
+                                    None
+                                } else {
+                                    let role = if turn.role == "agent" {
+                                        "assistant"
+                                    } else {
+                                        turn.role.as_str()
+                                    };
+                                    Some(format!("{}: {}", role, line.replace('\n', " ")))
+                                }
+                            }
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !lines.is_empty() {
+                let summary = super::truncate_text_for_budget(
+                    &format!("[MEDOUSA_COLD_HISTORY_SUMMARY]\n{}", lines.join("\n")),
+                    limits
+                        .cold_window_char_budget
+                        .min(limits.max_prior_total_chars.saturating_sub(used)),
+                );
+                if !summary.trim().is_empty() {
+                    used = used.saturating_add(summary.chars().count());
+                    messages.push(genai::chat::ChatMessage::assistant(summary));
+                }
+            }
+            messages.reverse();
+            (messages, used)
+        }
+        let turns = ["user", "agent", "system", "assistant", "user"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, role)| ConversationTurn {
+                role: role.into(),
+                content: format!("turn-{index} 🦀 {}", "x".repeat(32)),
+                timestamp: Utc::now(),
+                tool_names: Vec::new(),
+                answer_state: None,
+                parts: None,
+                slice_summary: None,
+                speaker_profile_id: None,
+                reactions: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let catalog = crate::typed_tools::ToolCatalog::default();
+        for cap in [0, 1, 5, 12, 13, 64, 240] {
+            for single in [0, 12, 40] {
+                for hot in [0, 1, 3, 5] {
+                    for cold in [0, 2, 5] {
+                        for persisted in [false, true] {
+                            let limits = PriorMessageLimits {
+                                max_prior_total_chars: cap,
+                                max_single_prior_message_chars: single,
+                                hot_window_char_budget: 96,
+                                cold_window_char_budget: 96,
+                                cold_summary_line_chars: 24,
+                                include_auxiliary_history: false,
+                            };
+                            let expected = baseline(&turns, persisted, hot, cold, limits);
+                            let actual = build_prior_messages(
+                                &catalog,
+                                "parity-session",
+                                &turns,
+                                "current",
+                                persisted,
+                                hot,
+                                cold,
+                                limits,
+                            );
+                            assert_eq!(
+                                serde_json::to_value(&actual.messages).unwrap(),
+                                serde_json::to_value(expected.0).unwrap(),
+                                "cap={cap} single={single} hot={hot} cold={cold} persisted={persisted}"
+                            );
+                            assert_eq!(actual.total_chars, expected.1);
+                            let cost =
+                                medousa_runtime::context::ContextCost::messages(&actual.messages);
+                            assert_eq!(
+                                actual
+                                    .context
+                                    .report(medousa_runtime::context::ContextCapacity::default())
+                                    .cost,
+                                cost
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn correction_turn(role: &str, content: &str) -> ConversationTurn {
+        ConversationTurn {
+            role: role.into(),
+            content: content.into(),
+            timestamp: Utc::now(),
+            tool_names: Vec::new(),
+            answer_state: None,
+            parts: None,
+            slice_summary: None,
+            speaker_profile_id: None,
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn known_history_candidates_are_recorded_after_zero_or_exhausted_budget() {
+        use medousa_runtime::context::{ContextCost, ContextDecision};
+        let turns = vec![
+            correction_turn("user", "old user"),
+            correction_turn("assistant", "old answer"),
+            correction_turn("user", "recent user"),
+            correction_turn("assistant", "recent answer"),
+        ];
+        for cap in [0, 1] {
+            let mut limits = sample_limits();
+            limits.max_prior_total_chars = cap;
+            limits.include_auxiliary_history = false;
+            let built = build_prior_messages(
+                &crate::typed_tools::ToolCatalog::default(),
+                "excluded",
+                &turns,
+                "current",
+                false,
+                2,
+                2,
+                limits,
+            );
+            let hot: Vec<_> = built
+                .context
+                .contributions
+                .iter()
+                .filter(|item| item.id == "prior_conversation")
+                .collect();
+            assert_eq!(hot.len(), 2);
+            assert!(hot.iter().filter(|item| matches!(item.decision, ContextDecision::Excluded { source_text_chars } if source_text_chars > 0))
+                .count() >= if cap == 0 { 2 } else { 1 });
+            let cold = built
+                .context
+                .contributions
+                .iter()
+                .find(|item| item.id == "cold_history")
+                .unwrap();
+            assert!(
+                matches!(cold.decision, ContextDecision::Excluded { source_text_chars } if source_text_chars > 0)
+            );
+            assert_eq!(cold.cost, ContextCost::default());
+            assert_eq!(
+                built.context.report(Default::default()).cost,
+                ContextCost::messages(&built.messages)
+            );
+            if cap == 0 {
+                assert!(built.messages.is_empty());
+                assert_eq!(built.total_chars, 0);
+            } else {
+                assert_eq!(built.messages.len(), 1);
+                assert_eq!(built.total_chars, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn cold_candidates_survive_zero_line_rendering_budget() {
+        use medousa_runtime::context::{ContextCost, ContextDecision, ContextOmissionReason};
+        let turns = vec![
+            correction_turn("user", "older question"),
+            correction_turn("assistant", "older answer"),
+        ];
+        let mut limits = sample_limits();
+        limits.cold_summary_line_chars = 0;
+        limits.include_auxiliary_history = false;
+        let built = build_prior_messages(
+            &crate::typed_tools::ToolCatalog::default(),
+            "cold-zero-lines",
+            &turns,
+            "current",
+            false,
+            0,
+            2,
+            limits,
+        );
+        assert!(built.messages.is_empty());
+        let candidates: Vec<_> = built
+            .context
+            .contributions
+            .iter()
+            .filter(|item| item.id == "cold_history_candidate")
+            .collect();
+        assert_eq!(candidates.len(), 2);
+        for item in candidates {
+            assert_eq!(item.cost, ContextCost::default());
+            assert!(
+                matches!(item.decision, ContextDecision::Omitted { reason: ContextOmissionReason::BudgetExcluded, source_text_chars: Some(count) } if count > 0)
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_omissions_distinguish_disabled_budget_unavailable_and_no_result() {
+        use medousa_runtime::context::{
+            ContextCoordinator, ContextCost, ContextDecision, ContextOmissionReason,
+        };
+        for enabled in [false, true] {
+            let mut limits = sample_limits();
+            limits.max_prior_total_chars = 0;
+            limits.include_auxiliary_history = enabled;
+            let built = build_prior_messages(
+                &crate::typed_tools::ToolCatalog::default(),
+                "aux-empty",
+                &[],
+                "current",
+                false,
+                2,
+                2,
+                limits,
+            );
+            for id in [
+                "tool_slices",
+                "grapheme_scripts",
+                "runtime_learnings",
+                "tool_hints",
+            ] {
+                let item = built
+                    .context
+                    .contributions
+                    .iter()
+                    .find(|item| item.id == id)
+                    .unwrap();
+                assert_eq!(item.cost, ContextCost::default());
+                assert_eq!(
+                    item.decision,
+                    ContextDecision::Omitted {
+                        reason: if enabled {
+                            ContextOmissionReason::BudgetExcluded
+                        } else {
+                            ContextOmissionReason::Disabled
+                        },
+                        source_text_chars: None,
+                    }
+                );
+            }
+            assert!(built.messages.is_empty());
+        }
+        let mut context = ContextCoordinator::default();
+        super::record_auxiliary_omission(&mut context, "aux-empty", "unavailable", None, 10);
+        super::record_auxiliary_omission(&mut context, "aux-empty", "empty", Some(""), 10);
+        for (id, reason) in [
+            ("unavailable", ContextOmissionReason::Unavailable),
+            ("empty", ContextOmissionReason::NoResult),
+        ] {
+            let item = context
+                .contributions
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap();
+            assert_eq!(
+                item.decision,
+                ContextDecision::Omitted {
+                    reason,
+                    source_text_chars: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_build_reports_partial_native_index_loads() {
+        use medousa_runtime::context::{ContextDecision, ContextOmissionReason};
+        crate::vault::service::with_temp_vault(|| {
+            crate::grapheme_script::store::with_temp_grapheme_scripts(|| {
+                use crate::grapheme_script::{GraphemeScriptService, store::GraphemeScriptStore};
+                let prompt = "snapshotoutcomeneedle";
+                let catalog = crate::typed_tools::ToolCatalog::default();
+                let build = || {
+                    build_prior_messages(
+                        &catalog,
+                        "snapshot-outcome",
+                        &[],
+                        prompt,
+                        false,
+                        2,
+                        2,
+                        sample_limits(),
+                    )
+                };
+                GraphemeScriptService::save(
+                    Some("good"),
+                    "Good",
+                    prompt,
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                )
+                .unwrap();
+                let index_path = GraphemeScriptStore::root_dir().join("index.jsonl");
+                let valid = std::fs::read_to_string(&index_path).unwrap();
+                std::fs::write(&index_path, format!("{valid}\ninvalid-index-entry\n")).unwrap();
+                crate::grapheme_script::grapheme_script_store().reload_from_disk();
+                let partial = build();
+                assert!(
+                    partial
+                        .context
+                        .contributions
+                        .iter()
+                        .any(|item| item.id == "grapheme_scripts"
+                            && item.decision == ContextDecision::Included)
+                );
+                assert!(partial.context.contributions.iter().any(|item| item.id
+                    == "grapheme_scripts_unavailable_reads"
+                    && item.decision
+                        == ContextDecision::Omitted {
+                            reason: ContextOmissionReason::Unavailable,
+                            source_text_chars: None
+                        }));
+                std::fs::write(&index_path, "invalid-index-entry\n").unwrap();
+                crate::grapheme_script::grapheme_script_store().reload_from_disk();
+                // An undecodable dirty note is skipped by the existing freshness
+                // pass, which leaves its certification fence open. No extra scan.
+                std::fs::write(
+                    crate::vault::path::user_vault_root().join("unreadable.md"),
+                    [0xff, 0xfe],
+                )
+                .unwrap();
+                crate::vault::store::PROJECTION.mark_stale_reconciling();
+                let unavailable = build();
+                for id in ["grapheme_scripts", "runtime_learnings"] {
+                    let item = unavailable
+                        .context
+                        .contributions
+                        .iter()
+                        .find(|item| item.id == id)
+                        .unwrap();
+                    assert_eq!(
+                        item.decision,
+                        ContextDecision::Omitted {
+                            reason: ContextOmissionReason::Unavailable,
+                            source_text_chars: None
+                        }
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn auxiliary_build_reports_failed_vault_enumeration_not_successful_empty() {
+        use medousa_runtime::context::{ContextDecision, ContextOmissionReason};
+        crate::vault::service::with_temp_vault(|| {
+            let root = crate::vault::path::user_vault_root();
+            let blocked = root.join("not-a-directory");
+            std::fs::write(&blocked, "not a vault directory").unwrap();
+            crate::vault::roots::set_test_vault_root_override(Some(blocked));
+            crate::vault::path::clear_vault_root_capabilities();
+            crate::vault::store::PROJECTION.mark_stale_reconciling();
+            let built = build_prior_messages(
+                &crate::typed_tools::ToolCatalog::default(),
+                "enumeration-failure",
+                &[],
+                "current",
+                false,
+                2,
+                2,
+                sample_limits(),
+            );
+            let item = built
+                .context
+                .contributions
+                .iter()
+                .find(|item| item.id == "runtime_learnings")
+                .unwrap();
+            assert_eq!(
+                item.decision,
+                ContextDecision::Omitted {
+                    reason: ContextOmissionReason::Unavailable,
+                    source_text_chars: None
+                }
+            );
+            // Reset fixture authority before its normal teardown scan.
+            crate::vault::roots::set_test_vault_root_override(Some(root));
+            crate::vault::path::clear_vault_root_capabilities();
+        });
+    }
+
+    #[test]
+    fn auxiliary_producer_adapter_build_preserves_success_partial_and_failed_reads() {
+        use crate::grapheme_script::{GraphemeScriptService, store::GraphemeScriptStore};
+        use medousa_runtime::context::{ContextCost, ContextDecision, ContextOmissionReason};
+        crate::vault::service::with_temp_vault(|| {
+            crate::grapheme_script::store::with_temp_grapheme_scripts(|| {
+                let prompt = "outcomeidentityneedle";
+                let catalog = crate::typed_tools::ToolCatalog::default();
+                let mut limits = sample_limits();
+                limits.max_prior_total_chars = 20_000;
+                limits.hot_window_char_budget = 10_000;
+                let build = || {
+                    build_prior_messages(&catalog, "outcome-test", &[], prompt, false, 2, 2, limits)
+                };
+                let omission = |built: &super::PriorMessageBuild, id: &str, reason| {
+                    let item = built
+                        .context
+                        .contributions
+                        .iter()
+                        .find(|item| item.id == id)
+                        .unwrap();
+                    assert_eq!(item.cost, ContextCost::default());
+                    assert_eq!(
+                        item.decision,
+                        ContextDecision::Omitted {
+                            reason,
+                            source_text_chars: None
+                        }
+                    );
+                };
+                let empty = build();
+                for id in ["runtime_learnings", "grapheme_scripts"] {
+                    omission(&empty, id, ContextOmissionReason::NoResult);
+                }
+                let mut script_paths = Vec::new();
+                for (id, name) in [("first", "First"), ("second", "Second")] {
+                    let path = format!("learnings/{id}.md");
+                    crate::vault::VaultService::write_note(
+                        Some(&path),
+                        &crate::daemon_api::VaultWriteRequest {
+                            path: Some(path.clone()),
+                            content: format!(
+                                "---\ntags: [runtime-learning]\n---\n# {name}\n{prompt}"
+                            ),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    let entry = GraphemeScriptService::save(
+                        Some(id),
+                        name,
+                        prompt,
+                        vec![],
+                        vec![],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    script_paths.push(GraphemeScriptStore::root_dir().join(entry.body_path));
+                }
+                let complete = build();
+                let scripts = crate::learning_artifacts::build_grapheme_script_recall_block(
+                    prompt,
+                    crate::learning_artifacts::DEFAULT_SCRIPT_RECALL_BLOCK_CHARS,
+                );
+                assert!(!scripts.is_empty());
+                assert!(
+                    complete
+                        .messages
+                        .iter()
+                        .any(|message| message.content.first_text() == Some(scripts.as_str()))
+                );
+                assert!(
+                    !complete
+                        .context
+                        .contributions
+                        .iter()
+                        .any(|item| item.id.ends_with("_unavailable_reads"))
+                );
+                // Delete payloads without refreshing native indexes. This exercises
+                // real read errors through producer -> ToolContext -> build, no mock
+                // omission helper or second retrieval path.
+                for (index, id) in ["second", "first"].into_iter().enumerate() {
+                    std::fs::remove_file(
+                        crate::vault::path::user_vault_root().join(format!("learnings/{id}.md")),
+                    )
+                    .unwrap();
+                    std::fs::remove_file(&script_paths[1 - index]).unwrap();
+                    let built = build();
+                    for source in ["runtime_learnings", "grapheme_scripts"] {
+                        if index == 0 {
+                            assert!(
+                                built
+                                    .context
+                                    .contributions
+                                    .iter()
+                                    .any(|item| item.id == source
+                                        && item.decision == ContextDecision::Included)
+                            );
+                            omission(
+                                &built,
+                                &format!("{source}_unavailable_reads"),
+                                ContextOmissionReason::Unavailable,
+                            );
+                        } else {
+                            omission(&built, source, ContextOmissionReason::Unavailable);
+                            assert!(
+                                !built
+                                    .context
+                                    .contributions
+                                    .iter()
+                                    .any(|item| item.id == source
+                                        && item.decision == ContextDecision::Included)
+                            );
+                        }
+                    }
+                    let expected_scripts =
+                        crate::learning_artifacts::build_grapheme_script_recall_block(
+                            prompt,
+                            crate::learning_artifacts::DEFAULT_SCRIPT_RECALL_BLOCK_CHARS,
+                        );
+                    assert_eq!(
+                        built
+                            .messages
+                            .iter()
+                            .filter_map(|message| message.content.first_text())
+                            .find(|text| text.starts_with("[MEDOUSA_GRAPHEME_SCRIPTS]")),
+                        (!expected_scripts.is_empty()).then_some(expected_scripts.as_str())
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn real_auxiliary_rendering_preserves_legacy_order_and_budgets() {
+        crate::vault::service::with_temp_vault(|| {
+            let prompt = "context-auxiliary-parity";
+            let path = "learnings/context-auxiliary-parity.md";
+            crate::vault::VaultService::write_note(Some(path), &crate::daemon_api::VaultWriteRequest {
+                path: Some(path.into()), content: format!("---\ntags: [runtime-learning]\n---\n# {prompt}\nKeep domain ownership explicit."),
+                ..Default::default()
+            }, None).unwrap();
+            let turns = vec![
+                correction_turn("user", "old"),
+                correction_turn("assistant", "old answer"),
+                correction_turn("user", "recent question"),
+                correction_turn("assistant", "recent answer"),
+            ];
+            let catalog = crate::typed_tools::ToolCatalog::default();
+            let limits = sample_limits();
+            let actual =
+                build_prior_messages(&catalog, "aux-parity", &turns, prompt, false, 2, 2, limits);
+            let mut no_aux = limits;
+            no_aux.include_auxiliary_history = false;
+            let base =
+                build_prior_messages(&catalog, "aux-parity", &turns, prompt, false, 2, 2, no_aux);
+            let mut expected = base.messages;
+            expected.reverse();
+            let mut used = base.total_chars;
+            let hot = vec![&turns[3], &turns[2]];
+            // Frozen pre-coordinator allocation expression. Run the real producers,
+            // including a guaranteed nonempty vault learning and tool-slice block.
+            let budget = |used: usize, cap: usize| {
+                limits
+                    .max_prior_total_chars
+                    .saturating_sub(used)
+                    .min(limits.hot_window_char_budget.min(cap))
+            };
+            let slices = crate::turn_slice::build_tool_slices_block(
+                &turns,
+                &hot,
+                budget(used, crate::turn_slice::DEFAULT_SLICE_BLOCK_CHARS),
+                crate::turn_slice::DEFAULT_SLICE_HOT_LINE_CHARS,
+            );
+            assert!(!slices.is_empty());
+            used += slices.chars().count();
+            expected.push(genai::chat::ChatMessage::assistant(slices));
+            let scripts = crate::learning_artifacts::build_grapheme_script_recall_block(
+                prompt,
+                budget(
+                    used,
+                    crate::learning_artifacts::DEFAULT_SCRIPT_RECALL_BLOCK_CHARS,
+                ),
+            );
+            if !scripts.trim().is_empty() {
+                used += scripts.chars().count();
+                expected.push(genai::chat::ChatMessage::assistant(scripts));
+            }
+            let learnings = crate::learning_artifacts::build_runtime_learnings_block(
+                prompt,
+                budget(
+                    used,
+                    crate::learning_artifacts::DEFAULT_LEARNING_RECALL_BLOCK_CHARS,
+                ),
+            );
+            assert!(!learnings.is_empty());
+            used += learnings.chars().count();
+            expected.push(genai::chat::ChatMessage::assistant(learnings));
+            let hints = crate::tool_bootstrap::build_tool_hints_block(
+                &catalog,
+                "aux-parity",
+                prompt,
+                &turns,
+                budget(used, crate::tool_bootstrap::DEFAULT_TOOL_HINTS_BLOCK_CHARS),
+            );
+            if !hints.trim().is_empty() {
+                used += hints.chars().count();
+                expected.push(genai::chat::ChatMessage::assistant(hints));
+            }
+            expected.reverse();
+            assert_eq!(
+                serde_json::to_value(actual.messages).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(actual.total_chars, used);
+            assert_eq!(
+                actual.context.report(Default::default()).cost.text_chars,
+                used
+            );
+        });
     }
 
     #[test]

@@ -133,7 +133,7 @@ pub struct SchedulerHeartbeatContext {
     pub last_tick_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     pub last_heartbeat_report: Arc<RwLock<Option<TickReport>>>,
     pub heartbeat_metrics: Arc<RwLock<HeartbeatDeliveryMetrics>>,
-    pub default_runtime_config: session_mapping::IngestSessionRuntimeConfig,
+    pub forge_execution: Arc<medousa_forge::execution::ForgeExecutionService>,
     pub resolve_agent_routing: AgentRoutingResolver,
 }
 
@@ -209,15 +209,23 @@ pub async fn run_scheduler_loop(
                 };
 
                 if dispatch_decision == HeartbeatDispatchDecision::Dispatch {
-                    let (provider, model) =
-                        (ctx.resolve_agent_routing)(None, &ctx.default_runtime_config);
-                    let agent = HeartbeatAgentDispatchContext {
-                        backend: ctx.backend.clone(),
-                        provider,
-                        model,
-                        response_depth_mode: ctx.default_runtime_config.response_depth_mode.clone(),
-                        agent_runtime: ctx.platform.agent_handle(),
-                    };
+                    let agent =
+                        match super::ingest::workshop_runtime_config(&ctx.forge_execution).await {
+                            Ok(config) => {
+                                let (provider, model) = (ctx.resolve_agent_routing)(None, &config);
+                                Some(HeartbeatAgentDispatchContext {
+                                    backend: ctx.backend.clone(),
+                                    provider,
+                                    model,
+                                    response_depth_mode: config.response_depth_mode,
+                                    agent_runtime: ctx.platform.agent_handle(),
+                                })
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "heartbeat model settings unavailable");
+                                None
+                            }
+                        };
                     dispatch_heartbeat_notifications(
                         &ctx.heartbeat_notify,
                         ctx.webhook_client.as_ref(),
@@ -225,7 +233,7 @@ pub async fn run_scheduler_loop(
                         &ctx.backend,
                         &ctx.worker_id,
                         &report,
-                        Some(&agent),
+                        agent.as_ref(),
                     )
                     .await;
                 } else if report.heartbeat_action == HeartbeatAction::Notify {
@@ -903,7 +911,7 @@ pub fn build_operator_first_run_guide(
         .unwrap_or_else(|| "disabled".to_string());
 
     format!(
-        "medousa-daemon first-run guide:\n  1) health: cargo run -p medousa --bin medousa_cli -- daemon-health --daemon-url {daemon_url}\n  2) heartbeat: cargo run -p medousa --bin medousa_cli -- daemon-heartbeat-status --daemon-url {daemon_url}\n  3) report flow: cargo run -p medousa --bin medousa_cli -- daemon-report \"Summarize runtime posture with citations\" --daemon-url {daemon_url} --poll-timeout-ms 30000\n  safety defaults: interactive_profile={} scheduled_profile={} heartbeat_min_significance={:.2} heartbeat_quiet_hours={}\n  lane safety: interactive ingress accepts interactive profiles; recurring registration allowed on interactive and scheduled lanes (set MEDOUSA_LANE_SAFETY_BLOCK_RECURRING_ON_INTERACTIVE=true to restrict chat scheduling)",
+        "medousa-daemon first-run guide:\n  1) health: cargo run -p medousa-cli --bin medousa_cli -- daemon-health --daemon-url {daemon_url}\n  2) heartbeat: cargo run -p medousa-cli --bin medousa_cli -- daemon-heartbeat-status --daemon-url {daemon_url}\n  3) report flow: cargo run -p medousa-cli --bin medousa_cli -- daemon-report \"Summarize runtime posture with citations\" --daemon-url {daemon_url} --poll-timeout-ms 30000\n  safety defaults: interactive_profile={} scheduled_profile={} heartbeat_min_significance={:.2} heartbeat_quiet_hours={}\n  lane safety: interactive ingress accepts interactive profiles; recurring registration allowed on interactive and scheduled lanes (set MEDOUSA_LANE_SAFETY_BLOCK_RECURRING_ON_INTERACTIVE=true to restrict chat scheduling)",
         default_policy_profile_for_lane(EngineExecutionLane::Interactive),
         default_policy_profile_for_lane(EngineExecutionLane::Scheduled),
         heartbeat_policy.min_significance,

@@ -96,6 +96,7 @@ impl SharedSessionCatalogRow {
 
     fn to_history_summary(&self) -> SessionHistorySummary {
         SessionHistorySummary {
+            sidebar: None,
             session_id: self.session_id.clone(),
             display_name: self.display_name.clone(),
             turns: self.turn_count,

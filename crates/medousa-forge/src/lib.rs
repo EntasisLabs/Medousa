@@ -24,6 +24,7 @@ pub mod model;
 pub mod observation;
 pub mod owner;
 pub mod policy;
+pub mod provenance;
 pub mod reconcile;
 pub mod slug;
 pub mod store;

@@ -105,6 +105,14 @@ impl LocalCredentialSet {
         resolved
     }
 
+    /// Revalidate a credential already authenticated at turn admission.
+    pub fn is_current(&self, credential_id: &str, generation: u64) -> bool {
+        self.verifiers
+            .load()
+            .iter()
+            .any(|entry| entry.credential_id() == credential_id && entry.generation() == generation)
+    }
+
     pub fn replace(&self, verifier: LocalCredentialVerifier) {
         let mut next = self.verifiers.load().as_ref().clone();
         next.retain(|current| current.name() != verifier.name());

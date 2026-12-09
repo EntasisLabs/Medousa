@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,13 +28,16 @@ use medousa::daemon::router::{
 use medousa::daemon::state::AppState;
 use medousa::daemon::worker_host::{run_materializer_loop, run_worker_host};
 use medousa::daemon_api::DEFAULT_DAEMON_BIND;
-use medousa::session_mapping;
+use medousa::local_daemon_auth;
 use medousa::user_profiles::UserProfileRegistry;
 use medousa::{
     PlatformBuildConfig, apply_daemon_env, build_daemon_platform, channel_delivery,
     load_product_config, parse_backend, remove_surrealkv_lock,
 };
 use tokio::sync::{RwLock, watch};
+
+#[path = "medousa/operator.rs"]
+mod operator;
 
 /// How often the bounded in-memory state caps are swept. Independent of the
 /// (env-gated, 6h) durable retention pass so memory stays bounded on every
@@ -284,6 +288,25 @@ fn resolve_max_concurrency() -> usize {
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os();
+    let command = args.nth(1);
+    if command.as_ref().and_then(|arg| arg.to_str()) == Some(operator::PROBE) {
+        println!("{}", operator::PROBE);
+        return Ok(());
+    }
+    if let Some(mode) = command.as_deref().and_then(operator::Mode::from_arg) {
+        return operator::run(mode, std::iter::once(OsString::from("medousa")).chain(args));
+    }
+
+    // Capture before creating the runtime/worker threads. Only redirected
+    // canonical daemon.log output is taken over; foreground output is unchanged.
+    #[cfg(unix)]
+    let _output = medousa::observability::daemon_output::capture(
+        &medousa::paths::medousa_data_dir().join("logs/daemon.log"),
+        medousa::observability::RotateConfig::from_env(),
+    )
+    .context("failed to initialize bounded daemon output")?;
+
     std::thread::Builder::new()
         .name("medousa-daemon-bootstrap".to_string())
         .stack_size(DAEMON_BOOTSTRAP_STACK_SIZE)
@@ -487,7 +510,6 @@ async fn start_daemon() -> Result<()> {
         .await
         .map(|tools| tools.len())
         .unwrap_or(0);
-    let default_runtime_config = session_mapping::IngestSessionRuntimeConfig::from_saved_defaults();
     let retention_config = medousa::session_retention::SessionRetentionConfig::from_env();
 
     let (world_authority, recovered_world_actions) =
@@ -569,11 +591,19 @@ async fn start_daemon() -> Result<()> {
             .run(
                 medousa_forge::execution::ExecutionClass::StoreIo,
                 medousa_forge::execution::MAX_STORE_PAYLOAD_BYTES,
-                move || forge_for_reconcile.reconcile_on_boot(&probe),
+                move || {
+                    if let Err(error) = medousa::daemon::coordination::recover_completed_peer_leases(&forge_for_reconcile) {
+                        tracing::warn!(%error, "Forge completed-assignment recovery failed");
+                    }
+                    forge_for_reconcile.reconcile_on_boot(&probe)
+                },
             )
             .await
         {
             Ok(report) => {
+                for (work_id, error) in &report.item_errors {
+                    tracing::warn!(%work_id, %error, "forge could not reconcile undertaking at startup");
+                }
                 if !report.interrupted_attempts.is_empty()
                     || !report.rolled_forward.is_empty()
                     || !report.environment_failures.is_empty()
@@ -642,6 +672,7 @@ async fn start_daemon() -> Result<()> {
         .map(|adapter| Arc::clone(adapter) as Arc<dyn medousa_runtime::WorkEnvironmentPort>);
 
     let state = AppState {
+        local_credentials: local_credentials.clone(),
         platform: platform.clone(),
         daemon_workers,
         daemon_base_url: medousa::daemon_api::resolve_daemon_public_base_url(bind),
@@ -662,7 +693,6 @@ async fn start_daemon() -> Result<()> {
         last_agent_turn_latency_ms: Arc::new(RwLock::new(None)),
         agent_tool_registry_count,
         agent_turn_jobs: Arc::new(RwLock::new(HashMap::new())),
-        default_runtime_config,
         cancelled_ingest_streams: Arc::new(RwLock::new(BoundedDedupSet::new(
             CANCELLED_MARKER_CAPACITY,
         ))),
@@ -729,12 +759,6 @@ async fn start_daemon() -> Result<()> {
     medousa::turn_worker_notify::register_parent_turn_stream_registry(
         state.interactive_turn_streams.clone(),
     );
-    medousa::agent_runtime::turn_worker::register_host_resume_ports(
-        state.turn_tickets.clone(),
-        state.clone(),
-        state.backend.clone(),
-    );
-
     let mut mdns_advertiser: Option<medousa::pairing::mdns::MdnsAdvertiser> = None;
     #[cfg(feature = "iroh-transport")]
     let mut iroh_gateway_hold: Option<medousa::iroh_transport::WorkshopGateway> = None;
@@ -793,6 +817,9 @@ async fn start_daemon() -> Result<()> {
             iroh_info,
             credential_lifecycle.clone(),
         ));
+        state
+            .daemon_workers
+            .install_peer_routes(pairing_service.clone())?;
         if medousa::pairing::mdns_should_advertise(bind) {
             let mut txt = std::collections::HashMap::new();
             txt.insert("dv".to_string(), pairing_service.device_id().to_string());
@@ -1069,9 +1096,6 @@ async fn start_daemon() -> Result<()> {
             std::sync::Arc::new(state.composition().clone()),
             state.clone(),
             peer_message_state.local_device_id.clone(),
-            state.default_runtime_config.draft_provider.clone(),
-            state.default_runtime_config.draft_model.clone(),
-            state.default_runtime_config.response_depth_mode.clone(),
             10,
         ));
     medousa::daemon_worker::register_local_delegated_executor(local_delegated_executor.clone());
@@ -1102,6 +1126,16 @@ async fn start_daemon() -> Result<()> {
         .merge(medousa::daemon::agents::permission_surface())
         .merge(medousa::vault_handlers::vault_surface())
         .merge(
+            medousa::data_handlers::surface()
+                .with_state(medousa::data_handlers::workshop_service()),
+        )
+        .merge(medousa::folders_handlers::surface().with_state(
+            medousa::folders_handlers::FolderState::for_daemon(
+                medousa::paths::medousa_data_dir(),
+                medousa::daemon::forge_host::forge_root(),
+            ),
+        ))
+        .merge(
             medousa::mcp_daemon_handlers::gateway_status_surface().with_state(
                 medousa::mcp_daemon_handlers::CapabilityApiState {
                     agent_runtime: state.platform.agent_handle(),
@@ -1125,6 +1159,11 @@ async fn start_daemon() -> Result<()> {
         .merge(
             medousa::peer_message_handlers::peer_message_surface().with_state(peer_message_state),
         )
+        .merge(medousa::peer_connection_handlers::surface().with_state(
+            medousa::peer_connection_handlers::PeerConnectionApiState {
+                pairing: mesh_api_state.pairing.clone(),
+            },
+        ))
         .merge(medousa::mesh::handlers::mesh_surface().with_state(mesh_api_state.clone()));
     if let Some(federation_state) = work_environment_federation_state {
         declared = declared.merge(
@@ -1159,6 +1198,18 @@ async fn start_daemon() -> Result<()> {
     {
         tracing::warn!(%error, "SSH connections unavailable; chat remains active");
     }
+    // Compose the durable callback inbox before recovery can return worker
+    // receipts. Otherwise startup races can defer a valid receipt for minutes.
+    let _agent_messages =
+        match medousa::agent_messaging::start(state.clone(), shutdown_rx.clone(), mesh_api_state)
+            .await
+        {
+            Ok(host) => Some(host),
+            Err(error) => {
+                tracing::warn!(%error, "agent messaging unavailable; chat remains active");
+                None
+            }
+        };
     let _coordination_host = match medousa::daemon::coordination::start_local_coordination_host(
         state.clone(),
         local_runtime_node_id.clone(),
@@ -1182,16 +1233,6 @@ async fn start_daemon() -> Result<()> {
             None
         }
     };
-    let _agent_messages =
-        match medousa::agent_messaging::start(state.clone(), shutdown_rx.clone(), mesh_api_state)
-            .await
-        {
-            Ok(host) => Some(host),
-            Err(error) => {
-                tracing::warn!(%error, "agent messaging unavailable; chat remains active");
-                None
-            }
-        };
     let _creative_jobs = medousa::creative_jobs::start(state.clone(), shutdown_rx.clone());
     medousa::process_supervisor::bind_daemon(state.clone());
     let scheduler_ctx = SchedulerHeartbeatContext {
@@ -1206,7 +1247,7 @@ async fn start_daemon() -> Result<()> {
         last_tick_at: state.last_tick_at.clone(),
         last_heartbeat_report: state.last_heartbeat_report.clone(),
         heartbeat_metrics: state.heartbeat_metrics.clone(),
-        default_runtime_config: state.default_runtime_config.clone(),
+        forge_execution: state.forge_execution.clone(),
         resolve_agent_routing: resolve_api_model_routing,
     };
     let scheduler_side_effects = Arc::new(DaemonSchedulerSideEffects {
@@ -1361,7 +1402,7 @@ async fn start_daemon() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "medousa_daemon\n\nusage:\n  cargo run -p medousa --bin medousa_daemon -- [options]\n\ncore options:\n  --backend <backend>                       Runtime backend: in-memory|surreal-mem|surreal-kv:<path>\n  --provider <provider>                     Optional LLM provider override\n  --model <model>                           Optional LLM model override\n  --base-url <url>                          Optional provider base URL override\n  --bind <host:port>                        HTTP bind address (default: 127.0.0.1:7419)\n  --interval-ms <n>                         Scheduler tick interval ms (default: 1000)\n  --worker-id <id>                          Scheduler worker id (default: medousa-daemon)\n  --once                                    Run a single scheduler tick and exit\n\nheartbeat options:\n  --heartbeat-min-significance <0..1>       Notify threshold (default: 0.65)\n  --heartbeat-dead-letter-weight <f32>      Dead-letter contribution weight\n  --heartbeat-failed-weight <f32>           Failed-jobs contribution weight\n  --heartbeat-outbox-weight <f32>           Pending-outbox contribution weight\n  --heartbeat-activity-weight <f32>         Runtime activity contribution weight\n  --heartbeat-min-notify-interval-secs <n>  Min notify interval seconds (default: 0)\n  --heartbeat-quiet-start-hour-utc <0..23>  Quiet-hours start hour UTC\n  --heartbeat-quiet-end-hour-utc <0..23>    Quiet-hours end hour UTC\n  --heartbeat-webhook-url <url>             Optional outbound heartbeat webhook\n  --heartbeat-jsonl <path>                  Optional heartbeat JSONL sink path\n\ndashboard action auth options:\n  --dashboard-action-bearer-token <token>       Require bearer token on /action/* routes\n  --dashboard-action-required-role <role>       Require role claim on /action/* routes\n  --dashboard-action-role-claim-header <name>   Role header (default: x-stasis-role)\n\nfirst-run flow:\n  1) start daemon\n  2) run: cargo run -p medousa --bin medousa_cli -- daemon-first-run --daemon-url http://127.0.0.1:7419\n  3) run report flow from the printed guidance\n"
+        "medousa_daemon\n\nusage:\n  cargo run -p medousa --bin medousa_daemon -- [options]\n\ncore options:\n  --backend <backend>                       Runtime backend: in-memory|surreal-mem|surreal-kv:<path>\n  --provider <provider>                     Optional LLM provider override\n  --model <model>                           Optional LLM model override\n  --base-url <url>                          Optional provider base URL override\n  --bind <host:port>                        HTTP bind address (default: 127.0.0.1:7419)\n  --interval-ms <n>                         Scheduler tick interval ms (default: 1000)\n  --worker-id <id>                          Scheduler worker id (default: medousa-daemon)\n  --once                                    Run a single scheduler tick and exit\n\nheartbeat options:\n  --heartbeat-min-significance <0..1>       Notify threshold (default: 0.65)\n  --heartbeat-dead-letter-weight <f32>      Dead-letter contribution weight\n  --heartbeat-failed-weight <f32>           Failed-jobs contribution weight\n  --heartbeat-outbox-weight <f32>           Pending-outbox contribution weight\n  --heartbeat-activity-weight <f32>         Runtime activity contribution weight\n  --heartbeat-min-notify-interval-secs <n>  Min notify interval seconds (default: 0)\n  --heartbeat-quiet-start-hour-utc <0..23>  Quiet-hours start hour UTC\n  --heartbeat-quiet-end-hour-utc <0..23>    Quiet-hours end hour UTC\n  --heartbeat-webhook-url <url>             Optional outbound heartbeat webhook\n  --heartbeat-jsonl <path>                  Optional heartbeat JSONL sink path\n\ndashboard action auth options:\n  --dashboard-action-bearer-token <token>       Require bearer token on /action/* routes\n  --dashboard-action-required-role <role>       Require role claim on /action/* routes\n  --dashboard-action-role-claim-header <name>   Role header (default: x-stasis-role)\n\nfirst-run flow:\n  1) start daemon\n  2) run: cargo run -p medousa-cli --bin medousa_cli -- daemon-first-run --daemon-url http://127.0.0.1:7419\n  3) run report flow from the printed guidance\n"
     );
 }
 

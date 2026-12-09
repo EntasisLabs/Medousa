@@ -1,5 +1,7 @@
 //! Host-bus delegation tools (spawn / status / cancel).
 
+const RESULT_PAGE_CHARS: usize = 1200;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use stasis::domain::errors::StasisError;
@@ -294,7 +296,10 @@ impl TurnWorkerSummary {
     fn from_record(record: TurnWorkRecord, offset: usize) -> Self {
         fn bounded(value: &str) -> String {
             let mut chars = value.chars();
-            let mut text: String = chars.by_ref().take(1200).collect();
+            let mut text: String = chars
+                .by_ref()
+                .take(RESULT_PAGE_CHARS)
+                .collect();
             if chars.next().is_some() {
                 text.push('…');
             }
@@ -305,11 +310,15 @@ impl TurnWorkerSummary {
             .as_deref()
             .map_or(0, |text| text.chars().count());
         let result_offset = offset.min(result_total_chars);
-        let result_end = result_offset.saturating_add(1200).min(result_total_chars);
-        let result_text = record
-            .result_text
-            .as_deref()
-            .map(|text| text.chars().skip(result_offset).take(1200).collect());
+        let result_end = result_offset
+            .saturating_add(RESULT_PAGE_CHARS)
+            .min(result_total_chars);
+        let result_text = record.result_text.as_deref().map(|text| {
+            text.chars()
+                .skip(result_offset)
+                .take(RESULT_PAGE_CHARS)
+                .collect()
+        });
         Self {
             work_id: record.work_id,
             session_id: record.session_id,
@@ -384,6 +393,7 @@ impl CognitionTurnWorkerStatusTool {
                 })?,
         };
         let records = store.list_for_session(&session_id);
+        // Listing status is discovery, not deliberate receipt intake.
         let active = records
             .iter()
             .filter(|record| {

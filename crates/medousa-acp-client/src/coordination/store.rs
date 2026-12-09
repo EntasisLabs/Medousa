@@ -28,6 +28,9 @@ pub mod work;
 struct Record<T> {
     version: u16,
     value: T,
+    /// Host metadata alongside the wire record. Older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_coder_route: Option<Box<handoff::NativeCoderRoute>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,13 +88,17 @@ impl CoordinationStore {
     }
 
     fn read<T: DeserializeOwned>(&self, path: &StorePath) -> Result<T> {
+        Ok(self.read_record(path)?.value)
+    }
+
+    fn read_record<T: DeserializeOwned>(&self, path: &StorePath) -> Result<Record<T>> {
         let bytes = self.root.read_limited(path, MAX_RECORD_BYTES)?;
         let record: Record<T> =
             serde_json::from_slice(&bytes).context("invalid coordination record")?;
         if record.version != SCHEMA_VERSION {
             bail!("unsupported coordination record version");
         }
-        Ok(record.value)
+        Ok(record)
     }
 
     /// Returns false only for an exact replay; conflicting or corrupt records fail closed.
@@ -100,18 +107,31 @@ impl CoordinationStore {
         path: &StorePath,
         value: &T,
     ) -> Result<bool> {
-        let bytes = serde_json::to_vec(&Record {
+        self.create_with_route(path, value, None)
+    }
+
+    fn create_with_route<T: Serialize + DeserializeOwned + PartialEq>(
+        &self,
+        path: &StorePath,
+        value: &T,
+        native_coder_route: Option<Box<handoff::NativeCoderRoute>>,
+    ) -> Result<bool> {
+        let record = Record {
             version: SCHEMA_VERSION,
             value,
-        })?;
+            native_coder_route,
+        };
+        let bytes = serde_json::to_vec(&record)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             bail!("coordination record exceeds size limit");
         }
         match self.root.atomic_create(path, &bytes) {
             Ok(()) => Ok(true),
             Err(error) => {
-                if let Ok(existing) = self.read::<T>(path) {
-                    if existing == *value {
+                if let Ok(existing) = self.read_record::<T>(path) {
+                    if existing.value == *value
+                        && existing.native_coder_route == record.native_coder_route
+                    {
                         return Ok(false);
                     }
                     bail!("conflicting coordination record; existing value is immutable");
@@ -202,6 +222,17 @@ impl CoordinationStore {
         request: &ExternalPeerAssignmentRequest,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        let grant = self.require_exact_grant(request)?;
+        if grant.expires_at <= now {
+            bail!("external peer assignment grant is expired");
+        }
+        Ok(())
+    }
+
+    pub fn require_exact_grant(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+    ) -> Result<ExternalPeerAssignmentGrant> {
         self.require_owner(&request.channel, &request.owner_principal_id)?;
         let path = object_path(&request.channel, "revocation", &request.execution_grant_id)?;
         match self.root.read_limited(&path, MAX_RECORD_BYTES) {
@@ -214,10 +245,10 @@ impl CoordinationStore {
             "grant",
             &request.execution_grant_id,
         )?)?;
-        if grant.request != *request || grant.expires_at <= now {
-            bail!("external peer assignment grant is expired or does not match the exact request");
+        if grant.request != *request {
+            bail!("external peer assignment grant does not match the exact request");
         }
-        Ok(())
+        Ok(grant)
     }
 
     pub fn claim_assignment(

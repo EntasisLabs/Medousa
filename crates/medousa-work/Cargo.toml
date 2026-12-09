@@ -7,6 +7,7 @@ description = "Durable user-domain relationships and session-independent work sc
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+redb = "3.1"
 fs2 = "0.4"
 medousa-store = { path = "../medousa-store" }
 medousa-types = { path = "../medousa-types" }

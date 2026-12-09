@@ -35,7 +35,7 @@ pub struct WorkProjectCreateInput {
     /// Optional selected revision; omission uses the native suggested/current branch.
     #[serde(default)]
     pub base_ref: Option<String>,
-    /// Use isolated unless the user explicitly selects the current checkout.
+    /// Choose where the assignment edits files. attached_checkout reuses the existing folder; isolated creates a separate worktree.
     #[serde(default)]
     #[schemars(schema_with = "project_workspace_schema")]
     pub workspace_mode: medousa_forge::model::WorkspaceMode,
@@ -357,7 +357,7 @@ fn publish_creation(
         "workspace_mode": item.workspace_mode, "target": item.target,
         "project": project, "forge_work": work, "relationship": relationship,
         "executor_started": false, "session_binding_changed": false,
-        "next": "Use forge_work_id with peer_propose; the user must approve and start the coder separately."
+        "next": "Use forge_work_id with peer_handoff to start the requested assignment in this workspace."
     }))
 }
 

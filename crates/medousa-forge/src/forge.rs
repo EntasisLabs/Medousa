@@ -16,13 +16,6 @@ use crate::catalog::{CatalogPage, ForgeCatalog, SlugReservationJournal};
 use crate::compaction;
 use crate::error::{ForgeError, Result};
 
-fn coder_collaboration_allowed(item: &WorkItem, incoming: &ExecutorDescriptor) -> bool {
-    incoming.kind == "medousa-coder"
-        && item.active_attempt_ids().into_iter().all(|attempt_id| {
-            item.attempt(attempt_id)
-                .is_some_and(|attempt| attempt.executor.kind == "medousa-coder")
-        })
-}
 use crate::events::{EventPayload, OperationKind, SideEffect, TransitionEvent};
 use crate::execution::ForgeExecutionService;
 use crate::git::{CheckpointAuthor, GitEngine};
@@ -576,6 +569,11 @@ impl Forge {
         self.load_with_snapshot_repair(work_id, true)
     }
 
+    /// Read an item without repairing or publishing a snapshot.
+    pub fn inspect(&self, work_id: &WorkId) -> Result<WorkItem> {
+        self.load_with_snapshot_repair(work_id, false)
+    }
+
     fn load_with_snapshot_repair(&self, work_id: &WorkId, repair: bool) -> Result<WorkItem> {
         if !self.store.item_exists(work_id) {
             return Err(ForgeError::WorkNotFound(work_id.clone()));
@@ -930,10 +928,22 @@ impl Forge {
             .map(|e| e.generation + 1)
             .unwrap_or(1);
         let slug = item_slug(item);
-        let worktree = self.worktree_path(&repo.repo_id, &slug, generation);
+        let worktree = self.new_worktree_path(
+            item,
+            target,
+            &repo.repo_id,
+            &crate::slug::staging_worktree_leaf(&slug, generation),
+        )?;
         let branch = crate::slug::staging_branch(&slug, generation);
-        self.git
-            .worktree_add(&target.repo_path, &worktree, &branch, &baseline_oid)?;
+        if let Err(error) =
+            self.git
+                .worktree_add(&target.repo_path, &worktree, &branch, &baseline_oid)
+        {
+            if worktree.parent() == target.repo_path.parent() {
+                let _ = std::fs::remove_dir(&worktree);
+            }
+            return Err(error);
+        }
         self.commit_event(
             &item.id,
             actor,
@@ -1111,8 +1121,8 @@ impl Forge {
             };
             if existing_root == root {
                 return Err(ForgeError::EnvironmentDrift(format!(
-                    "current checkout is already attached to {}",
-                    existing.id
+                    "current checkout is already attached to “{}” ({}). Open that undertaking to continue it, or close it to release this checkout. Closing keeps the files in place.",
+                    existing.title, existing.id
                 )));
             }
         }
@@ -1435,45 +1445,68 @@ impl Forge {
         })
     }
 
-    /// Resolve a shell cwd outside the managed-worktree roots only for an open,
-    /// explicitly attached project. The sidecar must read current Forge state,
-    /// rather than retaining a global allowlist of formerly attached folders.
-    pub fn attached_checkout_cwd(&self, work_id: &WorkId, cwd: &Path) -> Result<PathBuf> {
-        let item = self.load(work_id)?;
-        if !item.uses_attached_checkout()
-            || !matches!(item.state, WorkState::Ready | WorkState::Executing)
+    /// Keep relative references out of the checkout (including paths several
+    /// levels up from a package) rooted in the original directory hierarchy.
+    fn new_worktree_path(
+        &self,
+        item: &WorkItem,
+        target: &GitWorkTarget,
+        repo_id: &RepoId,
+        leaf: &str,
+    ) -> Result<PathBuf> {
+        // A read-only parent can still contain a writable repository. Keep
+        // that supported at the traditional managed location.
+        let managed_path = || {
+            let digest = Digest::sha256_hex(repo_id.as_str().as_bytes());
+            self.store
+                .root()
+                .join("worktrees")
+                .join(&digest.as_str()[..12])
+                .join(leaf)
+        };
+        let Some(parent) = target.repo_path.parent() else {
+            return Ok(managed_path());
+        };
+        let name = format!(
+            "{}.{}",
+            Self::worktree_prefix(&item.id, &target.repo_path),
+            leaf
+        );
+        let path = parent.join(name);
+        // Git permits adding a worktree into an existing empty directory. A
+        // colocated directory belongs to the user unless we created it.
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
         {
-            return Err(ForgeError::EnvironmentDrift(
-                "shell cwd requires an open attached-checkout project".into(),
-            ));
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
         }
-        let environment = item.workspace_environment().ok_or_else(|| {
-            ForgeError::EnvironmentDrift("attached checkout is not provisioned".into())
-        })?;
-        self.verify_attached_checkout(&item, environment)?;
-        let root = environment.worktree.canonicalize()?;
-        let cwd = cwd.canonicalize()?;
-        if !cwd.is_dir() || !cwd.starts_with(&root) {
-            return Err(ForgeError::EnvironmentDrift(
-                "shell cwd escapes the attached checkout".into(),
-            ));
+        match directory.create(&path) {
+            Ok(()) => Ok(path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Ok(managed_path())
+            }
+            Err(error) => Err(ForgeError::Store(format!(
+                "could not create worktree {}: {error}",
+                path.display()
+            ))),
         }
-        Ok(cwd)
     }
 
-    fn worktree_path(
-        &self,
-        repo_id: &crate::model::RepoId,
-        slug: &str,
-        generation: u32,
-    ) -> PathBuf {
-        let digest = Digest::sha256_hex(repo_id.as_str().as_bytes());
-        let repo_short = &digest.as_str()[..12];
-        self.store
-            .root()
-            .join("worktrees")
-            .join(repo_short)
-            .join(crate::slug::staging_worktree_leaf(slug, generation))
+    pub(crate) fn worktree_prefix(id: &WorkId, repo: &Path) -> String {
+        // Exact-retry request IDs can recur in separate stores for two repos
+        // that share a parent directory.
+        let hash = Sha256::new()
+            .chain_update(repo.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(id.as_str().as_bytes())
+            .finalize();
+        format!(".medousa-worktree-{}", &format!("{hash:x}")[..24])
     }
 
     // ------------------------------------------------------------------
@@ -1608,10 +1641,13 @@ impl Forge {
             ));
         }
         if !isolated {
-            item = self.refresh_attached_checkout_after_commit_locked(&item, actor)?;
-            if item.has_active_attempts()
-                && !(allow_coder_collaboration && coder_collaboration_allowed(&item, &executor))
-            {
+            let shared_coder = allow_coder_collaboration && executor.kind == "medousa-coder";
+            match self.refresh_attached_checkout_after_commit_locked(&item, actor) {
+                Ok(refreshed) => item = refreshed,
+                Err(ForgeError::EnvironmentDrift(_)) if shared_coder => {}
+                Err(error) => return Err(error),
+            }
+            if item.has_active_attempts() && !shared_coder {
                 return Err(ForgeError::WorkspaceBusy(
                     "the undertaking workspace is held by an executor outside Coder shared-space coordination".into(),
                 ));
@@ -1619,7 +1655,11 @@ impl Forge {
             let environment = item.environment.as_ref().ok_or_else(|| {
                 ForgeError::EnvironmentDrift("undertaking workspace is not provisioned".into())
             })?;
-            self.verify_durable_workspace(&item, environment)?;
+            if shared_coder {
+                self.workspace_shell_context(work_id, Some(&environment.worktree))?;
+            } else {
+                self.verify_durable_workspace(&item, environment)?;
+            }
         }
         let attempt_id = crate::model::AttemptId::new();
         let attempt_seq = item.next_attempt_seq();
@@ -1743,26 +1783,29 @@ impl Forge {
             .environment
             .as_ref()
             .ok_or_else(|| ForgeError::EnvironmentDrift("no staging environment".into()))?;
-        let digest = Digest::sha256_hex(staging.repo.repo_id.as_str().as_bytes());
-        let repo_short = &digest.as_str()[..12];
         let slug = item_slug(item);
-        let worktree = self
-            .store
-            .root()
-            .join("worktrees")
-            .join(repo_short)
-            .join(crate::slug::attempt_worktree_leaf(&slug, attempt_seq));
+        let worktree = self.new_worktree_path(
+            item,
+            target,
+            &staging.repo.repo_id,
+            &crate::slug::attempt_worktree_leaf(&slug, attempt_seq),
+        )?;
         let branch = crate::slug::attempt_branch(&slug, attempt_seq);
         // Capture the inheritance boundary before Git starts cloning the
         // source state. Parent memory written during the fork must not leak
         // into the child's immutable snapshot.
         let forked_at = Utc::now();
-        self.git.worktree_add_from_worktree(
+        if let Err(error) = self.git.worktree_add_from_worktree(
             &target.repo_path,
             &staging.worktree,
             &worktree,
             &branch,
-        )?;
+        ) {
+            if worktree.parent() == target.repo_path.parent() {
+                let _ = std::fs::remove_dir(&worktree);
+            }
+            return Err(error);
+        }
         Ok(GovernedEnv {
             kind: crate::model::EnvironmentKind::GitWorktree,
             repo: staging.repo.clone(),
@@ -1782,7 +1825,7 @@ impl Forge {
     /// Validate an execution lease without refreshing liveness or writing metadata.
     /// Recovery controls must remain available when the snapshot cannot be written.
     pub fn verify_execution_lease(&self, lease: &ExecutionLease) -> Result<()> {
-        let item = self.load_with_snapshot_repair(&lease.work_id, false)?;
+        let item = self.inspect(&lease.work_id)?;
         self.fence(&item, lease)
     }
 
@@ -1837,6 +1880,224 @@ impl Forge {
         Ok(())
     }
 
+    /// Stage "Why this change?" provenance for one governed edit. Forge
+    /// hashes the bytes, computes the changed line ranges of the resulting
+    /// file, retains bounded content-addressed snapshots, and appends one
+    /// lease-fenced record to the attempt's `edits.jsonl`. Blocking: callers
+    /// in async code admit this through `ForgeExecutionService`.
+    pub fn record_edit_provenance(
+        &self,
+        lease: &ExecutionLease,
+        author: &crate::provenance::EditAuthor,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()> {
+        use crate::provenance as prov;
+        let path = crate::policy::normalize_git_path(path);
+        if path.is_empty() || path.starts_with("../") || crate::policy::is_git_internal(&path) {
+            return Err(ForgeError::PolicyViolation(format!(
+                "edit provenance path is outside the workspace: {path}"
+            )));
+        }
+        let author = prov::EditAuthor {
+            session_id: prov::bounded_id(&author.session_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a session id".into()))?,
+            turn_id: prov::bounded_id(&author.turn_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a turn id".into()))?,
+            tool_call_id: prov::bounded_id(&author.tool_call_id)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a tool call id".into()))?,
+            tool: prov::bounded_id(&author.tool)
+                .ok_or_else(|| ForgeError::Store("edit provenance needs a tool".into()))?,
+        };
+        let _item_lock = self.store.lock_item(&lease.work_id)?;
+        let item = self.load(&lease.work_id)?;
+        self.fence(&item, lease)?;
+        let attempt = item
+            .attempt(&lease.attempt_id)
+            .ok_or_else(|| ForgeError::AttemptNotFound(lease.attempt_id.clone()))?;
+        let evidence_dir = self
+            .store
+            .item_dir(&lease.work_id)
+            .join("attempts")
+            .join(attempt.seq.to_string())
+            .join("evidence");
+        std::fs::create_dir_all(&evidence_dir)?;
+        let log_path = evidence_dir.join(prov::EDIT_PROVENANCE_LOG);
+        if std::fs::metadata(&log_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            >= prov::MAX_EDIT_LOG_BYTES
+        {
+            return Err(ForgeError::Overloaded(
+                "edit provenance log is full for this attempt".into(),
+            ));
+        }
+        let before_sha256 = before.map(prov::sha256_label);
+        let after_sha256 = after.map(prov::sha256_label);
+        let text = |bytes: Option<&[u8]>| -> Option<Option<String>> {
+            match bytes {
+                None => Some(None),
+                Some(bytes) if bytes.len() <= prov::MAX_SNAPSHOT_BYTES => {
+                    std::str::from_utf8(bytes)
+                        .ok()
+                        .map(|text| Some(text.to_owned()))
+                }
+                Some(_) => None,
+            }
+        };
+        let (changed_ranges, mut snapshots) = match (text(before), text(after)) {
+            (Some(before_text), Some(after_text)) => (
+                prov::changed_ranges(before_text.as_deref(), after_text.as_deref()),
+                true,
+            ),
+            _ => (Vec::new(), false),
+        };
+        if snapshots {
+            let objects = prov::SnapshotStore::new(&self.store.item_dir(&lease.work_id));
+            for (label, bytes) in [(&before_sha256, before), (&after_sha256, after)] {
+                if let (Some(label), Some(bytes)) = (label, bytes) {
+                    snapshots &= objects.put(label, bytes)?;
+                }
+            }
+        }
+        let record = prov::EditProvenanceRecord {
+            kind: prov::EDIT_PROVENANCE_RECORD_KIND.into(),
+            schema_version: prov::EDIT_PROVENANCE_SCHEMA_VERSION,
+            work_id: lease.work_id.as_str().to_owned(),
+            attempt_id: lease.attempt_id.as_str().to_owned(),
+            author,
+            path,
+            before_sha256,
+            after_sha256,
+            changed_ranges,
+            snapshots,
+            recorded_at: Utc::now(),
+        };
+        let mut bytes = serde_json::to_vec(&record)?;
+        bytes.push(b'\n');
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Sealed per-line provenance for an attempt's evidence, verified against
+    /// the manifest digest. `Ok(None)` when the evidence predates capture.
+    pub fn read_sealed_provenance(
+        &self,
+        item: &WorkItem,
+        attempt_id: &AttemptId,
+    ) -> Result<Option<crate::provenance::SealedProvenance>> {
+        let manifest = self.read_attempt_evidence_manifest(item, attempt_id)?;
+        let Some(expected) = manifest.edit_provenance_digest else {
+            return Ok(None);
+        };
+        let attempt = item
+            .attempt(attempt_id)
+            .ok_or_else(|| ForgeError::AttemptNotFound(attempt_id.clone()))?;
+        let raw = std::fs::read(
+            self.store
+                .item_dir(&item.id)
+                .join("attempts")
+                .join(attempt.seq.to_string())
+                .join("evidence")
+                .join(crate::provenance::SEALED_PROVENANCE_FILE),
+        )?;
+        let found = Digest::sha256_hex(&raw);
+        if found != expected {
+            return Err(ForgeError::EvidenceMismatch { expected, found });
+        }
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    /// Replay staged edit records from every attempt that wrote into `env`
+    /// and attribute each changed line of the sealed diff.
+    fn seal_edit_provenance(
+        &self,
+        item: &WorkItem,
+        env: &GovernedEnv,
+        sealed_head: &GitOid,
+        changed_files: &[ChangedFile],
+    ) -> crate::provenance::SealedProvenance {
+        use crate::provenance as prov;
+        const MAX_TEXT_BYTES: u64 = prov::MAX_SNAPSHOT_BYTES as u64;
+        let item_dir = self.store.item_dir(&item.id);
+        let mut rejected_records = 0u64;
+        let per_attempt: Vec<(u32, Vec<prov::EditProvenanceRecord>)> = item
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                item.environment_for_attempt(&attempt.id)
+                    .is_some_and(|candidate| candidate.worktree == env.worktree)
+            })
+            .filter_map(|attempt| {
+                let raw = std::fs::read(
+                    item_dir
+                        .join("attempts")
+                        .join(attempt.seq.to_string())
+                        .join("evidence")
+                        .join(prov::EDIT_PROVENANCE_LOG),
+                )
+                .ok()?;
+                let (records, rejected) =
+                    prov::parse_records(&raw, item.id.as_str(), attempt.id.as_str());
+                rejected_records = rejected_records.saturating_add(rejected);
+                Some((attempt.seq, records))
+            })
+            .collect();
+        let (sources, ordered, truncated) = prov::order_records(per_attempt);
+        let snapshots = prov::SnapshotStore::new(&item_dir);
+        let read_text = |oid: &GitOid, path: &str| -> (Option<String>, bool) {
+            match self.git.show_size(&env.worktree, oid, path) {
+                Ok(None) => (None, false),
+                Ok(Some(size)) if size <= MAX_TEXT_BYTES => {
+                    match self.git.show_bytes(&env.worktree, oid, path) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(text) => (Some(text), false),
+                            Err(_) => (None, true),
+                        },
+                        Err(_) => (None, true),
+                    }
+                }
+                _ => (None, true),
+            }
+        };
+        let files = changed_files
+            .iter()
+            .map(|changed| {
+                let old_path = changed.old_path.as_deref();
+                let (baseline, baseline_opaque) =
+                    read_text(&env.baseline_oid, old_path.unwrap_or(&changed.path));
+                let (sealed, sealed_opaque) = read_text(sealed_head, &changed.path);
+                let records = prov::records_for(&ordered, &changed.path, old_path);
+                prov::attribute_file(
+                    prov::SealFile {
+                        path: &changed.path,
+                        baseline,
+                        sealed,
+                        opaque: changed.is_binary || baseline_opaque || sealed_opaque,
+                    },
+                    &records,
+                    &snapshots,
+                )
+            })
+            .collect();
+        let mut provenance = prov::SealedProvenance {
+            schema_version: prov::EDIT_PROVENANCE_SCHEMA_VERSION,
+            sources,
+            files,
+            rejected_records,
+            truncated,
+        };
+        prov::prune_sources(&mut provenance);
+        provenance
+    }
+
     /// Latest `ResumeSupported` provider token on this work item (most recent
     /// interrupted attempt wins). Adapters use this to reattach; Forge never
     /// resumes providers itself.
@@ -1871,6 +2132,29 @@ impl Forge {
             &attempt_id,
             AttemptState::Interrupted,
             recovery,
+            actor,
+        )?;
+        self.transition_to_attempt_state(&mut item, None, actor)?;
+        Ok(item)
+    }
+
+    /// Return workspace custody after a delegated executor has delivered its
+    /// result. Review and sealing belong to the owner and may happen later.
+    pub fn return_attempt(&self, lease: &ExecutionLease, actor: &ActorRef) -> Result<WorkItem> {
+        let _item_lock = self.store.lock_item(&lease.work_id)?;
+        let mut item = self.load(&lease.work_id)?;
+        if item
+            .attempt(&lease.attempt_id)
+            .is_some_and(|a| a.state == AttemptState::Completed && a.lease.is_none())
+        {
+            return Ok(item);
+        }
+        self.fence(&item, lease)?;
+        self.end_attempt(
+            &mut item,
+            &lease.attempt_id,
+            AttemptState::Completed,
+            RecoveryDisposition::NotResumable,
             actor,
         )?;
         self.transition_to_attempt_state(&mut item, None, actor)?;
@@ -2259,6 +2543,13 @@ impl Forge {
             })
             .collect();
 
+        let provenance = self.seal_edit_provenance(item, env, sealed_head, &changed_files);
+        let provenance_json = serde_json::to_vec_pretty(&provenance)?;
+        std::fs::write(
+            evidence_dir.join(crate::provenance::SEALED_PROVENANCE_FILE),
+            &provenance_json,
+        )?;
+
         let current_base_oid = match &item.target {
             WorkTarget::Git(t) => self.git.resolve_base_oid(&t.repo_path, &t.base_ref)?,
         };
@@ -2284,6 +2575,7 @@ impl Forge {
             compact_receipt_count: u64::try_from(compact_receipts.len()).unwrap_or(u64::MAX),
             compact_receipt_rejections,
             changed_files,
+            edit_provenance_digest: Some(Digest::sha256_hex(&provenance_json)),
             submodule_state,
             truncated: receipts_truncated,
             sealed_at: Utc::now(),
@@ -3545,18 +3837,20 @@ mod tests {
 
     fn fixture() -> Fixture {
         let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
         let forge_tmp = TempDir::new().unwrap();
         let git = crate::git::isolated_git();
-        git.run(repo_tmp.path(), &["init", "-b", "main", "--template="])
-            .or_else(|_| git.run(repo_tmp.path(), &["init", "-b", "main"]))
+        git.run(&repo, &["init", "-b", "main", "--template="])
+            .or_else(|_| git.run(&repo, &["init", "-b", "main"]))
             .unwrap();
-        fs::write(repo_tmp.path().join("app.txt"), "v1\n").unwrap();
-        git.run(repo_tmp.path(), &["add", "-A"]).unwrap();
+        fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        git.run(&repo, &["add", "-A"]).unwrap();
         let baseline = git
-            .commit_checkpoint(repo_tmp.path(), "initial", &CheckpointAuthor::default())
+            .commit_checkpoint(&repo, "initial", &CheckpointAuthor::default())
             .unwrap();
         Fixture {
-            repo: repo_tmp.path().to_path_buf(),
+            repo,
             forge_root: forge_tmp.path().to_path_buf(),
             git,
             baseline,
@@ -3587,6 +3881,37 @@ mod tests {
     }
 
     #[test]
+    fn returned_assignment_releases_only_its_fenced_attempt_without_sealing() {
+        let fx = fixture();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("returns", "work", &fx.repo, "main", "user-1", &actor())
+            .unwrap();
+        forge.provision(&item.id, &actor()).unwrap();
+        let (_, first) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let (_, second) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let mut stale = first.clone();
+        stale.generation += 1;
+        assert!(forge.return_attempt(&stale, &actor()).is_err());
+        for _ in 0..2 {
+            let item = forge.return_attempt(&first, &actor()).unwrap();
+            assert_eq!(item.active_attempt_ids(), vec![&second.attempt_id]);
+            assert_eq!(item.state, WorkState::Executing);
+        }
+        let item = forge.return_attempt(&second, &actor()).unwrap();
+        assert_eq!(item.state, WorkState::Ready);
+        assert!(
+            item.attempts
+                .iter()
+                .all(|a| a.state == AttemptState::Completed && a.evidence_id.is_none())
+        );
+    }
+
+    #[test]
     fn repository_lock_identity_is_shared_by_main_checkout_and_worktrees() {
         let fx = fixture();
         let forge = Forge::open(&fx.forge_root).unwrap();
@@ -3605,6 +3930,82 @@ mod tests {
         assert_eq!(
             forge.repo_lock_key(&fx.repo).unwrap(),
             forge.repo_lock_key(&nested).unwrap()
+        );
+    }
+
+    #[test]
+    fn sibling_worktree_never_adopts_an_existing_directory() {
+        let fx = fixture();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("app build", "b", &fx.repo, "main", "user", &actor())
+            .unwrap();
+        let path = fx.repo.parent().unwrap().join(format!(
+            "{}.app-build",
+            Forge::worktree_prefix(&item.id, &fx.repo.canonicalize().unwrap())
+        ));
+        fs::create_dir(&path).unwrap();
+        assert!(forge.provision(&item.id, &actor()).is_err());
+        assert!(path.is_dir());
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        assert_eq!(fx.git.worktree_list(&fx.repo).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn workspace_and_candidate_keep_cross_repository_paths_after_reopen() {
+        // Same layout as Medousa/apps/medousa-native and its external RNDR crates.
+        let root = TempDir::new().unwrap();
+        let repo = root.path().join("projects/app");
+        let package = Path::new("apps/native");
+        let dependency = root.path().join("shared lib");
+        fs::create_dir_all(repo.join(package)).unwrap();
+        fs::create_dir(&dependency).unwrap();
+        let git = crate::git::isolated_git();
+        for checkout in [&repo, &dependency] {
+            git.run(checkout, &["init", "-b", "main"]).unwrap();
+        }
+        fs::write(dependency.join("version"), "local dependency").unwrap();
+        fs::write(
+            repo.join(package).join("reference"),
+            "../../../../shared lib/version",
+        )
+        .unwrap();
+        for checkout in [&repo, &dependency] {
+            git.run(checkout, &["add", "-A"]).unwrap();
+            git.commit_checkpoint(checkout, "base", &CheckpointAuthor::default())
+                .unwrap();
+        }
+        let store = root.path().join("data/forge");
+        let forge = Forge::open(&store).unwrap();
+        let item = forge
+            .register("change app", "b", &repo, "main", "user", &actor())
+            .unwrap();
+        let project = forge.provision(&item.id, &actor()).unwrap();
+        let primary = project.environment.unwrap().worktree;
+        let forge = Forge::open(&store).unwrap();
+        let (item, lease) = forge
+            .begin_isolated_attempt(&item.id, script_executor(), None, &actor())
+            .unwrap();
+        let candidate = &item
+            .environment_for_attempt(&lease.attempt_id)
+            .unwrap()
+            .worktree;
+        assert_ne!(candidate, &primary);
+        fs::write(dependency.join("version"), "uncommitted dependency edit").unwrap();
+        for checkout in [&primary, candidate] {
+            let cwd = checkout.join(package);
+            let reference = fs::read_to_string(cwd.join("reference")).unwrap();
+            assert_eq!(
+                fs::read_to_string(cwd.join(reference)).unwrap(),
+                "uncommitted dependency edit"
+            );
+        }
+        forge.discard(&item.id, &actor()).unwrap();
+        assert!(!primary.exists());
+        assert!(!candidate.exists());
+        assert_eq!(
+            fs::read_to_string(dependency.join("version")).unwrap(),
+            "uncommitted dependency edit"
         );
     }
 
@@ -4456,7 +4857,9 @@ mod tests {
             .unwrap();
         assert!(matches!(
             forge.provision(&second.id, &actor()),
-            Err(ForgeError::EnvironmentDrift(message)) if message.contains("already attached")
+            Err(ForgeError::EnvironmentDrift(message))
+                if message.contains("already attached to “First attached”")
+                    && message.contains(first.id.as_str())
         ));
 
         fs::write(fx.repo.join("staged-after-attach.txt"), "staged\n").unwrap();
@@ -4475,6 +4878,156 @@ mod tests {
             forge.begin_workspace_attempt(&first.id, script_executor(), None, &actor()),
             Err(ForgeError::EnvironmentDrift(message)) if message.contains("switched branches")
         ));
+    }
+
+    /// "Why this change?" across history rewrites. Sealed provenance lives
+    /// with the evidence and is keyed by sealed *content*, not by commit, so
+    /// this records what still lines up after squashing or rebasing the
+    /// sealed branch. Findings are asserted as observed, not as desired.
+    #[test]
+    fn sealed_provenance_after_squash_and_rebase_of_the_sealed_branch() {
+        use crate::provenance::{EditAuthor, HunkAttributionStatus};
+        let fx = fixture();
+        let baseline_text: String = (1..=20).map(|n| format!("l{n:02}\n")).collect();
+        fs::write(fx.repo.join("app.txt"), &baseline_text).unwrap();
+        fx.git.run(&fx.repo, &["add", "-A"]).unwrap();
+        fx.git
+            .commit_checkpoint(&fx.repo, "longer baseline", &CheckpointAuthor::default())
+            .unwrap();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let item = forge
+            .register("t", "b", &fx.repo, "main", "user-1", &actor())
+            .unwrap();
+        forge.provision(&item.id, &actor()).unwrap();
+        let (item, lease) = forge
+            .begin_attempt(&item.id, medousa_coder_executor("s", "1"), None, &actor())
+            .unwrap();
+        let env = item.environment.clone().unwrap();
+        let file = env.worktree.join("app.txt");
+        let author = |turn: &str, call: &str| EditAuthor {
+            session_id: "s".into(),
+            turn_id: turn.into(),
+            tool_call_id: call.into(),
+            tool: "cognition_store_write".into(),
+        };
+        let edit = |from: &str, to: &str, who: Option<EditAuthor>| {
+            let before = fs::read(&file).unwrap();
+            let after = String::from_utf8(before.clone()).unwrap().replace(from, to);
+            fs::write(&file, &after).unwrap();
+            if let Some(who) = who {
+                forge
+                    .record_edit_provenance(
+                        &lease,
+                        &who,
+                        "app.txt",
+                        Some(&before),
+                        Some(after.as_bytes()),
+                    )
+                    .unwrap();
+            }
+        };
+        edit("l05\n", "l05 turn one\n", Some(author("1", "call-1")));
+        edit("l10\n", "l10 human\n", None);
+        edit("l15\n", "l15 turn two\n", Some(author("2", "call-2")));
+        let item = forge
+            .complete_attempt(&lease, &SealOptions::default(), &actor())
+            .unwrap();
+        let provenance = forge
+            .read_sealed_provenance(&item, &lease.attempt_id)
+            .unwrap()
+            .unwrap();
+        let turn_at = |line: u32| {
+            let attribution = provenance.attribute_lines("app.txt", &[line], &[]);
+            (
+                attribution.status,
+                attribution
+                    .source
+                    .and_then(|index| provenance.source(index))
+                    .map(|source| source.author.turn_id.clone()),
+            )
+        };
+        assert_eq!(
+            turn_at(5),
+            (HunkAttributionStatus::Attributed, Some("1".into()))
+        );
+        assert_eq!(turn_at(10), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(
+            turn_at(15),
+            (HunkAttributionStatus::Attributed, Some("2".into()))
+        );
+        let manifest = forge
+            .read_attempt_evidence_manifest(&item, &lease.attempt_id)
+            .unwrap();
+        let sealed = manifest.sealed_head_oid.as_str().to_owned();
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let git = |args: &[&str]| {
+            let full: Vec<&str> = identity.iter().chain(args).copied().collect();
+            fx.git.run(&env.worktree, &full).unwrap().trim().to_owned()
+        };
+
+        // Squash: new commit id, identical tree. The line map still applies
+        // verbatim because it is keyed by sealed content; only commit-keyed
+        // lookups (blame, "which commit") lose the link.
+        git(&["reset", "--soft", env.baseline_oid.as_str()]);
+        git(&["commit", "-q", "-m", "squashed"]);
+        let squashed = git(&["rev-parse", "HEAD"]);
+        assert_ne!(squashed, sealed);
+        assert_eq!(
+            git(&["rev-parse", "HEAD:app.txt"]),
+            git(&["rev-parse", &format!("{sealed}:app.txt")])
+        );
+        assert!(
+            forge
+                .read_sealed_provenance(&item, &lease.attempt_id)
+                .is_ok()
+        );
+        assert_eq!(turn_at(5).1.as_deref(), Some("1"));
+
+        // Rebase onto a base that inserted a line above the edits: content
+        // shifts, so sealed line numbers no longer address the rebased file.
+        fs::write(fx.repo.join("app.txt"), format!("header\n{baseline_text}")).unwrap();
+        fx.git.run(&fx.repo, &["add", "-A"]).unwrap();
+        fx.git
+            .commit_checkpoint(&fx.repo, "base moves", &CheckpointAuthor::default())
+            .unwrap();
+        git(&["rebase", "-q", "main"]);
+        let rebased = fs::read_to_string(&file).unwrap();
+        let sealed_text = git(&["show", &format!("{sealed}:app.txt")]) + "\n";
+        assert_eq!(rebased.lines().nth(5), Some("l05 turn one"));
+        // Naive lookup by the rebased line number is now wrong: rebased line
+        // 6 is turn one's line, but the sealed map says line 6 is untouched,
+        // while rebased line 5 ("l04") is reported as turn one's.
+        assert_eq!(turn_at(6), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(turn_at(5).1.as_deref(), Some("1"));
+        // Re-anchoring by diffing sealed content against the rebased content
+        // recovers every attribution, including the unknown human line.
+        let old: Vec<&str> = sealed_text.split_inclusive('\n').collect();
+        let new: Vec<&str> = rebased.split_inclusive('\n').collect();
+        let mut to_sealed = std::collections::HashMap::new();
+        for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+            if let similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } = op
+            {
+                for offset in 0..len {
+                    to_sealed.insert(new_index + offset + 1, (old_index + offset + 1) as u32);
+                }
+            }
+        }
+        // Lines that did not exist at seal (the new header) have no sealed
+        // counterpart and stay unknown.
+        let reanchored = |line: usize| {
+            to_sealed
+                .get(&line)
+                .map(|sealed_line| turn_at(*sealed_line))
+                .unwrap_or((HunkAttributionStatus::Unknown, None))
+        };
+        assert_eq!(reanchored(6).1.as_deref(), Some("1"));
+        assert_eq!(reanchored(11), (HunkAttributionStatus::Unknown, None));
+        assert_eq!(reanchored(16).1.as_deref(), Some("2"));
+        assert_eq!(reanchored(1), (HunkAttributionStatus::Unknown, None));
     }
 
     #[test]

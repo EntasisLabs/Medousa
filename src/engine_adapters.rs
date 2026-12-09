@@ -34,7 +34,8 @@ impl medousa_engine::TurnTicketPort for TurnTicketPortAdapter {
         crate::turn_ticket::clear_turn(&self.0, turn_id).await
     }
     async fn clear_after_run(&self, turn_id: &str) {
-        crate::turn_ticket::clear_turn_after_run(&self.0, turn_id).await
+        crate::turn_ticket::clear_turn_after_run(&self.0, turn_id).await;
+        crate::daemon::coordination::wake_work_coordinator();
     }
     async fn get(&self, turn_id: &str) -> Option<medousa_types::turn_ticket::TurnTicket> {
         crate::turn_ticket::get_turn(&self.0, turn_id).await

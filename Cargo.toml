@@ -4,10 +4,10 @@ version = "0.12.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/EntasisLabs/Medousa"
-homepage = "https://github.com/EntasisLabs/Medousa"
 description = "Permanent AI workspace — Medousa Engine and related crates"
 
 [workspace]
+default-members = [".", "crates/medousa-cli", "crates/medousa-tui"]
 members = [
     ".",
     "crates/medousa-types",
@@ -20,12 +20,16 @@ members = [
     "crates/medousa-runtime",
     "crates/medousa-ios-dependency-probe",
     "crates/medousa-sdk",
+    "crates/medousa-cli",
+    "crates/medousa-tui",
     "crates/medousa-sdk-iroh",
     "crates/medousa-iroh-http",
     "crates/medousa-local-engine",
     "crates/medousa-local-inference",
     "crates/medousa-host",
+    "crates/medousa-desktop-host",
     "crates/medousa-store",
+    "crates/medousa-data",
     "crates/medousa-work",
     "crates/medousa-browser-lite",
     "crates/medousa-browser-bridge",
@@ -52,23 +56,8 @@ members = [
 exclude = ["apps/medousa-home/src-tauri", "apps/medousa-installer/src-tauri"]
 
 [[bin]]
-name = "medousa_cli"
-path = "src/bin/medousa_cli.rs"
-required-features = ["full-daemon"]
-
-[[bin]]
-name = "medousa"
-path = "src/bin/medousa.rs"
-required-features = ["full-daemon"]
-
-[[bin]]
 name = "medousa_daemon"
 path = "src/bin/medousa_daemon.rs"
-required-features = ["full-daemon"]
-
-[[bin]]
-name = "medousa_tui"
-path = "src/bin/medousa_tui.rs"
 required-features = ["full-daemon"]
 
 [[example]]
@@ -95,6 +84,7 @@ medousa-secrets = { path = "crates/medousa-secrets", optional = true }
 medousa-engine = { path = "crates/medousa-engine", optional = true }
 medousa-runtime = { path = "crates/medousa-runtime", optional = true }
 medousa-host = { path = "crates/medousa-host", optional = true }
+medousa-data = { path = "crates/medousa-data", optional = true }
 medousa-store = { path = "crates/medousa-store", optional = true }
 medousa-work = { path = "crates/medousa-work", optional = true }
 medousa-sdk = { path = "crates/medousa-sdk", optional = true }
@@ -130,10 +120,7 @@ genai-reqwest = { package = "reqwest", version = "0.13", default-features = fals
 zeroize = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 dirs = { version = "5", optional = true }
-ratatui = { version = "0.30.0", optional = true }
-ratatui-image = { version = "11.0.2", default-features = false, features = ["crossterm"], optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
-crossterm = { version = "0.28", features = ["event-stream"], optional = true }
 futures-util = { version = "0.3", optional = true }
 stasis-rs = { version = "0.13.0", default-features = false }
 grapheme-sdk = { version = "0.7.1", default-features = false, features = ["host"], optional = true }
@@ -155,6 +142,7 @@ libc = { version = "0.2", optional = true }
 sha2 = "0.10"
 hmac = { version = "0.12", optional = true }
 regex = { version = "1", optional = true }
+ignore = { version = "0.4", optional = true }
 base64 = { version = "0.22", optional = true }
 ed25519-dalek = { version = "2", features = ["rand_core"], optional = true }
 rand = { version = "0.8", optional = true }
@@ -233,6 +221,19 @@ web-sys = { version = "0.3", features = [
 
 [features]
 default = ["full-daemon"]
+# The default native daemon uses the same Grapheme host surface as embedded-daemon.
+# Opt in to the previous heavy execution modules and in-process editor LSP.
+grapheme-extended = [
+    "full-daemon",
+    "grapheme-sdk/data",
+    "grapheme-sdk/pdf",
+    "grapheme-sdk/image",
+    "grapheme-sdk/plot",
+    "grapheme-sdk/media",
+    "grapheme-sdk/stage-b",
+    "grapheme-sdk/wasix-runtime",
+    "dep:grapheme-lsp",
+]
 full-daemon = [
     "medousa-types/json-schema",
     "stasis-rs/llm-genai",
@@ -241,6 +242,7 @@ full-daemon = [
     "dep:medousa-engine",
     "dep:medousa-runtime",
     "dep:medousa-store",
+    "dep:medousa-data",
     "dep:medousa-create",
     "dep:medousa-work",
     "dep:genai",
@@ -248,7 +250,7 @@ full-daemon = [
     "stasis-rs/dashboard",
     "stasis-rs/locus-persist",
     "stasis-rs/otel",
-    "stasis-rs/grapheme-full",
+    "stasis-rs/grapheme-host",
     "surrealdb/kv-mem",
     "surrealdb/protocol-ws",
     "dep:medousa-api-contract",
@@ -284,15 +286,11 @@ full-daemon = [
     "dep:genai-reqwest",
     "dep:zeroize",
     "dep:dirs",
-    "dep:ratatui",
-    "dep:ratatui-image",
     "dep:image",
-    "dep:crossterm",
     "dep:futures-util",
     "dep:grapheme-sdk",
     "dep:grapheme-compiler",
     "dep:grapheme-runtime",
-    "dep:grapheme-lsp",
     "dep:schemars",
     "dep:keyring",
     "dep:toml",
@@ -300,6 +298,7 @@ full-daemon = [
     "dep:libc",
     "dep:hmac",
     "dep:regex",
+    "dep:ignore",
     "dep:base64",
     "dep:ed25519-dalek",
     "dep:rand",
@@ -332,6 +331,7 @@ embedded-daemon = [
     "dep:medousa-engine",
     "dep:medousa-runtime",
     "dep:medousa-store",
+    "dep:medousa-data",
     "dep:medousa-create",
     "dep:genai",
     "dep:tempfile",

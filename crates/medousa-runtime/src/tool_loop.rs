@@ -90,6 +90,8 @@ pub struct MedousaToolLoopPipeline {
     prompt_pipeline: PromptExecutionPipeline,
     tool_registry: Arc<dyn ToolRegistry>,
     parallel_execution_settings_provider: Arc<dyn ParallelExecutionSettingsProvider>,
+    first_request_context: crate::request_context::FirstRequestContextConfig,
+    window_policy: crate::inference_window::InferenceWindowPolicy,
 }
 
 #[derive(Clone)]
@@ -121,7 +123,130 @@ impl MedousaToolLoopPipeline {
             prompt_pipeline,
             tool_registry,
             parallel_execution_settings_provider: Arc::new(ParallelExecutionSettings::default),
+            first_request_context: Default::default(),
+            window_policy: Default::default(),
         }
+    }
+
+    async fn execute_prompt_in_window(
+        &self,
+        request: PromptExecutionRequest,
+        turn_ctx: &HostTurnContext,
+        completion_gate: Option<&ToolLoopCompletionGate<'_>>,
+        perception: &mut ToolPerceptionGovernor,
+        rounds_executed: usize,
+    ) -> Result<stasis::application::orchestration::prompt_pipeline::PromptExecutionResponse> {
+        // Legacy synthesis still gets the original principal/protected lanes.
+        // The draft/synthesis appendix is part of the request being compiled.
+        let mut context = turn_ctx.clone();
+        if let Some(provider) =
+            completion_gate.and_then(|gate| gate.round_context_provider.as_deref())
+        {
+            if let Some(world) = provider.context_for_next_round()? {
+                push_round_context(
+                    &mut context.tool_lane.messages,
+                    perception.observe_round_context(&world),
+                    provider.replaces_previous_context(),
+                );
+            }
+            let sticky = provider.sticky_context_for_next_round().await?;
+            crate::turn_context::replace_sticky_context(&mut context.user_lane_prefix, None);
+            crate::turn_context::replace_sticky_context(&mut context.tool_lane.messages, sticky);
+        }
+        let is_current = context.user_lane_prefix.last().is_some_and(|message| {
+            message.role == ChatRole::User
+                && message.content.first_text() == Some(request.user_prompt.as_str())
+        });
+        if !is_current {
+            context
+                .tool_lane
+                .messages
+                .push(ChatMessage::user(request.user_prompt));
+        }
+        let systems = usize::from(
+            request
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        );
+        let mut chat =
+            ChatRequest::new(context.build_model_messages(request.system_prompt.as_deref()));
+        let work = if let Some(provider) =
+            completion_gate.and_then(|gate| gate.round_context_provider.as_ref())
+        {
+            await_turn_result("work context refresh", provider.work_context_projection()).await?
+        } else {
+            None
+        };
+        let report = crate::context::ContextCoordinator::compile_inference_with_hud(
+            &mut chat,
+            &self.window_policy,
+            systems,
+            context.user_lane_prefix.len(),
+            self.first_request_context.assembly.as_ref(),
+            perception,
+            work,
+            None,
+        )
+        .map_err(|overflow| {
+            StasisError::PortFailure(serde_json::to_string(&overflow).expect("overflow serializes"))
+        })?;
+        let mut footprint = crate::inference_usage::RequestFootprint::new(
+            &chat,
+            request.context.model_hint.clone(),
+            None,
+        );
+        footprint.inference_window = Some(report);
+        if let Some(observer) = &self.first_request_context.inference_observer {
+            observer(footprint.clone()).await;
+        }
+        let mut observation = crate::inference_usage::InferenceObservation::start(
+            completion_gate,
+            rounds_executed,
+            footprint,
+            None,
+        );
+        let response = match self
+            .prompt_pipeline
+            .complete_chat(chat, request.context.clone())
+            .await
+        {
+            Ok(completion) => {
+                observation.complete(&completion.response);
+                completion.response
+            }
+            Err(error) => {
+                observation.fail_with(false, Some(&error.to_string()));
+                return Err(error);
+            }
+        };
+        let text = response
+            .into_first_text()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| StasisError::PortFailure("chat response was empty".into()))?;
+        Ok(
+            stasis::application::orchestration::prompt_pipeline::PromptExecutionResponse {
+                text,
+                metadata: request.context,
+            },
+        )
+    }
+
+    pub fn with_window_policy(
+        mut self,
+        policy: crate::inference_window::InferenceWindowPolicy,
+    ) -> Self {
+        self.window_policy = policy;
+        self
+    }
+
+    pub fn with_first_request_context(
+        mut self,
+        config: crate::request_context::FirstRequestContextConfig,
+    ) -> Self {
+        self.first_request_context = config;
+        self
     }
 
     pub fn with_parallel_execution_settings(mut self, settings: ParallelExecutionSettings) -> Self {
@@ -181,14 +306,14 @@ impl MedousaToolLoopPipeline {
         completion_gate: Option<&mut ToolLoopCompletionGate<'_>>,
         current_turn_user_message: Option<ChatMessage>,
     ) -> Result<ToolLoopExecutionResponse> {
-        self.execute_internal(
+        crate::inference_window::with_turn_window(self.execute_internal(
             request,
             prior_messages,
             chunk_tx,
             max_tool_rounds,
             completion_gate,
             current_turn_user_message,
-        )
+        ))
         .await
     }
 
@@ -198,7 +323,7 @@ impl MedousaToolLoopPipeline {
         prior_messages: Vec<ChatMessage>,
         chunk_tx: Option<&mpsc::Sender<StreamDelta>>,
     ) -> Result<ToolLoopExecutionResponse> {
-        self.execute_internal(
+        self.execute_with_stream_prior_messages_max_rounds(
             request,
             prior_messages,
             chunk_tx,
@@ -375,6 +500,16 @@ impl MedousaToolLoopPipeline {
             .as_ref()
             .and_then(|gate| gate.runtime_ports.perception_evidence());
         let mut perception_governor = ToolPerceptionGovernor::new(perception_evidence);
+        // Static observation lanes for the turn; do not shrink them after every
+        // inference by subtracting bytes from token estimates.
+        let window_bytes = self.window_policy.observation_byte_budget();
+        perception_governor.set_budgets(crate::perception::PerceptionBudgets {
+            tool_results_chars: (window_bytes / 2).min(72 * 1024),
+            result_chars: (window_bytes / 3).min(48 * 1024),
+            context_chars: (window_bytes / 8).min(24 * 1024),
+            history_high_bytes: (window_bytes / 2).min(256 * 1024),
+            history_low_bytes: (window_bytes / 3).min(128 * 1024),
+        });
         let tool_observation_hydration = completion_gate
             .as_ref()
             .and_then(|gate| gate.runtime_ports.tool_observation_hydration());
@@ -412,11 +547,20 @@ impl MedousaToolLoopPipeline {
         );
 
         let mut previous_request = None;
+        // This is a request projection only. Checkpoints retain the full source
+        // prefix so a later turn or route can make a fresh baseline selection.
+        let mut selected_baseline: Option<Vec<ChatMessage>> = None;
         let mut repeated_tool_failures = RepeatedToolFailureGuard::default();
         let mut repeated_successes = RepeatedSuccessfulCallGuard::default();
         let mut past_budget_noted = false;
         if !tools.is_empty() {
             while !enforce_tool_round_limit || rounds_executed < effective_max_tool_rounds {
+                receive_session_events(
+                    completion_gate.as_deref(),
+                    &mut turn_ctx.tool_lane.messages,
+                    false,
+                )
+                .await?;
                 rounds_executed += 1;
                 if let Some(cap) = resume_round_cap
                     && !past_budget_noted
@@ -530,15 +674,206 @@ impl MedousaToolLoopPipeline {
                         context,
                     );
                 }
-                let mut messages =
-                    turn_ctx.build_model_messages(shared_inputs.system_prompt.as_deref());
+                let systems = usize::from(
+                    shared_inputs
+                        .system_prompt
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                );
+                let baseline = selected_baseline
+                    .as_ref()
+                    .unwrap_or(&turn_ctx.user_lane_prefix);
+                let mut prefix_len = baseline.len();
+                let mut messages = Vec::new();
+                if systems > 0 {
+                    messages.push(ChatMessage::system(
+                        shared_inputs
+                            .system_prompt
+                            .as_deref()
+                            .expect("system prompt")
+                            .to_string(),
+                    ));
+                }
+                messages.extend(baseline.clone());
+                messages.extend(turn_ctx.tool_lane.messages.clone());
                 ensure_assistant_tool_turn_reasoning(&mut messages);
-                let chat_request = ChatRequest::new(messages).with_tools(tools.clone());
-                let footprint = crate::inference_usage::RequestFootprint::new(
+                let mut chat_request = ChatRequest::new(messages).with_tools(tools.clone());
+                if self.window_policy.estimate(&chat_request).total_tokens
+                    > self.window_policy.working_budget()
+                {
+                    let original_lane = turn_ctx.tool_lane.messages.clone();
+                    // Reclaim in batches toward the low watermark. The evidence
+                    // archive and checkpoint both precede any model dispatch.
+                    let mut fixed_request = chat_request.clone();
+                    fixed_request.messages.truncate(systems + prefix_len);
+                    let fixed_tokens = self.window_policy.estimate(&fixed_request).total_tokens;
+                    let low_water = self.window_policy.working_budget().saturating_mul(9) / 10;
+                    let keep_bytes = self
+                        .window_policy
+                        .observation_bytes_for_tokens(low_water.saturating_sub(fixed_tokens));
+                    if perception_governor
+                        .rollover_tool_history(&mut turn_ctx.tool_lane.messages, keep_bytes)
+                    {
+                        rounds_executed = rounds_executed.saturating_sub(1);
+                        let saved = persist_checkpoint!(
+                            SafeCheckpointBoundary::ToolBatchCompleted,
+                            ActiveTurnCheckpointStatus::Active,
+                            Some("context_window_rollover"),
+                            None,
+                            &[],
+                            &[]
+                        );
+                        rounds_executed += 1;
+                        if saved {
+                            chat_request.messages.truncate(systems + prefix_len);
+                            chat_request
+                                .messages
+                                .extend(turn_ctx.tool_lane.messages.clone());
+                        } else {
+                            turn_ctx.tool_lane.messages = original_lane;
+                        }
+                    }
+                }
+                let work = if let Some(provider) = completion_gate
+                    .as_ref()
+                    .and_then(|gate| gate.round_context_provider.as_ref())
+                {
+                    await_turn_result("work context refresh", provider.work_context_projection())
+                        .await?
+                } else {
+                    None
+                };
+                let previous_window = previous_request.as_ref().and_then(
+                    |p: &crate::inference_usage::RequestFootprint| p.inference_window.as_ref(),
+                );
+                let mut compile = |request: &mut ChatRequest, prefix, previous| {
+                    crate::context::ContextCoordinator::compile_inference_with_hud(
+                        request,
+                        &self.window_policy,
+                        systems,
+                        prefix,
+                        self.first_request_context.assembly.as_ref(),
+                        &mut perception_governor,
+                        work.clone(),
+                        previous,
+                    )
+                };
+                let mut window_result = compile(&mut chat_request, prefix_len, previous_window);
+                // At a hard stop, try the same history selection a continuation
+                // would get. Only the request copy changes; tools never replay.
+                let reselect =
+                    window_result.is_err() && previous_window.is_some() && prefix_len > 1;
+                if reselect {
+                    chat_request.messages.truncate(systems);
+                    chat_request
+                        .messages
+                        .extend(turn_ctx.user_lane_prefix.iter().cloned());
+                    chat_request
+                        .messages
+                        .extend(turn_ctx.tool_lane.messages.iter().cloned());
+                    ensure_assistant_tool_turn_reasoning(&mut chat_request.messages);
+                    prefix_len = turn_ctx.user_lane_prefix.len();
+                    window_result = compile(&mut chat_request, prefix_len, None);
+                    if let Ok(report) = &mut window_result {
+                        report.meaningful_changes = vec!["baseline_reselected".into()];
+                    }
+                }
+                let window_report = match window_result {
+                    Ok(report) => report,
+                    Err(overflow) if previous_request.is_some() => {
+                        let rejected = crate::inference_usage::RequestFootprint::new(
+                            &chat_request,
+                            shared_inputs.context.model_hint.clone(),
+                            shared_inputs.context.reasoning_effort.clone(),
+                        )
+                        .with_inference_window((*overflow.report).clone());
+                        crate::inference_usage::InferenceObservation::start(
+                            completion_gate.as_deref(),
+                            rounds_executed,
+                            rejected,
+                            previous_request.as_ref(),
+                        )
+                        .window_rejected();
+                        rounds_executed = rounds_executed.saturating_sub(1);
+                        let saved = persist_checkpoint!(
+                            SafeCheckpointBoundary::RecoverableFailure,
+                            ActiveTurnCheckpointStatus::RecoverableFailure,
+                            Some("context_window_checkpoint"),
+                            None,
+                            &[],
+                            &[]
+                        );
+                        if !saved {
+                            return Err(StasisError::PortFailure(
+                                serde_json::to_string(&overflow).expect("overflow serializes"),
+                            ));
+                        }
+                        if let Some(gate) = completion_gate.as_ref() {
+                            persist_gate_ledger(
+                                gate,
+                                &record_finalized(
+                                    gate.stream_turn_id,
+                                    "context_window_checkpoint",
+                                    rounds_executed,
+                                    &collect_tool_names(&invocations),
+                                ),
+                            );
+                        }
+                        return Ok(ToolLoopExecutionResponse {
+                            text: "I saved your progress because the next step exceeded the context budget. Send “continue” here to pick up from the saved work.".into(),
+                            metadata: shared_inputs.context_clone(),
+                            tool_name: String::new(), tool_output: Value::Null,
+                            tool_invocations: invocations, rounds_executed,
+                            termination_reason: "context_window_checkpoint".into(),
+                        });
+                    }
+                    Err(overflow) => {
+                        return Err(StasisError::PortFailure(
+                            serde_json::to_string(&overflow).expect("overflow serializes"),
+                        ));
+                    }
+                };
+                if selected_baseline.is_none() || reselect {
+                    selected_baseline = Some(
+                        chat_request.messages[systems
+                            ..systems
+                                + prefix_len
+                                    .saturating_sub(window_report.deferred_history_messages)]
+                            .to_vec(),
+                    );
+                }
+                let mut footprint = crate::inference_usage::RequestFootprint::new(
                     &chat_request,
                     shared_inputs.context.model_hint.clone(),
                     shared_inputs.context.reasoning_effort.clone(),
                 );
+                if previous_request.is_none() {
+                    // Compiled lane offsets can differ after history deferral.
+                    let prefix_len = turn_ctx
+                        .user_lane_prefix
+                        .len()
+                        .saturating_sub(window_report.deferred_history_messages);
+                    footprint = footprint.with_first_request_context(
+                        &chat_request,
+                        usize::from(
+                            shared_inputs
+                                .system_prompt
+                                .as_deref()
+                                .is_some_and(|text| !text.trim().is_empty()),
+                        ),
+                        prefix_len,
+                        self.first_request_context.assembly.as_ref(),
+                    );
+                }
+                footprint = footprint.with_inference_window(window_report);
+                if previous_request.is_none()
+                    && let Some(observer) = &self.first_request_context.observer
+                {
+                    observer(footprint.clone()).await;
+                }
+                if let Some(observer) = &self.first_request_context.inference_observer {
+                    observer(footprint.clone()).await;
+                }
                 let mut observation = crate::inference_usage::InferenceObservation::start(
                     completion_gate.as_deref(),
                     rounds_executed,
@@ -651,6 +986,10 @@ impl MedousaToolLoopPipeline {
                         }
                     }
                 };
+                self.window_policy.observe_input(
+                    previous_request.as_ref().expect("dispatched request"),
+                    &response,
+                );
                 drop(observation);
                 let maybe_text = response
                     .first_text()
@@ -700,6 +1039,15 @@ impl MedousaToolLoopPipeline {
 
                         match action {
                             TurnRoundAction::EndTurn { termination_reason } => {
+                                if receive_session_events(
+                                    completion_gate.as_deref(),
+                                    &mut turn_ctx.tool_lane.messages,
+                                    true,
+                                )
+                                .await?
+                                {
+                                    continue;
+                                }
                                 let text = terminal_text_for_fsm_end(termination_reason, text);
                                 let tools = if invocations.is_empty() {
                                     Vec::new()
@@ -812,7 +1160,10 @@ impl MedousaToolLoopPipeline {
 
                 let use_parallel = parallel_tool_batch_allowed(&batch, &parallel_settings).is_ok();
                 let model_result_budget =
-                    perception_governor.result_budget_for_batch(tool_calls.len());
+                    // A tiny placeholder cannot retain authoritative receipts.
+                    // Keep an actionable envelope and let the next compiler
+                    // report overflow if a batch is irreducibly too wide.
+                    perception_governor.result_budget_for_batch(tool_calls.len()).max(1024);
 
                 let round_tool_names: Vec<String> =
                     tool_calls.iter().map(|call| call.fn_name.clone()).collect();
@@ -1009,11 +1360,18 @@ impl MedousaToolLoopPipeline {
                     });
                 }
 
-                // Pixels are request-local model input, not durable transcript.
-                // Once a model has consumed one observation, replace it at the
-                // next tool boundary instead of accumulating base64 across a
-                // long-running turn.
-                prune_transient_tool_observation_messages(&mut turn_ctx.tool_lane.messages);
+                // A schema lookup describes how to use a tool. Keep the current
+                // visual evidence available while the model works out its next call.
+                if !round_tool_calls.iter().all(|call| {
+                    matches!(
+                        call.fn_name.as_str(),
+                        "cognition_schema"
+                            | "cognition_tools_discover"
+                            | "cognition_coder_tools_discover"
+                    )
+                }) {
+                    prune_transient_tool_observation_messages(&mut turn_ctx.tool_lane.messages);
+                }
                 let hydration_batch = hydrate_tool_observation_batch(
                     tool_observation_hydration.clone(),
                     hydration_requests,
@@ -1325,6 +1683,8 @@ impl MedousaToolLoopPipeline {
                 if !mixed_terminal_batch
                     && let Some(message) = finish_turn_from_invocations(round_invocations)
                 {
+                    // Terminal controls settle this exact turn. Worker receipts
+                    // are queued independently, never awaited after acceptance.
                     // The response's chronological prose is authoritative.
                     // A successful explicit finish is terminal even without
                     // new prose. Earlier text is already committed by the host;
@@ -1399,6 +1759,8 @@ impl MedousaToolLoopPipeline {
                 if !mixed_terminal_batch
                     && let Some(message) = checkpoint_turn_from_invocations(round_invocations)
                 {
+                    // Terminal controls settle this exact turn. Worker receipts
+                    // are queued independently, never awaited after acceptance.
                     if let Some(gate) = completion_gate.as_ref() {
                         let tools = collect_tool_names(&invocations);
                         persist_gate_ledger(
@@ -1445,6 +1807,15 @@ impl MedousaToolLoopPipeline {
                 }
 
                 if let Some((work_id, ack)) = workshop_entered_from_invocations(round_invocations) {
+                    if receive_session_events(
+                        completion_gate.as_deref(),
+                        &mut turn_ctx.tool_lane.messages,
+                        true,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     let intent = invocations
                         .iter()
                         .find(|i| is_begin_work_tool_name(&i.tool_name, &i.tool_input))
@@ -1620,7 +1991,13 @@ impl MedousaToolLoopPipeline {
             }
             await_turn_result(
                 "fallback draft completion",
-                self.prompt_pipeline.execute(first_request),
+                self.execute_prompt_in_window(
+                    first_request,
+                    &turn_ctx,
+                    completion_gate.as_deref(),
+                    &mut perception_governor,
+                    rounds_executed,
+                ),
             )
             .await?
             .text
@@ -1648,7 +2025,13 @@ impl MedousaToolLoopPipeline {
 
         let final_response = await_turn_result(
             "fallback synthesis completion",
-            self.prompt_pipeline.execute(final_request),
+            self.execute_prompt_in_window(
+                final_request,
+                &turn_ctx,
+                completion_gate.as_deref(),
+                &mut perception_governor,
+                rounds_executed,
+            ),
         )
         .await?;
 
@@ -2451,6 +2834,21 @@ fn sanitize_tool_name_for_model(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+async fn receive_session_events(
+    gate: Option<&ToolLoopCompletionGate<'_>>,
+    messages: &mut Vec<ChatMessage>,
+    yielding: bool,
+) -> stasis::prelude::Result<bool> {
+    let Some(inbox) = gate.and_then(|gate| gate.runtime_ports.session_events.as_ref()) else {
+        return Ok(false);
+    };
+    let events = inbox.receive(yielding).await?;
+    for event in &events {
+        messages.push(ChatMessage::user(format!("[Agent session event]\n{event}")));
+    }
+    Ok(!events.is_empty())
 }
 
 #[cfg(test)]

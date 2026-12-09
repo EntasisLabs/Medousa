@@ -2372,7 +2372,13 @@ impl EmbeddedDaemon {
         } else {
             self.tool_registry.clone()
         };
-        let tool_loop = MedousaToolLoopPipeline::new(prompt_pipeline, tool_registry);
+        let tool_loop = MedousaToolLoopPipeline::new(prompt_pipeline, tool_registry)
+            .with_window_policy(
+                crate::model_capability_registry::window::inference_window_policy(
+                    context.route().provider(),
+                    context.route().model(),
+                ),
+            );
         let mut prompt_context = crate::reasoning_effort::prompt_execution_context(
             context.route().model(),
             Some(&reasoning_effort),
@@ -2408,6 +2414,8 @@ impl EmbeddedDaemon {
                         as Arc<dyn medousa_runtime::ToolObservationHydrationPort>
                 }),
             );
+        let mut runtime_ports = runtime_ports;
+        runtime_ports.session_events = Some(context.clone());
         let mut completion_gate = ToolLoopCompletionGate::new_for_execution(
             0,
             runtime_ports,
@@ -5340,6 +5348,7 @@ impl EmbeddedDaemonClient {
         self.require(Capability::ContentWrite)?;
         let owner_profile_id = self.active_profile_id()?;
         crate::peer_completion_delivery::apply_remote_peer_completion(
+            &self.daemon.runtime,
             Arc::clone(&self.daemon.session_store),
             origin,
             result,

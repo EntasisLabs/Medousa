@@ -17,6 +17,7 @@ use crate::{
 
 static HOST: OnceLock<Arc<WorkUnitHost>> = OnceLock::new();
 
+mod assistant;
 mod coordinator;
 pub(crate) mod model_wake;
 mod native_content;
@@ -25,13 +26,14 @@ mod native_project;
 mod native_vault;
 pub mod participant;
 mod peer_coordination;
+pub(crate) use peer_coordination::ReviewCheckoutChanged;
+mod project_lifecycle;
 mod provider_dispatch;
 mod provider_events;
-mod project_lifecycle;
-pub use project_lifecycle::ProjectLifecycleMutation;
 pub use native_content::WorkContentResolveInput;
 pub use native_project::{WorkProjectCreateInput, WorkProjectResolveInput};
 pub use native_vault::{WorkNativeReconcileInput, WorkNativeResolveInput};
+pub use project_lifecycle::ProjectLifecycleMutation;
 
 pub struct WorkUnitHost {
     store: Arc<WorkGraphStore>,
@@ -138,7 +140,8 @@ fn admitted_domain(turn: &TurnExecutionContext, write: bool) -> Result<UserDomai
 fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation) -> Result<()> {
     if matches!(
         mutation,
-        WorkGraphMutation::ReserveBudget { .. }
+        WorkGraphMutation::BindAssignment { .. }
+            | WorkGraphMutation::ReserveBudget { .. }
             | WorkGraphMutation::SettleBudget { .. }
             | WorkGraphMutation::RegisterProviderRequest { .. }
             | WorkGraphMutation::ClaimProviderRequest { .. }
@@ -193,27 +196,60 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
 
 fn validate_peer_qualification(
     native: Option<&medousa_acp_client::coordination::store::CoordinationStore>,
+    store: &WorkGraphStore,
+    forge: &medousa_forge::forge::Forge,
+    session: Option<&str>,
     domain: &UserDomainRef,
     mutation: &WorkGraphMutation,
 ) -> Result<()> {
-    if let WorkGraphMutation::SetState {
+    use medousa_types::work_coordination::WorkCoordinationOutcome;
+    let WorkGraphMutation::SetState {
         work_unit_id,
         state: WorkUnitState::Satisfied,
+        evidence,
         ..
     } = mutation
-    {
-        let native = native.ok_or_else(|| {
-            anyhow::anyhow!(
-                "native work-control registry unavailable; satisfaction cannot be qualified"
-            )
-        })?;
-        if native.work_is_controlled(domain, work_unit_id)? {
-            bail!(
-                "registered executor/reviewer work requires a native review verdict; model claims cannot satisfy it"
-            );
+    else {
+        return Ok(());
+    };
+    let native =
+        native.ok_or_else(|| anyhow::anyhow!("native work-control registry unavailable"))?;
+    if let Some(pin) = store.provider_completion_review(domain, work_unit_id, evidence)? {
+        anyhow::ensure!(
+            session.is_some() && provider_events::review_revision(forge, &domain.user_id, &pin)?,
+            "Assistant closure requires the current reviewed provider revision"
+        );
+    }
+    if !native.work_is_controlled(domain, work_unit_id)? {
+        return Ok(());
+    }
+    let unit = store.work_unit(domain, work_unit_id)?;
+    let root = native
+        .plan_for_work_generation(domain, work_unit_id, unit.scope_revision)?
+        .ok_or_else(|| anyhow::anyhow!("current work scope needs a fresh review"))?;
+    let proposal = native.proposal(&root.input.channel, &root.input.executor_proposal_id)?;
+    anyhow::ensure!(
+        Some(proposal.request.owner_session.session_id.as_str()) == session,
+        "only the assigning Assistant may close reviewed work"
+    );
+    for index in 0..=root.input.fix_review_rounds.len() {
+        let round = root
+            .round(index as u8)
+            .ok_or_else(|| anyhow::anyhow!("review round unavailable"))?;
+        if let Some(result) = native.work_coordination_result(&round)?
+            && result.outcome == WorkCoordinationOutcome::Approved
+            && evidence.iter().any(|r| {
+                r.kind == ResourceKind::Assignment
+                    && r.authority_id == domain.authority_id
+                    && r.id == round.reviewer_assignment_id
+            })
+            && let Some(pin) = native.work_review_input(&round)?
+            && provider_events::review_revision(forge, &domain.user_id, &pin)?
+        {
+            return Ok(());
         }
     }
-    Ok(())
+    bail!("Assistant closure requires evidence of an approved review of the current revision")
 }
 
 fn bounded_response(value: serde_json::Value) -> Result<serde_json::Value> {
@@ -249,6 +285,15 @@ impl WorkUnitHost {
         })
         .await
     }
+    pub(crate) async fn sidebar_states(
+        &self,
+        domain: UserDomainRef,
+        ids: std::collections::HashSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, WorkUnitState>> {
+        self.with_store(move |store| Ok(store.session_states(&domain, &ids)?))
+            .await
+    }
+
     async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&WorkGraphStore) -> Result<T> + Send + 'static,
@@ -309,7 +354,7 @@ impl WorkUnitHost {
     pub async fn record(
         &self,
         turn: &TurnExecutionContext,
-        input: WorkGraphMutateInput,
+        mut input: WorkGraphMutateInput,
     ) -> Result<serde_json::Value> {
         let domain = admitted_domain(turn, true)?;
         // Preserve actor/digest compatibility for existing model commands.
@@ -326,7 +371,59 @@ impl WorkUnitHost {
         } else {
             domain.user_id.clone()
         };
-        self.record_in_domain(domain, actor_id, input.command).await
+        let session = if matches!(
+            turn.principal().kind(),
+            PrincipalKind::LocalApp
+                | PrincipalKind::Root
+                | PrincipalKind::Portal
+                | PrincipalKind::Continuation
+        ) {
+            Some(turn.session_id().as_str().to_owned())
+        } else {
+            None
+        };
+        if let WorkGraphMutation::AcceptWork {
+            kind,
+            origin,
+            owner_turn,
+            ..
+        } = &mut input.command.mutation
+        {
+            anyhow::ensure!(
+                owner_turn.is_none(),
+                "work owner turn is assigned by the daemon"
+            );
+            if *kind == WorkUnitKind::Finite
+                && session.is_some()
+                && origin
+                    .as_ref()
+                    .is_none_or(|s| s.session_id == *turn.session_id())
+            {
+                *origin = Some(medousa_types::SessionRef {
+                    authority_id: domain.authority_id.clone(),
+                    session_id: turn.session_id().clone(),
+                });
+                *owner_turn = Some(turn.owner_request_turn().to_owned());
+            }
+        }
+        if matches!(
+            input.command.mutation,
+            WorkGraphMutation::SetState {
+                state: WorkUnitState::Paused,
+                ..
+            }
+        ) && (turn.owner_request_turn() != turn.turn_id() || turn.wake_source().is_some())
+        {
+            bail!("pausing requires a request in the user’s turn");
+        }
+        self.record_in_domain(
+            domain,
+            actor_id,
+            input.command,
+            session,
+            Some(turn.turn_id().to_owned()),
+        )
+        .await
     }
 
     async fn record_in_domain(
@@ -334,6 +431,8 @@ impl WorkUnitHost {
         domain: UserDomainRef,
         actor_id: String,
         command: WorkGraphCommand,
+        session: Option<String>,
+        turn: Option<String>,
     ) -> Result<serde_json::Value> {
         let provenance = RecordProvenance {
             actor_id,
@@ -342,15 +441,51 @@ impl WorkUnitHost {
         };
         let native =
             crate::daemon::coordination::local_coordination_host().map(|host| host.work_registry());
+        let forge = self.forge.clone();
         self.with_store(move |store| {
-            bounded_response(serde_json::to_value(store.apply_checked(
+            bounded_response(serde_json::to_value(store.apply_checked_from_turn(
                 &domain,
                 command,
                 provenance,
+                turn.as_deref(),
                 |mutation| {
                     (|| -> Result<()> {
+                        if let WorkGraphMutation::AcceptWork {
+                            owner_turn: Some(_),
+                            origin,
+                            ..
+                        } = mutation
+                        {
+                            anyhow::ensure!(
+                                session.is_some()
+                                    && origin.as_ref().map(|s| s.session_id.as_str())
+                                        == session.as_deref(),
+                                "only the admitted Assistant can establish its owner return route"
+                            );
+                        }
                         validate_model_mutation(&domain, mutation)?;
-                        validate_peer_qualification(native.as_deref(), &domain, mutation)?;
+                        if let WorkGraphMutation::SetState {
+                            work_unit_id,
+                            state,
+                            ..
+                        } = mutation
+                        {
+                            let unit = store.work_unit(&domain, work_unit_id)?;
+                            assistant::validate_owner_state(
+                                &unit,
+                                session.as_deref(),
+                                *state,
+                                native.as_deref(),
+                            )?;
+                        }
+                        validate_peer_qualification(
+                            native.as_deref(),
+                            store,
+                            &forge,
+                            session.as_deref(),
+                            &domain,
+                            mutation,
+                        )?;
                         Ok(())
                     })()
                     .map_err(|error| {
@@ -533,6 +668,7 @@ mod tests {
             command_id: "accept-docs".into(),
             expected_revision: 0,
             mutation: WorkGraphMutation::AcceptWork {
+                owner_turn: None,
                 work_unit_id: "release-docs".into(),
                 intent: "Keep release documentation current".into(),
                 kind: WorkUnitKind::Maintenance,

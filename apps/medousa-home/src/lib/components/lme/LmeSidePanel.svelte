@@ -4,7 +4,7 @@
   import "$lib/styles/vault-workshop.postcss";
   import LmeAgentsExplorer from "$lib/components/lme/explorers/LmeAgentsExplorer.svelte";
   import LmeAutomationsExplorer from "$lib/components/lme/explorers/LmeAutomationsExplorer.svelte";
-  import LmeCodeExplorer from "$lib/components/lme/explorers/LmeCodeExplorer.svelte";
+  import CodeRail from "$lib/components/lme/explorers/CodeRail.svelte";
   import LmeFlowsExplorer from "$lib/components/lme/explorers/LmeFlowsExplorer.svelte";
   import LmeDecksExplorer from "$lib/components/lme/explorers/LmeDecksExplorer.svelte";
   import LmeFilesExplorer from "$lib/components/lme/explorers/LmeFilesExplorer.svelte";
@@ -39,7 +39,7 @@
   {/if}
   <div class="min-h-0 flex-1 overflow-hidden">
     {#if resolvedFamily === "code"}
-      <LmeCodeExplorer />
+      <CodeRail />
     {:else if mode === "notes"}
       <LmeNotesExplorer />
     {:else if mode === "files"}

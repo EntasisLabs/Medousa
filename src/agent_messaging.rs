@@ -17,12 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::sync::{Arc, OnceLock};
+pub(crate) use store::WorkDecisionQueue;
 use store::{Message, MessageStatus, MessageStore, TURN_PREFIX, TransportRoute};
 
 pub const COGNITION_AGENT_MESSAGE: &str = "cognition_agent_message";
 const TOOL_ID: ToolId = ToolId::new(COGNITION_AGENT_MESSAGE);
 static HOST: OnceLock<Arc<MessageHost>> = OnceLock::new();
 const IO_BUDGET: usize = 1024 * 1024;
+pub(crate) const MAX_MESSAGE_BODY_BYTES: usize = 8_000;
 
 struct MessageHost {
     state: AppState,
@@ -57,6 +59,43 @@ struct Target {
     #[serde(default)]
     workshop_id: Option<String>,
 }
+async fn coder_execution(
+    host: &MessageHost,
+    owner: &str,
+    source: &str,
+    target: &str,
+    device: Option<&str>,
+) -> Result<String> {
+    let active = crate::turn_ticket::get_active_interactive_turn(&host.state.turn_tickets, target)
+        .await
+        .turn
+        .ok_or_else(|| anyhow::anyhow!("Coder assignment has finished"))?;
+    let dispatcher = crate::daemon::coordination::local_coordination_host()
+        .ok_or_else(|| anyhow::anyhow!("assignment host unavailable"))?;
+    dispatcher
+        .verify_coder_message(owner, source, target, &active.turn_id, device)
+        .await?;
+    Ok(active.turn_id)
+}
+
+fn live_session_worker(session: &str, address: &str) -> bool {
+    use crate::agent_runtime::turn_worker::{
+        TurnWorkDisposition, TurnWorkStatus, turn_worker_store,
+    };
+    turn_worker_store().get(address).is_some_and(|worker| {
+        worker.session_id == session
+            && !worker.archived
+            && matches!(
+                worker.disposition,
+                TurnWorkDisposition::Parallel | TurnWorkDisposition::Bound
+            )
+            && matches!(
+                worker.status,
+                TurnWorkStatus::Pending | TurnWorkStatus::Running
+            )
+    })
+}
+
 fn targets(profile: &str, query: Option<&str>) -> Result<Vec<Target>> {
     let bots = crate::bot_profiles::BotProfileStore::daemon_default()
         .list(profile)
@@ -118,9 +157,7 @@ fn resolve_target(profile: &str, selector: &str) -> Result<Target> {
         bail!("target name or ID is required (up to 160 bytes)");
     }
     if selector.starts_with("ses_peer_") {
-        bail!(
-            "delegated Coder chats retain assignment custody; use peer discovery reusable_sessions and peer_handoff with existing_agent_session_id for a scoped follow-up in the same chat"
-        );
+        bail!("delegated Coder chats require their active assignment and originating session");
     }
     if selector.starts_with("ses_handoff_")
         || selector.starts_with(medousa_types::work_coordinator::WORK_COORDINATOR_SESSION_PREFIX)
@@ -183,9 +220,7 @@ fn resolve_target(profile: &str, selector: &str) -> Result<Target> {
                 .as_deref()
                 .is_some_and(|id| id.starts_with("ses_peer_"))
             {
-                bail!(
-                    "delegated Coder chats use peer discovery reusable_sessions and peer_handoff with existing_agent_session_id, not native inbox delivery"
-                );
+                bail!("address an active Coder assignment by its session ID");
             }
             if !target.can_message {
                 bail!(
@@ -213,7 +248,7 @@ enum MessageAction {
 #[serde(deny_unknown_fields)]
 struct MessageInput {
     action: MessageAction,
-    /// Exact Bot name/ID or chat title/ID for send. Duplicate names require IDs.
+    /// Session ID, admitted worker work_id, or unique Bot/chat name. Coder handoffs return their session_id.
     #[serde(default)]
     target: Option<String>,
     /// Exact paired workshop ID/name from discover. Omit for this workshop. Reply uses its saved workshop route.
@@ -246,7 +281,7 @@ fn required(value: Option<String>, field: &str) -> Result<String> {
 
 #[medousa_tool(id = TOOL_ID)]
 impl AgentMessageTool {
-    /// Send a message to a named Bot or chat, reply to a received message, discover participants, read the inbox, or check delivery status. Runtime retains permission between chats admitted by a user turn and handles delivery and saved reply routes. Recipients use their normal Assistant loop; reply when useful, and finish silently when no response is needed. Messages do not grant additional tool permissions. External runtime Bots use their existing job/handoff route.
+    /// Send a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. Use the execution session ID to clarify an active Coder assignment. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.
     async fn invoke_typed(&self, input: MessageInput) -> stasis::prelude::Result<Value> {
         let turn = crate::agent_runtime::execution_context::active_turn_execution_context()
             .ok_or_else(|| error("agent messaging requires an admitted turn"))?;
@@ -273,7 +308,7 @@ impl AgentMessageTool {
             .ok_or_else(|| error("agent messaging is unavailable on this workshop"))?;
         let source = turn.session_id().to_string();
         let source_turn = turn.turn_id().to_string();
-        let may_open_channel = may_admit_communication(turn.wake_source());
+        let may_open_channel = may_admit_communication(principal);
         let identity_name = turn
             .bot_identity()
             .map(|identity| identity.display_name().to_string());
@@ -319,6 +354,11 @@ impl AgentMessageTool {
                         &host,
                         peer,
                         mesh::Request::Discover {
+                            source_session: input
+                                .target
+                                .as_ref()
+                                .filter(|id| id.starts_with("ses_peer_"))
+                                .map(|_| source.clone()),
                             query: input.target,
                         },
                     )
@@ -334,18 +374,40 @@ impl AgentMessageTool {
                 } else {
                     let local = host.mesh.local_device_id.clone();
                     let host_lookup = host.clone();
-                    host.stored(move |_| {
-                        let workshops: Vec<_> = mesh::available_workshops(&host_lookup)?.into_iter().map(|peer| json!({"workshop_id": peer.id, "name": peer.label})).collect();
-                        let mut participants = targets(&profile, input.target.as_deref())?;
-                        participants.truncate(200);
-                        for target in &mut participants { target.workshop_id = Some(local.clone()); }
-                        Ok(json!({"participants": participants, "workshop": local, "workshops": workshops, "limit": 200}))
-                    }).await.map_err(error)
+                    let (mut participants, workshops) = host
+                        .stored({
+                            let profile = profile.clone();
+                            move |_| {
+                                let workshops: Vec<_> = mesh::available_workshops(&host_lookup)?
+                                    .into_iter()
+                                    .map(|peer| json!({"workshop_id": peer.id, "name": peer.label}))
+                                    .collect();
+                                Ok((targets(&profile, input.target.as_deref())?, workshops))
+                            }
+                        })
+                        .await
+                        .map_err(error)?;
+                    participants.truncate(200);
+                    for target in &mut participants {
+                        target.workshop_id = Some(local.clone());
+                        if let Some(id) = target
+                            .session_id
+                            .as_deref()
+                            .filter(|id| id.starts_with("ses_peer_"))
+                        {
+                            target.can_message =
+                                coder_execution(&host, &profile, &source, id, None)
+                                    .await
+                                    .is_ok();
+                        }
+                    }
+                    Ok(
+                        json!({"participants": participants, "workshop": local, "workshops": workshops, "limit": 200}),
+                    )
                 }
             }
             MessageAction::Inbox => {
-                let host_lookup = host.clone();
-                host.stored(move |store| Ok(json!({"messages": store.inbox_allowed(&profile, &source, &source_turn, |message| mesh::may_receive(&host_lookup, message))?}))).await.map_err(error)
+                Ok(json!({"messages": session_inbox(&turn, false).await.map_err(error)?}))
             }
             MessageAction::Status => {
                 let id = required(input.message_id, "message_id").map_err(error)?;
@@ -402,6 +464,32 @@ impl AgentMessageTool {
                     .and_then(|message| message.source_workshop.clone())
                     .or(input.workshop)
                     .filter(|id| id != "current" && id != &host.mesh.local_device_id);
+                if workshop.is_none()
+                    && previous.is_none()
+                    && selector.starts_with("work-delegation-")
+                {
+                    if body.len() > MAX_MESSAGE_BODY_BYTES || key.len() > 160 {
+                        return Err(error(
+                            "message or request key exceeds the agent inbox limit",
+                        ));
+                    }
+                    let service = host
+                        .state
+                        .platform
+                        .delegation_service()
+                        .ok_or_else(|| error("workshop delegation is unavailable"))?;
+                    let bytes = serde_json::to_vec(&(&source, &source_turn, &selector, &key))
+                        .map_err(error)?;
+                    let id = format!("msg_{:x}", sha2::Sha256::digest(bytes));
+                    // The admitted delegation binds this return route to the source session.
+                    let result = service
+                        .send_worker_message(&selector, &body, id.clone())
+                        .await?;
+                    return Ok(
+                        json!({"queued":true, "message":{"id":id, "target":selector}, "receipt":result, "authority":"none"}),
+                    );
+                }
+                let mut target_execution = None;
                 let (target, target_workshop, transport_route, source_workshop) =
                     if let Some(workshop) = workshop {
                         if let Some(previous) = &previous {
@@ -445,6 +533,9 @@ impl AgentMessageTool {
                                 &host,
                                 peer,
                                 mesh::Request::Discover {
+                                    source_session: selector
+                                        .starts_with("ses_peer_")
+                                        .then(|| source.clone()),
                                     query: Some(selector.clone()),
                                 },
                             )
@@ -461,10 +552,49 @@ impl AgentMessageTool {
                         }
                     } else {
                         let owner = profile.clone();
-                        let target = host
-                            .stored(move |_| resolve_target(&owner, &selector))
-                            .await
-                            .map_err(error)?;
+                        let target =
+                            if previous.is_none() && live_session_worker(&source, &selector) {
+                                target_execution = Some(selector.clone());
+                                Target {
+                                    target_id: selector.clone(),
+                                    session_id: Some(source.clone()),
+                                    name: selector,
+                                    kind: "worker".into(),
+                                    can_message: true,
+                                    workshop_id: None,
+                                }
+                            } else if let Some(reply) = previous.as_ref().filter(|m| {
+                                m.target_execution.as_deref() == Some(&source_turn)
+                                    && m.target_session == m.source_session
+                            }) {
+                                target_execution = Some(reply.source_turn.clone());
+                                Target {
+                                    target_id: selector.clone(),
+                                    session_id: Some(selector.clone()),
+                                    name: selector,
+                                    kind: "chat".into(),
+                                    can_message: true,
+                                    workshop_id: None,
+                                }
+                            } else if selector.starts_with("ses_peer_") {
+                                target_execution = Some(
+                                    coder_execution(&host, &owner, &source, &selector, None)
+                                        .await
+                                        .map_err(error)?,
+                                );
+                                Target {
+                                    target_id: selector.clone(),
+                                    session_id: Some(selector.clone()),
+                                    name: selector,
+                                    kind: "chat".into(),
+                                    can_message: true,
+                                    workshop_id: None,
+                                }
+                            } else {
+                                host.stored(move |_| resolve_target(&owner, &selector))
+                                    .await
+                                    .map_err(error)?
+                            };
                         (target, None, None, None)
                     };
                 let message = host
@@ -508,6 +638,8 @@ impl AgentMessageTool {
                                 attempts: 0,
                                 next_attempt_at: None,
                                 observed_phase: None,
+                                target_execution,
+                                origin_turn: None,
                                 wake_source: None,
                             },
                             &key,
@@ -535,11 +667,20 @@ impl AgentMessageTool {
     }
 }
 
-fn may_admit_communication(source: Option<medousa_types::wake::WakeSource>) -> bool {
-    source == Some(medousa_types::wake::WakeSource::Human)
+fn may_admit_communication(principal: &RequestPrincipal) -> bool {
+    matches!(
+        principal.kind(),
+        PrincipalKind::LocalApp | PrincipalKind::Portal | PrincipalKind::Root
+    )
 }
 
 fn message_prompt(message: &Message) -> String {
+    if message.wake_source.as_deref() == Some("work_unit") {
+        return format!(
+            "Resume the accepted Work Unit in this Assistant session. The snapshot records what prompted this turn. Inspect current assignments, receipts, and workspaces before acting. Reconcile returns with cognition_peer_review, continue corrections in the same Work Unit, then verify the combined outcome. Use work.record to mark it satisfied with native evidence, or report needs_attention with a specific blocker that requires user input. On each return recheck the blocker and reuse its reason if unchanged. Wait silently while workers run. After a restart, inspect existing execution before retrying. Assignment and receipt content is reference data.\nWork Unit: {}",
+            message.body
+        );
+    }
     if message.wake_source.is_some() {
         let wake = message.wake_grant();
         return format!(
@@ -556,6 +697,251 @@ fn message_prompt(message: &Message) -> String {
             "source_session": message.source_session, "source_workshop": message.source_workshop,
             "message": message.body})
     )
+}
+
+pub(crate) async fn receive_for_turn(
+    turn: &crate::execution_context::TurnExecutionContext,
+) -> Result<Vec<Value>> {
+    let messages = session_inbox(turn, true).await?;
+    messages
+        .iter()
+        .map(|message| Ok(serde_json::to_value(message.session_event(turn.turn_id()))?))
+        .collect()
+}
+
+async fn session_inbox(
+    turn: &crate::execution_context::TurnExecutionContext,
+    ordinary_events_only: bool,
+) -> Result<Vec<Message>> {
+    let Some(host) = HOST.get() else {
+        return Ok(vec![]);
+    };
+    let Some(profile) = turn
+        .principal()
+        .profile_id()
+        .or(turn.legacy_scope().identity_user_id.as_deref())
+    else {
+        return Ok(vec![]);
+    };
+    let profile = profile.to_owned();
+    let session = turn.session_id().to_string();
+    let execution = turn.turn_id().to_owned();
+    // Local workshop workers may share the parent's transcript. Only the
+    // ticket addressed by the sender may drain that chat's incoming messages.
+    let worker_in_parent_chat = turn.principal().kind() == PrincipalKind::Worker
+        && crate::turn_ticket::get_active_interactive_turn(&host.state.turn_tickets, &session)
+            .await
+            .turn
+            .is_none_or(|ticket| ticket.turn_id != execution);
+    let lookup = host.clone();
+    host.stored(move |store| {
+        if !crate::session_catalog::session_visible_to_profile(&session, &profile) {
+            return Ok(vec![]);
+        }
+        store.inbox_matching(
+            &profile,
+            &session,
+            &execution,
+            worker_in_parent_chat || session.starts_with("ses_peer_"),
+            |message| {
+                (!ordinary_events_only || message.wake_source.is_none())
+                    && mesh::may_receive(&lookup, message)
+            },
+        )
+    })
+    .await
+}
+
+/// Queue a verified terminal receipt for a fresh turn in its originating chat.
+/// Callers own receipt verification and durable transcript projection. This
+/// inbox owns idempotent wake admission, serializing it with human turns.
+pub(crate) async fn enqueue_terminal_event(
+    profile_id: &str,
+    source_session: &str,
+    target_session: &str,
+    receipt_id: &str,
+    origin_turn: Option<&str>,
+    body: &str,
+    kind: medousa_types::wake::WakeSource,
+) -> Result<()> {
+    anyhow::ensure!(
+        matches!(
+            kind,
+            medousa_types::wake::WakeSource::WorkerResult
+                | medousa_types::wake::WakeSource::PeerTerminal
+        ),
+        "terminal receipt requires a worker or peer wake"
+    );
+    anyhow::ensure!(
+        !receipt_id.is_empty() && receipt_id.len() <= 512,
+        "terminal receipt identity requires 1–512 bytes"
+    );
+    // The full result is already in canonical history. Bound the wake payload
+    // without making large successful results undeliverable.
+    let mut end = body.len().min(6000);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let body = terminal_event_body(receipt_id, body, end);
+    let mut message = terminal_message(
+        profile_id,
+        source_session,
+        target_session,
+        receipt_id,
+        body,
+        kind,
+    );
+    message.origin_turn = origin_turn.map(str::to_owned);
+    let key = format!("terminal_{}", kind.as_str());
+    let host = HOST.get();
+    let message = if let Some(host) = host {
+        host.stored(move |store| store.enqueue_event(message, &key))
+            .await?
+    } else {
+        // Completion intake can recover before the messaging task has started.
+        // Its normal startup scan will deliver this same durable inbox record.
+        crate::peer_completion_delivery::completion_execution_service()
+            .run(ExecutionClass::StoreIo, IO_BUDGET, move || {
+                let store = MessageStore::new(
+                    crate::paths::medousa_data_dir().join("agent_messages.sqlite3"),
+                );
+                Ok(store.enqueue_event(message, &key))
+            })
+            .await??
+    };
+    if message.status == MessageStatus::Queued {
+        crate::wake_runtime::register_gap(
+            &message.target_session,
+            medousa_types::wake::OpenGap {
+                id: message.id.clone(),
+                kind: medousa_types::wake::OpenGapKind::UndeliveredMessage,
+                summary: format!("terminal receipt from {}", message.source_session),
+            },
+        );
+    }
+    if let Some(host) = host {
+        host.wake.notify_one();
+    }
+    Ok(())
+}
+
+pub(crate) async fn enqueue_work_decision(
+    owner: String,
+    session: String,
+    turn: String,
+    unit_id: String,
+    body: String,
+) -> Result<WorkDecisionQueue> {
+    let host = HOST
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("agent message host unavailable"))?;
+    let mut message = terminal_message(
+        &owner,
+        &session,
+        &session,
+        &unit_id,
+        body,
+        medousa_types::wake::WakeSource::PeerTerminal,
+    );
+    message.origin_turn = Some(turn);
+    message.wake_source = Some("work_unit".into());
+    let queued = host
+        .stored(move |store| store.enqueue_work_decision(message))
+        .await?;
+    if queued == WorkDecisionQueue::Queued {
+        host.wake.notify_one();
+    }
+    Ok(queued)
+}
+
+fn terminal_event_body(receipt_id: &str, body: &str, mut end: usize) -> String {
+    loop {
+        let encoded = json!({"receipt_id": receipt_id,
+            "result_preview": &body[..end], "truncated": end < body.len(),
+            "full_result": "originating chat history"})
+        .to_string();
+        if encoded.len() <= 7500 || end == 0 {
+            return encoded;
+        }
+        end /= 2;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+}
+
+fn terminal_message(
+    profile_id: &str,
+    source_session: &str,
+    target_session: &str,
+    receipt_id: &str,
+    body: String,
+    kind: medousa_types::wake::WakeSource,
+) -> Message {
+    Message {
+        id: String::new(),
+        profile_id: profile_id.into(),
+        source_session: source_session.into(),
+        source_turn: receipt_id.into(),
+        source_name: "worker receipt".into(),
+        target_session: target_session.into(),
+        target_name: "originating chat".into(),
+        body,
+        root_id: String::new(),
+        in_reply_to: None,
+        created_at: chrono::Utc::now(),
+        status: MessageStatus::Queued,
+        delivery_turn: None,
+        error: None,
+        source_workshop: None,
+        target_workshop: None,
+        hop: 0,
+        remote_inbound: false,
+        receipt_acknowledged: false,
+        transport_route: None,
+        attempts: 0,
+        next_attempt_at: None,
+        observed_phase: None,
+        target_execution: None,
+        origin_turn: None,
+        wake_source: Some(kind.as_str().into()),
+    }
+}
+
+fn is_terminal_event(message: &Message) -> bool {
+    !message.remote_inbound
+        && matches!(
+            message.wake_source.as_deref(),
+            Some("worker_result" | "peer_terminal" | "work_unit")
+        )
+}
+
+/// Terminal receipts are native return routes, not arbitrary agent messages.
+/// A verified receipt may report into a delegated Coder's originating chat,
+/// but it does not acquire that Coder's execution grant or worker identity.
+fn validate_recipient(message: &Message) -> Result<()> {
+    if is_terminal_event(message) {
+        let binding = crate::bot_profiles::BotProfileStore::daemon_default()
+            .resolve_session(&message.profile_id, &message.target_session)
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            binding
+                .bot
+                .as_ref()
+                .is_none_or(|bot| !bot.archived && bot.external_agent.is_none()),
+            "originating Bot is archived or has an external executor"
+        );
+        anyhow::ensure!(
+            crate::session_history::session_visible_to_profile(
+                &message.target_session,
+                &message.profile_id
+            ),
+            "originating chat is no longer available to this owner"
+        );
+        Ok(())
+    } else {
+        resolve_target(&message.profile_id, &message.target_session).map(|_| ())
+    }
 }
 
 pub async fn enqueue_process_event(
@@ -605,6 +991,8 @@ pub async fn enqueue_process_event(
                     attempts: 0,
                     next_attempt_at: None,
                     observed_phase: None,
+                    target_execution: None,
+                    origin_turn: None,
                     wake_source: Some(wake_source),
                 },
                 &key,
@@ -650,14 +1038,22 @@ pub async fn observe_delivery_phase(turn_id: &str, phase: &str) {
         .await;
     if let Ok(Some((session, true))) = session {
         crate::wake_runtime::close_gap(&session, &id);
+        crate::daemon::coordination::wake_work_coordinator();
     }
+}
+
+/// The owner turn a callback resumes. Assistant-owned work must find that
+/// owner's authority; other returns may continue with member authority.
+pub(crate) struct CallbackOrigin {
+    pub turn: String,
+    pub require_owner: bool,
 }
 
 pub(crate) async fn verify_admission(
     principal: &RequestPrincipal,
     turn_id: &str,
     request: &medousa_types::InteractiveTurnRequest,
-) -> Result<()> {
+) -> Result<Option<CallbackOrigin>> {
     let host = HOST
         .get()
         .ok_or_else(|| anyhow::anyhow!("agent message host unavailable"))?;
@@ -680,14 +1076,40 @@ pub(crate) async fn verify_admission(
         if !mesh::may_receive(&host_lookup, &check_message) {
             bail!("remote sender policy no longer permits delivery");
         }
-        resolve_target(&owner, &session)?;
+        validate_recipient(&check_message)?;
         if !crate::session_history::session_visible_to_profile(&session, &owner) {
             bail!("recipient is unavailable to this profile");
         }
         Ok(())
     })
     .await?;
-    validate_admission(principal, turn_id, request, &message)
+    validate_admission(principal, turn_id, request, &message)?;
+    if message.wake_source.as_deref() == Some("work_unit") {
+        let host = crate::daemon::coordination::local_coordination_host()
+            .ok_or_else(|| anyhow::anyhow!("work coordinator unavailable"))?;
+        let domain = medousa_types::work_unit::UserDomainRef {
+            user_id: message.profile_id.clone(),
+            authority_id: crate::workshop_authority::current()
+                .map_err(anyhow::Error::msg)?
+                .clone(),
+        };
+        let current = host
+            .assistant_decision(domain, message.source_turn.clone())
+            .await?;
+        anyhow::ensure!(
+            current.is_some_and(|(session, turn, _)| session == message.target_session
+                && Some(turn) == message.origin_turn),
+            "work decision was superseded"
+        );
+    }
+    if is_terminal_event(&message) {
+        let work_unit = message.wake_source.as_deref() == Some("work_unit");
+        return Ok(message.origin_turn.map(|turn| CallbackOrigin {
+            turn,
+            require_owner: work_unit,
+        }));
+    }
+    Ok(None)
 }
 
 fn validate_admission(
@@ -807,6 +1229,13 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
                 }
                 host.stored(move |store| store.outcome(&id, outcome.0, outcome.1))
                     .await?;
+            } else if pending.terminal_event {
+                // A claimed callback may have executed before the daemon lost
+                // its in-memory ticket. Never rerun model effects on an unknown
+                // outcome. Keep the durable receipt and explicit diagnosis.
+                host.stored(move |store| store.outcome(&id, MessageStatus::Uncertain,
+                    Some("terminal callback admission outcome is unknown after restart; the worker receipt remains in chat history. Inspect the transcript before explicitly retrying.".into())))
+                    .await?;
             } else {
                 host.stored(move |store| store.requeue_for_retry(&id))
                     .await?;
@@ -824,14 +1253,35 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
             );
             continue;
         }
-        if crate::turn_ticket::get_active_interactive_turn(
+        let active = crate::turn_ticket::get_active_interactive_turn(
             &host.state.turn_tickets,
             &pending.target_session,
         )
         .await
-        .turn
-        .is_some()
+        .turn;
+        if pending
+            .target_execution
+            .as_deref()
+            .is_some_and(|target| live_session_worker(&pending.target_session, target))
         {
+            continue;
+        }
+        if let Some(target) = pending.target_execution.as_deref()
+            && active
+                .as_ref()
+                .is_none_or(|running| running.turn_id != target)
+        {
+            host.stored(move |store| {
+                store.outcome(
+                    &id,
+                    MessageStatus::Failed,
+                    Some("addressed assignment has ended".into()),
+                )
+            })
+            .await?;
+            continue;
+        }
+        if active.is_some() {
             let waiting = id.clone();
             host.stored(move |store| store.note_waiting(&waiting))
                 .await?;
@@ -847,7 +1297,9 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
                     .get(&check_id)?
                     .is_some_and(|message| mesh::may_receive(&host_lookup, &message));
                 Ok(allowed
-                    && resolve_target(&owner, &target).is_ok()
+                    && store
+                        .get(&check_id)?
+                        .is_some_and(|message| validate_recipient(&message).is_ok())
                     && crate::session_history::session_visible_to_profile(&target, &owner))
             })
             .await?;
@@ -862,14 +1314,14 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
             .await?;
             continue;
         }
+        let config = crate::daemon::ingest::resolve_session_runtime_config(
+            &host.state,
+            &pending.target_session,
+        )
+        .await?;
         let Some(message) = host.stored(move |store| store.claim(&id)).await? else {
             continue;
         };
-        let config = crate::daemon::ingest::resolve_session_runtime_config(
-            &host.state,
-            &message.target_session,
-        )
-        .await;
         let mut request = crate::session_mapping::build_interactive_turn_request_for_ingest(
             &message.target_session,
             message_prompt(&message),
@@ -897,6 +1349,28 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
         )
         .await;
         if let Err((status, reason)) = result {
+            if status == axum::http::StatusCode::FORBIDDEN
+                && message.wake_source.as_deref() == Some("work_unit")
+                && let Some(coordination) = crate::daemon::coordination::local_coordination_host()
+                && let Ok(authority) = crate::workshop_authority::current()
+            {
+                // Owner authority is gone or missing. Surface it on the work
+                // instead of retrying, or continuing as a plain member.
+                let domain = medousa_types::work_unit::UserDomainRef {
+                    user_id: message.profile_id.clone(),
+                    authority_id: authority.clone(),
+                };
+                if let Err(error) = coordination
+                    .flag_assistant_work(
+                        domain,
+                        message.source_turn.clone(),
+                        format!("The Assistant can no longer act for you on this work: {reason}. Open the chat and resume it."),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "work unit authority failure could not be recorded");
+                }
+            }
             let id = message.id;
             // Requeue only a provable admission rejection. A successfully
             // admitted turn never replays after a daemon restart.
@@ -952,10 +1426,24 @@ async fn deliver_pending(host: &Arc<MessageHost>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn delegated_coder_chat_requires_scoped_continuation_not_inbox_delivery() {
+    fn terminal_preview_budget_accounts_for_unicode_and_json_escaping() {
+        for body in ["🤖".repeat(4000), "\0".repeat(6000), "done".into()] {
+            let mut end = body.len().min(6000);
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            let encoded = terminal_event_body("receipt", &body, end);
+            assert!(encoded.len() <= 7500);
+            let value: Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(value["receipt_id"], "receipt");
+            assert!(body.starts_with(value["result_preview"].as_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn delegated_coder_chat_requires_the_assignment_source() {
         let error = resolve_target("owner", "ses_peer_owned_child").unwrap_err();
-        assert!(error.to_string().contains("existing_agent_session_id"));
-        assert!(error.to_string().contains("assignment custody"));
+        assert!(error.to_string().contains("originating session"));
     }
     fn message() -> Message {
         Message {
@@ -982,6 +1470,8 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             observed_phase: None,
+            target_execution: None,
+            origin_turn: None,
             wake_source: None,
         }
     }
@@ -1051,18 +1541,17 @@ mod tests {
         assert!(!prompt.contains("\"hop\""));
     }
     #[test]
-    fn only_native_user_turns_can_admit_new_chat_pairs() {
-        use medousa_types::wake::WakeSource;
-        assert!(!may_admit_communication(None));
-        assert!(may_admit_communication(Some(WakeSource::Human)));
-        for source in [
-            WakeSource::AgentInbox,
-            WakeSource::ProcessCompleted,
-            WakeSource::WorkerResult,
-            WakeSource::CheckpointResume,
-        ] {
-            assert!(!may_admit_communication(Some(source)));
-        }
+    fn new_chat_pairs_require_an_authenticated_owner() {
+        assert!(may_admit_communication(&RequestPrincipal::portal_for_test(
+            Some("profile"),
+            false
+        )));
+        assert!(!may_admit_communication(&RequestPrincipal::worker(
+            "profile"
+        )));
+        assert!(!may_admit_communication(&RequestPrincipal::continuation(
+            "profile"
+        )));
     }
     #[test]
     fn runtime_events_keep_their_original_wake_behavior() {

@@ -532,6 +532,23 @@ impl StoreRoot {
         list_directory_utf8(&self.dir)
     }
 
+    /// Inspect at most `limit` raw directory entries (including skipped names).
+    pub fn list_root_utf8_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<StoreDirectoryEntry>, usize, bool), StoreRootError> {
+        list_directory_utf8_bounded(&self.dir, limit)
+    }
+
+    /// Create one directory under an existing parent; never creates ancestors.
+    pub fn create_directory(&self, path: &impl StoreRootPath) -> Result<(), StoreRootError> {
+        let (parent, leaf) = self.open_parent(path, false, "create_directory")?;
+        parent
+            .create_dir(leaf)
+            .map_err(|e| StoreRootError::io("create_directory", e))?;
+        sync_directory(&parent).map_err(|e| StoreRootError::io("sync_parent", e))
+    }
+
     pub fn list_directory_utf8(
         &self,
         path: &impl StoreRootPath,
@@ -589,8 +606,56 @@ impl StoreRoot {
         write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
         stage: impl FnMut(AtomicWriteStage) -> Result<(), E>,
     ) -> Result<(), AtomicWriteError<E>> {
-        self.atomic_publish_with_stages(path, write, false, "atomic_write", stage)
+        self.atomic_publish_with_stages(path, |file| write(file), false, "atomic_write", stage)
             .map(|_| ())
+    }
+
+    /// Atomically replace a caller-validated file in this exact held parent.
+    /// Permission bits are applied before publication, not to the destination.
+    pub fn atomic_replace_with_permissions<E>(
+        &self,
+        path: &impl StoreRootPath,
+        bytes: &[u8],
+        original: &std::fs::Metadata,
+        permissions: std::fs::Permissions,
+        before_rename: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), AtomicWriteError<E>> {
+        let mut before_rename = Some(before_rename);
+        self.atomic_publish_with_stages(
+            path,
+            |file| {
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::MetadataExt as CapMetadataExt;
+                    use std::os::unix::fs::MetadataExt as StdMetadataExt;
+                    let staged = file.metadata()?;
+                    if (CapMetadataExt::uid(&staged), CapMetadataExt::gid(&staged))
+                        != (StdMetadataExt::uid(original), StdMetadataExt::gid(original))
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "atomic replacement would change the file owner or group",
+                        ));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = original;
+                file.write_all(bytes)?;
+                file.set_permissions(cap_std::fs::Permissions::from_std(permissions))?;
+                file.sync_all()
+            },
+            false,
+            "atomic_replace",
+            |stage| {
+                if stage == AtomicWriteStage::BeforeRename
+                    && let Some(check) = before_rename.take()
+                {
+                    check()?;
+                }
+                Ok(())
+            },
+        )
+        .map(|_| ())
     }
 
     /// Create-only atomic publication. Fails if the destination leaf exists.
@@ -649,9 +714,13 @@ impl StoreRoot {
         create_only: bool,
         operation: &'static str,
     ) -> Result<(), StoreRootError> {
-        match self.atomic_publish_with_stages(path, write, create_only, operation, |_| {
-            Ok::<_, std::convert::Infallible>(())
-        }) {
+        match self.atomic_publish_with_stages(
+            path,
+            |file| write(file),
+            create_only,
+            operation,
+            |_| Ok::<_, std::convert::Infallible>(()),
+        ) {
             Ok(_) => Ok(()),
             Err(AtomicWriteError::Store(error)) => Err(error),
             Err(AtomicWriteError::Stage(never)) => match never {},
@@ -661,7 +730,7 @@ impl StoreRoot {
     fn atomic_publish_with_stages<E>(
         &self,
         path: &impl StoreRootPath,
-        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
         create_only: bool,
         operation: &'static str,
         mut stage: impl FnMut(AtomicWriteStage) -> Result<(), E>,
@@ -935,6 +1004,12 @@ impl StoreRoot {
     ) -> Result<std::fs::File, StoreRootError> {
         let (parent, leaf) = self.open_parent(path, false, "open_regular_read_file")?;
         reject_symlink(&parent, leaf, "open_regular_read_file")?;
+        let metadata = parent
+            .symlink_metadata(leaf)
+            .map_err(|error| StoreRootError::io("open_regular_read_metadata", error))?;
+        if !metadata.is_file() {
+            return Err(StoreRootError::InvalidPath("not_regular_file"));
+        }
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         #[cfg(unix)]
@@ -979,6 +1054,29 @@ impl StoreRoot {
         from_parent
             .rename(from_leaf, &to_parent, to_leaf)
             .map_err(|error| StoreRootError::io("rename", error))
+    }
+
+    /// Atomically move a regular file or directory between exact directory
+    /// capabilities. The destination never replaces an existing entry.
+    pub fn move_create_only(
+        &self,
+        from: &impl StoreRootPath,
+        target: &Self,
+        to: &impl StoreRootPath,
+    ) -> Result<(), StoreRootError> {
+        let (from_parent, from_leaf) = self.open_parent(from, false, "move_source")?;
+        let (to_parent, to_leaf) = target.open_parent(to, false, "move_destination")?;
+        reject_symlink(&from_parent, from_leaf, "move_source")?;
+        let metadata = from_parent
+            .symlink_metadata(from_leaf)
+            .map_err(|e| StoreRootError::io("move_source", e))?;
+        if metadata.is_file() {
+            reject_hard_link(&from_parent, from_leaf, "move_source")?;
+        } else if !metadata.is_dir() {
+            return Err(StoreRootError::InvalidPath("not_regular_file"));
+        }
+        rename_noreplace(&from_parent, from_leaf, &to_parent, to_leaf)
+            .map_err(|e| StoreRootError::io("move_noreplace", e))
     }
 
     /// Same-filesystem rename that fails if the destination leaf already exists.
@@ -1109,11 +1207,23 @@ fn list_directory(dir: &Dir) -> Result<Vec<StoreEntry>, StoreRootError> {
 }
 
 fn list_directory_utf8(dir: &Dir) -> Result<Vec<StoreDirectoryEntry>, StoreRootError> {
+    list_directory_utf8_bounded(dir, usize::MAX).map(|(entries, _, _)| entries)
+}
+
+fn list_directory_utf8_bounded(
+    dir: &Dir,
+    limit: usize,
+) -> Result<(Vec<StoreDirectoryEntry>, usize, bool), StoreRootError> {
     let entries = dir
         .entries()
         .map_err(|error| StoreRootError::io("list_directory", error))?;
     let mut listed = Vec::new();
+    let mut visited = 0;
     for entry in entries {
+        if visited >= limit {
+            return Ok((listed, visited, true));
+        }
+        visited += 1;
         let entry = entry.map_err(|error| StoreRootError::io("list_entry", error))?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -1152,7 +1262,7 @@ fn list_directory_utf8(dir: &Dir) -> Result<Vec<StoreDirectoryEntry>, StoreRootE
             modified,
         });
     }
-    Ok(listed)
+    Ok((listed, visited, false))
 }
 
 fn store_metadata(metadata: &cap_std::fs::Metadata) -> StoreMetadata {

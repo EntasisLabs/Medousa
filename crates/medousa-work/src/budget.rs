@@ -57,7 +57,7 @@ impl Snapshot {
 
     // Only composition children carry execution charges. A dependency consumes
     // an existing result; merely referring to it does not make the parent pay.
-    fn charged_ancestors(&self, id: &str) -> BTreeSet<String> {
+    pub(super) fn charged_ancestors(&self, id: &str) -> BTreeSet<String> {
         let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (parent, unit) in &self.work_units {
             if unit.state.is_terminal() {
@@ -237,7 +237,7 @@ impl Snapshot {
                 || !reservation
                     .charged_units
                     .contains(&reservation.work_unit_id)
-                || reservation.charged_units.len() > MAX_RECORDS
+                || reservation.charged_units.len() > MAX_CHARGED_UNITS
                 || reservation.provenance.source != RecordSource::SystemEvent
                 || reservation.execution.authority_id != self.domain.authority_id
                 || !matches!(

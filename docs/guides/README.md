@@ -9,6 +9,7 @@ Operator evaluation: [Benchmark Coder with Terminal-Bench](terminal-bench.md).
 | Guide | You want to… |
 |-------|----------------|
 | [Getting started](getting-started.md) | Download → welcome → first chat |
+| [Native workspace](native-workspace.md) | Navigate the RNDR desktop app, workspaces, and conversations |
 | [Models and agent sources](models-and-agent-sources.md) | Choose runtimes, models, modes, and reply narration in chat |
 | [Bots](bots.md) | Create durable named teammates with their own memory and conversation |
 | [Spotlight Activity](spotlight-activity.md) | Follow workshop execution and open its chat, project, or run output |
@@ -22,6 +23,7 @@ Operator evaluation: [Benchmark Coder with Terminal-Bench](terminal-bench.md).
 | [Peers & Nearby](peers-and-nearby.md) | LAN / tunnel workshops (deep dive linked) |
 | [SSH targets](ssh-targets.md) | Connect named servers and choose agent access |
 | [Memory & identity](memory-and-identity.md) | Teach who you are; profiles |
+| [Your profile in the native app](profile.md) | The rail avatar, telling Medousa about you, and recent memories |
 | [Notes and vaults](notes-and-vaults.md) | Switch linked vaults safely and search notes across them |
 | [Files](files.md) | Open and edit files; preview images, PDFs, and spreadsheets |
 | [Context](context.md) | Browse saved session memory and its sources |

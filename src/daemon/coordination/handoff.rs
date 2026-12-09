@@ -1,4 +1,4 @@
-//! Native admission from a human turn or its verified scoped owner callback.
+//! Native handoff admission from the originating turn and its committed source.
 //! The model supplies intent, never approval.
 use super::*;
 use crate::agent_runtime::execution_context::TurnExecutionContext;
@@ -15,28 +15,12 @@ fn source_for_admission<'a>(
         && entry.entry_seq <= through && (!direct || entry.caused_by.as_ref() == Some(execution)))
         .ok_or_else(|| anyhow::anyhow!("direct delegation requires this admitted human request in its committed context; use a proposal for recommendations"))
 }
-fn require_callback_scope(
-    owner: &str,
-    work_id: &str,
-    request_owner: &str,
-    request_work_id: &str,
-) -> Result<()> {
-    if request_owner != owner || request_work_id != work_id {
-        bail!("callback delegation must remain in its authorized owner and project scope");
-    }
-    Ok(())
-}
-
 fn require_handoff_admission(
     principal: &RequestPrincipal,
     admission: PeerHandoffAdmission,
 ) -> Result<()> {
     if admission.requires_human_admission()
         && !principal.capabilities().contains(Capability::AdminExecute)
-        && !(principal.kind() == crate::request_principal::PrincipalKind::Continuation
-            && principal
-                .capabilities()
-                .contains(Capability::WorkspaceWrite))
     {
         bail!("delegation requires the owning Assistant; executors must use a proposal");
     }
@@ -71,6 +55,10 @@ impl LocalPeerDispatcher {
         }) {
             bail!("session_title must be 1–160 bytes without control characters");
         }
+        // Accept legacy policy input while keeping final say with the assigning chat.
+        input.handoff.wake_on_terminal = true;
+        input.handoff.completion = HandoffCompletion::SenderReview;
+        input.handoff.responsibility = HandoffResponsibility::Retain;
         let direct = input.admission.requires_human_admission();
         let dispatch_now = input.admission.dispatches_immediately();
         require_handoff_admission(turn.principal(), input.admission)?;
@@ -82,84 +70,17 @@ impl LocalPeerDispatcher {
             .ok_or_else(|| anyhow::anyhow!("handoff requires a frozen owner"))?
             .to_string();
         let principal = RequestPrincipal::worker(owner.clone());
-        let mut session_id = SessionId::parse(turn.session_id().as_str())?;
-        let execution =
-            crate::workshop_authority::execution_ref(session_id.as_str(), turn.turn_id())
-                .map_err(anyhow::Error::msg)?;
-        // A callback is the same owner continuing saved work, not an operator.
-        // Resolve native provenance before accepting any model-supplied intent.
-        let callback = direct
-            && turn.principal().kind() == crate::request_principal::PrincipalKind::Continuation;
-        let mut inherited_source = None;
-        let mut inherited_execution = None;
-        if callback {
-            let session = medousa_types::SessionRef {
-                authority_id: execution.authority_id.clone(),
-                session_id: session_id.clone(),
-            };
-            let callback_turn = turn.turn_id().to_string();
-            let bot = turn.bot_identity().map(|bot| bot.bot_id().clone());
-            let expected_owner = owner.clone();
-            let expected_work = input.forge_work_id.clone();
-            let (parent, source, parent_execution) = self.stored(move |store| {
-                if let Ok(parent) = store.handoff_for_wake(&session, &callback_turn) {
-                    require_callback_scope(&expected_owner, &expected_work,
-                        &parent.request.owner_principal_id, &parent.request.forge_work_id)?;
-                    if parent.sender_bot_id != bot {
-                        bail!("callback delegation requires the originating sender Bot");
-                    }
-                    return Ok((Some(parent.request), Some((parent.source, parent.source_digest)), None));
-                }
-                if let Ok(parent) = store.owner_request_for_wake(&session, &callback_turn) {
-                    require_callback_scope(&expected_owner, &expected_work,
-                        &parent.owner_principal_id, &parent.forge_work_id)?;
-                    return Ok((Some(parent), None, None));
-                }
-                // Parallel workshop workers resume the owner with a separate,
-                // durable correlation ID. Do not trust a prompt claiming to be
-                // a worker result or an arbitrary continuation principal.
-                let records = crate::agent_runtime::turn_worker::turn_worker_store()
-                    .list_for_session(session.session_id.as_str());
-                let record = records.iter().find(|record|
-                    format!("{}-host-resume", record.work_id) == callback_turn
-                    && record.identity_user_id.as_deref() == Some(expected_owner.as_str())
-                    && record.parent_code_work_id.as_deref() == Some(expected_work.as_str())
-                    && matches!(record.status,
-                        crate::agent_runtime::turn_worker::TurnWorkStatus::Completed
-                        | crate::agent_runtime::turn_worker::TurnWorkStatus::Failed
-                        | crate::agent_runtime::turn_worker::TurnWorkStatus::Cancelled)
-                    && record.disposition == crate::agent_runtime::turn_worker::TurnWorkDisposition::Parallel
-                    && !record.synthesis_delivered
-                    && !record.archived
-                ).ok_or_else(|| anyhow::anyhow!("no native callback admission for this owned project; use a proposal for new scope"))?;
-                let parent_turn = record.parent_turn_correlation_id.as_deref()
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("callback has no saved originating turn; use a proposal"))?;
-                let parent_execution = crate::workshop_authority::execution_ref(
-                    session.session_id.as_str(), parent_turn,
-                ).map_err(anyhow::Error::msg)?;
-                Ok((None, None, Some(parent_execution)))
-            }).await?;
-            if let Some(parent) = parent {
-                self.hydrate(&principal, &parent, false).await?;
-                let selection = parent
-                    .context
-                    .sources
-                    .iter()
-                    .find(|source| source.selection.session == parent.owner_session)
-                    .ok_or_else(|| anyhow::anyhow!("callback has no saved owner context"))?;
-                session_id = parent.owner_session.session_id;
-                input.after_entry_seq = selection.selection.after_entry_seq.unwrap_or(0);
-                input.through_entry_seq = selection.selection.through_entry_seq;
-            }
-            inherited_source = source;
-            inherited_execution = parent_execution;
-        }
+        let session_id = SessionId::parse(turn.session_id().as_str())?;
+        let execution = crate::workshop_authority::execution_ref(
+            session_id.as_str(),
+            turn.owner_request_turn(),
+        )
+        .map_err(anyhow::Error::msg)?;
         let source_session = session_id.clone();
         let source_owner = owner.clone();
-        let mut after = input.after_entry_seq;
-        let mut through = input.through_entry_seq;
-        let (source, source_digest, inherited_range) = self
+        let after = input.after_entry_seq;
+        let through = input.through_entry_seq;
+        let (source, source_digest) = self
             .state
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
@@ -172,31 +93,12 @@ impl LocalPeerDispatcher {
                     }
                     let entries = crate::session_store::get_session_store()
                         .load_transcript_entries(&source_session);
-                    let entry = if let Some(parent_execution) = &inherited_execution {
-                        // A workshop callback inherits the human turn that
-                        // spawned it, never model-selected newer conversation.
-                        source_for_admission(&entries, parent_execution, true, 0, u64::MAX)?
-                    } else if let Some((reference, digest)) = &inherited_source {
-                        entries
-                            .iter()
-                            .find(|entry| {
-                                entry.entry_id == reference.entry_id
-                                    && entry.entry_seq == reference.entry_seq
-                                    && entry.content_digest == *digest
-                                    && entry.turn.role == "user"
-                            })
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("saved human delegation source changed")
-                            })?
+                    let (first, last) = if direct {
+                        (0, u64::MAX)
                     } else {
-                        source_for_admission(
-                            &entries,
-                            &execution,
-                            direct && !callback,
-                            after,
-                            through,
-                        )?
+                        (after, through)
                     };
+                    let entry = source_for_admission(&entries, &execution, direct, first, last)?;
                     if crate::session_store::transcript_content_digest(&entry.turn)?
                         != entry.content_digest
                     {
@@ -212,17 +114,20 @@ impl LocalPeerDispatcher {
                             entry_seq: entry.entry_seq,
                         },
                         entry.content_digest.clone(),
-                        inherited_execution
-                            .as_ref()
-                            .map(|_| (entry.entry_seq - 1, entry.entry_seq)),
                     ))
                 })())
             })
             .await??;
-        if let Some((start, end)) = inherited_range {
-            after = start;
-            through = end;
+        let default_unit = format!(
+            "assistant-{:x}",
+            Sha256::digest(serde_json::to_vec(&source)?)
+        );
+        if !dispatch_now && input.work_unit_id.is_some() {
+            bail!(
+                "work_unit_id applies to direct assignments; staged work selects its unit in work.coordinate"
+            );
         }
+        let requested_unit = input.work_unit_id;
         let proposal = self
             .compile_proposal_for_turn(
                 &principal,
@@ -241,23 +146,42 @@ impl LocalPeerDispatcher {
                 true,
             )
             .await?;
+        let work_unit_id = if dispatch_now && requested_unit.is_none() {
+            let origin = source.session.clone();
+            let turn_id = turn.owner_request_turn().to_owned();
+            let owner = owner.clone();
+            let existing = self
+                .work_io(move |_, work, _| work.assistant_unit_for_turn(&owner, &origin, &turn_id))
+                .await?;
+            Some(existing.unwrap_or(default_unit))
+        } else {
+            requested_unit.clone()
+        };
         let mut record = PeerHandoffRecord {
+            work_unit_id,
             request: proposal.request.clone(),
+            origin_turn: Some(turn.owner_request_turn().to_owned()),
             session_title,
             policy: input.handoff,
             admission: input.admission,
             source,
             source_digest,
             sender_bot_id: turn.bot_identity().map(|bot| bot.bot_id().clone()),
-            // Native handoffs are admitted immediately; this immutable window
-            // bounds their callbacks, not pending proposal review.
+            // The expiry belongs to this exact assignment.
             expires_at: proposal.expires_at,
         };
         if turn.cancellation().is_cancelled() {
             bail!("cancelled owner turn cannot admit a handoff");
         }
+        let route = (record.request.target.runtime == ExternalPeerRuntime::Medousa
+            && record.request.target.execution_runtime_id == self.local_runtime_id)
+            .then(|| {
+                turn.route()
+                    .native_coder_route(&turn.legacy_scope().response_depth_mode)
+            });
         let saved = record.clone();
         let store = self.store.clone();
+        let explicit_unit = requested_unit.clone();
         record = self
             .state
             .forge_execution
@@ -268,14 +192,23 @@ impl LocalPeerDispatcher {
                         store.handoff(&saved.request.channel, &saved.request.assignment_id)?
                     {
                         // A retry in a later human turn keeps the original source authorization.
+                        if explicit_unit.is_some() && explicit_unit != previous.work_unit_id {
+                            bail!("handoff retry changed its work unit")
+                        }
+                        saved.work_unit_id = previous.work_unit_id.clone();
+                        saved.origin_turn = previous.origin_turn.clone();
                         saved.source = previous.source.clone();
                         saved.source_digest = previous.source_digest.clone();
                         saved.expires_at = previous.expires_at;
+                        saved.policy.responsibility = previous.policy.responsibility;
+                        saved.policy.completion = previous.policy.completion;
+                        saved.policy.wake_on_terminal = previous.policy.wake_on_terminal;
                         if saved != previous {
                             bail!("handoff retry changed its immutable policy or sender")
                         }
+                        return Ok(previous);
                     }
-                    store.record_handoff(&saved)?;
+                    store.record_handoff_snapshot(&saved, direct, route)?;
                     Ok(saved)
                 })())
             })
@@ -284,8 +217,12 @@ impl LocalPeerDispatcher {
             if turn.cancellation().is_cancelled() {
                 bail!("cancelled owner turn cannot start delegation");
             }
-            // Native human admission or a verified owner callback compiles the
-            // exact scoped grant. Never promote a callback/worker to operator.
+            if record.work_unit_id.is_some() {
+                let saved = record.clone();
+                self.work_io(move |_, work, _| work.bind_assistant_assignment(&saved))
+                    .await?;
+            }
+            // The original human admission and project bind this exact grant.
             self.hydrate(&principal, &record.request, false).await?;
             let store = self.store.clone();
             let saved = record.clone();
@@ -314,16 +251,25 @@ impl LocalPeerDispatcher {
                 })
                 .await??;
             if dispatch_now {
+                self.handoff_wait(&record.request).await?;
                 self.dispatch(&principal, &record.request).await?;
                 self.wake.notify_one();
             }
+        }
+        if dispatch_now {
+            return Ok(
+                serde_json::json!({"status": "accepted", "work_unit_id": record.work_unit_id, "request_id": record.request.assignment_id,
+                "channel": record.request.channel, "session_id": record.request.execution_session.session_id,
+                "session": record.request.execution_session, "proposal_id": proposal.proposal_id}),
+            );
         }
         let store = self.store.clone();
         self.state.forge_execution.run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
             Ok((|| -> Result<_> {
                 let view = store.handoff_view(&record.request.channel, &record.request.assignment_id)?;
                 Ok(serde_json::json!({ "admission": record.admission, "proposal": proposal, "handoff": view,
-                    "status": if dispatch_now { "delegated" } else if direct { "staged" } else { "proposed" },
+                    "request_id": record.request.assignment_id, "session": record.request.execution_session,
+                    "status": if direct { "staged" } else { "proposed" },
                     "next_action": if direct && !dispatch_now { Some("Register this exact proposal with work.coordinate before dispatch; admit the other requested stages within this authorized project.") } else { None } }))
             })())
         }).await?
@@ -339,12 +285,18 @@ impl LocalPeerDispatcher {
             .or(turn.legacy_scope().identity_user_id.as_deref())
             .ok_or_else(|| anyhow::anyhow!("handoff review requires a frozen owner"))?
             .to_string();
-        if !turn
+        if !matches!(
+            turn.principal().kind(),
+            PrincipalKind::LocalApp
+                | PrincipalKind::Root
+                | PrincipalKind::Portal
+                | PrincipalKind::Continuation
+        ) || !turn
             .principal()
             .capabilities()
             .contains(Capability::ContentWrite)
         {
-            bail!("handoff review requires write authority")
+            bail!("handoff review requires the assigning Assistant")
         }
         let session = SessionRef {
             authority_id: crate::workshop_authority::current()
@@ -352,21 +304,9 @@ impl LocalPeerDispatcher {
                 .clone(),
             session_id: SessionId::parse(turn.session_id().as_str())?,
         };
-        let saved_channel = input.channel.clone();
-        let saved_id = input.assignment_id.clone();
-        let saved = self
-            .stored(move |store| store.handoff(&saved_channel, &saved_id))
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("handoff unavailable. Allowed path: use cognition_peer_propose, or wait until the handoff is admitted."))?;
-        self.hydrate(
-            &RequestPrincipal::worker(owner.clone()),
-            &saved.request,
-            false,
-        )
-        .await?;
-        let forge = self.state.forge.clone();
         let bot_id = turn.bot_identity().map(|bot| bot.bot_id().clone());
         let decision = PeerHandoffReview {
+            reviewed_at: Some(chrono::Utc::now()),
             receipt_id: input.receipt_id,
             verdict: input.verdict,
             reason: input.reason,
@@ -378,34 +318,13 @@ impl LocalPeerDispatcher {
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
                 Ok((|| -> Result<_> {
-                    let record = store
-                        .handoff(&input.channel, &input.assignment_id)?
-                        .ok_or_else(|| anyhow::anyhow!("handoff unavailable. Allowed path: use cognition_peer_propose, or wait until the handoff is admitted."))?;
-                    if forge
-                        .load(&medousa_forge::model::WorkId::from(
-                            record.request.forge_work_id.clone(),
-                        ))?
-                        .owner
-                        != owner
+                    if let Some(record) = store.handoff(&input.channel, &input.assignment_id)?
+                        && record.sender_bot_id != bot_id
                     {
-                        bail!("handoff work ownership changed");
+                        bail!("review requires the originating sender Bot");
                     }
-                    let mut decision = decision;
-                    if record.sender_bot_id != bot_id {
-                        bail!("review requires the originating sender Bot")
-                    }
-                    let sender = if session != record.request.owner_session {
-                        let admitted = store.handoff_for_wake(&session, &decision.turn_id)?;
-                        if admitted != record {
-                            bail!("callback belongs to another handoff")
-                        }
-                        decision.sender_session = record.request.owner_session.clone();
-                        record.request.owner_session
-                    } else {
-                        session
-                    };
                     if !crate::session_catalog::session_visible_to_profile(
-                        sender.session_id.as_str(),
+                        session.session_id.as_str(),
                         &owner,
                     ) {
                         bail!("sender session no longer visible")
@@ -413,13 +332,34 @@ impl LocalPeerDispatcher {
                     store.review_handoff(
                         &input.channel,
                         &input.assignment_id,
-                        &sender,
+                        &session,
                         &owner,
                         &decision,
                     )?;
-                    Ok(serde_json::to_value(
-                        store.handoff_view(&input.channel, &input.assignment_id)?,
-                    )?)
+                    if let Some(view) = store.handoff_view(&input.channel, &input.assignment_id)? {
+                        let mut response = serde_json::to_value(&view)?;
+                        if view.handoff.work_unit_id.is_some() {
+                            let projection = store.project_handoff_review(&input.channel, &input.assignment_id, |record, review| {
+                                crate::daemon::work_units::local_work_unit_host()
+                                    .ok_or_else(|| anyhow::anyhow!("work unit host unavailable"))?
+                                    .publish_assignment_review(record, review)
+                            });
+                            response["work_unit_projection"] = match projection {
+                                Ok(()) => "recorded".into(),
+                                Err(error) => {
+                                    tracing::warn!(%error, assignment = %input.assignment_id, "review saved; Work Unit publication queued");
+                                    super::host::wake_work_coordinator();
+                                    "pending".into()
+                                }
+                            };
+                        }
+                        Ok(response)
+                    } else {
+                        Ok(serde_json::to_value(store.assistant_assignment(
+                            &input.channel.authority_id,
+                            &input.assignment_id,
+                        )?)?)
+                    }
                 })())
             })
             .await?
@@ -429,14 +369,6 @@ impl LocalPeerDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn callback_delegation_keeps_original_owner_and_project_scope() {
-        assert!(require_callback_scope("owner", "work-a", "owner", "work-a").is_ok());
-        assert!(require_callback_scope("owner", "work-b", "owner", "work-a").is_err());
-        assert!(require_callback_scope("other", "work-a", "owner", "work-a").is_err());
-        assert!(require_callback_scope("other", "work-b", "owner", "work-a").is_err());
-    }
-
     #[test]
     fn direct_admission_requires_this_turns_committed_human_request() {
         let execution = medousa_types::ExecutionRef {
@@ -489,7 +421,7 @@ mod tests {
         assert!(source_for_admission(&[changed], &execution, true, 0, 2).is_err());
     }
     #[test]
-    fn deferred_stages_allow_owner_callbacks_but_never_dispatch_immediately() {
+    fn deferred_stages_require_operator_admission_and_do_not_dispatch() {
         assert!(PeerHandoffAdmission::Stage.requires_human_admission());
         assert!(!PeerHandoffAdmission::Stage.dispatches_immediately());
         assert!(PeerHandoffAdmission::Delegate.requires_human_admission());
@@ -505,11 +437,9 @@ mod tests {
         assert_eq!(intent.admission, PeerHandoffAdmission::Stage);
         // Test the very same admission guard used before any native effect.
         let callback = RequestPrincipal::continuation("owner");
-        assert!(require_handoff_admission(&callback, PeerHandoffAdmission::Stage).is_ok());
-        assert!(require_handoff_admission(&callback, PeerHandoffAdmission::Delegate).is_ok());
+        assert!(require_handoff_admission(&callback, PeerHandoffAdmission::Stage).is_err());
+        assert!(require_handoff_admission(&callback, PeerHandoffAdmission::Delegate).is_err());
         assert!(!callback.capabilities().contains(Capability::AdminExecute));
-        // The guard alone is not admission: callback provenance and project
-        // scope are resolved before any effect in handoff_for_turn.
         let worker = RequestPrincipal::worker("owner");
         assert!(require_handoff_admission(&worker, PeerHandoffAdmission::Stage).is_err());
         assert!(require_handoff_admission(&worker, PeerHandoffAdmission::Delegate).is_err());

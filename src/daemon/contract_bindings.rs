@@ -19,6 +19,7 @@ pub(crate) fn stream_binding(operation_id: &str) -> Option<(StreamTransport, &'s
         "interactive.turn.by_turn_id.stream.get"
         | "agents.sessions.by_agent_session_id.stream.get"
         | "ingest.by_stream_id.stream.get" => Some((StreamTransport::Sse, "TurnStreamEnvelopeV2")),
+        "folders.by_id.stream.get" => Some((StreamTransport::Sse, "FolderChangeBatch")),
         "feeds.stream.get" => Some((StreamTransport::Sse, "FeedStreamEvent")),
         "browser.worlds.isolated.by_world_id.presentation.get" => {
             Some((StreamTransport::Sse, "BrowserPresentationFrame"))
@@ -47,9 +48,18 @@ pub(crate) fn stream_spec(transport: StreamTransport, item_name: &str) -> Stream
 
 pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
     Some(match operation_id {
-        "browser.worlds.isolated.by_world_id.design_capture.page.post" => WireBinding { request: None, response: "BrowserDesignPageCapture" },
-        "browser.worlds.isolated.by_world_id.design_capture.post" => WireBinding { request: None, response: "BrowserDesignCapture" },
-        "create.projects.by_id.code_context.post" => WireBinding { request: Some("CreativeCodeContextRequest"), response: "CreativeCodeContext" },
+        "browser.worlds.isolated.by_world_id.design_capture.page.post" => WireBinding {
+            request: None,
+            response: "BrowserDesignPageCapture",
+        },
+        "browser.worlds.isolated.by_world_id.design_capture.post" => WireBinding {
+            request: None,
+            response: "BrowserDesignCapture",
+        },
+        "create.projects.by_id.code_context.post" => WireBinding {
+            request: Some("CreativeCodeContextRequest"),
+            response: "CreativeCodeContext",
+        },
         "create.projects.by_id.jobs.get" => WireBinding {
             request: None,
             response: "CreativeJobListResponse",
@@ -277,6 +287,70 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
             request: Some("CreateTurnTicketRequest"),
             response: "TurnTicketResponse",
         },
+        "data.connections.get" => WireBinding {
+            request: None,
+            response: "DataConnections",
+        },
+        "data.connections.post" => WireBinding {
+            request: Some("DataRegisterRequest"),
+            response: "DataConnection",
+        },
+        "data.connections.by_id.delete" => WireBinding {
+            request: None,
+            response: "DataChanged",
+        },
+        "data.run.post" => WireBinding {
+            request: Some("DataRunRequest"),
+            response: "DataResult",
+        },
+        "data.agent_grant.post" => WireBinding {
+            request: Some("DataAgentGrant"),
+            response: "DataChanged",
+        },
+        "data.cancel.post" => WireBinding {
+            request: Some("DataCancelRequest"),
+            response: "DataChanged",
+        },
+        "folders.get" => WireBinding {
+            request: None,
+            response: "FolderRootsResponse",
+        },
+        "folders.post" => WireBinding {
+            request: Some("FolderRegisterRequest"),
+            response: "FolderRoot",
+        },
+        "folders.browse.get" => WireBinding {
+            request: None,
+            response: "FolderBrowseResponse",
+        },
+        "folders.by_id.index.get" => WireBinding {
+            request: None,
+            response: "FolderIndexResponse",
+        },
+        "folders.by_id.search.get" => WireBinding {
+            request: None,
+            response: "FolderSearchResponse",
+        },
+        "folders.by_id.tree.get" => WireBinding {
+            request: None,
+            response: "FolderTreeResponse",
+        },
+        "folders.by_id.file.get" => WireBinding {
+            request: None,
+            response: "FolderFileResponse",
+        },
+        "folders.by_id.file.put" => WireBinding {
+            request: Some("FolderWriteRequest"),
+            response: "FolderWriteResponse",
+        },
+        "folders.by_id.file.post" => WireBinding {
+            request: Some("FolderCreateRequest"),
+            response: "FolderPathResponse",
+        },
+        "folders.by_id.file.patch" => WireBinding {
+            request: Some("FolderMoveRequest"),
+            response: "FolderPathResponse",
+        },
         "vault.roots.get" => WireBinding {
             request: None,
             response: "VaultRootsResponse",
@@ -292,6 +366,10 @@ pub(crate) fn wire_binding(operation_id: &str) -> Option<WireBinding> {
         "vault.notes.get" => WireBinding {
             request: None,
             response: "VaultNotesListResponse",
+        },
+        "vault.move.post" => WireBinding {
+            request: Some("VaultMoveRequest"),
+            response: "VaultWriteResponse",
         },
         "vault.notes.post" => WireBinding {
             request: Some("VaultWriteRequest"),

@@ -129,6 +129,7 @@ impl TestPort {
                 command_id: "accept".into(),
                 expected_revision: 0,
                 mutation: WorkGraphMutation::AcceptWork {
+                    owner_turn: None,
                     work_unit_id: "unit".into(),
                     intent: "implement and review".into(),
                     kind: WorkUnitKind::Finite,
@@ -603,9 +604,36 @@ async fn fast_completion_restart_and_duplicate_wakes_execute_and_review_once() {
         ));
     }
     assert_eq!(port.starts.load(Ordering::SeqCst), 2);
-    assert_eq!(port.state(&plan).await, WorkUnitState::Satisfied);
+    assert_eq!(port.state(&plan).await, WorkUnitState::Waiting);
     let saved = plan.clone();
-    port.io(move |native, host, _| {
+    port.io(move |native, host, forge| {
+        let unit = host.store.work_unit(&saved.domain, "unit")?;
+        let close = WorkGraphMutation::SetState {
+            work_unit_id: "unit".into(),
+            state: WorkUnitState::Satisfied,
+            reason: "The assigning Assistant verified the combined result".into(),
+            evidence: unit.state_evidence,
+        };
+        assert!(
+            validate_peer_qualification(
+                Some(native),
+                &host.store,
+                forge,
+                Some("other"),
+                &saved.domain,
+                &close
+            )
+            .is_err()
+        );
+        validate_peer_qualification(
+            Some(native),
+            &host.store,
+            forge,
+            Some("ses_owner"),
+            &saved.domain,
+            &close,
+        )?;
+
         assert!(
             native
                 .local_work_plans(&saved.domain.authority_id, "runtime", 4, None)?
@@ -799,7 +827,7 @@ async fn registration_precedes_approval_and_each_stage_waits_for_its_own_grant()
         }
     }
     advance_work_coordination(&port, &plan).await.unwrap();
-    assert_eq!(port.state(&plan).await, WorkUnitState::Satisfied);
+    assert_eq!(port.state(&plan).await, WorkUnitState::Waiting);
     assert_eq!(port.starts.load(Ordering::SeqCst), 2);
 }
 
@@ -807,15 +835,28 @@ async fn registration_precedes_approval_and_each_stage_waits_for_its_own_grant()
 async fn model_satisfaction_cannot_bypass_registered_review_after_rescoping() {
     let (port, plan) = TestPort::fixture().await;
     let saved = plan.clone();
-    port.io(move |native, _, _| {
+    port.io(move |native, host, forge| {
         let mutation = WorkGraphMutation::SetState {
             work_unit_id: "unit".into(),
             state: WorkUnitState::Satisfied,
             reason: "model says done".into(),
             evidence: vec![],
         };
-        assert!(validate_peer_qualification(Some(native), &saved.domain, &mutation).is_err());
-        assert!(validate_peer_qualification(None, &saved.domain, &mutation).is_err());
+        assert!(
+            validate_peer_qualification(
+                Some(native),
+                &host.store,
+                forge,
+                None,
+                &saved.domain,
+                &mutation
+            )
+            .is_err()
+        );
+        assert!(
+            validate_peer_qualification(None, &host.store, forge, None, &saved.domain, &mutation)
+                .is_err()
+        );
         Ok(())
     })
     .await
@@ -829,7 +870,7 @@ async fn model_satisfaction_cannot_bypass_registered_review_after_rescoping() {
     )
     .await;
     let saved = plan.clone();
-    port.io(move |native, _, _| {
+    port.io(move |native, host, forge| {
         assert!(native.work_is_controlled(&saved.domain, "unit")?);
         let mutation = WorkGraphMutation::SetState {
             work_unit_id: "unit".into(),
@@ -837,7 +878,17 @@ async fn model_satisfaction_cannot_bypass_registered_review_after_rescoping() {
             reason: "new scope".into(),
             evidence: vec![],
         };
-        assert!(validate_peer_qualification(Some(native), &saved.domain, &mutation).is_err());
+        assert!(
+            validate_peer_qualification(
+                Some(native),
+                &host.store,
+                forge,
+                None,
+                &saved.domain,
+                &mutation
+            )
+            .is_err()
+        );
         Ok(())
     })
     .await
@@ -873,7 +924,7 @@ async fn native_medousa_executor_and_reviewer_follow_the_same_durable_controller
         WorkCoordinationProgress::Closed
     ));
     assert_eq!(port.starts.load(Ordering::SeqCst), 2);
-    assert_eq!(port.state(&plan).await, WorkUnitState::Satisfied);
+    assert_eq!(port.state(&plan).await, WorkUnitState::Waiting);
 }
 
 #[tokio::test]
@@ -1187,7 +1238,7 @@ async fn provider_stage_controller_recovers_exact_review_without_an_open_source_
                 host.consume_provider_inbox_with(&inbox, Some(native), |_, _| true)?;
             }
             let expected = match scenario {
-                "approved" | "paused" | "busy" => WorkUnitState::Satisfied,
+                "approved" | "paused" | "busy" => WorkUnitState::Waiting,
                 "scope" => WorkUnitState::Accepted,
                 _ => WorkUnitState::NeedsAttention,
             };
@@ -1633,7 +1684,7 @@ async fn bounded_fix_review_restarts_with_exact_feedback_and_fresh_revision_then
         WorkCoordinationProgress::ReviewerRunning
     ));
     advance_work_coordination(&port, &plan).await.unwrap();
-    assert_eq!(port.state(&plan).await, WorkUnitState::Satisfied);
+    assert_eq!(port.state(&plan).await, WorkUnitState::Waiting);
     assert_eq!(port.starts.load(Ordering::SeqCst), 4);
     let saved = plan.clone();
     port.io(move |native, _, _| {
@@ -1743,7 +1794,7 @@ async fn bounded_fix_review_first_approval_skips_every_admitted_follow_up() {
     for _ in 0..3 {
         advance_work_coordination(&port, &plan).await.unwrap();
     }
-    assert_eq!(port.state(&plan).await, WorkUnitState::Satisfied);
+    assert_eq!(port.state(&plan).await, WorkUnitState::Waiting);
     assert_eq!(port.starts.load(Ordering::SeqCst), 2);
     advance_work_coordination(&port, &plan).await.unwrap();
     assert_eq!(port.starts.load(Ordering::SeqCst), 2);

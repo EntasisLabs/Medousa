@@ -255,6 +255,19 @@ class ArtifactVerificationPolicyInput(MedousaModel):
     min_supported_claim_ratio: float
 
 
+class VerificationRunRecord(MedousaModel):
+    artifact_id: str
+    confidence_score: float
+    created_at_utc: AwareDatetime
+    is_verified: bool
+    output_path: str
+    pack_id: str
+    selector: str
+    session_id: str
+    source: str
+    verification_id: str
+
+
 class ArtifactSummary(MedousaModel):
     artifact_id: str
     byte_size: int = Field(..., ge=0)
@@ -826,34 +839,51 @@ class TurnResourceReference1(MedousaModel):
 
 
 class Kind10(Enum):
-    code_project = 'code_project'
+    folder_file = 'folder_file'
 
 
 class TurnResourceReference2(MedousaModel):
+    folder_id: str
     kind: Kind10
+    path: str
+
+
+class Kind11(Enum):
+    code_project = 'code_project'
+
+
+class TurnResourceReference3(MedousaModel):
+    kind: Kind11
     title: str
     work_id: str
 
 
-class Kind11(Enum):
+class Kind12(Enum):
     creative_selection = 'creative_selection'
 
 
-class TurnResourceReference3(MedousaModel):
+class TurnResourceReference4(MedousaModel):
     document_id: str
-    kind: Kind11
+    kind: Kind12
     selected_ids: list[str] | None = []
     snapshot_id: str | None = None
     title: str
 
 
 class TurnResourceReference(
-    RootModel[TurnResourceReference1 | TurnResourceReference2 | TurnResourceReference3]
+    RootModel[
+        TurnResourceReference1
+        | TurnResourceReference2
+        | TurnResourceReference3
+        | TurnResourceReference4
+    ]
 ):
-    root: TurnResourceReference1 | TurnResourceReference2 | TurnResourceReference3 = Field(
-        ...,
-        description="A resource selected by the user. Identity is workshop-local; references never grant access or change a session's execution binding.",
-    )
+    root: (
+        TurnResourceReference1
+        | TurnResourceReference2
+        | TurnResourceReference3
+        | TurnResourceReference4
+    ) = Field(..., description="A resource selected by the user. Identity is workshop-local; references never grant access or change a session's execution binding.")
 
 
 class TurnTicketMode(Enum):
@@ -985,6 +1015,130 @@ class CreativeProposalStatus(Enum):
     cancelled = 'cancelled'
 
 
+class DataDialect(Enum):
+    sqlite = 'sqlite'
+    sql_server = 'sql_server'
+    postgresql = 'postgresql'
+
+
+class DataAgentGrant(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    bot_id: BotId
+    connection_id: str
+    query: bool
+    result_context: bool
+
+
+class DataConnection(MedousaModel):
+    dialect: DataDialect
+    id: str
+    label: str
+
+
+class Dialect(Enum):
+    postgresql = 'postgresql'
+
+
+class DataNetworkRegistration1(MedousaModel):
+    database: str
+    dialect: Dialect
+    host: str
+    label: str
+    password: str
+    port: int = Field(..., ge=0)
+    trust_server_certificate: bool | None = Field(
+        None,
+        description='Skip server certificate verification for this connection. Encryption is still required.',
+    )
+    username: str
+
+
+class DataNetworkRegistration(RootModel[DataNetworkRegistration1]):
+    root: DataNetworkRegistration1 = Field(
+        ..., description='Explicit dialect discriminator for newer network backends.'
+    )
+
+
+class DataSqlServerRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    database: str
+    host: str
+    label: str
+    password: str
+    port: int = Field(..., ge=0)
+    trust_server_certificate: bool | None = Field(
+        None,
+        description='Skip server certificate verification for this connection. Encryption is still required.',
+    )
+    username: str
+
+
+class DataSqliteRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    label: str
+    path: str = Field(
+        ...,
+        description='Absolute path to the SQLite database file on the workshop. It is read in place, read-only.',
+    )
+
+
+class Kind13(Enum):
+    objects = 'objects'
+
+
+class DataOperation1(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: Kind13
+
+
+class Kind14(Enum):
+    columns = 'columns'
+
+
+class DataOperation2(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: Kind14
+    object: str
+
+
+class Kind15(Enum):
+    preview = 'preview'
+
+
+class DataOperation3(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: Kind15
+    object: str
+
+
+class Kind16(Enum):
+    query = 'query'
+
+
+class DataOperation4(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: Kind16
+    sql: str
+
+
+class DataOperation(RootModel[DataOperation1 | DataOperation2 | DataOperation3 | DataOperation4]):
+    root: DataOperation1 | DataOperation2 | DataOperation3 | DataOperation4
+
+
 class PromptStashId(RootModel[str]):
     root: str = Field(..., title='PromptStashId')
 
@@ -1041,6 +1195,17 @@ class ComponentType(RootModel[ComponentType1 | ComponentType2]):
 class DesktopNavStyle(Enum):
     rail = 'rail'
     compact = 'compact'
+
+
+class EnvironmentNavigation(MedousaModel):
+    botAccents: dict[str, str] | None = {}
+    botPins: list[str] | None = []
+    nativeHidden: list[str] | None = Field(
+        None, description='Hidden native-only destinations (create/reviews/terminal).'
+    )
+    nativeOrder: list[str] | None = Field(
+        None, description='Native shell order override; empty follows the shared active preset.'
+    )
 
 
 class EnvironmentTheme(MedousaModel):
@@ -1263,6 +1428,52 @@ class FeedListEntry(MedousaModel):
     subscriberComponentIds: list[str]
 
 
+class FolderEntryKind(Enum):
+    file = 'file'
+    directory = 'directory'
+    symlink = 'symlink'
+    other = 'other'
+
+
+class FolderChangeKind(Enum):
+    changed = 'changed'
+    created = 'created'
+    removed = 'removed'
+    renamed = 'renamed'
+
+
+class FolderCreateKind(Enum):
+    file = 'file'
+    directory = 'directory'
+
+
+class FolderEncoding(Enum):
+    utf_8 = 'utf-8'
+    utf_8_bom = 'utf-8-bom'
+
+
+class FolderLineEnding(Enum):
+    none = 'none'
+    lf = 'lf'
+    crlf = 'crlf'
+    cr = 'cr'
+    mixed = 'mixed'
+
+
+class FolderRoot(MedousaModel):
+    git: bool
+    id: str
+    label: str
+    path: str
+
+
+class FolderSearchMatch(MedousaModel):
+    column: int = Field(..., ge=0)
+    line: int = Field(..., ge=0)
+    path: str
+    preview: str
+
+
 class DaemonRuntimeDescriptor(MedousaModel):
     advertised_capabilities: list[str]
     authority_id: AuthorityId
@@ -1316,45 +1527,45 @@ class IntegrationSecretSlot(Enum):
     auth_key = 'auth_key'
 
 
-class Kind12(Enum):
+class Kind17(Enum):
     acknowledge = 'acknowledge'
 
 
 class WakeAuthority1(MedousaModel):
-    kind: Kind12
+    kind: Kind17
 
 
-class Kind13(Enum):
+class Kind18(Enum):
     report = 'report'
 
 
 class WakeAuthority2(MedousaModel):
-    kind: Kind13
+    kind: Kind18
 
 
-class Kind14(Enum):
+class Kind19(Enum):
     continue_bounded = 'continue_bounded'
 
 
 class WakeAuthority3(MedousaModel):
-    kind: Kind14
+    kind: Kind19
     rounds: int = Field(..., ge=0)
 
 
-class Kind15(Enum):
+class Kind20(Enum):
     execute = 'execute'
 
 
 class WakeAuthority4(MedousaModel):
-    kind: Kind15
+    kind: Kind20
 
 
-class Kind16(Enum):
+class Kind21(Enum):
     continue_work = 'continue_work'
 
 
 class WakeAuthority5(MedousaModel):
-    kind: Kind16
+    kind: Kind21
 
 
 class WakeAuthority(
@@ -1381,19 +1592,6 @@ class ContextUsageLayer(MedousaModel):
     id: str = Field(..., description='Stable machine id, e.g. `system_prompt`, `tool_definitions`.')
     label: str = Field(..., description='Human label for UI.')
     tokens_estimate: int = Field(..., ge=0)
-
-
-class ContextUsageReport(MedousaModel):
-    context_limit_tokens: int | None = Field(
-        None, description='Model context window when known from capability registry / route.', ge=0
-    )
-    estimator: str = Field(
-        ..., description='`chars / 4` — documented estimator; not tokenizer-exact.'
-    )
-    layers: list[ContextUsageLayer]
-    tool_count: int = Field(..., ge=0)
-    total_chars: int = Field(..., ge=0)
-    total_tokens_estimate: int = Field(..., ge=0)
 
 
 class StreamToolArtifactRef(MedousaModel):
@@ -1433,6 +1631,17 @@ class ToolInputParam(MedousaModel):
     key: str
     truncated: bool | None = False
     value: str
+
+
+class WorkContextProjection(MedousaModel):
+    blockers: list[str]
+    decisions: list[str]
+    phase: str = Field(
+        ...,
+        description="Exact authoritative lifecycle label, never a claim that the user's goal passed.",
+    )
+    progress: str | None = None
+    work_id: str
 
 
 class JobCitationResponse(MedousaModel):
@@ -1768,7 +1977,7 @@ class ResourceRef(MedousaModel):
     kind: ResourceKind
 
 
-class Kind17(Enum):
+class Kind22(Enum):
     silent = 'silent'
 
 
@@ -1776,10 +1985,10 @@ class WorkContactPreference1(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind17
+    kind: Kind22
 
 
-class Kind18(Enum):
+class Kind23(Enum):
     return_to_origin = 'return_to_origin'
 
 
@@ -1787,10 +1996,10 @@ class WorkContactPreference2(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind18
+    kind: Kind23
 
 
-class Kind19(Enum):
+class Kind24(Enum):
     participant = 'participant'
 
 
@@ -1798,11 +2007,11 @@ class WorkContactPreference3(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind19
+    kind: Kind24
     participant: ResourceRef
 
 
-class Kind20(Enum):
+class Kind25(Enum):
     channel = 'channel'
 
 
@@ -1811,7 +2020,7 @@ class WorkContactPreference4(MedousaModel):
         extra='forbid',
     )
     channel: ResourceRef
-    kind: Kind20
+    kind: Kind25
 
 
 class WorkContactPreference(
@@ -1846,6 +2055,7 @@ class PeerAssignmentOutcome(Enum):
 class PeerHandoffReview(MedousaModel):
     reason: str
     receipt_id: str
+    reviewed_at: AwareDatetime | None = None
     sender_session: SessionRef
     turn_id: str
     verdict: PeerHandoffVerdict
@@ -2335,120 +2545,120 @@ class Status1(Enum):
     error = 'error'
 
 
-class Kind21(Enum):
+class Kind26(Enum):
     labels = 'labels'
 
 
 class ReviewProviderResult1(MedousaModel):
-    kind: Kind21
+    kind: Kind26
     labels: list[ReviewLabel]
     next_cursor: str | None = None
 
 
-class Kind22(Enum):
+class Kind27(Enum):
     people = 'people'
 
 
 class ReviewProviderResult2(MedousaModel):
-    kind: Kind22
+    kind: Kind27
     next_cursor: str | None = None
     people: list[ReviewPerson]
 
 
-class Kind23(Enum):
+class Kind28(Enum):
     updated = 'updated'
 
 
 class ReviewProviderResult3(MedousaModel):
-    kind: Kind23
+    kind: Kind28
     message: str
 
 
-class Kind24(Enum):
+class Kind29(Enum):
     check_details = 'check_details'
 
 
 class ReviewProviderResult4(MedousaModel):
     annotations: list[str]
-    kind: Kind24
+    kind: Kind29
     summary: str
     text: str
     title: str
     url: str | None = None
 
 
-class Kind25(Enum):
+class Kind30(Enum):
     repository = 'repository'
 
 
 class ReviewProviderResult5(MedousaModel):
     host: str
-    kind: Kind25
+    kind: Kind30
     provider_id: str
     repository: str
 
 
-class Kind26(Enum):
+class Kind31(Enum):
     published = 'published'
 
 
-class Kind27(Enum):
+class Kind32(Enum):
     connection = 'connection'
 
 
 class ReviewProviderResult7(MedousaModel):
     account: str | None = None
     authenticated: bool
-    kind: Kind27
+    kind: Kind32
     message: str
 
 
-class Kind28(Enum):
+class Kind33(Enum):
     reviews = 'reviews'
 
 
-class Kind29(Enum):
+class Kind34(Enum):
     review = 'review'
 
 
-class Kind30(Enum):
+class Kind35(Enum):
     files = 'files'
 
 
 class ReviewProviderResult10(MedousaModel):
     files: list[HostedReviewFile]
-    kind: Kind30
+    kind: Kind35
     next_cursor: str | None = None
 
 
-class Kind31(Enum):
+class Kind36(Enum):
     diff = 'diff'
 
 
 class ReviewProviderResult11(MedousaModel):
-    kind: Kind31
+    kind: Kind36
     message: str | None = None
     patch: str | None = None
     path: str
 
 
-class Kind32(Enum):
+class Kind37(Enum):
     checks = 'checks'
 
 
 class ReviewProviderResult12(MedousaModel):
     checks: list[HostedReviewCheck]
-    kind: Kind32
+    kind: Kind37
     next_cursor: str | None = None
 
 
-class Kind33(Enum):
+class Kind38(Enum):
     discussion = 'discussion'
 
 
 class ReviewProviderResult13(MedousaModel):
     entries: list[HostedReviewDiscussionEntry]
-    kind: Kind33
+    kind: Kind38
     next_cursor: str | None = None
 
 
@@ -2515,46 +2725,46 @@ class TurnArtifactRef(MedousaModel):
     role: str
 
 
-class Kind34(Enum):
+class Kind39(Enum):
     model_receipt = 'model_receipt'
 
 
 class TurnPart1(MedousaModel):
-    kind: Kind34
+    kind: Kind39
     model: str
     provider: str
 
 
-class Kind35(Enum):
+class Kind40(Enum):
     text = 'text'
 
 
 class TurnPart2(MedousaModel):
-    kind: Kind35
+    kind: Kind40
     markdown: str
     model_round: int | None = Field(None, ge=0)
     segment_id: str | None = None
 
 
-class Kind36(Enum):
+class Kind41(Enum):
     progress = 'progress'
 
 
 class TurnPart3(MedousaModel):
-    kind: Kind36
+    kind: Kind41
     markdown: str
 
 
-class Kind37(Enum):
+class Kind42(Enum):
     reasoning = 'reasoning'
 
 
 class TurnPart4(MedousaModel):
-    kind: Kind37
+    kind: Kind42
     markdown: str
 
 
-class Kind38(Enum):
+class Kind43(Enum):
     tool_run = 'tool_run'
 
 
@@ -2563,7 +2773,7 @@ class TurnPart5(MedousaModel):
     finished_at: AwareDatetime | None = None
     input_params: list[ToolInputParam] | None = None
     input_summary: str
-    kind: Kind38
+    kind: Kind43
     output_summary: str | None = None
     run_id: str
     started_at: AwareDatetime
@@ -2572,43 +2782,43 @@ class TurnPart5(MedousaModel):
     tool_round: int | None = Field(None, ge=0)
 
 
-class Kind39(Enum):
+class Kind44(Enum):
     handoff = 'handoff'
 
 
 class TurnPart6(MedousaModel):
     handoff_kind: str
-    kind: Kind39
+    kind: Kind44
     text: str
     work_id: str | None = None
 
 
-class Kind40(Enum):
+class Kind45(Enum):
     user_media = 'user_media'
 
 
 class TurnPart7(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
-    kind: Kind40
+    kind: Kind45
     label: str | None = None
     media_id: str
     mime: str
 
 
-class Kind41(Enum):
+class Kind46(Enum):
     user_drawing = 'user_drawing'
 
 
 class TurnPart8(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
-    kind: Kind41
+    kind: Kind46
     label: str | None = None
     media_id: str
     mime: str
     preview_media_id: str
 
 
-class Kind42(Enum):
+class Kind47(Enum):
     generated_media = 'generated_media'
 
 
@@ -2616,7 +2826,7 @@ class TurnPart9(MedousaModel):
     byte_size: int | None = Field(None, ge=0)
     generation_id: str
     height_px: int | None = Field(None, ge=0)
-    kind: Kind42
+    kind: Kind47
     label: str
     media_id: str
     mime: str
@@ -2626,11 +2836,11 @@ class TurnPart9(MedousaModel):
     width_px: int | None = Field(None, ge=0)
 
 
-class Kind43(Enum):
+class Kind48(Enum):
     host_context = 'host_context'
 
 
-class Kind44(Enum):
+class Kind49(Enum):
     attachment_ref = 'attachment_ref'
 
 
@@ -2638,18 +2848,18 @@ class TurnPart11(MedousaModel):
     artifact_id: str
     byte_size: int | None = Field(None, ge=0)
     height_px: int | None = Field(None, ge=0)
-    kind: Kind44
+    kind: Kind49
     label: str
     mime: str
     presentation: str | None = None
 
 
-class Kind45(Enum):
+class Kind50(Enum):
     unknown = 'unknown'
 
 
 class TurnPart12(MedousaModel):
-    kind: Kind45
+    kind: Kind50
 
 
 class TurnSliceSummary(MedousaModel):
@@ -2679,28 +2889,24 @@ class SessionDeletionSurfaceResult(MedousaModel):
     surface: str
 
 
-class SessionHistorySummary(MedousaModel):
-    catalog: str | None = Field(
-        None,
-        description='`shared` when indexed in the multi-member catalog; omitted for single-seat chats.',
-    )
-    display_name: str | None = None
-    has_code_work: bool | None = Field(
-        None, description='Sticky once a Forge code binding was set on the session.'
-    )
-    last_timestamp: AwareDatetime | None = None
-    last_verification_confidence: float | None = None
-    last_verification_coverage: float | None = None
-    last_verification_timestamp: AwareDatetime | None = None
-    last_verification_verified: bool | None = None
-    origin_surface: str | None = Field(
-        None,
-        description='First sticky non-home host surface (`vscode` | `neovim` | `obsidian` | `browser`).',
-    )
-    preview: str
-    session_id: str
-    turns: int = Field(..., ge=0)
-    verification_runs: int = Field(..., ge=0)
+class SessionSidebarActivity(Enum):
+    running = 'running'
+    waiting = 'waiting'
+    blocked = 'blocked'
+    needs_decision = 'needs_decision'
+    awaiting_review = 'awaiting_review'
+    changes_requested = 'changes_requested'
+
+
+class WorkUnitState(Enum):
+    accepted = 'accepted'
+    active = 'active'
+    waiting = 'waiting'
+    needs_attention = 'needs_attention'
+    paused = 'paused'
+    satisfied = 'satisfied'
+    failed = 'failed'
+    cancelled = 'cancelled'
 
 
 class SessionTranscriptSearchHit(MedousaModel):
@@ -3063,15 +3269,6 @@ class Type27(Enum):
     context_usage = 'context_usage'
 
 
-class TurnStreamEventV223(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operator_summary: str | None = None
-    report: ContextUsageReport
-    type: Type27
-
-
 class Type28(Enum):
     permission_request = 'permission_request'
 
@@ -3388,15 +3585,6 @@ class Type49(Enum):
     context_usage = 'context_usage'
 
 
-class TurnStreamEventV320(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operator_summary: str | None = None
-    report: ContextUsageReport
-    type: Type49
-
-
 class Type50(Enum):
     permission_request = 'permission_request'
 
@@ -3539,6 +3727,14 @@ class ResourceResolution(Enum):
     tombstoned = 'tombstoned'
 
 
+class WorkAssignmentRef(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    assignment_id: str
+    channel: CoordinationChannelRef
+
+
 class WorkBudgetDisposition1(Enum):
     completed = 'completed'
 
@@ -3618,6 +3814,17 @@ class Operation28(Enum):
     advance_provider_stage = 'advance_provider_stage'
 
 
+class WorkGraphMutation3(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    event_revision: int = Field(..., ge=0)
+    operation: Operation28
+    reason: str
+    state: WorkUnitState | None = None
+    subscription_id: str
+
+
 class Operation29(Enum):
     stop_subscription = 'stop_subscription'
 
@@ -3665,127 +3872,142 @@ class Operation32(Enum):
 
 
 class Operation33(Enum):
-    set_scope = 'set_scope'
+    bind_assignment = 'bind_assignment'
+
+
+class WorkGraphMutation8(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    assignment: WorkAssignmentRef
+    intent: str | None = Field(
+        None, description='Present for implicit creation from the admitted user request.'
+    )
+    operation: Operation33
+    origin: SessionRef
+    owner_turn: str
+    work_unit_id: str
 
 
 class Operation34(Enum):
-    set_state = 'set_state'
+    set_scope = 'set_scope'
 
 
 class Operation35(Enum):
-    set_contact = 'set_contact'
+    set_state = 'set_state'
 
 
 class WorkGraphMutation10(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    contact: WorkContactPreference
+    evidence: list[ResourceRef]
     operation: Operation35
+    reason: str
+    state: WorkUnitState
     work_unit_id: str
 
 
 class Operation36(Enum):
-    attach_conversation = 'attach_conversation'
+    set_contact = 'set_contact'
 
 
 class WorkGraphMutation11(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
+    contact: WorkContactPreference
     operation: Operation36
-    session: SessionRef
     work_unit_id: str
 
 
 class Operation37(Enum):
-    record_readiness = 'record_readiness'
+    attach_conversation = 'attach_conversation'
 
 
-class Operation38(Enum):
-    set_budget = 'set_budget'
-
-
-class WorkGraphMutation13(MedousaModel):
+class WorkGraphMutation12(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    limits: WorkBudgetLimits
-    operation: Operation38
+    operation: Operation37
+    session: SessionRef
     work_unit_id: str
 
 
+class Operation38(Enum):
+    record_readiness = 'record_readiness'
+
+
 class Operation39(Enum):
-    reserve_budget = 'reserve_budget'
+    set_budget = 'set_budget'
 
 
 class WorkGraphMutation14(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    execution: ResourceRef
+    limits: WorkBudgetLimits
     operation: Operation39
-    reservation_id: str
-    reserved_cost_microusd: int = Field(..., ge=0)
     work_unit_id: str
 
 
 class Operation40(Enum):
-    settle_budget = 'settle_budget'
+    reserve_budget = 'reserve_budget'
 
 
 class WorkGraphMutation15(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    actual_cost_microusd: int = Field(..., ge=0)
-    disposition: WorkBudgetDisposition
+    execution: ResourceRef
     operation: Operation40
     reservation_id: str
+    reserved_cost_microusd: int = Field(..., ge=0)
+    work_unit_id: str
 
 
 class Operation41(Enum):
-    register_provider_request = 'register_provider_request'
+    settle_budget = 'settle_budget'
 
 
-class Operation42(Enum):
-    register_provider_dispatch = 'register_provider_dispatch'
-
-
-class Operation43(Enum):
-    register_coordinator_wake = 'register_coordinator_wake'
-
-
-class Operation44(Enum):
-    claim_coordinator_wake = 'claim_coordinator_wake'
-
-
-class WorkGraphMutation19(MedousaModel):
+class WorkGraphMutation16(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    attempt: WorkCoordinatorAttempt
-    conversation_id: str
-    operation: Operation44
-    request_id: str
+    actual_cost_microusd: int = Field(..., ge=0)
+    disposition: WorkBudgetDisposition
+    operation: Operation41
+    reservation_id: str
+
+
+class Operation42(Enum):
+    register_provider_request = 'register_provider_request'
+
+
+class Operation43(Enum):
+    register_provider_dispatch = 'register_provider_dispatch'
+
+
+class Operation44(Enum):
+    register_coordinator_wake = 'register_coordinator_wake'
 
 
 class Operation45(Enum):
-    complete_coordinator_wake = 'complete_coordinator_wake'
+    claim_coordinator_wake = 'claim_coordinator_wake'
 
 
 class WorkGraphMutation20(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
+    attempt: WorkCoordinatorAttempt
     conversation_id: str
-    decision: WorkCoordinatorDecision
     operation: Operation45
     request_id: str
 
 
 class Operation46(Enum):
-    block_coordinator_wake = 'block_coordinator_wake'
+    complete_coordinator_wake = 'complete_coordinator_wake'
 
 
 class WorkGraphMutation21(MedousaModel):
@@ -3793,13 +4015,13 @@ class WorkGraphMutation21(MedousaModel):
         extra='forbid',
     )
     conversation_id: str
+    decision: WorkCoordinatorDecision
     operation: Operation46
-    reason: str
     request_id: str
 
 
 class Operation47(Enum):
-    close_provider_dispatch = 'close_provider_dispatch'
+    block_coordinator_wake = 'block_coordinator_wake'
 
 
 class WorkGraphMutation22(MedousaModel):
@@ -3813,7 +4035,7 @@ class WorkGraphMutation22(MedousaModel):
 
 
 class Operation48(Enum):
-    claim_provider_request = 'claim_provider_request'
+    close_provider_dispatch = 'close_provider_dispatch'
 
 
 class WorkGraphMutation23(MedousaModel):
@@ -3822,10 +4044,24 @@ class WorkGraphMutation23(MedousaModel):
     )
     conversation_id: str
     operation: Operation48
+    reason: str
     request_id: str
 
 
 class Operation49(Enum):
+    claim_provider_request = 'claim_provider_request'
+
+
+class WorkGraphMutation24(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    conversation_id: str
+    operation: Operation49
+    request_id: str
+
+
+class Operation50(Enum):
     record_provider_event = 'record_provider_event'
 
 
@@ -3936,17 +4172,6 @@ class WorkSubscriptionInput(MedousaModel):
 class WorkUnitKind(Enum):
     finite = 'finite'
     maintenance = 'maintenance'
-
-
-class WorkUnitState(Enum):
-    accepted = 'accepted'
-    active = 'active'
-    waiting = 'waiting'
-    needs_attention = 'needs_attention'
-    paused = 'paused'
-    satisfied = 'satisfied'
-    failed = 'failed'
-    cancelled = 'cancelled'
 
 
 class RelationshipDirection(Enum):
@@ -4150,48 +4375,48 @@ class WorldRecipe(MedousaModel):
     steps: list[WorldRecipeStep]
 
 
-class Kind46(Enum):
+class Kind51(Enum):
     text = 'text'
 
 
 class WorldRecipeRunInputValue1(MedousaModel):
-    kind: Kind46
+    kind: Kind51
     text: str
 
 
-class Kind47(Enum):
+class Kind52(Enum):
     selection = 'selection'
 
 
 class WorldRecipeRunInputValue2(MedousaModel):
-    kind: Kind47
+    kind: Kind52
     value: str
 
 
-class Kind48(Enum):
+class Kind53(Enum):
     key = 'key'
 
 
 class WorldRecipeRunInputValue3(MedousaModel):
     key: str
-    kind: Kind48
+    kind: Kind53
 
 
-class Kind49(Enum):
+class Kind54(Enum):
     scroll_delta = 'scroll_delta'
 
 
 class WorldRecipeRunInputValue4(MedousaModel):
     delta_y: int
-    kind: Kind49
+    kind: Kind54
 
 
-class Kind50(Enum):
+class Kind55(Enum):
     wait_duration = 'wait_duration'
 
 
 class WorldRecipeRunInputValue5(MedousaModel):
-    kind: Kind50
+    kind: Kind55
     milliseconds: int = Field(..., ge=0)
 
 
@@ -4342,6 +4567,7 @@ class ArtifactCommandRequest(MedousaModel):
 class ArtifactCommandResponse(MedousaModel):
     rendered_output: str
     selected_context_pack_query: str | None = None
+    verifications: list[VerificationRunRecord] | None = None
 
 
 class ArtifactDeleteRequest(MedousaModel):
@@ -4785,6 +5011,53 @@ class CreativeProposalDecision(MedousaModel):
     expected_revision: int = Field(..., ge=0)
 
 
+class DataCancelRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    connection_id: str
+    run_id: str
+
+
+class DataChanged(MedousaModel):
+    changed: bool
+
+
+class DataConnections(MedousaModel):
+    agent_grant: DataAgentGrant | None = Field(
+        None, description="The workshop's one Bot grant, if any. Reported to the owner only."
+    )
+    connections: list[DataConnection]
+
+
+class DataRegisterRequest(
+    RootModel[DataSqliteRegisterRequest | DataSqlServerRegisterRequest | DataNetworkRegistration]
+):
+    root: DataSqliteRegisterRequest | DataSqlServerRegisterRequest | DataNetworkRegistration = (
+        Field(
+            ...,
+            description='Request body accepted by the existing connection registration operation.',
+            title='DataRegisterRequest',
+        )
+    )
+
+
+class DataResult(MedousaModel):
+    columns: list[str]
+    elapsed_ms: int = Field(..., ge=0)
+    rows: list[list[Any]]
+    truncated: bool
+
+
+class DataRunRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    connection_id: str
+    operation: DataOperation
+    run_id: str
+
+
 class DecideAgentModeProposalRequest(MedousaModel):
     accept: bool
 
@@ -4911,6 +5184,86 @@ class FeedStreamQuery(MedousaModel):
 class FeedTailQuery(MedousaModel):
     limit: int | None = Field(None, ge=0)
     profileId: str | None = None
+
+
+class FolderCreateRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    content: str | None = None
+    kind: FolderCreateKind
+    path: str
+
+
+class FolderFileResponse1(MedousaModel):
+    content: str
+    digest: str
+    encoding: FolderEncoding
+    line_ending: FolderLineEnding
+    readonly: bool
+
+
+class FolderFileResponse2(MedousaModel):
+    binary: bool
+
+
+class FolderFileResponse3(MedousaModel):
+    too_large: bool
+
+
+class FolderFileResponse(
+    RootModel[FolderFileResponse1 | FolderFileResponse2 | FolderFileResponse3]
+):
+    root: FolderFileResponse1 | FolderFileResponse2 | FolderFileResponse3 = Field(
+        ..., title='FolderFileResponse'
+    )
+
+
+class FolderIndexResponse(MedousaModel):
+    paths: list[str]
+    truncated: bool
+
+
+class FolderMoveRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    destination: str
+    path: str
+
+
+class FolderPathResponse(MedousaModel):
+    path: str
+
+
+class FolderRegisterRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    label: str | None = None
+    path: str
+
+
+class FolderRootsResponse(MedousaModel):
+    roots: list[FolderRoot]
+
+
+class FolderSearchResponse(MedousaModel):
+    matches: list[FolderSearchMatch]
+    truncated: bool
+
+
+class FolderWriteRequest(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    content: str
+    expected_digest: str
+    path: str
+
+
+class FolderWriteResponse(MedousaModel):
+    digest: str
 
 
 class HealthResponse(MedousaModel):
@@ -5356,11 +5709,6 @@ class SessionDeleteResponse(MedousaModel):
     surfaces: list[SessionDeletionSurfaceResult] | None = Field([], validate_default=True)
 
 
-class SessionHistoryListResponse(MedousaModel):
-    next_cursor: str | None = None
-    sessions: list[SessionHistorySummary]
-
-
 class SessionHistoryRequest(MedousaModel):
     cursor: str | None = Field(
         None, description='Opaque pagination cursor from a prior response (`next_cursor`).'
@@ -5523,6 +5871,14 @@ class VaultBacklinksResponse(MedousaModel):
 class VaultDeleteResponse(MedousaModel):
     deleted: bool
     path: str
+
+
+class VaultMoveRequest(MedousaModel):
+    from_path: str
+    root_id: str = Field(
+        ..., description='Stable daemon vault identity, not the mutable active-root selection.'
+    )
+    to_path: str
 
 
 class VaultNoteContentResponse(MedousaModel):
@@ -6077,6 +6433,22 @@ class WorkProviderRequestInput(MedousaModel):
     work_unit_id: str
 
 
+class FolderEntry(MedousaModel):
+    ignored: bool
+    kind: FolderEntryKind
+    modified: str | None = None
+    name: str
+    path: str
+    size: int | None = Field(None, ge=0)
+
+
+class FolderChange(MedousaModel):
+    digest: str | None = None
+    from_: str | None = Field(None, alias='from')
+    kind: FolderChangeKind
+    path: str
+
+
 class WakeGrant(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -6086,6 +6458,13 @@ class WakeGrant(MedousaModel):
     pending_work: list[str] | None = None
     remaining_rounds: int | None = Field(None, ge=0)
     source: WakeSource
+
+
+class UserContextProjection(MedousaModel):
+    accounting: str
+    deferred_items: int = Field(..., ge=0)
+    pressure: str
+    work: WorkContextProjection | None = None
 
 
 class LocalDeviceTelemetrySnapshot(MedousaModel):
@@ -6124,7 +6503,7 @@ class PeerHandoffPolicy(MedousaModel):
         {'kind': 'return_to_origin'}, validate_default=True
     )
     responsibility: HandoffResponsibility | None = 'retain'
-    wake_on_accepted: bool | None = True
+    wake_on_accepted: bool | None = False
     wake_on_terminal: bool | None = True
 
 
@@ -6173,6 +6552,7 @@ class PeerHandoffRecord(MedousaModel):
     )
     admission: PeerHandoffAdmission
     expires_at: AwareDatetime
+    origin_turn: str | None = None
     policy: PeerHandoffPolicy
     request: ExternalPeerAssignmentRequest
     sender_bot_id: BotId | None = None
@@ -6182,6 +6562,10 @@ class PeerHandoffRecord(MedousaModel):
     )
     source: TranscriptEntryRef
     source_digest: str
+    work_unit_id: str | None = Field(
+        None,
+        description='Existing outcome to continue. Direct delegation creates one from the human request by default.',
+    )
 
 
 class PeerAssignmentProgress(MedousaModel):
@@ -6304,18 +6688,18 @@ class ReviewProviderOutcome2(MedousaModel):
 
 class ReviewProviderResult6(MedousaModel):
     existing: bool
-    kind: Kind26
+    kind: Kind31
     review: HostedReview
 
 
 class ReviewProviderResult8(MedousaModel):
-    kind: Kind28
+    kind: Kind33
     next_cursor: str | None = None
     reviews: list[HostedReview]
 
 
 class ReviewProviderResult9(MedousaModel):
-    kind: Kind29
+    kind: Kind34
     review: HostedReview
 
 
@@ -6358,7 +6742,7 @@ class RuntimeConfigCommandSpec(
 
 class TurnPart10(MedousaModel):
     context: HostTurnContext
-    kind: Kind43
+    kind: Kind48
 
 
 class TurnPart(
@@ -6378,6 +6762,21 @@ class TurnPart(
     ]
 ):
     root: TurnPart1 | TurnPart2 | TurnPart3 | TurnPart4 | TurnPart5 | TurnPart6 | TurnPart7 | TurnPart8 | TurnPart9 | TurnPart10 | TurnPart11 | TurnPart12
+
+
+class SessionSidebar(MedousaModel):
+    activity: SessionSidebarActivity | None = None
+    assignment_title: str | None = None
+    branch: str | None = None
+    decision_children: int | None = Field(0, ge=0)
+    mode: AgentModeId | None = None
+    parent_session_id: str | None = None
+    project: str | None = None
+    review_children: int | None = Field(0, ge=0)
+    running_children: int | None = Field(0, ge=0)
+    runtime: str | None = None
+    work_state: WorkUnitState | None = None
+    worktree: str | None = None
 
 
 class TranscriptEntry(MedousaModel):
@@ -6413,124 +6812,12 @@ class TurnStreamEventV210(MedousaModel):
     work_id: str | None = None
 
 
-class TurnStreamEventV2(
-    RootModel[
-        TurnStreamEventV21
-        | TurnStreamEventV22
-        | TurnStreamEventV23
-        | TurnStreamEventV24
-        | TurnStreamEventV25
-        | TurnStreamEventV26
-        | TurnStreamEventV27
-        | TurnStreamEventV28
-        | TurnStreamEventV29
-        | TurnStreamEventV210
-        | TurnStreamEventV211
-        | TurnStreamEventV212
-        | TurnStreamEventV213
-        | TurnStreamEventV214
-        | TurnStreamEventV215
-        | TurnStreamEventV216
-        | TurnStreamEventV217
-        | TurnStreamEventV218
-        | TurnStreamEventV219
-        | TurnStreamEventV220
-        | TurnStreamEventV221
-        | TurnStreamEventV222
-        | TurnStreamEventV223
-        | TurnStreamEventV224
-        | TurnStreamEventV225
-    ]
-):
-    root: (
-        TurnStreamEventV21
-        | TurnStreamEventV22
-        | TurnStreamEventV23
-        | TurnStreamEventV24
-        | TurnStreamEventV25
-        | TurnStreamEventV26
-        | TurnStreamEventV27
-        | TurnStreamEventV28
-        | TurnStreamEventV29
-        | TurnStreamEventV210
-        | TurnStreamEventV211
-        | TurnStreamEventV212
-        | TurnStreamEventV213
-        | TurnStreamEventV214
-        | TurnStreamEventV215
-        | TurnStreamEventV216
-        | TurnStreamEventV217
-        | TurnStreamEventV218
-        | TurnStreamEventV219
-        | TurnStreamEventV220
-        | TurnStreamEventV221
-        | TurnStreamEventV222
-        | TurnStreamEventV223
-        | TurnStreamEventV224
-        | TurnStreamEventV225
-    ) = Field(..., title='TurnStreamEventV2')
-
-
 class TurnStreamEventV31(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
     reaction: MessageReaction
     type: Type30
-
-
-class TurnStreamEventV3(
-    RootModel[
-        TurnStreamEventV31
-        | TurnStreamEventV32
-        | TurnStreamEventV33
-        | TurnStreamEventV34
-        | TurnStreamEventV35
-        | TurnStreamEventV36
-        | TurnStreamEventV37
-        | TurnStreamEventV38
-        | TurnStreamEventV39
-        | TurnStreamEventV310
-        | TurnStreamEventV311
-        | TurnStreamEventV312
-        | TurnStreamEventV313
-        | TurnStreamEventV314
-        | TurnStreamEventV315
-        | TurnStreamEventV316
-        | TurnStreamEventV317
-        | TurnStreamEventV318
-        | TurnStreamEventV319
-        | TurnStreamEventV320
-        | TurnStreamEventV321
-        | TurnStreamEventV322
-        | TurnStreamEventV323
-    ]
-):
-    root: (
-        TurnStreamEventV31
-        | TurnStreamEventV32
-        | TurnStreamEventV33
-        | TurnStreamEventV34
-        | TurnStreamEventV35
-        | TurnStreamEventV36
-        | TurnStreamEventV37
-        | TurnStreamEventV38
-        | TurnStreamEventV39
-        | TurnStreamEventV310
-        | TurnStreamEventV311
-        | TurnStreamEventV312
-        | TurnStreamEventV313
-        | TurnStreamEventV314
-        | TurnStreamEventV315
-        | TurnStreamEventV316
-        | TurnStreamEventV317
-        | TurnStreamEventV318
-        | TurnStreamEventV319
-        | TurnStreamEventV320
-        | TurnStreamEventV321
-        | TurnStreamEventV322
-        | TurnStreamEventV323
-    ) = Field(..., description='Chronological turn facts. Visible prose is addressed by `segment_id`, tool receipts update by `tool_run_id`, and terminal settlement never replaces the preceding timeline.', title='TurnStreamEventV3')
 
 
 class WorkCoordinationInput(MedousaModel):
@@ -6575,17 +6862,6 @@ class WorkGraphMutation1(MedousaModel):
     operation: Operation26
 
 
-class WorkGraphMutation3(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    event_revision: int = Field(..., ge=0)
-    operation: Operation28
-    reason: str
-    state: WorkUnitState | None = None
-    subscription_id: str
-
-
 class WorkGraphMutation7(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -6599,15 +6875,7 @@ class WorkGraphMutation7(MedousaModel):
     kind: WorkUnitKind
     operation: Operation32
     origin: SessionRef | None = None
-    scope: WorkScope
-    work_unit_id: str
-
-
-class WorkGraphMutation8(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: Operation33
+    owner_turn: str | None = None
     scope: WorkScope
     work_unit_id: str
 
@@ -6616,21 +6884,19 @@ class WorkGraphMutation9(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    evidence: list[ResourceRef]
     operation: Operation34
-    reason: str
-    state: WorkUnitState
+    scope: WorkScope
     work_unit_id: str
 
 
-class WorkGraphMutation12(MedousaModel):
+class WorkGraphMutation13(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
     condition: str
     evidence: list[WorkRevisionEvidence]
     expected_scope_revision: int = Field(..., ge=0)
-    operation: Operation37
+    operation: Operation38
     valid_for_seconds: int = Field(
         ...,
         description='Checkpoints expire; the runtime does not infer continuing freshness.',
@@ -6639,11 +6905,11 @@ class WorkGraphMutation12(MedousaModel):
     work_unit_id: str
 
 
-class WorkGraphMutation18(MedousaModel):
+class WorkGraphMutation19(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    operation: Operation43
+    operation: Operation44
     wake: WorkCoordinatorWake
 
 
@@ -6975,6 +7241,23 @@ class FeedTailResponse(MedousaModel):
     feedId: str
 
 
+class FolderBrowseResponse(MedousaModel):
+    entries: list[FolderEntry]
+    parent: str | None = None
+    path: str
+    truncated: bool
+
+
+class FolderChangeBatch(MedousaModel):
+    changes: list[FolderChange]
+    reset: bool
+
+
+class FolderTreeResponse(MedousaModel):
+    entries: list[FolderEntry]
+    truncated: bool
+
+
 class InteractiveTurnRequest(MedousaModel):
     additional_manuscript_ids: list[str] | None = None
     agent_mode: AgentModeId | None = Field(
@@ -7044,102 +7327,6 @@ class InteractiveTurnRequest(MedousaModel):
     )
 
 
-class InteractiveTurnStreamEvent(MedousaModel):
-    agent_runtime: str | None = Field(
-        None,
-        description='External runtime kind when streaming an ACP session (`cursor` / `codex` / `hermes`).',
-    )
-    agent_session_id: str | None = Field(
-        None,
-        description='Bound Medousa chat session for agent-runtime streams (`turn_id` holds agent_session_id).',
-    )
-    browser_challenge_url: str | None = Field(
-        None, description='URL the client should load in Agent Browser WebView.'
-    )
-    browser_session_id: str | None = Field(
-        None, description='Agent Browser CAPTCHA / verification handoff session id.'
-    )
-    budget_request_id: str | None = Field(
-        None, description='Turn budget approval pause — card id for Home deep link / notifications.'
-    )
-    content_delta: str | None = None
-    context_usage: ContextUsageReport | None = Field(
-        None,
-        description='Per-layer context budget estimate (chars/4 heuristic) for operator telemetry.',
-    )
-    debug_message: str | None = Field(
-        None,
-        description='Engine/TUI telemetry — shown only when the operator opts into engine details.',
-    )
-    emitted_at_utc: AwareDatetime
-    event_type: str
-    final_text: str | None = None
-    message: str
-    operator_message: str | None = Field(
-        None, description='Human-facing status whisper for rich surfaces (Home default).'
-    )
-    permission_options: list[AgentPermissionOption] | None = None
-    permission_request_id: str | None = Field(
-        None,
-        description='External ACP agent permission pause — resolve via `/v1/agents/permission-requests/{id}/approve|deny`.',
-    )
-    phase: str
-    previous_artifact_id: str | None = Field(
-        None,
-        description='Previous artifact id when cognition_artifact_write supersedes a revision.',
-    )
-    reaction: MessageReaction | None = None
-    reasoning_delta: str | None = None
-    requested_rounds: int | None = Field(None, ge=0)
-    response_model: str | None = None
-    response_provider: str | None = Field(
-        None, description='Successful inference route after provider fallback resolution.'
-    )
-    root_artifact_id: str | None = Field(
-        None, description='Root artifact lineage id for revision chains.'
-    )
-    secret_allowed_hosts: list[str] | None = None
-    secret_backend: str | None = None
-    secret_credential_key: str | None = None
-    secret_label: str | None = None
-    secret_provider_type: str | None = None
-    secret_request_id: str | None = Field(
-        None,
-        description='Trusted secret-entry handoff. Metadata only; the value never enters a stream frame or transcript payload.',
-    )
-    seq: int | None = Field(
-        0,
-        description='Monotonic per-turn sequence number, stamped server-side by `TurnEventChannel::publish`. Enables exactly-once replay/dedup on reconnect. `#[serde(default)]` keeps the Python SDK and any older payloads (which never carried `seq`) wire-compatible.',
-        ge=0,
-    )
-    terminal: bool
-    tool_artifact_refs: list[StreamToolArtifactRef] | None = None
-    tool_input_params: list[ToolInputParam] | None = Field(
-        None,
-        description='Redacted key/value arguments so chat can show `query: "…"`, not just the tool name.',
-    )
-    tool_input_summary: str | None = None
-    tool_name: str | None = None
-    tool_names: list[str] | None = None
-    tool_output_summary: str | None = None
-    tool_round: int | None = Field(None, ge=0)
-    tool_run_id: str | None = Field(
-        None, description='Structured tool bus (P1) — correlates started/finished pair.'
-    )
-    tool_status: str | None = None
-    turn_id: str
-    ui_artifact: StreamUiArtifact | None = Field(
-        None, description='Rich UI artifact presented inline in chat (cognition_ui_present).'
-    )
-    ui_scene: StreamUiScene | None = Field(
-        None,
-        description='Liquid UI scene operations (cognition_ui_scene) — model-authored structure-then-fill turns. Ops are opaque JSON validated client-side.',
-    )
-    work_id: str | None = Field(
-        None, description='Turn worker handoff — workspace card id (`work-…`).'
-    )
-
-
 class PeerHandoffIntent(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -7153,7 +7340,7 @@ class PeerHandoffIntent(MedousaModel):
     )
     forge_work_id: str
     handoff: PeerHandoffPolicy | None = Field(
-        {'completion': 'sender_review', 'contact': {'kind': 'return_to_origin'}, 'responsibility': 'retain', 'wake_on_accepted': True, 'wake_on_terminal': True},
+        {'completion': 'sender_review', 'contact': {'kind': 'return_to_origin'}, 'responsibility': 'retain', 'wake_on_accepted': False, 'wake_on_terminal': True},
         validate_default=True,
     )
     instructions: str
@@ -7164,6 +7351,10 @@ class PeerHandoffIntent(MedousaModel):
         description='Optional human-readable executor chat title. Names are not execution authority.',
     )
     through_entry_seq: int = Field(..., ge=0)
+    work_unit_id: str | None = Field(
+        None,
+        description='Existing outcome to continue. Direct delegation creates one from the human request by default.',
+    )
 
 
 class PeerHandoffView(MedousaModel):
@@ -7211,28 +7402,6 @@ class SessionHistoryResponse(MedousaModel):
     next_cursor: str | None = None
     session_id: str
     turns: list[TranscriptEntry]
-
-
-class TurnStreamEnvelopeV2(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    emitted_at_utc: AwareDatetime
-    event: TurnStreamEventV2
-    schema_version: int = Field(..., ge=2, le=2)
-    seq: int = Field(..., ge=1)
-    turn_id: str
-
-
-class TurnStreamEnvelopeV3(MedousaModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    emitted_at_utc: AwareDatetime
-    event: TurnStreamEventV3
-    schema_version: int = Field(..., ge=3, le=3)
-    seq: int = Field(..., ge=1)
-    turn_id: str
 
 
 class UpdateBotRequest(MedousaModel):
@@ -7511,6 +7680,22 @@ class CustomViewComponentStatus(MedousaModel):
     runtime: ComponentRuntimeDiagnostic | None = None
 
 
+class ContextUsageReport(MedousaModel):
+    context_limit_tokens: int | None = Field(
+        None, description='Model context window when known from capability registry / route.', ge=0
+    )
+    estimator: str = Field(
+        ..., description='`chars / 4` — documented estimator; not tokenizer-exact.'
+    )
+    hud: UserContextProjection | None = Field(
+        None, description='Derived from the same compiled request and authoritative work state.'
+    )
+    layers: list[ContextUsageLayer]
+    tool_count: int = Field(..., ge=0)
+    total_chars: int = Field(..., ge=0)
+    total_tokens_estimate: int = Field(..., ge=0)
+
+
 class LocalBenchmarkMemorySample(MedousaModel):
     devices: list[LocalDeviceTelemetrySnapshot] | None = Field([], validate_default=True)
     elapsedMs: int = Field(..., ge=0)
@@ -7546,20 +7731,175 @@ class ConversationTurn(MedousaModel):
     tool_names: list[str]
 
 
-class WorkGraphMutation16(MedousaModel):
+class SessionHistorySummary(MedousaModel):
+    catalog: str | None = Field(
+        None,
+        description='`shared` when indexed in the multi-member catalog; omitted for single-seat chats.',
+    )
+    display_name: str | None = None
+    has_code_work: bool | None = Field(
+        None, description='Sticky once a Forge code binding was set on the session.'
+    )
+    last_timestamp: AwareDatetime | None = None
+    last_verification_confidence: float | None = None
+    last_verification_coverage: float | None = None
+    last_verification_timestamp: AwareDatetime | None = None
+    last_verification_verified: bool | None = None
+    origin_surface: str | None = Field(
+        None,
+        description='First sticky non-home host surface (`vscode` | `neovim` | `obsidian` | `browser`).',
+    )
+    preview: str
+    session_id: str
+    sidebar: SessionSidebar | None = None
+    turns: int = Field(..., ge=0)
+    verification_runs: int = Field(..., ge=0)
+
+
+class TurnStreamEventV223(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    operation: Operation41
-    request: WorkProviderRequest
+    operator_summary: str | None = None
+    report: ContextUsageReport
+    type: Type27
+
+
+class TurnStreamEventV2(
+    RootModel[
+        TurnStreamEventV21
+        | TurnStreamEventV22
+        | TurnStreamEventV23
+        | TurnStreamEventV24
+        | TurnStreamEventV25
+        | TurnStreamEventV26
+        | TurnStreamEventV27
+        | TurnStreamEventV28
+        | TurnStreamEventV29
+        | TurnStreamEventV210
+        | TurnStreamEventV211
+        | TurnStreamEventV212
+        | TurnStreamEventV213
+        | TurnStreamEventV214
+        | TurnStreamEventV215
+        | TurnStreamEventV216
+        | TurnStreamEventV217
+        | TurnStreamEventV218
+        | TurnStreamEventV219
+        | TurnStreamEventV220
+        | TurnStreamEventV221
+        | TurnStreamEventV222
+        | TurnStreamEventV223
+        | TurnStreamEventV224
+        | TurnStreamEventV225
+    ]
+):
+    root: (
+        TurnStreamEventV21
+        | TurnStreamEventV22
+        | TurnStreamEventV23
+        | TurnStreamEventV24
+        | TurnStreamEventV25
+        | TurnStreamEventV26
+        | TurnStreamEventV27
+        | TurnStreamEventV28
+        | TurnStreamEventV29
+        | TurnStreamEventV210
+        | TurnStreamEventV211
+        | TurnStreamEventV212
+        | TurnStreamEventV213
+        | TurnStreamEventV214
+        | TurnStreamEventV215
+        | TurnStreamEventV216
+        | TurnStreamEventV217
+        | TurnStreamEventV218
+        | TurnStreamEventV219
+        | TurnStreamEventV220
+        | TurnStreamEventV221
+        | TurnStreamEventV222
+        | TurnStreamEventV223
+        | TurnStreamEventV224
+        | TurnStreamEventV225
+    ) = Field(..., title='TurnStreamEventV2')
+
+
+class TurnStreamEventV320(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    operator_summary: str | None = None
+    report: ContextUsageReport
+    type: Type49
+
+
+class TurnStreamEventV3(
+    RootModel[
+        TurnStreamEventV31
+        | TurnStreamEventV32
+        | TurnStreamEventV33
+        | TurnStreamEventV34
+        | TurnStreamEventV35
+        | TurnStreamEventV36
+        | TurnStreamEventV37
+        | TurnStreamEventV38
+        | TurnStreamEventV39
+        | TurnStreamEventV310
+        | TurnStreamEventV311
+        | TurnStreamEventV312
+        | TurnStreamEventV313
+        | TurnStreamEventV314
+        | TurnStreamEventV315
+        | TurnStreamEventV316
+        | TurnStreamEventV317
+        | TurnStreamEventV318
+        | TurnStreamEventV319
+        | TurnStreamEventV320
+        | TurnStreamEventV321
+        | TurnStreamEventV322
+        | TurnStreamEventV323
+    ]
+):
+    root: (
+        TurnStreamEventV31
+        | TurnStreamEventV32
+        | TurnStreamEventV33
+        | TurnStreamEventV34
+        | TurnStreamEventV35
+        | TurnStreamEventV36
+        | TurnStreamEventV37
+        | TurnStreamEventV38
+        | TurnStreamEventV39
+        | TurnStreamEventV310
+        | TurnStreamEventV311
+        | TurnStreamEventV312
+        | TurnStreamEventV313
+        | TurnStreamEventV314
+        | TurnStreamEventV315
+        | TurnStreamEventV316
+        | TurnStreamEventV317
+        | TurnStreamEventV318
+        | TurnStreamEventV319
+        | TurnStreamEventV320
+        | TurnStreamEventV321
+        | TurnStreamEventV322
+        | TurnStreamEventV323
+    ) = Field(..., description='Chronological turn facts. Visible prose is addressed by `segment_id`, tool receipts update by `tool_run_id`, and terminal settlement never replaces the preceding timeline.', title='TurnStreamEventV3')
 
 
 class WorkGraphMutation17(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    dispatch: WorkProviderDispatch
     operation: Operation42
+    request: WorkProviderRequest
+
+
+class WorkGraphMutation18(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    dispatch: WorkProviderDispatch
+    operation: Operation43
 
 
 class WorkProviderEvent(MedousaModel):
@@ -7641,6 +7981,102 @@ class ExternalConversationListResponse(MedousaModel):
     conversations: list[ExternalConversationView]
 
 
+class InteractiveTurnStreamEvent(MedousaModel):
+    agent_runtime: str | None = Field(
+        None,
+        description='External runtime kind when streaming an ACP session (`cursor` / `codex` / `hermes`).',
+    )
+    agent_session_id: str | None = Field(
+        None,
+        description='Bound Medousa chat session for agent-runtime streams (`turn_id` holds agent_session_id).',
+    )
+    browser_challenge_url: str | None = Field(
+        None, description='URL the client should load in Agent Browser WebView.'
+    )
+    browser_session_id: str | None = Field(
+        None, description='Agent Browser CAPTCHA / verification handoff session id.'
+    )
+    budget_request_id: str | None = Field(
+        None, description='Turn budget approval pause — card id for Home deep link / notifications.'
+    )
+    content_delta: str | None = None
+    context_usage: ContextUsageReport | None = Field(
+        None,
+        description='Per-layer context budget estimate (chars/4 heuristic) for operator telemetry.',
+    )
+    debug_message: str | None = Field(
+        None,
+        description='Engine/TUI telemetry — shown only when the operator opts into engine details.',
+    )
+    emitted_at_utc: AwareDatetime
+    event_type: str
+    final_text: str | None = None
+    message: str
+    operator_message: str | None = Field(
+        None, description='Human-facing status whisper for rich surfaces (Home default).'
+    )
+    permission_options: list[AgentPermissionOption] | None = None
+    permission_request_id: str | None = Field(
+        None,
+        description='External ACP agent permission pause — resolve via `/v1/agents/permission-requests/{id}/approve|deny`.',
+    )
+    phase: str
+    previous_artifact_id: str | None = Field(
+        None,
+        description='Previous artifact id when cognition_artifact_write supersedes a revision.',
+    )
+    reaction: MessageReaction | None = None
+    reasoning_delta: str | None = None
+    requested_rounds: int | None = Field(None, ge=0)
+    response_model: str | None = None
+    response_provider: str | None = Field(
+        None, description='Successful inference route after provider fallback resolution.'
+    )
+    root_artifact_id: str | None = Field(
+        None, description='Root artifact lineage id for revision chains.'
+    )
+    secret_allowed_hosts: list[str] | None = None
+    secret_backend: str | None = None
+    secret_credential_key: str | None = None
+    secret_label: str | None = None
+    secret_provider_type: str | None = None
+    secret_request_id: str | None = Field(
+        None,
+        description='Trusted secret-entry handoff. Metadata only; the value never enters a stream frame or transcript payload.',
+    )
+    seq: int | None = Field(
+        0,
+        description='Monotonic per-turn sequence number, stamped server-side by `TurnEventChannel::publish`. Enables exactly-once replay/dedup on reconnect. `#[serde(default)]` keeps the Python SDK and any older payloads (which never carried `seq`) wire-compatible.',
+        ge=0,
+    )
+    terminal: bool
+    tool_artifact_refs: list[StreamToolArtifactRef] | None = None
+    tool_input_params: list[ToolInputParam] | None = Field(
+        None,
+        description='Redacted key/value arguments so chat can show `query: "…"`, not just the tool name.',
+    )
+    tool_input_summary: str | None = None
+    tool_name: str | None = None
+    tool_names: list[str] | None = None
+    tool_output_summary: str | None = None
+    tool_round: int | None = Field(None, ge=0)
+    tool_run_id: str | None = Field(
+        None, description='Structured tool bus (P1) — correlates started/finished pair.'
+    )
+    tool_status: str | None = None
+    turn_id: str
+    ui_artifact: StreamUiArtifact | None = Field(
+        None, description='Rich UI artifact presented inline in chat (cognition_ui_present).'
+    )
+    ui_scene: StreamUiScene | None = Field(
+        None,
+        description='Liquid UI scene operations (cognition_ui_scene) — model-authored structure-then-fill turns. Ops are opaque JSON validated client-side.',
+    )
+    work_id: str | None = Field(
+        None, description='Turn worker handoff — workspace card id (`work-…`).'
+    )
+
+
 class LocalBenchmarkManifest(MedousaModel):
     admission: LocalResourceAdmission
     engine: LocalBenchmarkEngineIdentity
@@ -7670,6 +8106,33 @@ class SessionBotResponse(MedousaModel):
     session_id: str
 
 
+class SessionHistoryListResponse(MedousaModel):
+    next_cursor: str | None = None
+    sessions: list[SessionHistorySummary]
+
+
+class TurnStreamEnvelopeV2(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    emitted_at_utc: AwareDatetime
+    event: TurnStreamEventV2
+    schema_version: int = Field(..., ge=2, le=2)
+    seq: int = Field(..., ge=1)
+    turn_id: str
+
+
+class TurnStreamEnvelopeV3(MedousaModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    emitted_at_utc: AwareDatetime
+    event: TurnStreamEventV3
+    schema_version: int = Field(..., ge=3, le=3)
+    seq: int = Field(..., ge=1)
+    turn_id: str
+
+
 class LayoutPreset(MedousaModel):
     active: bool | None = False
     id: str
@@ -7682,12 +8145,12 @@ class LayoutPreset(MedousaModel):
     )
 
 
-class WorkGraphMutation24(MedousaModel):
+class WorkGraphMutation25(MedousaModel):
     model_config = ConfigDict(
         extra='forbid',
     )
     event: WorkProviderEvent
-    operation: Operation49
+    operation: Operation50
 
 
 class WorkGraphMutation(
@@ -7716,9 +8179,10 @@ class WorkGraphMutation(
         | WorkGraphMutation22
         | WorkGraphMutation23
         | WorkGraphMutation24
+        | WorkGraphMutation25
     ]
 ):
-    root: WorkGraphMutation1 | WorkGraphMutation2 | WorkGraphMutation3 | WorkGraphMutation4 | WorkGraphMutation5 | WorkGraphMutation6 | WorkGraphMutation7 | WorkGraphMutation8 | WorkGraphMutation9 | WorkGraphMutation10 | WorkGraphMutation11 | WorkGraphMutation12 | WorkGraphMutation13 | WorkGraphMutation14 | WorkGraphMutation15 | WorkGraphMutation16 | WorkGraphMutation17 | WorkGraphMutation18 | WorkGraphMutation19 | WorkGraphMutation20 | WorkGraphMutation21 | WorkGraphMutation22 | WorkGraphMutation23 | WorkGraphMutation24
+    root: WorkGraphMutation1 | WorkGraphMutation2 | WorkGraphMutation3 | WorkGraphMutation4 | WorkGraphMutation5 | WorkGraphMutation6 | WorkGraphMutation7 | WorkGraphMutation8 | WorkGraphMutation9 | WorkGraphMutation10 | WorkGraphMutation11 | WorkGraphMutation12 | WorkGraphMutation13 | WorkGraphMutation14 | WorkGraphMutation15 | WorkGraphMutation16 | WorkGraphMutation17 | WorkGraphMutation18 | WorkGraphMutation19 | WorkGraphMutation20 | WorkGraphMutation21 | WorkGraphMutation22 | WorkGraphMutation23 | WorkGraphMutation24 | WorkGraphMutation25
 
 
 class WorkGraphCommand(MedousaModel):
@@ -7761,6 +8225,7 @@ class EnvironmentSpec(MedousaModel):
     activePresetId: str | None = None
     components: list[ComponentDef]
     layoutPresets: list[LayoutPreset] | None = None
+    nav: EnvironmentNavigation | None = None
     profileId: str
     shellChrome: ShellChromeDef | None = None
     surfaces: list[SurfaceDef]

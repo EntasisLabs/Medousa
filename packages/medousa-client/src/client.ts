@@ -28,6 +28,7 @@ import type {
   InteractiveTurnStreamEvent,
   TurnStreamEnvelopeV2,
   SessionSummary,
+  SessionListOptions,
   SessionSetDisplayNameResponse,
   SessionDeleteResponse,
   VaultBacklinksResponse,
@@ -131,16 +132,22 @@ export class MedousaClient {
     });
   }
 
-  async sessions(limit = 20, options?: ClientRequestOptions): Promise<SessionSummary[]> {
-    const response = await this.request<unknown>(`/v1/sessions?limit=${limit}`, {
-      signal: options?.signal,
-    });
-    if (Array.isArray(response)) return response as SessionSummary[];
-    if (response && typeof response === "object" && "sessions" in response) {
-      const sessions = (response as { sessions?: unknown }).sessions;
-      return Array.isArray(sessions) ? (sessions as SessionSummary[]) : [];
+  async sessions(limit = 20, options?: SessionListOptions): Promise<SessionSummary[]> {
+    return (await this.sessionsPage(limit, options)).sessions;
+  }
+
+  async sessionsPage(limit = 20, options?: SessionListOptions): Promise<{ sessions: SessionSummary[]; next_cursor?: string | null }> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (options?.includeSidebar) params.set("include_sidebar", "true");
+    if (options?.q) params.set("q", options.q);
+    if (options?.cursor) params.set("cursor", options.cursor);
+    const response = await this.request<unknown>(`/v1/sessions?${params}`, { signal: options?.signal });
+    if (Array.isArray(response)) return { sessions: response as SessionSummary[] };
+    if (response && typeof response === "object" && "sessions" in response && Array.isArray(response.sessions)) {
+      const cursor = "next_cursor" in response && typeof response.next_cursor === "string" ? response.next_cursor : null;
+      return { sessions: response.sessions as SessionSummary[], next_cursor: cursor };
     }
-    return [];
+    return { sessions: [] };
   }
 
   async createSession(

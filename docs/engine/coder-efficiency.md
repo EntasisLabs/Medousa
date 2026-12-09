@@ -59,6 +59,96 @@ sums, and leaves incomplete totals and cache ratios `null`. Use it to compare
 tool rounds and generated edit payloads across equivalent tasks. Provider usage
 reports remain the billing authority.
 
+## Context selection and replaceable projections
+
+Context uses a hybrid policy. At turn start, whole older chat exchanges may be
+selected out toward a soft working target of 280,000 estimated tokens, bounded
+by the route's available input budget. The tool loop reuses the selected baseline. If a later request still
+exceeds the hard budget after maintenance, it tries selection once more from
+the stored source prefix with the current tool results. A new turn or checkpoint
+resume can also select again. Stickies, work projections and the HUD remain replaceable tails.
+Crossing the working target requests maintenance; it is not an admission failure.
+The separate hard budget follows the route's input/shared limits, output reserve,
+safety and observation headroom. Required input above the soft target can still
+run when it fits the hard budget.
+
+Observation lane budgets are fixed for the turn rather than shrinking after each
+inference. Under pressure, the runtime can archive complete older successful tool
+batches, including their arguments and model-visible results. The four newest
+results, failures, user guidance and governing state stay resident. Rollover needs
+a durable evidence retrieval receipt and a successfully saved checkpoint before
+the loop continues with a compact archive pointer. Storage or checkpoint failure
+preserves the resident history. Full invocation receipts remain unchanged.
+If the hard budget still cannot fit a growing loop, an available checkpoint sink
+saves a recoverable continuation and the principal receives a checkpoint outcome,
+not a completion claim. Initial irreducible input or missing checkpoint storage
+still produces an explicit overflow rather than silent truncation.
+
+ChatGPT sign-in (`openai-codex`) retains the account catalog's `context_window`
+(or `max_context_window` when absent), bounded by `max_context_window`, and applies
+`effective_context_window_percent` (95% when absent). These account-route limits
+are independent of API-key catalogs. Older cached GPT-5/GPT-6 account entries
+without limits use an explicit estimated 272,000-token shared window until the
+account catalog refreshes. Other unknown routes retain the conservative 8,000
+shared-window assumption. Neither estimate is advertised as provider metadata.
+The sign-in bridge does not send an output cap; it reserves an advertised output
+maximum when available, otherwise an estimated 4,096 tokens.
+
+Recognized GPT-4o/4.1, GPT-5/6 and o1/o3/o4 routes on OpenAI, Codex and Azure use
+an offline `o200k_base` tokenizer proxy plus 25% text headroom. In particular,
+GPT-6's exact encoding is not assumed known. Other routes retain an explicit
+conservative UTF-8 byte estimate. Both add protocol framing and media allowances;
+neither claims exact provider-rendered tokenization. Extra dispatch payload uses
+the same route accounting. Layer-only character/4 telemetry is a different
+measure; the inference report's total and hard `input_budget` govern dispatch.
+For ChatGPT sign-in, a replay signature contributes once per message even when
+multiple tool calls carry it. The full proxy records its share in
+`estimate.replay_signature_tokens`. With a positive input measurement from the
+same turn and model and matching tools and system instructions, Medousa can use
+the previous measured input plus the estimated cost of each new or replaced
+message. Removed messages receive no subtraction from measured usage. Selection
+and dispatch use the lower of that bound and the full estimate. When the
+measured bound wins, `estimate.previous_input_tokens` records its basis.
+A locally rejected follow-up appears in the ledger as `window_rejected`, with
+the candidate footprint, estimate and input budget. Provider usage summaries
+exclude these local decisions from dispatched request counts.
+Deferred session history remains stored and retrievable.
+
+The inference window report includes typed `deferred_pointers` with source scope,
+provenance, selection reasons, and native retrieval routes. Chat-history routes
+retain their exact session IDs; engineering routes retain their undertaking and
+call/event IDs. Context-pointer follow checks the admitted principal's visibility
+and reads the requested native source independently of ambient top-N ranking.
+Deferral or archival in the digest is not deletion and grants no new permissions.
+Ranking separates relevance, recency and activity from source confidence. A failed
+call is activity, not an unresolved obligation; a successful call is not work
+completion. Without an authoritative resolution relationship, resolution is
+`unknown`.
+
+The model receives a replaceable `[MEDOUSA_CONTEXT_HUD]` system tail on the
+inference request copy, not an appended conversation turn. It carries available
+work focus/lifecycle, meaningful changes, pressure and deferred-history retrieval.
+Its bounded footprint is accounted before dispatch. If it cannot fit, the HUD is
+omitted rather than cutting policy, current input, protected stickies or tool
+pairs. Stable request prefixes are unchanged.
+
+Existing `context_usage` stream events and `ContextUsageReport` now have an
+optional `hud` projection. Older clients may ignore it. It contains available
+`work` facts (`work_id`, authoritative `phase`, safe progress/blocker/decision
+accounting), a `pressure` band, a `deferred_items` count and the accounting label.
+Work facts are absent when no authoritative work projection is available. Private
+prompt/evidence/review prose is not copied into the projection. A lifecycle phase
+or executor result is not proof that the user's goal is verified or accepted.
+
+Daemon accounting snapshots are replaced on every inference, including resumed
+and growing tool loops. User-facing events coalesce work/selection changes;
+changes to estimated token counts or pressure alone do not emit another update.
+The existing operator summary renders the safe projection, with accounting detail
+available in the report. Totals remain conservative estimates including protocol
+and media allowances; per-layer estimates are text-only, and provider-reported
+usage remains a separate authority. These views do not introduce another work
+store, change retrieval admission, or expand tool permissions.
+
 ## Batch replacements through `code.write`
 
 `cognition_store_write` accepts `action: "code.write"` with an `edits` array.
@@ -242,7 +332,8 @@ with `workshop.status`; cancellation uses `workshop.cancel` with the worker ID,
 not scheduler job cancellation or capability discovery.
 
 After a native Coder peer finishes or is cancelled, the runtime flushes its
-memory queue, interrupts its shell sessions, and releases its checkout authority
+memory queue, releases its turn-owned PTYs with confirmed destruction (the host
+retains and retries unconfirmed cleanup), and releases its checkout authority
 before publishing the terminal result and resuming the host. The host acquires
 its own authority; peer edits remain in the attached checkout.
 
@@ -332,18 +423,22 @@ when those changes matter; digest preconditions still protect mutations.
 
 On Unix, agent-created workshop sessions run a quiet POSIX shell with terminal
 echo and canonical line buffering disabled. Pagers and automatic color are
-disabled for both one-shot and sustained agent commands. Sessions initialize
-the configured Bash/Zsh login environment once to preserve tool and version-manager
-PATH entries, then switch to the quiet command shell. Other Unix shells use the
+disabled for both one-shot and sustained agent commands. Bash and Zsh start in
+noninteractive login mode so Coder inherits tool paths exported by login profiles
+and skips interactive startup hooks such as Zsh plugin update prompts. Sessions
+then switch to the quiet command shell. Other Unix shells use the
 daemon's inherited environment. Home's human-created Terminal sessions still
 use the configured login shell.
 
 One-shot commands execute in a child shell with explicit start/completion
 boundaries, so multiline scripts, quoted text, syntax errors, and `exit` cannot
 corrupt the persistent command shell. Coder can call the command tool directly;
-a readiness tool call is not required. Startup observes retained output from
-sequence zero and waits for the shell's readiness marker. Slow login initialization
-does not kill the session; cancellation remains owned by the turn.
+a readiness tool call is not required. The first readiness check can open a shell.
+Repeated checks reuse the current turn’s preferred idle shell, including when
+multiple checks arrive together. Startup observes retained output from
+sequence zero and waits up to 30 seconds for the shell's readiness marker. If
+startup stalls, the tool reports a startup error and requests termination of
+that shell before returning. This deadline applies only to shell startup.
 
 `cognition_coder_shell_run.wait_ms` is an observation window (default and maximum
 15 seconds), not a command lifetime. When it expires, the command keeps running
@@ -376,3 +471,16 @@ Prefer typed, ranged source reads and digest-fenced `code.write` edits, batching
 independent reads where useful. Shell remains available for builds, tests and
 commands. A truncated output is incomplete evidence: narrow subsequent reads
 instead of replaying the same large output.
+
+## Memory schema compatibility
+
+Persistent Locus startup applies targeted object-field repairs even when the
+large graph initialization/backfill is skipped. In particular, older SurrealDB
+schemas can retain a strict `semantic_links.*` array-item definition after its
+parent is made flexible. Startup explicitly repairs both definitions so typed
+link fields such as `confidence` persist with their relation and target. The
+surrounding memory table remains schemafull. An existing empty graph is detected
+from table metadata, rather than treating a successful empty read as a table.
+Restart an updated daemon to apply the repair; forcing a full graph backfill is
+not required for this compatibility issue. Pending memory promotions retain
+their normal retry path.

@@ -61,6 +61,9 @@ pub fn build_declared_route_inventory(pairing_enabled: bool) -> RouteInventory {
         .extend(crate::peer_message_handlers::peer_message_surface().inventory())
         .expect("duplicate peer message route policy");
     inventory
+        .extend(crate::peer_connection_handlers::surface().inventory())
+        .expect("duplicate peer connection route policy");
+    inventory
         .extend(crate::mesh::handlers::mesh_surface().inventory())
         .expect("duplicate mesh route policy");
     inventory
@@ -99,6 +102,12 @@ pub fn build_declared_route_inventory(pairing_enabled: bool) -> RouteInventory {
     inventory
         .extend(crate::vault_handlers::vault_surface().inventory())
         .expect("duplicate vault route policy");
+    inventory
+        .extend(crate::folders_handlers::surface().inventory())
+        .expect("duplicate folders route policy");
+    inventory
+        .extend(crate::data_handlers::surface().inventory())
+        .expect("duplicate Data Workbench route policy");
     inventory
         .extend(crate::daemon::agents::permission_surface().inventory())
         .expect("duplicate agent permission route policy");
@@ -666,7 +675,7 @@ pub fn build_workshop_surface() -> DeclaredRouter<AppState> {
         .methods([
             (
                 workshop_read_policy("/v1/sessions"),
-                get(crate::daemon_handlers::list_session_history),
+                get(crate::daemon::session_sidebar::list),
             ),
             (
                 workshop_mutation_policy(

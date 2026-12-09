@@ -12,7 +12,7 @@ use crate::pairing::store::{PairedDeviceRecord, PairingRole};
 #[cfg(feature = "full-daemon")]
 use crate::shared_mode::root_profile_id;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PrincipalKind {
     Anonymous,
     Continuation,
@@ -25,7 +25,7 @@ pub enum PrincipalKind {
     ExternalAgent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransportClass {
     Loopback,
     Direct,
@@ -286,6 +286,16 @@ impl RequestPrincipal {
 
     pub fn credential_id(&self) -> Option<&CredentialId> {
         self.credential_id.as_ref()
+    }
+
+    /// Pin a resumed owner turn to the profile selected at its original admission.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn for_originating_profile(mut self, owner: &str) -> Option<Self> {
+        if owner.trim().is_empty() || self.profile_id().is_some_and(|profile| profile != owner) {
+            return None;
+        }
+        self.profile_id = Some(owner.to_owned());
+        Some(self)
     }
 
     pub fn profile_id(&self) -> Option<&str> {

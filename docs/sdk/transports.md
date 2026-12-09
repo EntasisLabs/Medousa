@@ -25,6 +25,14 @@ Uses `reqwest` against `base_url` + path. `HttpTransport::new()` is suitable
 only for public `/health` or tests; protected routes require a paired bearer
 even when `base_url` is loopback. Mark authorization header values sensitive.
 
+For bounded binary downloads, `Transport::get_bytes(base_url, path, max_bytes)`
+uses the same authenticated client. `HttpTransport` rejects non-success status,
+oversized `Content-Length`, and streamed bodies exceeding `max_bytes` (including
+chunked responses). Other transports default to an explicit unsupported error;
+there is no unauthenticated direct-HTTP fallback. Native image previews request
+`/v1/media/{encoded_media_id}?session_id={encoded_session_id}` and decode off the
+UI thread. This API does not grant additional media access.
+
 ---
 
 ## `WorkshopTransport` (`medousa-sdk-iroh`)
@@ -132,3 +140,16 @@ Connection closure is recorded when discovered during reuse; snapshots do not
 actively probe peers. Tickets, URLs, headers, payloads, and peer-supplied close
 reasons are never recorded. This is an in-memory diagnostic history, not a
 durable work or delivery receipt.
+
+### Bounded JSON responses
+
+`Transport::post_json_bounded(base_url, path, body, max_bytes)` provides an
+object-safe authenticated POST for size-sensitive consumers such as native HTML
+artifact previews. Implementations must reject oversized responses while reading
+(including chunked responses); checking only `Content-Length` or limiting an
+already-parsed value is insufficient. The default implementation returns an
+unsupported-transport error, never falls back to unbounded `post_json`.
+`HttpTransport` uses its existing client/credentials, enforces the declared and
+streamed response limits, and parses JSON only after the bounded read succeeds.
+The limit is on wire JSON bytes; callers must separately admit decoded content
+size and identity. Existing unbounded JSON methods are unchanged.

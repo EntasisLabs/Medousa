@@ -722,17 +722,38 @@ async fn format_channel_session_history(mapping_key: &str, active_session_id: &s
     )
 }
 
+pub(crate) async fn workshop_runtime_config(
+    execution: &medousa_forge::execution::ForgeExecutionService,
+) -> anyhow::Result<session_mapping::IngestSessionRuntimeConfig> {
+    Ok(execution
+        .run(
+            medousa_forge::execution::ExecutionClass::StoreIo,
+            64 * 1024,
+            || {
+                let saved =
+                    crate::session::read_tui_defaults(&crate::session::tui_defaults_path())?;
+                Ok(session_mapping::IngestSessionRuntimeConfig::from_defaults(
+                    &saved,
+                ))
+            },
+        )
+        .await?)
+}
+
 pub async fn resolve_session_runtime_config(
     state: &AppState,
     session_id: &str,
-) -> session_mapping::IngestSessionRuntimeConfig {
-    state
+) -> anyhow::Result<session_mapping::IngestSessionRuntimeConfig> {
+    if let Some(config) = state
         .session_runtime_configs
         .read()
         .await
         .get(session_id)
         .cloned()
-        .unwrap_or_else(|| state.default_runtime_config.clone())
+    {
+        return Ok(config);
+    }
+    workshop_runtime_config(&state.forge_execution).await
 }
 
 async fn apply_session_model_config(
@@ -740,7 +761,9 @@ async fn apply_session_model_config(
     session_id: &str,
     args: Vec<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let current = resolve_session_runtime_config(state, session_id).await;
+    let current = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
     let request = RuntimeConfigCommandRequest {
         current_provider: current.draft_provider.clone(),
         current_model: current.draft_model.clone(),
@@ -766,7 +789,9 @@ async fn apply_session_depth_config(
     session_id: &str,
     mode: Option<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let current = resolve_session_runtime_config(state, session_id).await;
+    let current = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
     let request = RuntimeConfigCommandRequest {
         current_provider: current.draft_provider.clone(),
         current_model: current.draft_model.clone(),
@@ -1205,6 +1230,7 @@ pub async fn job_succeeded(runtime: &RuntimeComposition, job_id: &str) -> bool {
 }
 
 pub async fn maybe_resume_agent_turn_from_child_job(state: &AppState, child_job_id: &str) -> bool {
+    let _admission = crate::turn_continuation::RESUME_ADMISSION.lock().await;
     let store = crate::turn_continuation::turn_continuation_store();
     let Some(record) = store.get(child_job_id).await else {
         return false;
@@ -1325,11 +1351,22 @@ async fn spawn_continuation_agent_turn(
     };
     let session_id = crate::session_storage::SessionId::parse(&record.session_id)
         .map_err(|error| error.to_string())?;
+    let (principal, origin) = super::owner_turn::bind(
+        state,
+        crate::request_principal::RequestPrincipal::continuation(identity_user_id.clone()),
+        identity_user_id,
+        session_id.to_string(),
+        job_id.clone(),
+        Some(record.turn_correlation_id.clone()),
+        false,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let execution = crate::agent_runtime::execution_context::TurnExecutionContext::new(
         job_id.clone(),
         record.turn_correlation_id.clone(),
         session_id,
-        crate::request_principal::RequestPrincipal::continuation(identity_user_id),
+        principal,
         crate::agent_runtime::execution_context::ProviderRoute::new(
             record.provider.clone(),
             record.model.clone(),
@@ -1339,6 +1376,7 @@ async fn spawn_continuation_agent_turn(
         std::time::Instant::now() + std::time::Duration::from_secs(2 * 60 * 60),
         continuation_scope.clone(),
     )
+    .with_owner_request_turn(origin)
     .with_wake_source(medousa_types::wake::WakeSource::ProcessCompleted);
     let execution_lease = state
         .platform
@@ -1347,6 +1385,7 @@ async fn spawn_continuation_agent_turn(
         .admit(execution)
         .map_err(|error| error.to_string())?;
     let execution_context = execution_lease.context().clone();
+    crate::turn_continuation::register_live_resume(record.child_job_id.clone(), &execution_context);
 
     if let Some(target) = record
         .delivery_target
@@ -2221,7 +2260,9 @@ async fn start_ingest_ask_stream(
     manuscript_id: Option<String>,
     request: &IngestRequest,
 ) -> Result<IngestAskStream, (StatusCode, String)> {
-    let runtime_config = resolve_session_runtime_config(state, session_id).await;
+    let runtime_config = resolve_session_runtime_config(state, session_id)
+        .await
+        .map_err(internal_error)?;
 
     let now = Utc::now();
     let job_id_str = format!(

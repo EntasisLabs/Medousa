@@ -156,26 +156,7 @@ impl Snapshot {
                 "model wake scope or deadline is no longer admitted",
             ));
         }
-        let resources = unit
-            .scope
-            .resources
-            .iter()
-            .map(|reference| {
-                let record = self
-                    .resources
-                    .get(&reference_key(reference)?)
-                    .ok_or_else(|| invalid("wake scope resource missing"))?;
-                Ok((
-                    reference,
-                    record.revision,
-                    record.resolution,
-                    &record.native_revision,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if digest(&(unit.scope_revision, &unit.scope, resources))? != wake.scope_digest {
-            return Err(invalid("model wake resource versions changed"));
-        }
+        self.validate_scope(&unit.work_unit_id, &unit.scope, true)?;
         let mut pending = vec![unit.work_unit_id.clone()];
         let mut visited = std::collections::BTreeSet::new();
         while let Some(id) = pending.pop() {

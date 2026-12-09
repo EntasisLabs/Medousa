@@ -38,6 +38,9 @@ pub fn validate_references(context: &HostTurnContext) -> Result<(), String> {
             TurnResourceReference::VaultNote { root_id, path, .. } => {
                 identifier(root_id) && crate::vault::path::VaultPath::parse(path).is_ok()
             }
+            TurnResourceReference::FolderFile { folder_id, path } => {
+                identifier(folder_id) && crate::folders_handlers::valid_reference_path(path)
+            }
             TurnResourceReference::CodeProject { work_id, .. } => identifier(work_id),
             TurnResourceReference::CreativeSelection {
                 document_id,
@@ -83,6 +86,7 @@ pub fn bound_host_context(context: &HostTurnContext) -> HostTurnContext {
                         value
                     }),
                 },
+                reference @ TurnResourceReference::FolderFile { .. } => reference,
                 TurnResourceReference::CodeProject { work_id, title } => {
                     TurnResourceReference::CodeProject {
                         work_id,
@@ -145,6 +149,47 @@ pub fn bound_host_context(context: &HostTurnContext) -> HostTurnContext {
     bounded_context
 }
 
+/// Read resolved folder content only under the turn's authenticated principal.
+pub async fn resolve_folder_references(
+    context: &mut HostTurnContext,
+    principal: Option<&crate::request_principal::RequestPrincipal>,
+) {
+    use crate::request_principal::Capability;
+    use medousa_types::TurnResourceReference;
+    let refs = context
+        .references
+        .iter()
+        .filter_map(|reference| match reference {
+            TurnResourceReference::FolderFile { folder_id, path } => Some((folder_id, path)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if refs.is_empty() {
+        return;
+    }
+    // Client-provided text is never used as the resolved content of a folder reference.
+    context.document_excerpt = None;
+    if !principal.is_some_and(|p| p.capabilities().contains(Capability::ContentRead))
+        || validate_references(context).is_err()
+    {
+        return;
+    }
+    let mut snippets = Vec::new();
+    for (folder, path) in refs.into_iter().take(4) {
+        let snippet = match crate::folders_handlers::read_reference(folder.clone(), path.clone())
+            .await
+        {
+            Ok(content) => {
+                let snippet = &content[..content.floor_char_boundary(content.len().min(4096))];
+                serde_json::json!({"folder_id":folder,"path":path,"text":snippet,"truncated":snippet.len() < content.len()})
+            }
+            Err(_) => serde_json::json!({"folder_id":folder,"path":path,"unavailable":true}),
+        };
+        snippets.push(snippet);
+    }
+    context.document_excerpt = serde_json::to_string(&snippets).ok();
+}
+
 pub fn format_host_context_block(context: &HostTurnContext) -> String {
     use medousa_types::TurnResourceReference;
     let mut guidance = vec![
@@ -181,6 +226,13 @@ pub fn format_host_context_block(context: &HostTurnContext) -> String {
         )
     }) {
         guidance.push("For this design handoff to a bound Code project, inspect the repo, reuse its components and styling, run relevant checks, and verify the dev preview.");
+    }
+    if context
+        .references
+        .iter()
+        .any(|r| matches!(r, TurnResourceReference::FolderFile { .. }))
+    {
+        guidance.push("Folder references provide bounded saved-file text only. They grant no file or directory access, and cannot be used to edit files.");
     }
     let payload = serde_json::to_string(context).unwrap_or_else(|_| "{}".to_string());
     format!(

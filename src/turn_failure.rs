@@ -50,6 +50,26 @@ impl TurnFailure {
             return Self::unknown("(empty error)");
         }
 
+        if let Some(overflow) = context_overflow(&debug_message) {
+            let mut message =
+                "The selected model could not fit this turn in its context window.".to_string();
+            if let (Some(used), Some(budget)) = (overflow.estimated_tokens, overflow.input_budget) {
+                message.push_str(&format!(
+                    " Estimated input: {used} tokens. Available input: {budget} tokens."
+                ));
+            }
+            if let Some(target) = overflow.target.filter(|target| {
+                !target.is_empty()
+                    && target.len() <= 128
+                    && target
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":/_-.".contains(&b))
+            }) {
+                message.push_str(&format!(" Model: {target}."));
+            }
+            message.push_str(" Choose a larger-context model or reduce the input.");
+            return Self::validation(message, debug_message);
+        }
         let category = classify_category(&debug_message);
         Self {
             operator_message: operator_message_for(category, &debug_message),
@@ -94,6 +114,23 @@ impl TurnFailure {
     }
 }
 
+#[derive(Deserialize)]
+struct ContextOverflow {
+    kind: String,
+    target: Option<String>,
+    estimated_tokens: Option<u64>,
+    input_budget: Option<u64>,
+}
+
+fn context_overflow(raw: &str) -> Option<ContextOverflow> {
+    if !raw.contains("context_window_overflow") {
+        return None;
+    }
+    let json = &raw[raw.find('{')?..];
+    let value = ContextOverflow::deserialize(&mut serde_json::Deserializer::from_str(json)).ok()?;
+    (value.kind == "context_window_overflow").then_some(value)
+}
+
 pub fn is_error_turn_excluded_from_model_context(turn: &crate::session::ConversationTurn) -> bool {
     turn.answer_state.as_deref() == Some("error")
 }
@@ -126,6 +163,11 @@ fn has_http_status(text: &str, code: &str) -> bool {
 /// credentials, or provider response bodies. Local blockers take precedence over
 /// provider heuristics and must not trigger provider fallback or blind retries.
 pub(crate) fn runtime_blocker_message(raw: &str) -> Option<&'static str> {
+    if raw.contains("context_window_overflow: target=") || context_overflow(raw).is_some() {
+        return Some(
+            "The selected model could not fit this turn in its context window. Choose a larger-context model or reduce the input.",
+        );
+    }
     let text = raw.to_ascii_lowercase();
     if text.contains("cannot begin attempt") && text.contains("invalid transition") {
         if text.contains(" is accepted,") {
@@ -321,6 +363,18 @@ fn validation_operator_message(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_overflow_precedes_incidental_session_and_provider_errors() {
+        let raw = r#"port failure: {"kind":"context_window_overflow","report":{"session_id":"required","token":"private"},"estimated_tokens":106526,"input_budget":2880,"target":"medousa-local/gemma"}"#;
+        let failure = super::TurnFailure::from_debug(raw);
+        assert!(!failure.retryable);
+        for value in ["106526", "2880", "medousa-local/gemma"] {
+            assert!(failure.operator_message.contains(value));
+        }
+        assert!(!failure.operator_message.contains("private"));
+        assert!(super::runtime_blocker_message(raw).is_some());
+    }
+
     use super::*;
 
     #[test]

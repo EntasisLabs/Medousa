@@ -150,6 +150,46 @@ static AGENT_SESSIONS: once_cell::sync::Lazy<RwLock<AgentSessionRegistry>> =
 static ACP_CLIENT: once_cell::sync::Lazy<ExternalAcpClient> =
     once_cell::sync::Lazy::new(ExternalAcpClient::new);
 
+pub(super) struct SidebarAgent {
+    pub handle: String,
+    pub runtime: String,
+    pub activity: Option<medousa_types::SessionSidebarActivity>,
+    pub work: Option<WorkId>,
+}
+
+/// A retained adapter only runs while it has an in-flight prompt.
+pub(super) async fn sidebar_sessions() -> HashMap<String, SidebarAgent> {
+    use medousa_types::SessionSidebarActivity;
+    let pending = agent_permission_request_store().pending_handles();
+    let registry = AGENT_SESSIONS.read().await;
+    registry
+        .by_chat_session
+        .iter()
+        .filter_map(|(id, handle)| {
+            let agent = registry.by_agent_session.get(handle)?;
+            let activity = if pending.contains(&(handle.clone(), id.clone())) {
+                Some(SessionSidebarActivity::NeedsDecision)
+            } else if agent
+                .prompt_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Some(SessionSidebarActivity::Running)
+            } else {
+                None
+            };
+            Some((
+                id.clone(),
+                SidebarAgent {
+                    handle: handle.clone(),
+                    runtime: agent.runtime.clone(),
+                    activity,
+                    work: agent.forge_work_id.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Inspect exact assignment custody without discovering unrelated sessions or
 /// dispatching work. The coordinator authenticates the proposal before calling.
 pub(crate) async fn peer_execution_state(
@@ -834,6 +874,17 @@ async fn create_agent_session_service_with_contract(
         }
     }
 
+    crate::agent_mode_state::observe_runtime(
+        &state,
+        session_id.clone(),
+        crate::agent_mode_state::ObservedRuntime {
+            runtime: live.runtime.clone(),
+            mode: None,
+            work_id: live.forge_work_id.as_ref().map(ToString::to_string),
+        },
+    )
+    .await;
+
     let accepted_at_utc = Utc::now();
     let stream_url = format!("/v1/agents/sessions/{agent_session_id}/stream");
 
@@ -1169,7 +1220,10 @@ pub(crate) async fn cancel_live_agent_session(
 
     // Interrupt the Forge attempt (if bound) — stash the ACP *wire* session id
     // so a future session/resume can reattach instead of restarting.
-    if let Some(lease) = live.forge_lease.clone() {
+    let returned = terminal.0 == medousa_types::coordination::PeerAssignmentOutcome::Completed
+        && (live.peer_receipt.lock().await.is_some()
+            || live.delegated_work_id.lock().await.is_some());
+    if !returned && let Some(lease) = live.forge_lease.clone() {
         let forge = state.forge.clone();
         let wire = live
             .capabilities
@@ -1514,7 +1568,7 @@ fn prompt_with_forge_workspace_policy(prompt: String, attached_checkout: bool) -
         return prompt;
     }
     format!(
-        "{prompt}\n\n<medousa_workspace_policy>\nThis undertaking uses the principal's current checkout. Edit files in place; scoped staging and ordinary commits on the attached branch are allowed when requested by the principal. Inspect the diff and index first; preserve unrelated files and existing staged changes. Never use stage-all or commit-all to sweep in unrelated work. Do not switch branches, amend commits, reset, clean, stash, merge, rebase, cherry-pick, discard changes, mutate local branches or tags, push, or rewrite history. Read-only Git inspection and fetch are allowed. Medousa reconciles same-branch commits while preserving the original review baseline.\n</medousa_workspace_policy>"
+        "{prompt}\n\n<medousa_workspace_policy>\nThis assignment edits the current checkout in place. Inspect the working tree and index and preserve unrelated files and existing staged changes.\n</medousa_workspace_policy>"
     )
 }
 
@@ -2008,7 +2062,8 @@ async fn run_prompt_pump(
                 break;
             }
             AcpEvent::Done => {
-                // Done is *not* a seal — lease stays live; heartbeat only.
+                // Verify the workspace before accepting the result. Interactive sessions
+                // keep custody across prompts. Delegated sessions return it after persistence.
                 crate::daemon::acp_turn_persist::persist_assistant_if_needed(
                     &live.session_id,
                     &mut persist,
@@ -2029,6 +2084,24 @@ async fn run_prompt_pump(
                     persist.result_text(),
                 )
                 .await?;
+                if live.delegated_work_id.lock().await.is_some()
+                    && let Some(lease) = live.forge_lease.as_ref()
+                {
+                    if let Err(error) = admit_agent_lease(&state, lease, |forge, lease| {
+                        forge.return_attempt(lease, &medousa_forge::forge::Forge::system_actor())
+                    })
+                    .await
+                    {
+                        tracing::warn!(%error, agent_session_id = %live.agent_session_id, "completed worker lease pending reconciliation");
+                    } else {
+                        update_registry_forge(
+                            &live.agent_session_id,
+                            live.forge_work_id.clone(),
+                            None,
+                        )
+                        .await;
+                    }
+                }
                 publish_agent_event(
                     &entry,
                     &live.agent_session_id,
@@ -2694,10 +2767,7 @@ mod tests {
     fn attached_checkout_policy_is_explicit_and_isolated_prompts_stay_unchanged() {
         let prompt = prompt_with_forge_workspace_policy("Fix this".into(), true);
         assert!(prompt.starts_with("Fix this\n\n<medousa_workspace_policy>"));
-        assert!(prompt.contains("Do not switch branches, amend commits"));
-        assert!(prompt.contains("scoped staging and ordinary commits"));
-        assert!(prompt.contains("preserve unrelated files and existing staged changes"));
-        assert!(prompt.contains("preserving the original review baseline"));
+        assert!(prompt.contains("edits the current checkout in place"));
         assert!(prompt.ends_with("</medousa_workspace_policy>"));
         assert_eq!(
             prompt_with_forge_workspace_policy("Fix this".into(), false),

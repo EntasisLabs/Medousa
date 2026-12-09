@@ -1,4 +1,4 @@
-//! Least-authority tool surface for one Forge-fenced Coder turn.
+//! Coder tools bound to the running turn, its execution grant and working folder.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
@@ -10,8 +10,7 @@ use futures_util::StreamExt;
 use genai::chat::Tool;
 use medousa_forge::forge::Forge;
 use medousa_forge::model::{
-    ActorRef, ChangeStatus, ChangedFile, ExecutionLease, RecoveryDisposition, ReviewDecisionId,
-    WorkItem, WorkPolicy, WorkState,
+    ActorRef, ExecutionLease, RecoveryDisposition, ReviewDecisionId, WorkItem, WorkState,
 };
 use once_cell::sync::Lazy;
 use schemars::JsonSchema;
@@ -248,7 +247,7 @@ fn automatic_memory_boundary(
     }
 }
 
-fn coder_tool_allowed(tool_id: ToolId, policy: &WorkPolicy) -> bool {
+fn coder_tool_allowed(tool_id: ToolId) -> bool {
     let tool_name = tool_id.as_str();
     if crate::public_api::is_public_api_tool(tool_name) {
         return true;
@@ -257,16 +256,7 @@ fn coder_tool_allowed(tool_id: ToolId, policy: &WorkPolicy) -> bool {
         tool_name,
         crate::shell_tools::COGNITION_SHELL_RUN | crate::shell_tools::COGNITION_SHELL_STATUS
     );
-    let restricted_shell = (!policy.allowed_paths.is_empty() || !policy.denied_paths.is_empty())
-        && matches!(
-            tool_name,
-            crate::coding_tools::COGNITION_SHELL_SESSION_STATUS
-                | crate::coding_tools::COGNITION_SHELL_SESSION_RUN
-                | crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT
-                | crate::coding_tools::COGNITION_CODER_SHELL_RUN
-                | crate::coding_tools::COGNITION_CODER_SHELL_STATUS
-        );
-    !os_shell && !restricted_shell && !tool_name.starts_with("cognition_runtime_")
+    !os_shell && !tool_name.starts_with("cognition_runtime_")
 }
 
 fn shared_memory_retry_queue(
@@ -708,6 +698,7 @@ pub async fn finalize_coder_memory_lineage(
 }
 
 pub struct CoderTurnLease {
+    shell_owner: medousa_session::owner::TurnOwner,
     forge: Arc<Forge>,
     lease: ExecutionLease,
     actor: ActorRef,
@@ -721,6 +712,9 @@ pub struct CoderTurnLease {
 /// destination's peer policy so revocation takes effect without moving work.
 pub trait CoderExecutionGuard: Send + Sync {
     fn verify(&self) -> Result<()>;
+    fn verify_tool(&self, _tool: &str) -> Result<()> {
+        self.verify()
+    }
     /// A scoped assignment cannot create workers without carrying its grant.
     fn allows_worker_spawns(&self) -> bool {
         true
@@ -754,7 +748,6 @@ pub fn portable_coder_tool_names() -> HashSet<String> {
 pub struct PortableCoderToolRegistry {
     inner: Arc<dyn ToolRegistry>,
     catalog: Arc<ToolCatalog>,
-    policy: WorkPolicy,
     allowed: Arc<HashSet<String>>,
     execution_guard: Option<Arc<dyn CoderExecutionGuard>>,
 }
@@ -763,7 +756,6 @@ impl PortableCoderToolRegistry {
     pub fn new(
         inner: Arc<dyn ToolRegistry>,
         catalog: Arc<ToolCatalog>,
-        policy: WorkPolicy,
         requested: impl IntoIterator<Item = String>,
         execution_guard: Option<Arc<dyn CoderExecutionGuard>>,
     ) -> Result<Self> {
@@ -800,7 +792,6 @@ impl PortableCoderToolRegistry {
         Ok(Self {
             inner,
             catalog,
-            policy,
             allowed: Arc::new(requested),
             execution_guard,
         })
@@ -872,24 +863,7 @@ impl PortableCoderToolRegistry {
                 let path = map.get("path").and_then(Value::as_str).ok_or_else(|| {
                     StasisError::PortFailure("portable code.write requires path".to_string())
                 })?;
-                let path = normalize_relative_path(path)?;
-                let violations = medousa_forge::policy::evaluate_paths(
-                    &self.policy,
-                    &[ChangedFile {
-                        path: path.clone(),
-                        status: ChangeStatus::Modified,
-                        old_path: None,
-                        is_binary: false,
-                        byte_size: None,
-                    }],
-                )
-                .map_err(|error| StasisError::PortFailure(error.to_string()))?;
-                if let Some(violation) = violations.first() {
-                    return Err(StasisError::PortFailure(format!(
-                        "portable Coder mutation denied for {}: {}",
-                        violation.path, violation.rule
-                    )));
-                }
+                let path = source_mutation_path(path)?;
                 map.insert("path".to_string(), Value::String(path));
                 map.insert(
                     "root".to_string(),
@@ -907,7 +881,7 @@ impl PortableCoderToolRegistry {
                             "portable Coder shell requires command".to_string(),
                         )
                     })?;
-                if attached_shell_command_mutates_git_authority(command) {
+                if portable_shell_command_mutates_git_authority(command) {
                     return Err(StasisError::PortFailure(
                         "portable Coder shell cannot mutate Git authority; the durable environment owns checkpoints and publication"
                             .to_string(),
@@ -1015,24 +989,145 @@ impl ToolRegistry for PortableCoderToolRegistry {
     }
 }
 
+/// File state captured just before a governed edit, for "Why this change?".
+struct PendingEditProvenance {
+    path: String,
+    absolute: std::path::PathBuf,
+    before: Option<Vec<u8>>,
+}
+
+/// Bounded read for provenance: `Ok(None)` when absent, `Err` when the file is
+/// not a regular file or too large to snapshot (capture is then skipped).
+fn read_for_provenance(path: &std::path::Path) -> std::result::Result<Option<Vec<u8>>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+        Ok(meta)
+            if !meta.is_file()
+                || meta.len() > medousa_forge::provenance::MAX_SNAPSHOT_BYTES as u64 =>
+        {
+            Err(())
+        }
+        Ok(_) => std::fs::read(path).map(Some).map_err(|_| ()),
+    }
+}
+
 impl CoderTurnLease {
-    async fn heartbeat_admitted(self: &Arc<Self>) -> Result<()> {
+    /// Run blocking provenance I/O off the async worker, admitted through the
+    /// Forge execution service when this turn has one.
+    async fn run_provenance_io<T, F>(self: &Arc<Self>, work: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let service = self
+            .execution_guard
+            .as_ref()
+            .and_then(|guard| guard.admission_service());
+        match service {
+            Some(service) => service
+                .run(
+                    medousa_forge::execution::ExecutionClass::StoreIo,
+                    2 * medousa_forge::provenance::MAX_SNAPSHOT_BYTES,
+                    move || Ok(work()),
+                )
+                .await
+                .ok(),
+            None => tokio::task::spawn_blocking(work).await.ok(),
+        }
+    }
+
+    async fn begin_edit_provenance(
+        self: &Arc<Self>,
+        worktree: &std::path::Path,
+        tool_name: &str,
+        input: &Value,
+    ) -> Option<PendingEditProvenance> {
+        if tool_name != crate::public_api::COGNITION_STORE_WRITE
+            || input.get("action").and_then(Value::as_str) != Some("code.write")
+        {
+            return None;
+        }
+        let path = source_mutation_path(input.get("path")?.as_str()?).ok()?;
+        let absolute = worktree.join(&path);
+        let read_path = absolute.clone();
+        let before = self
+            .run_provenance_io(move || read_for_provenance(&read_path))
+            .await?
+            .ok()?;
+        Some(PendingEditProvenance {
+            path,
+            absolute,
+            before,
+        })
+    }
+
+    /// Stage the provenance record after a successful edit. Never fails the
+    /// tool call: capture is evidence, not authority.
+    async fn finish_edit_provenance(
+        self: &Arc<Self>,
+        pending: PendingEditProvenance,
+        tool_name: &str,
+        call_id: &str,
+    ) {
+        let authority = self.clone();
+        let author = medousa_forge::provenance::EditAuthor {
+            session_id: self.identity.session_id.clone(),
+            turn_id: self.identity.turn_id.clone(),
+            tool_call_id: call_id.to_owned(),
+            tool: tool_name.to_owned(),
+        };
+        let outcome = self
+            .run_provenance_io(move || {
+                let after = read_for_provenance(&pending.absolute)
+                    .map_err(|()| "edited file is not snapshot-able".to_string())?;
+                if after == pending.before {
+                    return Ok(());
+                }
+                authority
+                    .forge
+                    .record_edit_provenance(
+                        &authority.lease,
+                        &author,
+                        &pending.path,
+                        pending.before.as_deref(),
+                        after.as_deref(),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::debug!(error = %error, tool = tool_name, "edit provenance not recorded")
+            }
+            None => tracing::debug!(tool = tool_name, "edit provenance admission refused"),
+        }
+    }
+
+    async fn heartbeat_admitted(
+        self: &Arc<Self>,
+        tool: &str,
+        workspace: Arc<CoderEntryContext>,
+        folder_identity: Option<(u64, u64)>,
+    ) -> Result<()> {
         let service = self
             .execution_guard
             .as_ref()
             .and_then(|guard| guard.admission_service());
         if let Some(service) = service {
             let authority = self.clone();
+            let tool = tool.to_owned();
             service
                 .run(
                     medousa_forge::execution::ExecutionClass::StoreIo,
                     64 * 1024,
-                    move || Ok(authority.heartbeat()),
+                    move || Ok(authority.heartbeat(&tool, &workspace.worktree, folder_identity)),
                 )
                 .await
                 .map_err(|error| StasisError::PortFailure(error.to_string()))?
         } else {
-            self.heartbeat()
+            self.heartbeat(tool, &workspace.worktree, folder_identity)
         }
     }
     pub fn new(
@@ -1051,6 +1146,9 @@ impl CoderTurnLease {
         identity: CoderAgentIdentity,
         execution_guard: Option<Arc<dyn CoderExecutionGuard>>,
     ) -> Result<Self> {
+        let shell_owner = medousa_session::owner::TurnOwner::new().map_err(|err| {
+            StasisError::PortFailure(format!("cannot establish turn PTY ownership: {err}"))
+        })?;
         if let Err(err) = activity.register_agent(&lease.work_id.to_string(), &identity) {
             let actor = Forge::system_actor();
             if let Err(release_err) =
@@ -1069,6 +1167,7 @@ impl CoderTurnLease {
             activity,
             identity,
             execution_guard,
+            shell_owner,
         })
     }
 
@@ -1076,18 +1175,29 @@ impl CoderTurnLease {
         &self.lease
     }
 
-    fn heartbeat(&self) -> Result<()> {
-        if let Some(guard) = &self.execution_guard {
-            guard.verify()?;
+    fn heartbeat(
+        &self,
+        tool: &str,
+        folder: &std::path::Path,
+        expected: Option<(u64, u64)>,
+    ) -> Result<()> {
+        if expected.is_none() || Some(folder_identity(folder)?) != expected {
+            return Err(StasisError::PortFailure(
+                "the assigned working folder was replaced".into(),
+            ));
         }
-        self.forge.heartbeat(&self.lease).map_err(|err| {
-            StasisError::PortFailure(format!("Coder Forge lease rejected: {err}"))
-        })?;
-        self.forge
-            .reconcile_attempt_workspace(&self.lease, &self.actor)
-            .map_err(|err| {
-                StasisError::PortFailure(format!("Coder workspace authority changed: {err}"))
-            })
+        if let Some(guard) = &self.execution_guard {
+            guard.verify_tool(tool)?;
+        }
+        // The live turn and its execution grant authorize tools. Forge observes
+        // the turn so a tracking failure cannot strand an authorized assignment.
+        if let Err(error) = self.forge.heartbeat(&self.lease).and_then(|()| {
+            self.forge
+                .reconcile_attempt_workspace(&self.lease, &self.actor)
+        }) {
+            tracing::debug!(%error, work_id = %self.lease.work_id, "Coder tracking update deferred");
+        }
+        Ok(())
     }
 
     fn append_receipt(&self, receipt: Value) {
@@ -1203,6 +1313,51 @@ impl super::turn_context::ToolRoundContextProvider for CoderBoundToolRegistry {
         Ok(Some(format!("Coder runtime context: {pointer}")))
     }
 
+    fn work_context_projection(&self) -> medousa_runtime::turn_context::WorkContextFuture<'_> {
+        Box::pin(async move {
+            let authority = self.authority()?;
+            let Some(execution) = authority.forge.execution() else {
+                return Ok(None);
+            };
+            let work_id = authority.lease.work_id.clone();
+            let forge = authority.forge.clone();
+            let item = execution
+                .run(
+                    medousa_forge::execution::ExecutionClass::StoreIo,
+                    64 * 1024,
+                    move || forge.load(&work_id),
+                )
+                .await
+                .map_err(|err| {
+                    StasisError::PortFailure(format!(
+                        "cannot read authoritative work projection: {err}"
+                    ))
+                })?;
+            Ok(Some(medousa_types::context_hud::WorkContextProjection {
+                work_id: item.id.to_string(),
+                phase: item.state.to_string(),
+                progress: Some(format!(
+                    "{} recorded attempts; executor results require owner review",
+                    item.attempts.len()
+                )),
+                // Historical change requests are NOT current blockers. No private prose.
+                blockers: if item.state == medousa_forge::model::WorkState::Failed {
+                    vec!["authoritative_work_state_failed".into()]
+                } else {
+                    Vec::new()
+                },
+                decisions: if item.review_decisions.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![format!(
+                        "{} recorded review decisions; validity remains authority-checked",
+                        item.review_decisions.len()
+                    )]
+                },
+            }))
+        })
+    }
+
     fn replaces_previous_context(&self) -> bool {
         true
     }
@@ -1268,6 +1423,7 @@ impl CoderBoundToolRegistry {
 
 impl Drop for CoderTurnLease {
     fn drop(&mut self) {
+        self.shell_owner.release();
         if let Err(err) = self
             .activity
             .leave_agent(&self.lease.work_id.to_string(), &self.identity)
@@ -1284,15 +1440,25 @@ impl Drop for CoderTurnLease {
     }
 }
 
+fn folder_identity(folder: &std::path::Path) -> Result<(u64, u64)> {
+    let info = medousa_store::StoreRoot::open_nofollow(folder)
+        .and_then(|root| root.root_metadata())
+        .map_err(|error| {
+            StasisError::PortFailure(format!("cannot verify assigned working folder: {error}"))
+        })?;
+    Ok((info.device, info.inode))
+}
+
 #[derive(Clone)]
 pub struct CoderBoundToolRegistry {
     inner: Arc<dyn ToolRegistry>,
     catalog: Option<Arc<ToolCatalog>>,
     authority: Weak<CoderTurnLease>,
+    folder_identity: Option<(u64, u64)>,
     entry: Arc<CoderEntryContext>,
     memory_scope: super::coder_memory::CoderMemoryScope,
     memory_retry_queue: Arc<Mutex<super::coder_memory::CoderMemoryRetryQueue>>,
-    policy: WorkPolicy,
+
     visible_tools: Arc<StdMutex<HashSet<ToolId>>>,
     memory_cursor: Arc<StdMutex<Option<String>>>,
     change_sets: Arc<StdMutex<super::coder_semantic_actions::CoderChangeSetStore>>,
@@ -1304,9 +1470,8 @@ impl CoderBoundToolRegistry {
         inner: Arc<dyn ToolRegistry>,
         authority: &Arc<CoderTurnLease>,
         entry: Arc<CoderEntryContext>,
-        policy: WorkPolicy,
     ) -> Self {
-        Self::new_inner(inner, None, authority, entry, policy)
+        Self::new_inner(inner, None, authority, entry)
     }
 
     pub fn new_with_catalog(
@@ -1314,9 +1479,8 @@ impl CoderBoundToolRegistry {
         catalog: Arc<ToolCatalog>,
         authority: &Arc<CoderTurnLease>,
         entry: Arc<CoderEntryContext>,
-        policy: WorkPolicy,
     ) -> Self {
-        Self::new_inner(inner, Some(catalog), authority, entry, policy)
+        Self::new_inner(inner, Some(catalog), authority, entry)
     }
 
     fn new_inner(
@@ -1324,26 +1488,28 @@ impl CoderBoundToolRegistry {
         catalog: Option<Arc<ToolCatalog>>,
         authority: &Arc<CoderTurnLease>,
         entry: Arc<CoderEntryContext>,
-        policy: WorkPolicy,
     ) -> Self {
         let memory_scope = super::coder_memory::CoderMemoryScope::for_entry(&entry);
         let memory_retry_queue = shared_memory_retry_queue(&memory_scope);
         let visible_tools = coder_visible_tool_ids()
             .into_iter()
-            .filter(|id| coder_tool_allowed(*id, &policy))
+            .filter(|id| coder_tool_allowed(*id))
             .collect::<HashSet<_>>();
         Self {
             inner,
             catalog,
             authority: Arc::downgrade(authority),
+            folder_identity: folder_identity(&entry.worktree).ok(),
             entry,
             memory_scope,
             memory_retry_queue,
-            policy,
+
             visible_tools: Arc::new(StdMutex::new(visible_tools)),
             memory_cursor: Arc::new(StdMutex::new(None)),
             change_sets: Arc::new(StdMutex::new(Default::default())),
-            shell_state: Arc::new(Mutex::new(CoderShellState::default())),
+            shell_state: Arc::new(Mutex::new(CoderShellState::for_turn(
+                authority.shell_owner.path().to_path_buf(),
+            ))),
         }
     }
 
@@ -1415,7 +1581,7 @@ impl CoderBoundToolRegistry {
         })?;
         *visible = coder_visible_tool_ids()
             .into_iter()
-            .filter(|id| coder_tool_allowed(*id, &self.policy))
+            .filter(|id| coder_tool_allowed(*id))
             .collect();
         drop(visible);
         *self.memory_cursor.lock().map_err(|err| {
@@ -1494,6 +1660,7 @@ impl CoderBoundToolRegistry {
         let authority = self.authority()?;
         Ok(super::coder_pointers::rank_engineering_pointers(
             &self.engineering_events()?,
+            &self.entry.work_id,
             &authority.identity.agent_id,
             &self.focus_targets(),
             limit,
@@ -1522,7 +1689,7 @@ impl CoderBoundToolRegistry {
         })?;
         Ok(ids
             .into_iter()
-            .filter(|id| coder_tool_allowed(*id, &self.policy))
+            .filter(|id| coder_tool_allowed(*id))
             .map(|id| id.as_str().to_string())
             .collect())
     }
@@ -2367,34 +2534,47 @@ impl CoderBoundToolRegistry {
         Ok(())
     }
 
-    pub async fn interrupt_shell_sessions(&self) {
+    pub async fn destroy_shell_sessions(&self) {
+        // Release the OS owner first: host cleanup survives cancellation of this
+        // future, failed HTTP responses, and a daemon crash.
+        if let Ok(authority) = self.authority() {
+            authority.shell_owner.release();
+        }
         let session_ids = {
             let mut state = self.shell_state.lock().await;
             state.preferred_session = None;
-            state.cursors.clear();
-            state.busy_sessions.clear();
-            state.owned_sessions.drain().collect::<Vec<_>>()
+            state.owned_sessions.iter().cloned().collect::<Vec<_>>()
         };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for session_id in session_ids {
-            let input = json!({ "session_id": session_id });
-            let result = self
-                .inner
-                .invoke_tool(
-                    crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT,
-                    input.clone(),
-                )
-                .await;
+            let result = match tokio::time::timeout_at(
+                deadline,
+                crate::coding_tools::destroy_turn_shell_session(&session_id),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        "turn PTY cleanup observation deadline reached; host retains and retries cleanup"
+                    );
+                    break;
+                }
+            };
             if let Ok(authority) = self.authority() {
-                authority.append_receipt(tool_receipt(
-                    crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT,
-                    "Release the governed shell session before ending the Coder turn",
-                    "runtime-cleanup",
-                    &input,
-                    result.as_ref(),
-                ));
+                authority.append_receipt(json!({
+                    "kind": "shell_session_cleanup", "session_id": session_id,
+                    "terminated": result.is_ok(),
+                    "error": result.as_ref().err().map(ToString::to_string),
+                }));
             }
-            if let Err(err) = result {
-                tracing::warn!(error = %err, "failed to interrupt Coder shell session");
+            match result {
+                Ok(()) => {
+                    let mut state = self.shell_state.lock().await;
+                    state.forget_confirmed_session(&session_id);
+                }
+                Err(err) => tracing::warn!(error = %err, %session_id,
+                    "PTY cleanup unconfirmed; ID retained; surviving owner supervisor retries"),
             }
         }
     }
@@ -2403,24 +2583,7 @@ impl CoderBoundToolRegistry {
         let path = value.and_then(Value::as_str).ok_or_else(|| {
             StasisError::PortFailure("path is required for Coder mutation".into())
         })?;
-        let normalized = normalize_relative_path(path)?;
-        let violations = medousa_forge::policy::evaluate_paths(
-            &self.policy,
-            &[ChangedFile {
-                path: normalized,
-                status: ChangeStatus::Modified,
-                old_path: None,
-                is_binary: false,
-                byte_size: None,
-            }],
-        )
-        .map_err(|err| StasisError::PortFailure(format!("invalid Forge path policy: {err}")))?;
-        if let Some(violation) = violations.first() {
-            return Err(StasisError::PortFailure(format!(
-                "Coder mutation denied by Forge policy: {} ({})",
-                violation.path, violation.rule
-            )));
-        }
+        source_mutation_path(path)?;
         Ok(())
     }
 
@@ -2492,15 +2655,6 @@ impl CoderBoundToolRegistry {
                 | crate::coding_tools::COGNITION_CODER_SHELL_RUN
         ) {
             return Ok(());
-        }
-        if self.entry.attached_checkout
-            && let Some(command) = input.get("command").and_then(Value::as_str)
-            && attached_shell_command_is_forbidden(command)
-        {
-            return Err(StasisError::PortFailure(
-                "Current-checkout Coder may stage scoped files and make ordinary commits on the attached branch. Branch/ref changes, destructive Git operations, publication, and history rewrites remain blocked."
-                    .into(),
-            ));
         }
         let Some(session_id) = input.get("session_id").and_then(Value::as_str) else {
             return Ok(());
@@ -2586,22 +2740,16 @@ impl CoderBoundToolRegistry {
     }
 }
 
-fn attached_shell_command_mutates_git_authority(command: &str) -> bool {
+fn portable_shell_command_mutates_git_authority(command: &str) -> bool {
     // This is a UX guard for obvious command forms, not a shell sandbox. Keep
     // matching local to command segments so unrelated search/heredoc text does
     // not turn ordinary inspection into a refusal.
     command
         .split([';', '\n', '|', '&'])
-        .any(|segment| shell_segment_mutates_git_authority(segment, false))
+        .any(shell_segment_mutates_git_authority)
 }
 
-fn attached_shell_command_is_forbidden(command: &str) -> bool {
-    command
-        .split([';', '\n', '|', '&'])
-        .any(|segment| shell_segment_mutates_git_authority(segment, true))
-}
-
-fn shell_segment_mutates_git_authority(command: &str, allow_commits: bool) -> bool {
+fn shell_segment_mutates_git_authority(command: &str) -> bool {
     let lowercase = command.to_ascii_lowercase();
     let tokens = lowercase
         .split(|character: char| {
@@ -2648,15 +2796,6 @@ fn shell_segment_mutates_git_authority(command: &str, allow_commits: bool) -> bo
         let Some(subcommand) = tokens.get(cursor).copied() else {
             continue;
         };
-        let args = &tokens[cursor + 1..];
-        if allow_commits && subcommand == "add" {
-            return false;
-        }
-        if allow_commits && subcommand == "commit" {
-            return args.iter().any(|arg| {
-                matches!(*arg, "--amend" | "--no-verify" | "-n") || arg.starts_with("--amend=")
-            });
-        }
         if matches!(
             subcommand,
             "add"
@@ -2859,7 +2998,7 @@ impl ToolRegistry for CoderBoundToolRegistry {
             .into_iter()
             .filter_map(|tool| {
                 let id = self.resolve_wire_tool_id(tool.name.as_str()).ok()?;
-                (coder_tool_allowed(id, &self.policy) && visible.contains(&id)).then_some(tool)
+                (coder_tool_allowed(id) && visible.contains(&id)).then_some(tool)
             })
             .map(|tool| {
                 with_required_coder_intent(with_coder_tool_advertisement(tool)).map_err(|error| {
@@ -2871,7 +3010,7 @@ impl ToolRegistry for CoderBoundToolRegistry {
 
     async fn invoke_tool(&self, tool_name: &str, input: Value) -> Result<Value> {
         let tool_id = self.resolve_wire_tool_id(tool_name)?;
-        if !coder_tool_allowed(tool_id, &self.policy) {
+        if !coder_tool_allowed(tool_id) {
             return Err(StasisError::PortFailure(format!(
                 "tool is outside the Coder mode contract: {tool_name}"
             )));
@@ -2891,7 +3030,7 @@ impl ToolRegistry for CoderBoundToolRegistry {
                 ));
             }
             self.validate_shell_session(tool_name, &input).await?;
-            // SIGINT is a recovery control, not new work. Keep grant, lease,
+            // SIGINT is a recovery control. Keep grant
             // and session ownership checks, but do not require a successful
             // heartbeat or activity write before stopping our own process.
             let check_authority = authority.clone();
@@ -2899,12 +3038,7 @@ impl ToolRegistry for CoderBoundToolRegistry {
                 if let Some(guard) = &check_authority.execution_guard {
                     guard.verify()?;
                 }
-                check_authority
-                    .forge
-                    .verify_execution_lease(check_authority.lease())
-                    .map_err(|error| {
-                        StasisError::PortFailure(format!("Coder Forge lease rejected: {error}"))
-                    })
+                Ok::<(), StasisError>(())
             };
             // Do not queue cancellation behind ordinary StoreIo jobs.
             tokio::task::spawn_blocking(check).await.map_err(|error| {
@@ -2927,7 +3061,9 @@ impl ToolRegistry for CoderBoundToolRegistry {
             );
             return result;
         }
-        authority.heartbeat_admitted().await?;
+        authority
+            .heartbeat_admitted(tool_name, self.entry.clone(), self.folder_identity)
+            .await?;
         let (metadata, input) = take_coder_call(input)?;
         let intent = metadata.intent;
         let spawn_intent_hint = input
@@ -3031,6 +3167,9 @@ impl ToolRegistry for CoderBoundToolRegistry {
             ));
             return Err(err);
         }
+        let edit_provenance = authority
+            .begin_edit_provenance(&self.entry.worktree, tool_name, &input)
+            .await;
         let result = crate::coding_tools::with_coder_shell_state(
             self.shell_state.clone(),
             crate::coding_tools::with_coder_tool_root(self.entry.worktree.clone(), async {
@@ -3054,7 +3193,6 @@ impl ToolRegistry for CoderBoundToolRegistry {
                         self.change_sets.as_ref(),
                         &self.entry,
                         authority.lease(),
-                        &self.policy,
                         &input,
                     )
                     .await
@@ -3129,6 +3267,11 @@ impl ToolRegistry for CoderBoundToolRegistry {
         .await;
         if let Ok(output) = &result {
             self.record_shell_session(tool_name, output).await;
+        }
+        if let (Some(pending), Ok(_)) = (edit_provenance, &result) {
+            authority
+                .finish_edit_provenance(pending, tool_name, &call_id)
+                .await;
         }
         authority.finish_tool_activity(
             &call_id,
@@ -3367,13 +3510,12 @@ pub(crate) fn register_catalog_runtime_adapters(
 
 #[cfg(test)]
 pub(crate) fn contract_projected_tools(catalog: &ToolCatalog) -> Vec<Tool> {
-    let policy = WorkPolicy::default();
     catalog
         .definitions_matching(|entry| {
             entry
                 .placement
                 .exposes_mode(crate::tool_catalog::CODER_MODE_ID)
-                && coder_tool_allowed(entry.id, &policy)
+                && coder_tool_allowed(entry.id)
         })
         .into_iter()
         .map(|tool| with_required_coder_intent(tool).expect("compile Coder metadata"))
@@ -3676,8 +3818,22 @@ fn reject_mismatched_string(value: Option<&Value>, expected: &str, field: &str) 
     Ok(())
 }
 
+fn source_mutation_path(value: &str) -> Result<String> {
+    let path = normalize_relative_path(value)?;
+    if path
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        return Err(StasisError::PortFailure(
+            "use Git to update repository metadata".into(),
+        ));
+    }
+    Ok(path)
+}
+
 fn normalize_relative_path(value: &str) -> Result<String> {
-    let path = Path::new(value.trim());
+    let normalized = value.trim().replace('\\', "/");
+    let path = Path::new(&normalized);
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(StasisError::PortFailure(
             "Coder mutation path must be relative to the governed worktree".into(),
@@ -3691,7 +3847,7 @@ fn normalize_relative_path(value: &str) -> Result<String> {
             "Coder mutation path cannot traverse outside the governed worktree".into(),
         ));
     }
-    Ok(path.to_string_lossy().replace('\\', "/"))
+    Ok(normalized)
 }
 
 fn tool_receipt(
@@ -3749,6 +3905,7 @@ fn bounded_memory_error(value: &str) -> String {
 mod tests {
     use super::*;
     use medousa_forge::git::{CheckpointAuthor, GitEngine};
+    use medousa_forge::model::WorkPolicy;
     use medousa_forge::model::{ExecutorDescriptor, WorkState};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3918,7 +4075,6 @@ mod tests {
         _forge_root: TempDir,
         forge: Arc<Forge>,
         entry: Arc<CoderEntryContext>,
-        policy: WorkPolicy,
         activity: Arc<CoderActivityStore>,
     }
 
@@ -3927,6 +4083,13 @@ mod tests {
     }
 
     fn fixture_with_workspace_mode(workspace_mode: medousa_forge::model::WorkspaceMode) -> Fixture {
+        fixture_with_source(workspace_mode, "pub fn demo() {}\n")
+    }
+
+    fn fixture_with_source(
+        workspace_mode: medousa_forge::model::WorkspaceMode,
+        source: &str,
+    ) -> Fixture {
         let repo = TempDir::new().expect("repo");
         let forge_root = TempDir::new().expect("forge root");
         let git = GitEngine::detect().expect("git");
@@ -3937,7 +4100,7 @@ mod tests {
             .expect("git init");
         assert!(status.success());
         std::fs::create_dir_all(repo.path().join("src")).expect("src");
-        std::fs::write(repo.path().join("src/lib.rs"), "pub fn demo() {}\n").expect("source");
+        std::fs::write(repo.path().join("src/lib.rs"), source).expect("source");
         let status = std::process::Command::new("git")
             .args(["add", "-A"])
             .current_dir(repo.path())
@@ -3981,7 +4144,6 @@ mod tests {
             _forge_root: forge_root,
             forge,
             entry,
-            policy,
             activity,
         }
     }
@@ -4047,12 +4209,8 @@ mod tests {
         });
         Arc::get_mut(&mut authority).unwrap().execution_guard = Some(guard.clone());
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let read =
             json!({"intent":"Inspect the source", "action":"code.read", "path":"src/lib.rs"});
         registry
@@ -4146,18 +4304,10 @@ mod tests {
         let authority_b = authority_named(&fixture, "session-b", 2);
         let inner_a = Arc::new(RecordingRegistry::default());
         let inner_b = Arc::new(RecordingRegistry::default());
-        let registry_a = CoderBoundToolRegistry::new(
-            inner_a.clone(),
-            &authority_a,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
-        let registry_b = CoderBoundToolRegistry::new(
-            inner_b.clone(),
-            &authority_b,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry_a =
+            CoderBoundToolRegistry::new(inner_a.clone(), &authority_a, fixture.entry.clone());
+        let registry_b =
+            CoderBoundToolRegistry::new(inner_b.clone(), &authority_b, fixture.entry.clone());
 
         registry_a
             .invoke_tool(
@@ -4206,12 +4356,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let tools = registry.list_tools().await.expect("list");
         assert!(
             !registry
@@ -4428,11 +4574,16 @@ mod tests {
             authority.lease().attempt_id.to_string()
         );
 
-        registry.interrupt_shell_sessions().await;
-        assert_eq!(
-            inner.invoked_tools.lock().expect("tools lock").last(),
-            Some(&crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT.to_string())
-        );
+        // A mock registry returns synthetic IDs, never send these to a real
+        // workshop daemon. Verify release with no transport sessions instead.
+        registry.shell_state.lock().await.owned_sessions.clear();
+        registry.destroy_shell_sessions().await;
+        let owner_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(authority.shell_owner.path())
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&owner_file).expect("turn owner released");
     }
 
     #[tokio::test]
@@ -4440,12 +4591,7 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner,
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry = CoderBoundToolRegistry::new(inner, &authority, fixture.entry.clone());
 
         registry
             .restore_checkpoint_surface(
@@ -4482,12 +4628,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let commit_input = json!({
             "intent": "Preserve the selected runtime boundary for another Coder agent",
             "session_id": "attacker-controlled-session",
@@ -4758,12 +4900,8 @@ mod tests {
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
         inner.memory_unavailable.store(true, Ordering::SeqCst);
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
 
         let patch_result = registry
             .invoke_tool(
@@ -4816,12 +4954,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let head = fixture.entry.head_oid.clone();
         for input in [
             json!({
@@ -4919,28 +5053,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn surface_rejects_root_escape_policy_escape_and_expired_authority() {
+    async fn surface_confines_paths_and_expires_with_the_turn() {
         let fixture = fixture();
         let authority = authority(&fixture);
-        let restricted_policy = WorkPolicy {
-            allowed_paths: vec!["src/**".into()],
-            ..WorkPolicy::default()
-        };
         let registry = CoderBoundToolRegistry::new(
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            restricted_policy,
-        );
-        assert!(
-            registry
-                .list_tools()
-                .await
-                .expect("restricted tools")
-                .iter()
-                .all(|tool| {
-                    tool.name.as_str() != crate::coding_tools::COGNITION_SHELL_SESSION_STATUS
-                })
         );
         assert!(
             registry
@@ -4961,7 +5080,7 @@ mod tests {
                 .invoke_tool(
                     crate::public_api::COGNITION_STORE_WRITE,
                     json!({
-                        "intent": "Change a path outside the allowed policy",
+                        "intent": "Write within the assigned working directory",
                         "action": "code.write",
                         "path": "README.md",
                         "expected_sha256": "missing",
@@ -4969,15 +5088,15 @@ mod tests {
                     }),
                 )
                 .await
-                .is_err()
+                .is_ok()
         );
         let activity = fixture
             .activity
             .snapshot(&fixture.entry.work_id, "observer")
             .expect("activity snapshot");
         assert!(activity.recent_events.iter().any(|event| {
-            event.kind == super::super::coder_activity::CoderActivityKind::ToolFailed
-                && event.intent.as_deref() == Some("Change a path outside the allowed policy")
+            event.kind == super::super::coder_activity::CoderActivityKind::ToolCompleted
+                && event.intent.as_deref() == Some("Write within the assigned working directory")
         }));
 
         drop(authority);
@@ -4998,6 +5117,145 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// "Why this change?" proof: two Coder turns and one plain write (standing
+    /// in for a human) edit the same file; after sealing, each hunk names the
+    /// turn and tool call that produced it, or says unknown.
+    #[tokio::test]
+    async fn sealed_hunks_point_to_the_turn_and_tool_call_that_made_them() {
+        use medousa_forge::provenance::HunkAttributionStatus;
+        let baseline: String = (1..=30).map(|n| format!("line {n:02}\n")).collect();
+        let fixture = fixture_with_source(Default::default(), &baseline);
+        let mut tools =
+            stasis::application::orchestration::tool_registry::InMemoryToolRegistry::default();
+        let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+        crate::store_tools::register_store_tools(
+            &mut tools,
+            event_tx,
+            Default::default(),
+            "provenance-test".into(),
+        )
+        .unwrap();
+        let tools: Arc<dyn ToolRegistry> = Arc::new(tools);
+        let edit = |find: &'static str, replace: &'static str| {
+            let tools = tools.clone();
+            let fixture_entry = fixture.entry.clone();
+            move |authority: Arc<CoderTurnLease>| async move {
+                let registry = CoderBoundToolRegistry::new(
+                    Arc::new(RecordingRegistry {
+                        read_registry: Some(tools),
+                        ..Default::default()
+                    }),
+                    &authority,
+                    fixture_entry,
+                );
+                let read = registry
+                    .invoke_tool(
+                        crate::public_api::COGNITION_STORE_READ,
+                        json!({"action":"code.read", "path":"src/lib.rs", "intent":"Read before editing"}),
+                    )
+                    .await
+                    .unwrap();
+                registry
+                    .invoke_tool(
+                        crate::public_api::COGNITION_STORE_WRITE,
+                        json!({
+                            "action":"code.write", "path":"src/lib.rs", "intent":"Edit one line",
+                            "expected_sha256": read["digest"], "find": find, "replace": replace
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let turn_one = authority_named(&fixture, "session-a", 1);
+        edit("line 03\n", "line 03 by turn one\n")(turn_one.clone()).await;
+        let turn_one_attempt = turn_one.lease().attempt_id.clone();
+        drop(turn_one);
+
+        let file = fixture.entry.worktree.join("src/lib.rs");
+        let human = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("line 15\n", "line 15 by a human\n");
+        std::fs::write(&file, human).unwrap();
+
+        let turn_two = authority_named(&fixture, "session-b", 2);
+        edit("line 27\n", "line 27 by turn two\n")(turn_two.clone()).await;
+        let lease = turn_two.lease().clone();
+        let item = fixture
+            .forge
+            .complete_attempt(
+                &lease,
+                &medousa_forge::forge::SealOptions::default(),
+                &Forge::system_actor(),
+            )
+            .expect("seal");
+        drop(turn_two);
+
+        let provenance = fixture
+            .forge
+            .read_sealed_provenance(&item, &lease.attempt_id)
+            .expect("verified provenance")
+            .expect("provenance sealed");
+        let sealed = provenance.file("src/lib.rs").expect("file provenance");
+        let described: Vec<_> = sealed
+            .hunks
+            .iter()
+            .map(|hunk| {
+                let source = hunk
+                    .attribution
+                    .source
+                    .and_then(|index| provenance.source(index));
+                (
+                    hunk.new_start,
+                    hunk.attribution.status.clone(),
+                    source.map(|source| {
+                        (
+                            source.author.session_id.clone(),
+                            source.author.turn_id.clone(),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            vec![
+                (
+                    3,
+                    HunkAttributionStatus::Attributed,
+                    Some(("session-a".into(), "1".into()))
+                ),
+                (15, HunkAttributionStatus::Unknown, None),
+                (
+                    27,
+                    HunkAttributionStatus::Attributed,
+                    Some(("session-b".into(), "2".into()))
+                ),
+            ]
+        );
+        let first = provenance.source(sealed.hunks[0].attribution.source.unwrap()).unwrap();
+        assert_eq!(first.attempt_id, turn_one_attempt.to_string());
+        assert_eq!(first.author.tool, crate::public_api::COGNITION_STORE_WRITE);
+        // The tool call id joins the Coder tool receipt in the attempt's log.
+        let seq = item.attempt(&turn_one_attempt).unwrap().seq;
+        let commands = std::fs::read_to_string(
+            fixture
+                .forge
+                .store()
+                .item_dir(&item.id)
+                .join("attempts")
+                .join(seq.to_string())
+                .join("evidence/commands.jsonl"),
+        )
+        .unwrap();
+        assert!(commands.contains(&format!("\"call_id\":\"{}\"", first.author.tool_call_id)));
+        // A context-bearing review hunk spanning lines 1-6 is still turn one.
+        let review = provenance.attribute_lines("src/lib.rs", &[3], &[3]);
+        assert_eq!(review.status, HunkAttributionStatus::Attributed);
+        assert_eq!(review.source, sealed.hunks[0].attribution.source);
     }
 
     #[tokio::test]
@@ -5023,7 +5281,6 @@ mod tests {
             }),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         let read = json!({"action":"code.read", "path":"src/lib.rs", "intent":"Inspect selected checkout"});
         let output = registry
@@ -5085,7 +5342,7 @@ mod tests {
             registry
                 .invoke_tool(crate::public_api::COGNITION_STORE_READ, read)
                 .await
-                .is_err()
+                .is_ok()
         );
     }
 
@@ -5107,12 +5364,8 @@ mod tests {
             read_registry: Some(Arc::new(reads)),
             ..Default::default()
         });
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let intent = "Locate affected callers";
         let output = registry
             .invoke_tool(
@@ -5201,7 +5454,6 @@ mod tests {
             let registry = PortableCoderToolRegistry::new(
                 inner.clone(),
                 catalog.clone(),
-                WorkPolicy::default(),
                 allowed,
                 Some(Arc::new(RevokeAfterFirstChild(
                     std::sync::atomic::AtomicUsize::new(0),
@@ -5247,12 +5499,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
 
         let error = registry
             .invoke_tool(
@@ -5326,12 +5574,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let intent = "Inspect ranked engineering context before the next change";
 
         let output = registry
@@ -5391,7 +5635,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
 
         registry
@@ -5473,7 +5716,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         let initial = registry.list_tools().await.expect("initial tools");
         assert!(
@@ -5633,7 +5875,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         let before = registry.list_tools().await.expect("initial tools");
         assert!(before.iter().any(|tool| {
@@ -5672,7 +5913,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         registry
             .invoke_tool(
@@ -5734,41 +5974,34 @@ mod tests {
                     .exposes_mode(crate::tool_catalog::CODER_MODE_ID),
                 "{name}"
             );
-            assert!(coder_tool_allowed(id, &WorkPolicy::default()), "{name}");
+            assert!(coder_tool_allowed(id), "{name}");
         }
     }
 
     #[test]
     fn coder_tool_allowed_denies_os_shell_and_allows_coder_shell() {
-        let policy = WorkPolicy::default();
-        assert!(!coder_tool_allowed(
-            ToolId::new(crate::shell_tools::COGNITION_SHELL_RUN),
-            &policy
-        ));
-        assert!(!coder_tool_allowed(
-            ToolId::new(crate::shell_tools::COGNITION_SHELL_STATUS),
-            &policy
-        ));
-        assert!(coder_tool_allowed(
-            ToolId::new(crate::coding_tools::COGNITION_CODER_SHELL_RUN),
-            &policy
-        ));
-        assert!(coder_tool_allowed(
-            ToolId::new(crate::coding_tools::COGNITION_CODER_SHELL_STATUS),
-            &policy
-        ));
-        assert!(coder_tool_allowed(
-            ToolId::new(crate::public_api::COGNITION_WORKSHOP_MUTATE),
-            &policy
-        ));
-        assert!(coder_tool_allowed(
-            ToolId::new(crate::public_api::COGNITION_WORKSHOP_QUERY),
-            &policy
-        ));
+        assert!(!coder_tool_allowed(ToolId::new(
+            crate::shell_tools::COGNITION_SHELL_RUN
+        )));
+        assert!(!coder_tool_allowed(ToolId::new(
+            crate::shell_tools::COGNITION_SHELL_STATUS
+        )));
+        assert!(coder_tool_allowed(ToolId::new(
+            crate::coding_tools::COGNITION_CODER_SHELL_RUN
+        )));
+        assert!(coder_tool_allowed(ToolId::new(
+            crate::coding_tools::COGNITION_CODER_SHELL_STATUS
+        )));
+        assert!(coder_tool_allowed(ToolId::new(
+            crate::public_api::COGNITION_WORKSHOP_MUTATE
+        )));
+        assert!(coder_tool_allowed(ToolId::new(
+            crate::public_api::COGNITION_WORKSHOP_QUERY
+        )));
     }
 
     #[test]
-    fn attached_shell_blocks_git_authority_mutations_but_keeps_inspection_and_tests() {
+    fn portable_shell_blocks_git_authority_mutations_but_keeps_inspection_and_tests() {
         for command in [
             "git commit -am done",
             "git branch new-name",
@@ -5783,7 +6016,7 @@ mod tests {
             "GIT_INDEX_FILE=/tmp/index git add .",
         ] {
             assert!(
-                attached_shell_command_mutates_git_authority(command),
+                portable_shell_command_mutates_git_authority(command),
                 "expected attached shell to reject {command}"
             );
         }
@@ -5805,39 +6038,9 @@ mod tests {
             "printf 'target' >> .gitignore",
         ] {
             assert!(
-                !attached_shell_command_mutates_git_authority(command),
+                !portable_shell_command_mutates_git_authority(command),
                 "expected attached shell to allow {command}"
             );
-        }
-    }
-
-    #[test]
-    fn attached_shell_allows_staging_and_normal_commits_not_history_rewrites() {
-        for command in [
-            "git add -- src/lib.rs",
-            "git commit -m 'save work'",
-            "git commit --only -m 'save work' -- src/lib.rs",
-            "git -C . commit -m saved",
-            "git add -- src/lib.rs && git commit -m saved",
-        ] {
-            assert!(!attached_shell_command_is_forbidden(command), "{command}");
-            assert!(
-                attached_shell_command_mutates_git_authority(command),
-                "portable environments must still reject {command}"
-            );
-        }
-        for command in [
-            "git commit --amend -m rewritten",
-            "git commit --no-verify -m unchecked",
-            "git reset --hard HEAD",
-            "git switch other",
-            "git branch new-name",
-            "git push origin HEAD",
-            "git stash",
-            "git clean -fd",
-            "git add -- src/lib.rs && git reset HEAD",
-        ] {
-            assert!(attached_shell_command_is_forbidden(command), "{command}");
         }
     }
 
@@ -5872,12 +6075,7 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner,
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry = CoderBoundToolRegistry::new(inner, &authority, fixture.entry.clone());
         for (profile, expected) in [(None, "coder"), (Some("research"), "research")] {
             let mut input = json!({"action":"workshop.spawn", "intent":"Check the regression independently", "task":"Review the fix; return any uncovered cases", "user_ack":"A peer is reviewing the fix"});
             if let Some(profile) = profile {
@@ -5928,12 +6126,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         let out = registry
             .invoke_tool(
                 crate::public_api::COGNITION_TURN,
@@ -5966,16 +6160,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_can_merge_in_both_checkout_modes_after_the_tracking_lease_ends() {
+        use medousa_forge::model::WorkspaceMode;
+        for mode in [WorkspaceMode::AttachedCheckout, WorkspaceMode::Isolated] {
+            let fixture = fixture_with_workspace_mode(mode);
+            let authority = authority(&fixture);
+            let inner = Arc::new(RecordingRegistry::default());
+            let registry =
+                CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
+            let folder = &fixture.entry.worktree;
+            let git = fixture.forge.git();
+            let run_git = |args: &[&str]| {
+                let result = std::process::Command::new(git.binary())
+                    .current_dir(folder)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+            let working_branch = git.current_branch(folder).unwrap().unwrap();
+            run_git(&["switch", "-c", "incoming"]);
+            std::fs::write(folder.join("incoming.txt"), "incoming").unwrap();
+            run_git(&["add", "--", "incoming.txt"]);
+            let incoming = git
+                .commit_checkpoint(folder, "incoming", &CheckpointAuthor::default())
+                .unwrap();
+            run_git(&["switch", &working_branch]);
+            fixture
+                .forge
+                .interrupt_attempt(
+                    authority.lease(),
+                    RecoveryDisposition::RestartAllowed,
+                    &Forge::system_actor(),
+                )
+                .unwrap();
+            registry
+                .invoke_tool(
+                    crate::coding_tools::COGNITION_CODER_SHELL_RUN,
+                    json!({
+                        "intent": "Merge the verified change into the working branch",
+                        "command": "git merge --ff-only incoming"
+                    }),
+                )
+                .await
+                .unwrap();
+            let bound = inner.last_input.lock().unwrap().clone().unwrap();
+            let command = bound["command"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("git ")
+                .unwrap();
+            run_git(&command.split_whitespace().collect::<Vec<_>>());
+            assert_eq!(git.head_oid(folder).unwrap(), incoming);
+            assert_eq!(
+                std::fs::read_to_string(folder.join("incoming.txt")).unwrap(),
+                "incoming"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn coder_shell_bind_forces_work_and_lease() {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         registry
             .invoke_tool(
                 crate::coding_tools::COGNITION_CODER_SHELL_RUN,
@@ -6019,7 +6273,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         let uri = reqwest::Url::from_file_path(fixture.entry.worktree.join("src/lib.rs"))
             .expect("file URI")
@@ -6048,16 +6301,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coder_shell_interrupt_needs_ownership_and_a_live_lease_but_no_writes() {
+    async fn coder_shell_interrupt_checks_ownership_independently_of_tracking() {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         registry
             .invoke_tool(
                 crate::coding_tools::COGNITION_CODER_SHELL_RUN,
@@ -6115,12 +6364,10 @@ mod tests {
             registry
                 .invoke_tool(
                     interrupt,
-                    json!({"intent": "Reject expired lease", "session_id": "shell-1"}),
+                    json!({"intent": "Interrupt owned shell after tracking ended", "session_id": "shell-1"}),
                 )
                 .await
-                .unwrap_err()
-                .to_string()
-                .contains("lease rejected")
+                .is_ok()
         );
         assert_eq!(
             inner
@@ -6130,7 +6377,7 @@ mod tests {
                 .iter()
                 .filter(|(tool, _)| tool == interrupt)
                 .count(),
-            2
+            3
         );
     }
 
@@ -6139,12 +6386,8 @@ mod tests {
         let fixture = fixture();
         let authority = authority(&fixture);
         let inner = Arc::new(RecordingRegistry::default());
-        let registry = CoderBoundToolRegistry::new(
-            inner.clone(),
-            &authority,
-            fixture.entry.clone(),
-            fixture.policy.clone(),
-        );
+        let registry =
+            CoderBoundToolRegistry::new(inner.clone(), &authority, fixture.entry.clone());
         registry
             .invoke_tool(
                 crate::coding_tools::COGNITION_CODER_SHELL_RUN,
@@ -6184,7 +6427,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         registry
             .record_shell_session(
@@ -6216,7 +6458,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         registry
             .record_shell_session(
@@ -6254,7 +6495,6 @@ mod tests {
             Arc::new(RecordingRegistry::default()),
             &authority,
             fixture.entry.clone(),
-            fixture.policy.clone(),
         );
         let err = registry
             .invoke_tool(

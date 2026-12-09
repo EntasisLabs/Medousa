@@ -240,6 +240,18 @@ pub enum DaemonOperation {
     CreateProjectsGet,
     #[serde(rename = "create.projects.post")]
     CreateProjectsPost,
+    #[serde(rename = "data.agent_grant.post")]
+    DataAgentGrantPost,
+    #[serde(rename = "data.cancel.post")]
+    DataCancelPost,
+    #[serde(rename = "data.connections.by_id.delete")]
+    DataConnectionsByIdDelete,
+    #[serde(rename = "data.connections.get")]
+    DataConnectionsGet,
+    #[serde(rename = "data.connections.post")]
+    DataConnectionsPost,
+    #[serde(rename = "data.run.post")]
+    DataRunPost,
     #[serde(rename = "deliver.outbox.post")]
     DeliverOutboxPost,
     #[serde(rename = "deliver.poll.by_job_id.get")]
@@ -308,6 +320,32 @@ pub enum DaemonOperation {
     FeedsGet,
     #[serde(rename = "feeds.stream.get")]
     FeedsStreamGet,
+    #[serde(rename = "folders.browse.get")]
+    FoldersBrowseGet,
+    #[serde(rename = "folders.by_id.delete")]
+    FoldersByIdDelete,
+    #[serde(rename = "folders.by_id.file.delete")]
+    FoldersByIdFileDelete,
+    #[serde(rename = "folders.by_id.file.get")]
+    FoldersByIdFileGet,
+    #[serde(rename = "folders.by_id.file.patch")]
+    FoldersByIdFilePatch,
+    #[serde(rename = "folders.by_id.file.post")]
+    FoldersByIdFilePost,
+    #[serde(rename = "folders.by_id.file.put")]
+    FoldersByIdFilePut,
+    #[serde(rename = "folders.by_id.index.get")]
+    FoldersByIdIndexGet,
+    #[serde(rename = "folders.by_id.search.get")]
+    FoldersByIdSearchGet,
+    #[serde(rename = "folders.by_id.stream.get")]
+    FoldersByIdStreamGet,
+    #[serde(rename = "folders.by_id.tree.get")]
+    FoldersByIdTreeGet,
+    #[serde(rename = "folders.get")]
+    FoldersGet,
+    #[serde(rename = "folders.post")]
+    FoldersPost,
     #[serde(rename = "forge.evidence.by_evidence_id.commands.get")]
     ForgeEvidenceByEvidenceIdCommandsGet,
     #[serde(rename = "forge.evidence.by_evidence_id.patch.get")]
@@ -712,6 +750,8 @@ pub enum DaemonOperation {
     PairByPairingIdPolicyPut,
     #[serde(rename = "pair.code.get")]
     PairCodeGet,
+    #[serde(rename = "pair.discover.get")]
+    PairDiscoverGet,
     #[serde(rename = "pair.heartbeat.get")]
     PairHeartbeatGet,
     #[serde(rename = "pair.heartbeat.post")]
@@ -736,14 +776,32 @@ pub enum DaemonOperation {
     PeerMessagesPost,
     #[serde(rename = "peer.messages.unread_count.get")]
     PeerMessagesUnreadCountGet,
+    #[serde(rename = "peers.attachment.post")]
+    PeersAttachmentPost,
     #[serde(rename = "peers.by_device_id.execution_policy.get")]
     PeersByDeviceIdExecutionPolicyGet,
     #[serde(rename = "peers.by_device_id.execution_policy.put")]
     PeersByDeviceIdExecutionPolicyPut,
+    #[serde(rename = "peers.connections.get")]
+    PeersConnectionsGet,
     #[serde(rename = "peers.execution_policies.get")]
     PeersExecutionPoliciesGet,
     #[serde(rename = "peers.execution_policy_audit.get")]
     PeersExecutionPolicyAuditGet,
+    #[serde(rename = "peers.forget.post")]
+    PeersForgetPost,
+    #[serde(rename = "peers.pair.post")]
+    PeersPairPost,
+    #[serde(rename = "peers.policy.post")]
+    PeersPolicyPost,
+    #[serde(rename = "peers.read.post")]
+    PeersReadPost,
+    #[serde(rename = "peers.send.post")]
+    PeersSendPost,
+    #[serde(rename = "peers.share.post")]
+    PeersSharePost,
+    #[serde(rename = "peers.snapshot.get")]
+    PeersSnapshotGet,
     #[serde(rename = "prompt_stashes.by_stash_id.delete")]
     PromptStashesByStashIdDelete,
     #[serde(rename = "prompt_stashes.get")]
@@ -948,6 +1006,8 @@ pub enum DaemonOperation {
     VaultGitStatusGet,
     #[serde(rename = "vault.git.worktrees.get")]
     VaultGitWorktreesGet,
+    #[serde(rename = "vault.move.post")]
+    VaultMovePost,
     #[serde(rename = "vault.notes.by_note_path.delete")]
     VaultNotesByNotePathDelete,
     #[serde(rename = "vault.notes.by_note_path.get")]
@@ -1169,6 +1229,12 @@ impl DaemonOperation {
             Self::CreateProjectsByIdTransactionsPost => "create.projects.by_id.transactions.post",
             Self::CreateProjectsGet => "create.projects.get",
             Self::CreateProjectsPost => "create.projects.post",
+            Self::DataAgentGrantPost => "data.agent_grant.post",
+            Self::DataCancelPost => "data.cancel.post",
+            Self::DataConnectionsByIdDelete => "data.connections.by_id.delete",
+            Self::DataConnectionsGet => "data.connections.get",
+            Self::DataConnectionsPost => "data.connections.post",
+            Self::DataRunPost => "data.run.post",
             Self::DeliverOutboxPost => "deliver.outbox.post",
             Self::DeliverPollByJobIdGet => "deliver.poll.by_job_id.get",
             Self::DeliveryStatusGet => "delivery.status.get",
@@ -1203,6 +1269,19 @@ impl DaemonOperation {
             Self::FeedsByFeedIdTailGet => "feeds.by_feed_id.tail.get",
             Self::FeedsGet => "feeds.get",
             Self::FeedsStreamGet => "feeds.stream.get",
+            Self::FoldersBrowseGet => "folders.browse.get",
+            Self::FoldersByIdDelete => "folders.by_id.delete",
+            Self::FoldersByIdFileDelete => "folders.by_id.file.delete",
+            Self::FoldersByIdFileGet => "folders.by_id.file.get",
+            Self::FoldersByIdFilePatch => "folders.by_id.file.patch",
+            Self::FoldersByIdFilePost => "folders.by_id.file.post",
+            Self::FoldersByIdFilePut => "folders.by_id.file.put",
+            Self::FoldersByIdIndexGet => "folders.by_id.index.get",
+            Self::FoldersByIdSearchGet => "folders.by_id.search.get",
+            Self::FoldersByIdStreamGet => "folders.by_id.stream.get",
+            Self::FoldersByIdTreeGet => "folders.by_id.tree.get",
+            Self::FoldersGet => "folders.get",
+            Self::FoldersPost => "folders.post",
             Self::ForgeEvidenceByEvidenceIdCommandsGet => "forge.evidence.by_evidence_id.commands.get",
             Self::ForgeEvidenceByEvidenceIdPatchGet => "forge.evidence.by_evidence_id.patch.get",
             Self::ForgeEvidenceByEvidenceIdReceiptsGet => "forge.evidence.by_evidence_id.receipts.get",
@@ -1405,6 +1484,7 @@ impl DaemonOperation {
             Self::PairByPairingIdDelete => "pair.by_pairing_id.delete",
             Self::PairByPairingIdPolicyPut => "pair.by_pairing_id.policy.put",
             Self::PairCodeGet => "pair.code.get",
+            Self::PairDiscoverGet => "pair.discover.get",
             Self::PairHeartbeatGet => "pair.heartbeat.get",
             Self::PairHeartbeatPost => "pair.heartbeat.post",
             Self::PairInitPost => "pair.init.post",
@@ -1417,10 +1497,19 @@ impl DaemonOperation {
             Self::PeerMessagesGet => "peer.messages.get",
             Self::PeerMessagesPost => "peer.messages.post",
             Self::PeerMessagesUnreadCountGet => "peer.messages.unread_count.get",
+            Self::PeersAttachmentPost => "peers.attachment.post",
             Self::PeersByDeviceIdExecutionPolicyGet => "peers.by_device_id.execution_policy.get",
             Self::PeersByDeviceIdExecutionPolicyPut => "peers.by_device_id.execution_policy.put",
+            Self::PeersConnectionsGet => "peers.connections.get",
             Self::PeersExecutionPoliciesGet => "peers.execution_policies.get",
             Self::PeersExecutionPolicyAuditGet => "peers.execution_policy_audit.get",
+            Self::PeersForgetPost => "peers.forget.post",
+            Self::PeersPairPost => "peers.pair.post",
+            Self::PeersPolicyPost => "peers.policy.post",
+            Self::PeersReadPost => "peers.read.post",
+            Self::PeersSendPost => "peers.send.post",
+            Self::PeersSharePost => "peers.share.post",
+            Self::PeersSnapshotGet => "peers.snapshot.get",
             Self::PromptStashesByStashIdDelete => "prompt_stashes.by_stash_id.delete",
             Self::PromptStashesGet => "prompt_stashes.get",
             Self::PromptStashesPost => "prompt_stashes.post",
@@ -1523,6 +1612,7 @@ impl DaemonOperation {
             Self::VaultGitRestorePost => "vault.git.restore.post",
             Self::VaultGitStatusGet => "vault.git.status.get",
             Self::VaultGitWorktreesGet => "vault.git.worktrees.get",
+            Self::VaultMovePost => "vault.move.post",
             Self::VaultNotesByNotePathDelete => "vault.notes.by_note_path.delete",
             Self::VaultNotesByNotePathGet => "vault.notes.by_note_path.get",
             Self::VaultNotesByNotePathPut => "vault.notes.by_note_path.put",

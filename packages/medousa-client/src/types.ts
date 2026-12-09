@@ -92,7 +92,16 @@ export interface CapabilityListResponse {
   [key: string]: unknown;
 }
 
+export type { SessionSidebar, SessionSidebarActivity } from "./generated/daemon_api.js";
+
+export interface SessionListOptions extends ClientRequestOptions {
+  includeSidebar?: boolean;
+  q?: string;
+  cursor?: string;
+}
+
 export interface SessionSummary {
+  sidebar?: import("./generated/daemon_api.js").SessionSidebar | null;
   id?: string;
   session_id?: string;
   display_name?: string | null;
