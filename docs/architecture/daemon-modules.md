@@ -18,9 +18,8 @@ within an invocation, even when more than one binary is selected.
 
 The platform owns its best-effort headless event drain; process recovery,
 scheduler/task shutdown, durable turn ordering and store drains remain owned by
-the existing launcher/services. Grapheme data still transitively needs Polars
-formatting and Crossterm 0.29; this is not a claim that no terminal-related crate
-remains. See the [slice report and capability accounting](../reviews/daemon-ownership-and-dependencies-2026-11-12.md).
+the existing launcher/services. The [daemon dependency check](../../scripts/ci/check-daemon-dependencies.py)
+verifies the shipped daemon profiles and the extended Grapheme capabilities.
 
 ## Daemon HTTP modules
 

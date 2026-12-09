@@ -52,6 +52,18 @@ history.txt
 ~/
 architecture/investigations/**/daemon-corpus.json
 architecture/investigations/**/*-corpus.json
+
+# Local build verification and agent review artifacts
+/.build-target/
+/.verification/
+/*.log
+/.cursor/debug-*.log
+.nvimlog
+*.profraw
+/.final-*-review.diff
+/docs/reviews/
+/docs/plans/
+
 *.p8
 *.p12
 *.pem
