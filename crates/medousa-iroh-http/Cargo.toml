@@ -8,7 +8,7 @@ description = "HTTP/1.1 over Iroh QUIC — shared client for engine and mobile"
 [dependencies]
 anyhow = "1"
 httparse = "1"
-iroh = "1.0"
+iroh = "1.6"
 iroh-tickets = "1.0"
 tokio = { version = "1", features = ["sync", "time"] }
 url = "2.5"
