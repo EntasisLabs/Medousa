@@ -45,13 +45,9 @@ impl CoordinationStore {
         active_sessions: &std::collections::HashSet<String>,
     ) -> Result<Vec<ExternalPeerAssignmentReceipt>> {
         let mut matches = Vec::new();
-        for entry in self
-            .root
-            .list_root_utf8()?
-            .into_iter()
-            .filter(|e| e.name.starts_with("r1-"))
-        {
-            let path = StorePath::parse(&entry.name)?;
+        for name in self.record_names(&["r1-"])? {
+            let name = name?;
+            let path = StorePath::parse(&name)?;
             let candidate: ExternalPeerAssignmentReceipt = self.read(&path)?;
             let b = &candidate.binding;
             if candidate.outcome == PeerAssignmentOutcome::Completed
@@ -69,20 +65,13 @@ impl CoordinationStore {
         channel: &CoordinationChannelRef,
         event_id: &str,
     ) -> Result<OwnerEvent> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("peer event lookup scan budget exhausted");
-        }
-        for entry in entries {
-            if !entry.name.starts_with("r1-") {
-                continue;
-            }
-            let receipt: ExternalPeerAssignmentReceipt = match self
-                .read(&StorePath::parse(&entry.name)?)
+        for name in self.record_names(&["r1-"])? {
+            let name = name?;
+            let receipt: ExternalPeerAssignmentReceipt = match self.read(&StorePath::parse(&name)?)
             {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned peer receipt during event lookup");
+                    tracing::warn!(record = %name, %error, "skipping poisoned peer receipt during event lookup");
                     continue;
                 }
             };
@@ -123,82 +112,6 @@ impl CoordinationStore {
             },
             limits: OwnerContinuationLimits::default(),
         })
-    }
-
-    pub fn pending_local_owner_events(
-        &self,
-        authority: &medousa_types::AuthorityId,
-        runtime_id: &str,
-        limit: usize,
-        after_event_id: Option<&str>,
-    ) -> Result<Vec<OwnerEvent>> {
-        if !(1..=256).contains(&limit) {
-            bail!("invalid recovery limit");
-        }
-        let mut page = std::collections::BTreeMap::new();
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("coordination recovery scan budget exhausted");
-        }
-        for entry in entries {
-            if !entry.name.starts_with("r1-") {
-                continue;
-            }
-            let receipt: ExternalPeerAssignmentReceipt = match self
-                .read(&StorePath::parse(&entry.name)?)
-            {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned peer receipt during bounded owner recovery scan");
-                    continue;
-                }
-            };
-            let binding = &receipt.binding;
-            if binding.channel.authority_id != *authority
-                || binding.target.authority_id != *authority
-                || binding.execution_session.authority_id != *authority
-                || binding.target.execution_runtime_id != runtime_id
-            {
-                continue;
-            }
-            let event = match (|| -> Result<Option<OwnerEvent>> {
-                if self.receipt(&binding.channel, &binding.assignment_id)? != receipt {
-                    bail!("recovery receipt identity mismatch");
-                }
-                self.validate_receipt_binding(&receipt)?;
-                if self.owner_ack(&receipt)?.is_some() {
-                    return Ok(None);
-                }
-                let event = self.peer_owner_event(&receipt)?;
-                if self.owner_event_blocked(&event)?.is_some()
-                    || self.owner_event_ack(&event)?.is_some()
-                {
-                    return Ok(None);
-                }
-                Ok(Some(event))
-            })() {
-                Ok(Some(event)) => event,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping invalid peer receipt during bounded owner recovery scan");
-                    continue;
-                }
-            };
-            let key = super::owner_inbox::owner_event_cursor_key(&event);
-            if after_event_id.is_none_or(|after| key.as_str() > after) {
-                page.insert(key, event);
-                if page.len() > 256 {
-                    page.pop_last();
-                }
-            }
-        }
-        for event in self.pending_local_owner_event_records(authority, 256, after_event_id)? {
-            page.insert(super::owner_inbox::owner_event_cursor_key(&event), event);
-        }
-        while page.len() > limit {
-            page.pop_last();
-        }
-        Ok(page.into_values().collect())
     }
 
     pub fn begin_owner_event_intake(
@@ -248,22 +161,15 @@ impl CoordinationStore {
         if !(1..=256).contains(&limit) {
             bail!("invalid recovery limit");
         }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("coordination recovery scan budget exhausted");
-        }
         // Keep only the earliest page in memory, not every result in the inbox.
         let mut pending = std::collections::BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("r1-") {
-                continue;
-            }
-            let receipt: ExternalPeerAssignmentReceipt = match self
-                .read(&StorePath::parse(&entry.name)?)
+        for name in self.record_names(&["r1-"])? {
+            let name = name?;
+            let receipt: ExternalPeerAssignmentReceipt = match self.read(&StorePath::parse(&name)?)
             {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned peer receipt during bounded acknowledgment recovery scan");
+                    tracing::warn!(record = %name, %error, "skipping poisoned peer receipt during bounded acknowledgment recovery scan");
                     continue;
                 }
             };
@@ -309,10 +215,9 @@ impl CoordinationStore {
         self.validate_receipt_binding(receipt)?;
         let binding = &receipt.binding;
         // Expired/revoked dispatch approval must not discard completion evidence.
-        let created = self.create(
-            &object_path(&binding.channel, "receipt", &binding.assignment_id)?,
-            receipt,
-        )?;
+        let path = object_path(&binding.channel, "receipt", &binding.assignment_id)?;
+        self.index_owner_source(&self.peer_owner_event(receipt)?, &path)?;
+        let created = self.create(&path, receipt)?;
         self.project_external_receipt(receipt)?;
         Ok(created)
     }
@@ -427,16 +332,9 @@ impl CoordinationStore {
         session: &medousa_types::SessionRef,
         turn_id: &str,
     ) -> Result<ExternalPeerAssignmentRequest> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("owner wake lookup budget exhausted");
-        }
-        for entry in entries {
-            if !entry.name.starts_with("r1-") {
-                continue;
-            }
-            let receipt: ExternalPeerAssignmentReceipt =
-                self.read(&StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["r1-"])? {
+            let name = name?;
+            let receipt: ExternalPeerAssignmentReceipt = self.read(&StorePath::parse(&name)?)?;
             for attempt in 0..MAX_INTAKE_ATTEMPTS {
                 if turn_id != format!("{}-owner-{attempt}", receipt.receipt_id) {
                     continue;
@@ -704,17 +602,10 @@ impl CoordinationStore {
         if !(1..=256).contains(&limit) {
             bail!("invalid pending intake limit");
         }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("coordination scan budget exhausted");
-        }
         let mut pending = Vec::new();
-        for entry in entries {
-            if !entry.name.starts_with("r1-") {
-                continue;
-            }
-            let receipt: ExternalPeerAssignmentReceipt =
-                self.read(&StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["r1-"])? {
+            let name = name?;
+            let receipt: ExternalPeerAssignmentReceipt = self.read(&StorePath::parse(&name)?)?;
             if receipt.binding.channel != *channel {
                 continue;
             }

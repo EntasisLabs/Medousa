@@ -47,13 +47,9 @@ impl CoordinationStore {
         sessions: &std::collections::HashSet<String>,
     ) -> Result<Vec<SidebarAssignment>> {
         let mut rows = Vec::new();
-        for entry in self
-            .root
-            .list_root_utf8()?
-            .into_iter()
-            .filter(|e| e.name.starts_with("p1-"))
-        {
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["p1-"])? {
+            let name = name?;
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
             if index.owner != owner
                 || &index.owner_session.authority_id != authority
                 || &index.channel.authority_id != authority
@@ -61,7 +57,7 @@ impl CoordinationStore {
                 continue;
             }
             if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                != entry.name
+                != name
             {
                 bail!("proposal index identity mismatch");
             }
@@ -144,15 +140,9 @@ impl CoordinationStore {
         proposal_id: &str,
         source_only: bool,
     ) -> Result<Option<PeerProposalReviewRecord>> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("proposal inbox scan budget exhausted");
-        }
-        for entry in entries {
-            if !entry.name.starts_with("p1-") {
-                continue;
-            }
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["p1-"])? {
+            let name = name?;
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
             if index.owner != owner || index.proposal_id != proposal_id {
                 continue;
             }
@@ -162,7 +152,7 @@ impl CoordinationStore {
                     .contains(&session.session_id)
             {
                 if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                    != entry.name
+                    != name
                 {
                     bail!("proposal index identity mismatch");
                 }
@@ -302,16 +292,10 @@ impl CoordinationStore {
         session: &medousa_types::SessionRef,
         after: Option<&str>,
     ) -> Result<Vec<PeerProposalReviewRecord>> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("proposal inbox scan budget exhausted");
-        }
         let mut page = std::collections::BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("p1-") {
-                continue;
-            }
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["p1-"])? {
+            let name = name?;
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
             if index.owner != owner
                 || index.owner_session != *session
                 || after.is_some_and(|id| index.proposal_id.as_str() <= id)
@@ -319,7 +303,7 @@ impl CoordinationStore {
                 continue;
             }
             if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                != entry.name
+                != name
             {
                 bail!("proposal index identity mismatch");
             }
@@ -379,21 +363,15 @@ impl CoordinationStore {
         source_session_id: &medousa_types::SessionId,
         after: Option<&str>,
     ) -> Result<Vec<PeerProposalReviewRecord>> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("proposal inbox scan budget exhausted");
-        }
         let mut page = std::collections::BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("p1-") {
-                continue;
-            }
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["p1-"])? {
+            let name = name?;
+            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
             if index.owner != owner || after.is_some_and(|id| index.proposal_id.as_str() <= id) {
                 continue;
             }
             if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                != entry.name
+                != name
             {
                 bail!("proposal index identity mismatch");
             }

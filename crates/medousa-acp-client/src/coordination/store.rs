@@ -21,6 +21,7 @@ pub mod handoff;
 pub mod intake;
 pub mod native_coder;
 pub mod owner_inbox;
+mod pending;
 pub mod proposals;
 pub mod work;
 
@@ -85,6 +86,33 @@ impl CoordinationStore {
             root: StoreRoot::open_or_create(path)?,
             intake_identity: std::sync::Arc::new(()),
         })
+    }
+
+    // Make the discoverable name durable before publishing its immutable source.
+    // Directory entries created for a new bucket must also survive power loss.
+    fn publish_index_marker(&self, index: &str, bucket: &str, leaf: &str) -> Result<()> {
+        let dir = StorePath::parse(&format!("{index}/{bucket}"))?;
+        let marker = dir.join(&StorePath::parse(leaf)?)?;
+        self.root.atomic_write(&marker, b"")?;
+        self.root.sync_parent_of(&dir)?;
+        self.root.sync_parent_of(&StorePath::parse(index)?)?;
+        Ok(())
+    }
+
+    fn record_names<'a>(
+        &'a self,
+        prefixes: &'a [&str],
+    ) -> Result<impl Iterator<Item = Result<String>> + 'a> {
+        Ok(self
+            .root
+            .root_names()?
+            .filter_map(move |entry| match entry {
+                Ok(name) => prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    .then_some(Ok(name)),
+                Err(error) => Some(Err(error.into())),
+            }))
     }
 
     fn read<T: DeserializeOwned>(&self, path: &StorePath) -> Result<T> {

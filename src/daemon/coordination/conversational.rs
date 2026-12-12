@@ -215,11 +215,10 @@ impl LocalPeerDispatcher {
         let reusable_sessions = self.stored(move |store| {
             let mut rows = Vec::new();
             let mut sessions = std::collections::HashSet::new();
-            let mut requests = store.native_coder_sessions(&authority, &owner)?;
+            let mut requests = store.native_coder_sessions_for_owner_chat(&authority, &discovery_session, &owner)?;
             requests.sort_by_key(|request| std::cmp::Reverse(request.context.created_at));
             for request in requests {
-                if request.owner_session.session_id != discovery_session
-                    || !crate::session_catalog::session_visible_to_profile(request.execution_session.session_id.as_str(), &owner)
+                if !crate::session_catalog::session_visible_to_profile(request.execution_session.session_id.as_str(), &owner)
                     || !sessions.insert(request.execution_session.clone()) {
                     continue;
                 }

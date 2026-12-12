@@ -14,7 +14,6 @@ use medousa_types::coordination::{
 };
 use std::collections::BTreeMap;
 
-const MAX_LEDGER_ENTRIES: usize = 20_000;
 const MAX_PAGE_SIZE: usize = 256;
 
 fn is_missing(error: &anyhow::Error) -> bool {
@@ -401,18 +400,12 @@ impl CoordinationStore {
         if !(1..=MAX_PAGE_SIZE).contains(&limit) {
             bail!("invalid assistant assignment page size");
         }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > MAX_LEDGER_ENTRIES {
-            bail!("assistant assignment scan budget exhausted");
-        }
         let mut origins = BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("aa1-") {
-                continue;
-            }
-            let value: AssistantAssignment = self.read(&StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["aa1-"])? {
+            let name = name?;
+            let value: AssistantAssignment = self.read(&StorePath::parse(&name)?)?;
             validate_assignment(&value)?;
-            if entry.name
+            if name
                 != object_path(
                     &scope(&value.source.authority_id),
                     "assistant-assignment",
@@ -498,17 +491,11 @@ impl CoordinationStore {
             bail!("invalid assistant assignment event page size");
         }
         let view = self.assistant_assignment(authority_id, assignment_id)?;
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > MAX_LEDGER_ENTRIES {
-            bail!("assistant assignment scan budget exhausted");
-        }
         let mut events = BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("ae1-") {
-                continue;
-            }
-            let event: AssistantAssignmentEvent = self.read(&StorePath::parse(&entry.name)?)?;
-            if entry.name
+        for name in self.record_names(&["ae1-"])? {
+            let name = name?;
+            let event: AssistantAssignmentEvent = self.read(&StorePath::parse(&name)?)?;
+            if name
                 == object_path(&scope(authority_id), "assistant-event", &event.event_id)?
                     .file_name()
                 && event.assignment_id == view.assignment.assignment_id
@@ -600,17 +587,11 @@ impl CoordinationStore {
         mut origin: AssistantAssignment,
     ) -> Result<AssistantAssignmentView> {
         validate_assignment(&origin)?;
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > MAX_LEDGER_ENTRIES {
-            bail!("assistant assignment scan budget exhausted");
-        }
         let mut events = BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("ae1-") {
-                continue;
-            }
-            let event: AssistantAssignmentEvent = self.read(&StorePath::parse(&entry.name)?)?;
-            if entry.name
+        for name in self.record_names(&["ae1-"])? {
+            let name = name?;
+            let event: AssistantAssignmentEvent = self.read(&StorePath::parse(&name)?)?;
+            if name
                 == object_path(
                     &scope(&origin.source.authority_id),
                     "assistant-event",

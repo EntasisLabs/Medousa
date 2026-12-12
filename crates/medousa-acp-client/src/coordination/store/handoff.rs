@@ -481,16 +481,9 @@ impl CoordinationStore {
         session: &SessionRef,
         turn_id: &str,
     ) -> Result<PeerHandoffRecord> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("handoff wake lookup budget exhausted")
-        }
-        for entry in entries {
-            if !entry.name.starts_with("hf1-") {
-                continue;
-            }
-            let record: PeerHandoffRecord =
-                self.read(&medousa_store::StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["hf1-"])? {
+            let name = name?;
+            let record: PeerHandoffRecord = self.read(&medousa_store::StorePath::parse(&name)?)?;
             if Self::handoff_wake_session(&record)? != *session {
                 continue;
             }

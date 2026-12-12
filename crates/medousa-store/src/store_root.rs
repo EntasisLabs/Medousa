@@ -528,6 +528,21 @@ impl StoreRoot {
         list_directory(&directory)
     }
 
+    /// Stream direct child names without opening files or collecting directory metadata.
+    /// Callers must validate any name they subsequently open through this capability.
+    pub fn root_names(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<String, StoreRootError>>, StoreRootError> {
+        let entries = self
+            .dir
+            .entries()
+            .map_err(|e| StoreRootError::io("list_directory", e))?;
+        Ok(entries.filter_map(|entry| match entry {
+            Ok(entry) => entry.file_name().into_string().ok().map(Ok),
+            Err(e) => Some(Err(StoreRootError::io("list_entry", e))),
+        }))
+    }
+
     pub fn list_root_utf8(&self) -> Result<Vec<StoreDirectoryEntry>, StoreRootError> {
         list_directory_utf8(&self.dir)
     }

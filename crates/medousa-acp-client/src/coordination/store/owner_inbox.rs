@@ -12,7 +12,6 @@ use medousa_types::coordination::{
 };
 use sha2::{Digest, Sha256};
 
-const MAX_OWNER_EVENTS: usize = 10_000;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_ATTEMPTS: u32 = 8;
 
@@ -40,10 +39,9 @@ impl CoordinationStore {
         if serde_json::to_vec(event)?.len() > MAX_EVENT_BYTES {
             bail!("owner event exceeds size limit");
         }
-        self.create(
-            &object_path(&event.channel, "owner-event", &event.event_id)?,
-            event,
-        )
+        let path = object_path(&event.channel, "owner-event", &event.event_id)?;
+        self.index_owner_source(event, &path)?;
+        self.create(&path, event)
     }
 
     pub fn owner_event(
@@ -67,64 +65,7 @@ impl CoordinationStore {
         limit: usize,
         after_event_id: Option<&str>,
     ) -> Result<Vec<OwnerEvent>> {
-        if !(1..=256).contains(&limit) {
-            bail!("invalid owner event recovery limit");
-        }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > MAX_OWNER_EVENTS {
-            bail!("owner event recovery scan budget exhausted");
-        }
-        let mut pending = std::collections::BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("oe1-") {
-                continue;
-            }
-            let event: OwnerEvent = match self.read(&medousa_store::StorePath::parse(&entry.name)?)
-            {
-                Ok(event) => event,
-                Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned owner event record during bounded recovery scan");
-                    continue;
-                }
-            };
-            if let Err(error) = validate_event_shape(&event) {
-                tracing::warn!(record = %entry.name, %error, "skipping invalid owner event record during bounded recovery scan");
-                continue;
-            }
-            if matches!(event.payload, OwnerEventPayload::AssignmentAccepted { .. })
-                || event.owner_session.authority_id != *authority
-                || after_event_id
-                    .is_some_and(|after| owner_event_cursor_key(&event).as_str() <= after)
-            {
-                continue;
-            }
-            let is_pending = (|| -> Result<bool> {
-                if self.owner_event(&event.channel, &event.event_id)? != event {
-                    bail!("owner event recovery identity mismatch");
-                }
-                Ok(self.owner_event_ack(&event)?.is_none()
-                    && self.owner_event_blocked(&event)?.is_none())
-            })();
-            match is_pending {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned owner event state during bounded recovery scan");
-                    continue;
-                }
-            }
-            {
-                pending.insert(owner_event_cursor_key(&event), event);
-                if pending.len() > limit {
-                    pending.pop_last();
-                }
-            }
-        }
-        let page: Vec<_> = pending.into_values().collect();
-        if serde_json::to_vec(&page)?.len() > 1024 * 1024 {
-            bail!("owner event recovery page byte budget exhausted");
-        }
-        Ok(page)
+        self.pending_owner_page(authority, None, limit, after_event_id)
     }
 
     pub fn list_owner_events(
@@ -137,37 +78,32 @@ impl CoordinationStore {
         if !(1..=256).contains(&limit) {
             bail!("invalid owner event query limit");
         }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > MAX_OWNER_EVENTS {
-            bail!("owner event query scan budget exhausted");
-        }
         let mut page = std::collections::BTreeMap::new();
-        for entry in entries {
-            let (event, legacy_receipt) = if entry.name.starts_with("oe1-") {
-                let event: OwnerEvent = match self
-                    .read(&medousa_store::StorePath::parse(&entry.name)?)
-                {
+        for name in self.record_names(&["oe1-", "r1-"])? {
+            let name = name?;
+            let (event, legacy_receipt) = if name.starts_with("oe1-") {
+                let event: OwnerEvent = match self.read(&medousa_store::StorePath::parse(&name)?) {
                     Ok(event) => event,
                     Err(error) => {
-                        tracing::warn!(record = %entry.name, %error, "skipping poisoned owner event record in bounded owner query");
+                        tracing::warn!(record = %name, %error, "skipping poisoned owner event record in bounded owner query");
                         continue;
                     }
                 };
                 (event, None)
-            } else if entry.name.starts_with("r1-") {
+            } else if name.starts_with("r1-") {
                 let receipt: medousa_types::coordination::ExternalPeerAssignmentReceipt = match self
-                    .read(&medousa_store::StorePath::parse(&entry.name)?)
+                    .read(&medousa_store::StorePath::parse(&name)?)
                 {
                     Ok(receipt) => receipt,
                     Err(error) => {
-                        tracing::warn!(record = %entry.name, %error, "skipping poisoned peer receipt in bounded owner query");
+                        tracing::warn!(record = %name, %error, "skipping poisoned peer receipt in bounded owner query");
                         continue;
                     }
                 };
                 match self.peer_owner_event(&receipt) {
                     Ok(event) => (event, Some(receipt)),
                     Err(error) => {
-                        tracing::warn!(record = %entry.name, %error, "skipping invalid peer receipt in bounded owner query");
+                        tracing::warn!(record = %name, %error, "skipping invalid peer receipt in bounded owner query");
                         continue;
                     }
                 }
@@ -375,7 +311,7 @@ impl CoordinationStore {
             })() {
                 Ok(view) => view,
                 Err(error) => {
-                    tracing::warn!(record = %entry.name, %error, "skipping poisoned owner event state in bounded owner query");
+                    tracing::warn!(record = %name, %error, "skipping poisoned owner event state in bounded owner query");
                     continue;
                 }
             };
@@ -584,7 +520,7 @@ impl CoordinationStore {
     }
 }
 
-fn validate_event_shape(event: &OwnerEvent) -> Result<()> {
+pub(super) fn validate_event_shape(event: &OwnerEvent) -> Result<()> {
     if event.schema_version != 1
         || event.event_id.trim().is_empty()
         || event.event_id.len() > 256
@@ -820,6 +756,43 @@ mod tests {
         store.record_receipt(&receipt).unwrap();
         let event = store.peer_owner_event(&receipt).unwrap();
         (store, event)
+    }
+
+    #[test]
+    fn recovery_returns_a_byte_bounded_page_and_resumes_at_the_last_delivered_event() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, mut event) = fixture(temp.path());
+        let authority = event.owner_session.authority_id.clone();
+        let text = "x".repeat(100_000);
+        event.source = OwnerEventSource::HumanMessage {
+            message_ref: text.clone(),
+        };
+        event.payload = OwnerEventPayload::AddressedMessage { message_ref: text };
+        let mut expected = Vec::new();
+        for i in 0..8 {
+            event.event_id = format!("large-message-{i}");
+            store.record_owner_event(&event).unwrap();
+            expected.push(owner_event_cursor_key(&event));
+        }
+        expected.sort();
+        let first = store
+            .pending_local_owner_events(&authority, "local", 8, None)
+            .unwrap();
+        assert!(!first.is_empty() && first.len() < expected.len());
+        assert!(serde_json::to_vec(&first).unwrap().len() <= 1024 * 1024);
+        let mut delivered: Vec<_> = first.iter().map(owner_event_cursor_key).collect();
+        drop(store);
+        let reopened = CoordinationStore::open(temp.path()).unwrap();
+        let second = reopened
+            .pending_local_owner_events(
+                &authority,
+                "local",
+                8,
+                delivered.last().map(String::as_str),
+            )
+            .unwrap();
+        delivered.extend(second.iter().map(owner_event_cursor_key));
+        assert_eq!(delivered, expected);
     }
 
     #[test]

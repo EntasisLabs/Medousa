@@ -267,11 +267,6 @@ impl CoordinationStore {
                 }
             }
         }
-        if self.root.list_root_utf8()?.len() > 32768 - 32 * rounds.len() {
-            bail!(
-                "work registration has no recovery/publication headroom; retained records were not evicted"
-            );
-        }
         for id in &stage_ids {
             if self
                 .work_optional::<WorkCoordinationPlan>(&object_path(
@@ -536,24 +531,21 @@ impl CoordinationStore {
         if !(1..=32).contains(&limit) {
             bail!("invalid work recovery page");
         }
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 32768 {
-            bail!("work recovery scan budget exhausted");
-        }
         let mut plans = std::collections::BTreeMap::new();
-        for entry in entries {
-            if !entry.name.starts_with("wp1-") || after.is_some_and(|a| entry.name.as_str() <= a) {
+        for name in self.record_names(&["wp1-"])? {
+            let name = name?;
+            if after.is_some_and(|a| name.as_str() <= a) {
                 continue;
             }
             let read = (|| -> Result<WorkCoordinationPlan> {
-                let plan: WorkCoordinationPlan = self.read(&StorePath::parse(&entry.name)?)?;
+                let plan: WorkCoordinationPlan = self.read(&StorePath::parse(&name)?)?;
                 if object_path(
                     &plan.input.channel,
                     "work-plan",
                     &plan.input.coordination_id,
                 )?
                 .to_string()
-                    != entry.name
+                    != name
                 {
                     bail!("work recovery identity mismatch");
                 }
@@ -562,7 +554,7 @@ impl CoordinationStore {
             let plan = match read {
                 Ok(plan) => plan,
                 Err(error) => {
-                    tracing::warn!(%error, record = %entry.name, "invalid work registration retained");
+                    tracing::warn!(%error, record = %name, "invalid work registration retained");
                     continue;
                 }
             };
@@ -589,11 +581,11 @@ impl CoordinationStore {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    tracing::warn!(%error, record = %entry.name, "invalid work stage retained; recovery continues");
+                    tracing::warn!(%error, record = %name, "invalid work stage retained; recovery continues");
                     continue;
                 }
             }
-            plans.insert(entry.name, plan);
+            plans.insert(name, plan);
             if plans.len() > limit {
                 plans.pop_last();
             }

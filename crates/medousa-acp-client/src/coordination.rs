@@ -1327,6 +1327,11 @@ mod tests {
         );
         finish_native(&store, &binding);
         drop(store);
+        // Recover the existing chat from the pre-index storage format.
+        std::fs::remove_dir_all(temp.path().join("native-sessions-v1")).unwrap();
+        for i in 0..10_001 {
+            std::fs::File::create(temp.path().join(format!("c1-{i:064x}.json"))).unwrap();
+        }
         let store = store::CoordinationStore::open(temp.path()).unwrap();
         assert_eq!(
             store
@@ -1337,6 +1342,26 @@ mod tests {
         let sessions = store
             .native_coder_sessions(&request.target.authority_id, &request.owner_principal_id)
             .unwrap();
+        assert_eq!(
+            store
+                .native_coder_sessions_for_owner_chat(
+                    &request.target.authority_id,
+                    &request.owner_session.session_id,
+                    &request.owner_principal_id
+                )
+                .unwrap(),
+            sessions
+        );
+        assert!(
+            store
+                .native_coder_sessions_for_owner_chat(
+                    &request.target.authority_id,
+                    &request.execution_session.session_id,
+                    &request.owner_principal_id
+                )
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(sessions, vec![request.clone()]);
         assert!(
             store
