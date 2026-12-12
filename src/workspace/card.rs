@@ -692,6 +692,11 @@ mod tests {
     fn sample_job(state: JobState, job_type: &str, payload: &str) -> Job {
         Job {
             id: "job-1".to_string(),
+            execution_epoch: 0,
+            incarnation: 0,
+            terminal_cycle: 0,
+            wakeup_pending: false,
+            version: 0,
             queue: "default".to_string(),
             job_type: job_type.to_string(),
             payload_ref: payload.to_string(),

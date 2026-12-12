@@ -118,7 +118,7 @@ reservations are reclaimed automatically.
 Developers can capture a content-free lifecycle manifest for the current engine:
 
 ```bash
-cargo run -p medousa-local-inference \
+cargo run --manifest-path crates/medousa-local-inference/Cargo.toml \
   --features embedded-inference-metal \
   --bin medousa_local_bench -- \
   --model-id gemma-4-e2b-it-qat \

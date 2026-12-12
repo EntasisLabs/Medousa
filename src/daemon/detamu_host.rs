@@ -23,7 +23,7 @@ use detamu_source_git::{GitRepositoryAnalyzer, GitRepositorySource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use surrealdb::Surreal;
-use surrealdb::engine::local::{Db, SurrealKv};
+use surrealdb::engine::local::SurrealKv;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::daemon::route_policy::{
@@ -35,20 +35,6 @@ use crate::store_root::{StorePath, StoreRoot};
 use crate::surreal_config;
 
 const MAX_DETAMU_BINDING_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Medousa-owned repair after `ensure_schema`. Nested SCHEMAFULL field defs from
-/// older writes survive `DEFINE FIELD OVERWRITE` of the parent unless we drop
-/// them first. Named so unit tests can lock the SQL without opening KV.
-pub(crate) const DETAMU_FLEXIBLE_FIELD_REPAIR: &str = r"
-REMOVE FIELD IF EXISTS provenance ON TABLE detamu_snapshot;
-DEFINE FIELD OVERWRITE provenance ON TABLE detamu_snapshot TYPE array<object> FLEXIBLE;
-REMOVE FIELD IF EXISTS diagnostics ON TABLE detamu_snapshot;
-DEFINE FIELD OVERWRITE diagnostics ON TABLE detamu_snapshot TYPE array<object> FLEXIBLE;
-REMOVE FIELD IF EXISTS payload ON TABLE detamu_entity_observation;
-DEFINE FIELD OVERWRITE payload ON TABLE detamu_entity_observation TYPE object FLEXIBLE;
-REMOVE FIELD IF EXISTS payload ON TABLE detamu_relation_observation;
-DEFINE FIELD OVERWRITE payload ON TABLE detamu_relation_observation TYPE object FLEXIBLE;
-";
 
 /// Pointers from a Forge work item to Detamu snapshots (sidecar — not on
 /// EvidenceManifest, which is digest-sensitive).
@@ -286,8 +272,9 @@ impl DetamuHost {
             .await
             .map_err(|e| e.to_string())?;
         let surreal = SurrealStore::new(db);
+        // Detamu 0.3 upgrades flexible fields. A local REMOVE FIELD before
+        // redefining them would also erase persisted payloads on SurrealDB 4.
         surreal.ensure_schema().await.map_err(|e| e.to_string())?;
-        repair_flexible_fields(surreal.database()).await;
         let store: Arc<dyn DetamuStore> = Arc::new(surreal);
         let rust_pack = RustLanguagePack::new(Arc::new(GitRepositorySource));
         let mut builder = Detamu::builder(Arc::clone(&store))
@@ -697,21 +684,6 @@ pub(crate) fn wal_growth_hint(wal_bytes: u64, sst_bytes: u64) -> Option<String> 
         )
     } else {
         None
-    }
-}
-
-async fn repair_flexible_fields(db: &Surreal<Db>) {
-    match db.query(DETAMU_FLEXIBLE_FIELD_REPAIR).await {
-        Ok(response) => {
-            if let Err(err) = response.check() {
-                tracing::warn!(%err, "detamu flexible field repair failed");
-            } else {
-                tracing::info!("detamu flexible field repair applied");
-            }
-        }
-        Err(err) => {
-            tracing::warn!(%err, "detamu flexible field repair query failed");
-        }
     }
 }
 
@@ -1196,6 +1168,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_store_is_refused_without_replacing_it() {
+        // SurrealDB 4 recognizes a v1 SurrealKV manifest by its big-endian header.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("detamu");
+        let store = detamu_store_path(&root);
+        let manifest = store.join("manifest/00000000000000000000.manifest");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, [0, 1]).unwrap();
+        let handle = DetamuHandle::dormant(root);
+        let error = handle.get_or_open().await.err().expect("refuse 3.x store");
+        assert!(error.contains("3.x"), "{error}");
+        assert!(handle.peek().is_none());
+        assert_eq!(std::fs::read(manifest).unwrap(), [0, 1]);
+        assert_eq!(std::fs::read_dir(store).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn indexed_snapshot_survives_store_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
@@ -1280,22 +1269,6 @@ mod tests {
         assert!(handle.peek().is_none());
         let renamed = body["renamed_to"].as_str().expect("renamed_to");
         assert!(Path::new(renamed).exists());
-    }
-
-    #[test]
-    fn flexible_field_repair_overwrites_payload_fields() {
-        assert!(DETAMU_FLEXIBLE_FIELD_REPAIR.contains(
-            "DEFINE FIELD OVERWRITE provenance ON TABLE detamu_snapshot TYPE array<object> FLEXIBLE"
-        ));
-        assert!(DETAMU_FLEXIBLE_FIELD_REPAIR.contains(
-            "DEFINE FIELD OVERWRITE diagnostics ON TABLE detamu_snapshot TYPE array<object> FLEXIBLE"
-        ));
-        assert!(DETAMU_FLEXIBLE_FIELD_REPAIR.contains(
-            "DEFINE FIELD OVERWRITE payload ON TABLE detamu_entity_observation TYPE object FLEXIBLE"
-        ));
-        assert!(DETAMU_FLEXIBLE_FIELD_REPAIR.contains(
-            "DEFINE FIELD OVERWRITE payload ON TABLE detamu_relation_observation TYPE object FLEXIBLE"
-        ));
     }
 
     #[test]

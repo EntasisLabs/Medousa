@@ -32,7 +32,7 @@ static RUNTIME: Lazy<Arc<LocalEngineRuntime>> = Lazy::new(|| Arc::new(LocalEngin
 fn main() {
     eprintln!(
         "medousa_local requires embedded-inference at build time.\n\
-         Rebuild with: cargo build -p medousa-local-inference --bin medousa_local --features embedded-inference-metal"
+         Rebuild with: cargo build --manifest-path crates/medousa-local-inference/Cargo.toml --bin medousa_local --features embedded-inference-metal"
     );
     std::process::exit(1);
 }

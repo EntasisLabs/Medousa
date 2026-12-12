@@ -94,6 +94,14 @@ pub async fn run_retention_pass(
                     report.runtime_outbox_pruned = summary.outbox_events_pruned;
                 }
             }
+            #[cfg(feature = "full-daemon")]
+            RuntimeComposition::Sqlite(rt) => {
+                if let Ok(summary) = rt.prune_terminal_records(cutoff).await {
+                    report.runtime_jobs_pruned = summary.jobs_pruned;
+                    report.runtime_attempts_pruned = summary.attempts_pruned;
+                    report.runtime_outbox_pruned = summary.outbox_events_pruned;
+                }
+            }
             RuntimeComposition::InMemory(rt) => {
                 if let Ok(summary) = rt.prune_terminal_records(cutoff).await {
                     report.runtime_jobs_pruned = summary.jobs_pruned;

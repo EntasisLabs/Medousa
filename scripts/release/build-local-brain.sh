@@ -108,7 +108,7 @@ medousa_log "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
 if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
   medousa_log "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}"
 fi
-cargo build --release -p medousa-local-inference --bin medousa_local --features "${FEATURE}" --target "${TARGET}"
+cargo build --release --manifest-path crates/medousa-local-inference/Cargo.toml --bin medousa_local --features "${FEATURE}" --target "${TARGET}"
 
 SRC="$(medousa_find_release_binary medousa_local "${TARGET}")"
 DST="${BIN_DIR}/$(medousa_binary_filename medousa_local "${TARGET}")"

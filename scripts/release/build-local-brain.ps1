@@ -68,7 +68,7 @@ Write-MedousaLog "building medousa_local ($feature) for $Target"
 $env:CARGO_TARGET_DIR = Get-MedousaCargoTargetRoot
 Write-MedousaLog "CARGO_TARGET_DIR=$($env:CARGO_TARGET_DIR)"
 $localBuildArgs = @(
-    "build", "--release", "-p", "medousa-local-inference", "--bin", "medousa_local",
+    "build", "--release", "--manifest-path", "crates/medousa-local-inference/Cargo.toml", "--bin", "medousa_local",
     "--features", $feature
 )
 if ($Target) { $localBuildArgs += @("--target", $Target) }

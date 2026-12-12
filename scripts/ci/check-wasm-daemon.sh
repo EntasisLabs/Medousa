@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Compile the browser workshop profile. Native Wasmer, SurrealKV, Forge, and
-# Axum stay out of this graph. The cdylib is excluded from the workspace so
-# this script builds it with an explicit manifest path.
+# Compile the browser workshop profile. Native Wasmer, Forge, and
+# Axum stay out of this graph. Check both the library and its cdylib bridge.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

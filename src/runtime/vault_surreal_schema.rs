@@ -34,7 +34,7 @@ pub async fn ensure_vault_surreal_schema(runtime: &RuntimeComposition) -> anyhow
             apply_schema_statements(&rt.job_store.db(), VAULT_LINK_TABLES).await?;
             eprintln!("Vault Surreal tables ensured (vault_note_link)");
         }
-        RuntimeComposition::InMemory(_) => {}
+        _ => {}
     }
     Ok(())
 }

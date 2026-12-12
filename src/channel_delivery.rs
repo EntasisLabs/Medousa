@@ -228,6 +228,10 @@ pub async fn seed_internal_outbox_endpoint_for_runtime(
     let store: Arc<dyn DeliveryEndpointStore> = match in_memory_endpoint_store {
         Some(store) => store,
         None => match runtime {
+            #[cfg(feature = "full-daemon")]
+            RuntimeComposition::Sqlite(_) => {
+                anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+            }
             RuntimeComposition::InMemory(_) => {
                 return Err(anyhow!(
                     "in-memory runtime requires pre-built delivery endpoint store"

@@ -1,4 +1,4 @@
-//! Mechanical dispatch shared by the InMemory and Surreal runtime
+//! Mechanical dispatch shared by Stasis runtime
 //! compositions. Domain policy stays at the call site.
 
 use async_trait::async_trait;
@@ -20,6 +20,10 @@ pub async fn process_once(
 ) -> anyhow::Result<Option<String>> {
     let now = Utc::now();
     let result = match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(runtime) => {
+            runtime.process_once("default", worker_id, now).await?
+        }
         RuntimeComposition::InMemory(runtime) => {
             runtime.process_once("default", worker_id, now).await?
         }
@@ -93,6 +97,8 @@ pub trait RuntimeCompositionExt {
 impl RuntimeCompositionExt for RuntimeComposition {
     async fn get_job(&self, job_id: &str) -> Result<Option<Job>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.job_store.get(job_id).await,
             Self::InMemory(runtime) => runtime.job_store.get(job_id).await,
             Self::Surreal(runtime) => runtime.job_store.get(job_id).await,
         }
@@ -100,6 +106,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn save_job(&self, job: Job) -> Result<()> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.job_store.save(job).await,
             Self::InMemory(runtime) => runtime.job_store.save(job).await,
             Self::Surreal(runtime) => runtime.job_store.save(job).await,
         }
@@ -107,6 +115,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn list_jobs_by_state(&self, state: JobState) -> Result<Vec<Job>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.job_store.list_by_state(state).await,
             Self::InMemory(runtime) => runtime.job_store.list_by_state(state).await,
             Self::Surreal(runtime) => runtime.job_store.list_by_state(state).await,
         }
@@ -114,6 +124,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn list_job_attempts(&self, job_id: &str) -> Result<Vec<JobAttempt>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
             Self::InMemory(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
             Self::Surreal(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
         }
@@ -121,6 +133,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn replay_dead_letter_now(&self, job_id: &str) -> Result<bool> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.replay_dead_letter_now(job_id).await,
             Self::InMemory(runtime) => runtime.replay_dead_letter_now(job_id).await,
             Self::Surreal(runtime) => runtime.replay_dead_letter_now(job_id).await,
         }
@@ -128,6 +142,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn materialize_recurring_now(&self, scheduler_id: &str) -> Result<usize> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
             Self::InMemory(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
             Self::Surreal(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
         }
@@ -135,6 +151,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn enqueue_job(&self, job: NewJob) -> Result<()> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.enqueue(job).await,
             Self::InMemory(runtime) => runtime.enqueue(job).await,
             Self::Surreal(runtime) => runtime.enqueue(job).await,
         }
@@ -142,6 +160,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn list_recurring(&self) -> Result<Vec<RecurringDefinition>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.recurring_store.list().await,
             Self::InMemory(runtime) => runtime.recurring_store.list().await,
             Self::Surreal(runtime) => runtime.recurring_store.list().await,
         }
@@ -149,6 +169,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn save_recurring(&self, definition: RecurringDefinition) -> Result<()> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.recurring_store.save(definition).await,
             Self::InMemory(runtime) => runtime.recurring_store.save(definition).await,
             Self::Surreal(runtime) => runtime.recurring_store.save(definition).await,
         }
@@ -156,6 +178,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn register_recurring(&self, definition: RecurringDefinition) -> Result<()> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.register_recurring(definition).await,
             Self::InMemory(runtime) => runtime.register_recurring(definition).await,
             Self::Surreal(runtime) => runtime.register_recurring(definition).await,
         }
@@ -163,6 +187,8 @@ impl RuntimeCompositionExt for RuntimeComposition {
 
     async fn list_pending_outbox_events(&self, limit: usize) -> Result<Vec<OutboxEvent>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => runtime.outbox_store.list_pending(limit).await,
             Self::InMemory(runtime) => runtime.outbox_store.list_pending(limit).await,
             Self::Surreal(runtime) => runtime.outbox_store.list_pending(limit).await,
         }
@@ -175,6 +201,13 @@ impl RuntimeCompositionExt for RuntimeComposition {
         lease_seconds: i64,
     ) -> Result<Vec<RecurringDefinition>> {
         match self {
+            #[cfg(feature = "full-daemon")]
+            Self::Sqlite(runtime) => {
+                runtime
+                    .recurring_store
+                    .lease_due(now, scheduler_id, lease_seconds)
+                    .await
+            }
             Self::InMemory(runtime) => {
                 runtime
                     .recurring_store

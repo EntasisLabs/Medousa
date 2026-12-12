@@ -113,7 +113,7 @@ fn run(
         (Limit::SQLITE_LIMIT_VDBE_OP, 25_000),
         (Limit::SQLITE_LIMIT_ATTACHED, 0),
     ] {
-        db.set_limit(limit, ceiling);
+        db.set_limit(limit, ceiling).map_err(reject)?;
     }
     let progress_stop = stop.clone();
     db.progress_handler(

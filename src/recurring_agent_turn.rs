@@ -107,6 +107,8 @@ pub async fn register_recurring_agent_turn_handler(
 ) -> anyhow::Result<()> {
     let handler = RecurringAgentTurnJobHandler { agent, backend };
     match composition {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(rt) => rt.register_handler(handler)?,
         RuntimeComposition::InMemory(rt) => rt.register_handler(handler)?,
         RuntimeComposition::Surreal(rt) => rt.register_handler(handler)?,
     }
@@ -409,6 +411,7 @@ fn job_execution_outcome(
         },
         CapturedTurnOutcome::Failed(failure) if failure.retryable => {
             JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message: failure.operator_message,
                 execution_id: None,
                 diagnostics,

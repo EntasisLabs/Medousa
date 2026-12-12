@@ -157,6 +157,12 @@ pub async fn init_session_store_with_runtime(
             set_session_store(Arc::new(store));
             eprintln!("Surreal runtime detected; session store switched to SurrealDB backend");
         }
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            return Err(StoreError::Backend(
+                "unsupported Stasis SQLite backend".into(),
+            ));
+        }
         RuntimeComposition::InMemory(_) => {
             // Keep file-backed store for in-memory runtimes.
         }

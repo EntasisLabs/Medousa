@@ -55,7 +55,7 @@ pub async fn ensure_stasis_runtime_schema(runtime: &RuntimeComposition) -> anyho
             apply_schema_statements(&rt.job_store.db(), STASIS_RUNTIME_TABLES).await?;
             eprintln!("Stasis runtime Surreal tables ensured (dashboard + scheduler)");
         }
-        RuntimeComposition::InMemory(_) => {}
+        _ => {}
     }
     Ok(())
 }

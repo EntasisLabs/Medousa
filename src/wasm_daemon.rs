@@ -2,7 +2,7 @@
 //!
 //! Same schema order as embedded boot: identity schema, `RuntimeFactory::from_db`,
 //! then `ensure_stasis_runtime_schema`, then workshop session and note tables.
-//! IndexedDB is opened beside Stasis's wasm `ws://` guard. In-memory boot is a
+//! SurrealKV imports legacy IndexedDB into worker-only OPFS. In-memory boot is a
 //! hard error. Vault bytes live in origin-private OPFS. Inference is `fetch`.
 //! Grapheme scripts run on grapheme-wasm. Pairing dials the Iroh relay client.
 
@@ -61,7 +61,7 @@ pub fn reject_memory_boot(is_memory: bool) -> Result<(), &'static str> {
     }
 }
 
-/// Personal workshop endpoint. SurrealKV paths are not a browser store.
+/// Keep the legacy alias and database name for the first-open IndexedDB import.
 pub fn accept_workshop_endpoint(endpoint: &str) -> Result<(), &'static str> {
     let normalized = endpoint.trim().to_ascii_lowercase();
     if normalized == WORKSHOP_ENDPOINT {
@@ -95,6 +95,11 @@ pub fn browser_now_ms() -> u64 {
 /// Interval from the page timer, not a tokio runtime reactor.
 pub async fn browser_sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Ok(worker) = js_sys::global().dyn_into::<web_sys::WorkerGlobalScope>() {
+            let _ =
+                worker.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms.max(0));
+            return;
+        }
         let Ok(window) = browser_window() else {
             let _ = resolve.call0(&JsValue::NULL);
             return;
@@ -108,7 +113,7 @@ fn sql_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn installation_id() -> Result<medousa_types::secrets::InstallationId, String> {
+pub fn installation_id() -> Result<medousa_types::secrets::InstallationId, String> {
     let storage = browser_window()?
         .local_storage()
         .map_err(|_| "localStorage is unavailable".to_string())?
@@ -175,7 +180,7 @@ async fn query_rows(
 
 /// Keep a current-thread Tokio runtime entered for the page.
 ///
-/// Surreal's IndexedDB retry path calls `tokio::time::timeout`. That panics
+/// Runtime operations may call `tokio::time::timeout`. That panics
 /// with "there is no reactor running" unless a runtime context is entered.
 /// The guard is leaked so later polls of boot, sessions, and portal dials
 /// still see it. The browser event loop drives the futures; this does not
@@ -197,13 +202,14 @@ pub fn install_browser_runtime() {
 }
 
 /// Open `indxdb://medousa`, apply the shared Stasis schema, then workshop tables.
-pub async fn boot() -> Result<(), String> {
+pub async fn boot(installation: &str) -> Result<(), String> {
     install_browser_runtime();
     if lock_workshop()?.is_some() {
         return Ok(());
     }
     accept_workshop_endpoint(WORKSHOP_ENDPOINT)?;
-    let installation = installation_id()?;
+    let installation = medousa_types::secrets::InstallationId::parse(installation)
+        .map_err(|err| err.to_string())?;
     workshop_authority::initialize(&installation).map_err(|err| err)?;
 
     let db = Surreal::<Any>::init();
@@ -225,11 +231,10 @@ pub async fn boot() -> Result<(), String> {
         .map_err(|err| format!("stasis schema: {err}"))?;
     let db = surreal_db(&runtime)?;
     apply_statements(&db, WORKSHOP_TABLES).await?;
-    let locus =
-        LocusMemoryStore::from_surreal_endpoint(WORKSHOP_ENDPOINT, WORKSHOP_NS, WORKSHOP_DB)
-            .await
-            .map_err(|err| format!("locus memory: {err}"))?;
-    // Yield once so the page can paint while IndexedDB finishes its first commit.
+    let locus = LocusMemoryStore::from_surreal_db(db)
+        .await
+        .map_err(|err| format!("locus memory: {err}"))?;
+    // Yield once so the page can paint after the first schema commits.
     browser_sleep_ms(0).await;
     *lock_workshop()? = Some(Workshop {
         runtime,
@@ -369,7 +374,9 @@ fn inference_snapshot() -> Result<InferenceConfig, String> {
 }
 
 async fn fetch_completion(config: &InferenceConfig, prompt: &str) -> Result<String, String> {
-    let window = browser_window()?;
+    let worker = js_sys::global()
+        .dyn_into::<web_sys::WorkerGlobalScope>()
+        .map_err(|_| "inference requires the workshop worker")?;
     let url = format!("{}/chat/completions", config.base_url);
     let payload = json!({
         "model": config.model,
@@ -392,7 +399,7 @@ async fn fetch_completion(config: &InferenceConfig, prompt: &str) -> Result<Stri
     init.set_body(&JsValue::from_str(&payload.to_string()));
     let request = web_sys::Request::new_with_str_and_init(&url, &init)
         .map_err(|_| format!("invalid inference URL {url}"))?;
-    let response = JsFuture::from(window.fetch_with_request(&request))
+    let response = JsFuture::from(worker.fetch_with_request(&request))
         .await
         .map_err(|_| format!("inference request to {url} failed"))?;
     let response: web_sys::Response = response

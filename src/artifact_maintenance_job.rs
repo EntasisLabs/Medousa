@@ -53,6 +53,8 @@ pub async fn register_artifact_maintenance_handler(
 ) -> anyhow::Result<()> {
     let handler = ArtifactMaintenanceJobHandler;
     match composition {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(rt) => rt.register_handler(handler)?,
         RuntimeComposition::InMemory(rt) => rt.register_handler(handler)?,
         RuntimeComposition::Surreal(rt) => rt.register_handler(handler)?,
     }
