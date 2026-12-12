@@ -96,7 +96,7 @@ medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
-rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
 detamu = { version = "0.3.0", default-features = false, features = ["code", "surreal"], optional = true }
 detamu-source-git = { version = "0.3.0", optional = true }
 detamu-language-rust = { version = "0.3.0", optional = true }
