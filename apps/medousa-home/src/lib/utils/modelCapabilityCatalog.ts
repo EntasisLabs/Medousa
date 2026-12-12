@@ -198,6 +198,16 @@ export function inferModelSupportsVision(provider: string, model: string): boole
     return true;
   }
 
+  const router = providerId === "openrouter" || providerId === "open-router";
+  const astraId = router ? "openai/gpt-6.3-astra" : "gpt-6.3-astra";
+  if (
+    (router || ["openai", "openai-codex", "azure-openai", "azure_openai"].includes(providerId)) &&
+    modelId.startsWith(astraId) &&
+    /^(?:-\d{4}-\d{2}-\d{2})?(?:-(?:none|minimal|low|medium|high|xhigh|max))?$/.test(modelId.slice(astraId.length))
+  ) {
+    return true;
+  }
+
   if (
     providerId === "openai" ||
     providerId === "openai-codex" ||

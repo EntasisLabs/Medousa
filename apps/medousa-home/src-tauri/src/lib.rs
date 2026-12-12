@@ -162,7 +162,7 @@ fn run_home() {
 
     // rustls 0.23+ requires an explicit crypto provider before any reqwest client is built.
     // Tauri's custom-protocol handler uses reqwest during the first WKWebView load.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     #[cfg(not(target_os = "android"))]
     if let Some(path) = crate::paths::load_env_overlay() {

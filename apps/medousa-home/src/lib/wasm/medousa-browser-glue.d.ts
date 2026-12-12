@@ -1,6 +1,7 @@
 /** Glue emitted by `scripts/build-wasm-daemon.sh` into `static/wasm`. */
 declare module "/wasm/medousa_browser.js" {
-  export function boot(): Promise<void>;
+  export function installation_id(): string;
+  export function boot(installation: string): Promise<void>;
   export function configure_inference(baseUrl: string, apiKey: string, model: string): void;
   export function list_sessions(): Promise<string>;
   export function create_session(title: string): Promise<string>;

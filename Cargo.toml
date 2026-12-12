@@ -9,7 +9,6 @@ description = "Permanent AI workspace — Medousa Engine and related crates"
 [workspace]
 default-members = [".", "crates/medousa-cli", "crates/medousa-tui"]
 members = [
-    ".",
     "crates/medousa-types",
     "crates/medousa-create",
     "crates/medousa-types-schema",
@@ -24,8 +23,6 @@ members = [
     "crates/medousa-tui",
     "crates/medousa-sdk-iroh",
     "crates/medousa-iroh-http",
-    "crates/medousa-local-engine",
-    "crates/medousa-local-inference",
     "crates/medousa-host",
     "crates/medousa-desktop-host",
     "crates/medousa-store",
@@ -53,7 +50,14 @@ members = [
     "adapters/medousa-github",
     "adapters/medousa-mcp-gateway",
 ]
-exclude = ["apps/medousa-home/src-tauri", "apps/medousa-installer/src-tauri"]
+# Keep mistralrs' serde-saphyr (regex <1.13) separate from SurrealDB 4 (>=1.13.1).
+# The root is an implicit member; listing "." explicitly defeats these exclusions.
+exclude = [
+    "crates/medousa-local-engine",
+    "crates/medousa-local-inference",
+    "apps/medousa-home/src-tauri",
+    "apps/medousa-installer/src-tauri",
+]
 
 [[bin]]
 name = "medousa_daemon"
@@ -92,11 +96,11 @@ medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-detamu = { version = "0.2.0", default-features = false, features = ["code", "surreal"], optional = true }
-detamu-source-git = { version = "0.2.0", optional = true }
-detamu-language-rust = { version = "0.2.0", optional = true }
-detamu-language = { version = "0.2.0", optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
+detamu = { version = "0.3.0", default-features = false, features = ["code", "surreal"], optional = true }
+detamu-source-git = { version = "0.3.0", optional = true }
+detamu-language-rust = { version = "0.3.0", optional = true }
+detamu-language = { version = "0.3.0", optional = true }
 medousa-browser-lite = { path = "crates/medousa-browser-lite", optional = true }
 medousa-browser-bridge = { path = "crates/medousa-browser-bridge", optional = true }
 medousa-computer-bridge = { path = "crates/medousa-computer-bridge", optional = true }
@@ -122,20 +126,20 @@ uuid = { version = "1", features = ["v4"] }
 dirs = { version = "5", optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
 futures-util = { version = "0.3", optional = true }
-stasis-rs = { version = "0.13.0", default-features = false }
-grapheme-sdk = { version = "0.7.1", default-features = false, features = ["host"], optional = true }
-grapheme-wasm = { version = "0.7.1", optional = true }
-grapheme-compiler = { version = "0.7.1", default-features = false, optional = true }
-grapheme-runtime = { version = "0.7.1", default-features = false, optional = true }
-grapheme-lsp = { version = "0.7.1", optional = true }
+stasis-rs = { version = "0.16.0", default-features = false }
+grapheme-sdk = { version = "0.12.0", default-features = false, features = ["host"], optional = true }
+grapheme-wasm = { version = "0.12.0", optional = true }
+grapheme-compiler = { version = "0.12.0", default-features = false, optional = true }
+grapheme-runtime = { version = "0.12.0", default-features = false, optional = true }
+grapheme-lsp = { version = "0.12.0", optional = true }
 schemars = { version = "0.8", optional = true }
 genai = { version = "0.6.5", optional = true }
-locus-core-rs = { version = "0.5.1", default-features = false }
-locus-sdk = { version = "=0.5.0", default-features = false, optional = true }
+locus-core-rs = { version = "0.5.3", default-features = false }
+locus-sdk = { version = "=0.5.1", default-features = false, optional = true }
 keyring = { version = "2.3", optional = true }
 once_cell = "1"
-surrealdb-types = { version = "3.1.5" }
-surrealdb = { version = "3.1.5", default-features = false }
+surrealdb-types = { version = "4.1.0" }
+surrealdb = { version = "4.1.0", default-features = false }
 toml = { version = "0.8", optional = true }
 serde_yaml = { version = "0.9", optional = true }
 libc = { version = "0.2", optional = true }
@@ -154,7 +158,7 @@ urlencoding = { version = "2", optional = true }
 sysinfo = { version = "0.33", optional = true }
 fs2 = { version = "0.4", optional = true }
 flate2 = { version = "1", optional = true }
-calamine = { version = "0.36", optional = true }
+calamine = { version = "0.40", optional = true }
 pdf-extract = { version = "0.12", optional = true }
 iroh = { version = "1.6", optional = true }
 iroh-tickets = { version = "1.0", optional = true }
@@ -200,6 +204,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window",
+    "WorkerGlobalScope",
     "Navigator",
     "StorageManager",
     "Storage",
@@ -380,9 +385,9 @@ otel-export = [
 iroh-transport = ["full-daemon", "dep:iroh", "dep:iroh-tickets", "dep:httparse", "dep:medousa-iroh-http"]
 wasm-daemon = [
     "stasis-rs/surreal",
+    "surrealdb/kv-surrealkv",
     "stasis-rs/grapheme",
     "stasis-rs/locus-persist",
-    "surrealdb/kv-indxdb",
     "dep:grapheme-wasm",
     "dep:grapheme-compiler",
     "dep:grapheme-runtime",
@@ -398,8 +403,8 @@ wasm-daemon = [
 
 [dev-dependencies]
 medousa-mcp-server = { path = "crates/medousa-mcp-server" }
-surrealdb-types = { version = "3.1.5" }
-surrealdb = { version = "3.1.5", default-features = false, features = ["kv-mem"] }
+surrealdb-types = { version = "4.1.0" }
+surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # --- Local iteration speed -------------------------------------------------
@@ -429,3 +434,8 @@ panic = "abort"
 
 [package.metadata.cargo-machete]
 ignored = []
+
+[patch.crates-io]
+# Remove once stasis-rs and locus-sqlite-adapter support rusqlite 0.41+.
+# Older bundled SQLite is affected by RUSTSEC-2026-0459.
+rusqlite = { path = "vendor/rusqlite-compat" }

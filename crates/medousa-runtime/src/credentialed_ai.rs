@@ -19,7 +19,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatOptions, ChatRequest, ChatResponse, ChatStreamEvent, MessageContent, Usage};
+use genai::chat::{
+    ChatOptions, ChatRequest, ChatResponse, ChatStreamEvent, MessageContent, ReasoningEffort, Usage,
+};
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Client, ServiceTarget, WebConfig};
 use stasis::application::runtime::chat_options_resolver::apply_model_reasoning_suffix;
@@ -36,6 +38,55 @@ const MAX_STREAM_ACCUMULATED_BYTES: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1/";
+
+/// Match only known provider IDs. Azure deployments can have arbitrary names,
+/// so infer capabilities only when the deployment uses the model ID.
+pub fn is_gpt_6_3_astra(provider: &str, model: &str) -> bool {
+    let (_, model) = ReasoningEffort::from_model_name(model.trim());
+    let id = match provider {
+        "openai" | "openai-codex" | "azure-openai" | "azure_openai" => "gpt-6.3-astra",
+        "openrouter" | "open-router" => "openai/gpt-6.3-astra",
+        _ => return false,
+    };
+    model == id
+        || model
+            .strip_prefix(id)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                suffix.len() == 10 && chrono::NaiveDate::parse_from_str(suffix, "%Y-%m-%d").is_ok()
+            })
+}
+
+/// Final wire options for the full and embedded API-key clients.
+pub fn apply_gpt_6_3_astra_options(provider: &str, target: &str, options: &mut ChatOptions) {
+    let Some((adapter, model)) = target.split_once("::") else {
+        return;
+    };
+    if !is_gpt_6_3_astra(provider, model) {
+        return;
+    }
+    options.temperature = None;
+    options.top_p = None;
+    if matches!(
+        options.reasoning_effort,
+        Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Budget(_))
+    ) {
+        options.reasoning_effort = None;
+    }
+    // genai 0.6.5 uses the legacy max_tokens key for GPT-6 on Chat Completions.
+    // Responses and OpenRouter already serialize the output limit correctly.
+    if adapter == "openai"
+        && let Some(limit) = options.max_tokens
+    {
+        let extra = options
+            .extra_body
+            .get_or_insert_with(|| serde_json::json!({}));
+        if let Some(fields) = extra.as_object_mut() {
+            fields.insert("max_completion_tokens".into(), limit.into());
+            options.max_tokens = None;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialedAiChatConfigError {
@@ -233,7 +284,12 @@ impl CredentialedAiChatClient {
     }
 
     fn model_target_for(config: &CredentialedAiChatConfig) -> String {
-        genai_model_target(&config.provider, &config.model, config.base_url.as_deref())
+        let model = if is_gpt_6_3_astra(&config.provider, &config.model) {
+            ReasoningEffort::from_model_name(&config.model).1
+        } else {
+            &config.model
+        };
+        genai_model_target(&config.provider, model, config.base_url.as_deref())
     }
 
     #[cfg(test)]
@@ -304,9 +360,12 @@ impl CredentialedAiChatClient {
         config: &CredentialedAiChatConfig,
         options: Option<&ChatOptions>,
     ) -> ChatOptions {
-        let mut options = apply_model_reasoning_suffix(
+        let mut options =
+            apply_model_reasoning_suffix(&config.model, options.cloned().unwrap_or_default());
+        apply_gpt_6_3_astra_options(
+            &config.provider,
             &Self::model_target_for(config),
-            options.cloned().unwrap_or_default(),
+            &mut options,
         );
         if config.provider == "openai"
             && config.base_url.is_none()
@@ -652,8 +711,6 @@ fn normalize_base_url(base_url: String) -> Result<String, CredentialedAiChatConf
 mod tests {
     use std::sync::Mutex;
 
-    use genai::chat::ReasoningEffort;
-
     use super::*;
 
     #[derive(Default)]
@@ -871,7 +928,13 @@ mod tests {
 
     #[test]
     fn gpt6_responses_options_drop_sampling_controls() {
-        for model in ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra"] {
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-astra",
+        ] {
             let client = client(
                 config(model, None),
                 Arc::new(MissingCredentialProvider::default()),
@@ -889,6 +952,62 @@ mod tests {
                 options.reasoning_effort,
                 Some(ReasoningEffort::High)
             ));
+        }
+    }
+
+    #[test]
+    fn gpt6_3_astra_preserves_route_and_output_budget_with_effort_suffixes() {
+        for (provider, model, url, target) in [
+            (
+                "openai",
+                "gpt-6.3-astra",
+                None,
+                "openai_resp::gpt-6.3-astra",
+            ),
+            (
+                "openrouter",
+                "openai/gpt-6.3-astra",
+                None,
+                "open_router::openai/gpt-6.3-astra",
+            ),
+            (
+                "azure-openai",
+                "gpt-6.3-astra",
+                Some("https://example.com/openai/v1"),
+                "openai::gpt-6.3-astra",
+            ),
+        ] {
+            let config = CredentialedAiChatConfig::new(
+                provider,
+                format!("{model}-max"),
+                url.map(str::to_owned),
+            )
+            .unwrap();
+            let client = client(config, Arc::new(MissingCredentialProvider::default()));
+            assert_eq!(client.model_target(), target);
+            let input = ChatOptions::default()
+                .with_temperature(0.2)
+                .with_top_p(0.9)
+                .with_max_tokens(2048);
+            let options = client.stream_options(Some(&input));
+            assert!(options.temperature.is_none() && options.top_p.is_none());
+            assert!(matches!(
+                options.reasoning_effort,
+                Some(ReasoningEffort::Max)
+            ));
+            if provider == "azure-openai" {
+                assert!(options.max_tokens.is_none());
+                assert_eq!(options.extra_body.unwrap()["max_completion_tokens"], 2048);
+            } else {
+                assert_eq!(options.max_tokens, Some(2048));
+            }
+            let invalid = input.with_reasoning_effort(ReasoningEffort::None);
+            assert!(
+                client
+                    .stream_options(Some(&invalid))
+                    .reasoning_effort
+                    .is_none()
+            );
         }
     }
 

@@ -279,6 +279,8 @@ fn refresh_rejected(reason: Option<&str>) -> DelegatedTaskError {
 
 #[cfg(test)]
 mod tests {
+    const QUERY_PATH: &str = "/v1/query";
+
     use super::*;
     use crate::pairing::{
         crypto,
@@ -424,7 +426,7 @@ mod tests {
         let app = Router::new()
             .route("/pair/session/challenge", post(challenge))
             .route("/pair/session/refresh", post(refresh))
-            .route("/v1/query", post(exchange))
+            .route(QUERY_PATH, post(exchange))
             .with_state(state.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -461,7 +463,7 @@ mod tests {
                 &stored,
                 &identity,
                 Method::POST,
-                "/v1/query",
+                QUERY_PATH,
                 Some(body),
                 65536,
             )
@@ -496,7 +498,7 @@ mod tests {
                     &stored,
                     &identity,
                     Method::POST,
-                    "/v1/query",
+                    QUERY_PATH,
                     Some(b"{}"),
                     65536,
                 )
@@ -531,7 +533,7 @@ mod tests {
                     &stored,
                     &identity,
                     Method::POST,
-                    "/v1/query",
+                    QUERY_PATH,
                     Some(body),
                     65536,
                 )
@@ -553,7 +555,7 @@ mod tests {
                 &stored,
                 &identity,
                 Method::POST,
-                "/v1/query",
+                QUERY_PATH,
                 Some(b"{}"),
                 65536,
             )
@@ -571,7 +573,7 @@ mod tests {
                     &stored,
                     &identity,
                     Method::POST,
-                    "/v1/query",
+                    QUERY_PATH,
                     Some(b"{}"),
                     65536
                 )

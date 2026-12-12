@@ -30,10 +30,19 @@ mod page {
     }
 
     #[wasm_bindgen]
-    pub async fn boot() -> Result<(), JsValue> {
+    pub fn installation_id() -> Result<String, JsValue> {
+        medousa::wasm_daemon::installation_id()
+            .map(|id| id.to_string())
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen]
+    pub async fn boot(installation: String) -> Result<(), JsValue> {
         console_error_panic_hook::set_once();
         medousa::wasm_daemon::install_browser_runtime();
-        medousa::wasm_daemon::boot().await.map_err(js_error)
+        medousa::wasm_daemon::boot(&installation)
+            .await
+            .map_err(js_error)
     }
 
     #[wasm_bindgen]

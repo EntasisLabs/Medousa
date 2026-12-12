@@ -609,6 +609,10 @@ pub async fn register_portable_coder_handoff_job_handler(
         forge, execution, blobs, None,
     ));
     match composition {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(runtime) => {
             runtime.register_handler(PortableCoderHandoffJobHandler {
                 jobs: Arc::new(runtime.job_store.clone()),

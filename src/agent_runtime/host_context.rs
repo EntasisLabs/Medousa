@@ -38,6 +38,9 @@ pub fn validate_references(context: &HostTurnContext) -> Result<(), String> {
             TurnResourceReference::VaultNote { root_id, path, .. } => {
                 identifier(root_id) && crate::vault::path::VaultPath::parse(path).is_ok()
             }
+            #[cfg(not(feature = "full-daemon"))]
+            TurnResourceReference::FolderFile { .. } => false,
+            #[cfg(feature = "full-daemon")]
             TurnResourceReference::FolderFile { folder_id, path } => {
                 identifier(folder_id) && crate::folders_handlers::valid_reference_path(path)
             }
@@ -150,6 +153,7 @@ pub fn bound_host_context(context: &HostTurnContext) -> HostTurnContext {
 }
 
 /// Read resolved folder content only under the turn's authenticated principal.
+#[cfg(feature = "full-daemon")]
 pub async fn resolve_folder_references(
     context: &mut HostTurnContext,
     principal: Option<&crate::request_principal::RequestPrincipal>,

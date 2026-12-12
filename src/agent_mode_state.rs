@@ -257,7 +257,6 @@ pub fn resolve_for_turn_with_fallback(
 }
 
 /// Read the mode index once per sidebar page, including unexpired task overrides.
-#[cfg(feature = "full-daemon")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ObservedRuntime {
     pub runtime: String,

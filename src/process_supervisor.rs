@@ -635,6 +635,8 @@ fn durable_wait(
     payload: Option<String>,
 ) -> DurableWaitRecord {
     DurableWaitRecord {
+        // Standalone process waits have no leased Stasis job.
+        incarnation: 0,
         wait_id: format!("process-wait-{handle}"),
         job_id: format!("process-job-{handle}"),
         signal_type: SIGNAL_TYPE.to_string(),

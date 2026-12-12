@@ -1,6 +1,6 @@
 //! Browser portal: pair with a full daemon over an Iroh invite and send its HTTP API.
 //!
-//! The tab keeps a Personal workshop in IndexedDB. A `medousa://pair/2.0` invite
+//! The tab keeps a Personal workshop in OPFS. A `medousa://pair/2.0` invite
 //! adds a separate portal. After pairing, chat and daemon calls for that
 //! workshop go through `medousa-http/1`. A loopback invite may finish the
 //! pairing ceremony with `fetch`; that bootstrap does not replace the ticket

@@ -170,3 +170,40 @@ Deploy an Iroh-compatible relay with HTTPS and WebSocket support reachable from
 both the workshop and its clients. This setting configures routing; it does not
 install a relay or change pairing authentication. See the
 [Iroh relay deployment guide](https://docs.iroh.computer/add-a-relay).
+
+## Before upgrading SurrealDB 3.x workshops to 4.1
+
+**Do not point the new build at the only copy of a workshop.** The previous
+lock used SurrealDB 3.2.3 / SurrealKV 0.21.2; this build uses 4.1.0 / 1.4.0.
+The [4.1 native adapter](https://docs.rs/crate/surrealdb-kvs-surrealkv/4.1.0/source/src/lib.rs)
+refuses recognized legacy stores by default. Its experimental opt-in
+(`SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X=true`) converts files **in place**;
+3.x cannot reopen them. Leave it unset. An open error is not permission to
+clear locks, reset Detamu, replace a directory, or switch to memory.
+
+1. Inventory every namespace/database, configured path and remote server.
+   Include `runtime.surrealkv`, `detamu/store.surrealkv` (opened lazily),
+   bindings, embedded/mobile stores, credentials and external vault files.
+   Quiesce all writers and make a verified, restorable cold backup of the
+   entire workshop including manifests and WALs. Retain the old binaries.
+2. On **isolated copies**, use matching 3.x tools to export each database
+   logically. Protect exports as secrets. Inventory schema, access definitions,
+   users, indexes and other server metadata not covered by the export. Use
+   separate, empty 4.1 destinations and import with matching 4.1 tools. Resolve
+   SQL/schema differences before cutover. Budget space for backups, exports,
+   imports and index rebuilds. Coordinate remote upgrades with the server owner;
+   don't assume mixed-version protocol compatibility.
+3. Compare counts, record IDs, relations, permissions and representative
+   sessions, Locus recall, durable jobs/waits and Detamu snapshots. Test writes
+   and reopen after shutdown, including the lazy index. Only switch paths after
+   validation and a final consistent transfer. On failure stop; roll back with
+   the old build and untouched 3.x backup, not converted files. Reconcile any
+   post-cutover writes separately.
+
+Browser workshops require a secure context, a dedicated worker, OPFS sync
+handles and exclusive access (close other tabs). Back up the origin/profile
+first. The `indxdb://medousa` alias now opens SurrealKV in OPFS; the adapter
+attempts to copy the same-origin, same-name IndexedDB on first open only,
+without deleting it. Existing OPFS stores skip import. Verify quota, import
+logs (including skipped records), history and reload on a disposable profile
+before rollout. A stale IndexedDB copy will not contain subsequent OPFS writes.

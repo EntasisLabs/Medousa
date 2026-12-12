@@ -299,6 +299,10 @@ pub async fn register_parallel_work_environment_job_handlers(
     dispatcher: Option<Arc<dyn RemoteWorkEnvironmentDispatcher>>,
 ) -> anyhow::Result<()> {
     match composition {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(runtime) => {
             let jobs: Arc<dyn JobStore> = Arc::new(runtime.job_store.clone());
             runtime.register_handler(ParallelWorkCoordinatorJobHandler {

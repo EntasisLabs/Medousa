@@ -194,7 +194,7 @@ pub fn sticky_type_schemas() -> Vec<TypedActionSchema> {
 pub(crate) fn store_for_runtime(runtime: &RuntimeComposition) -> Result<ChatStickyStore, String> {
     match runtime {
         RuntimeComposition::Surreal(runtime) => Ok(ChatStickyStore::new(runtime.job_store.db())),
-        RuntimeComposition::InMemory(_) => Err("stickies require the durable Locus backend".into()),
+        _ => Err("stickies require the durable Locus backend".into()),
     }
 }
 

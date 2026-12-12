@@ -84,14 +84,13 @@ pub fn public_local_bind() -> &'static str {
 }
 
 pub fn resolve_backend() -> String {
-    if let Ok(raw) = fs::read_to_string(tui_defaults_path()) {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(backend) = json.get("backend").and_then(|value| value.as_str()) {
-                let trimmed = backend.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
+    if let Ok(raw) = fs::read_to_string(tui_defaults_path())
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(backend) = json.get("backend").and_then(|value| value.as_str())
+    {
+        let trimmed = backend.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     DEFAULT_BACKEND.to_string()
@@ -330,10 +329,10 @@ fn apply_daemon_apns_env(command: &mut Command) {
         "MEDOUSA_APNS_SANDBOX",
     ];
     for key in KEYS {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                command.env(key, value);
-            }
+        if let Ok(value) = std::env::var(key)
+            && !value.trim().is_empty()
+        {
+            command.env(key, value);
         }
     }
 }
@@ -546,10 +545,10 @@ fn read_daemon_pid(workshop_id: &str) -> Option<u32> {
         vec![daemon_pid_path(workshop_id)]
     };
     for path in paths {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(pid) = raw.trim().parse::<u32>() {
-                return Some(pid);
-            }
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            return Some(pid);
         }
     }
     None
@@ -642,10 +641,10 @@ fn configure_laya_for_daemon(command: &mut Command, workshop_id: &str, data_dir:
         "MEDOUSA_LAYA_TIMEOUT_MS",
     ];
     for key in FORWARDED {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                command.env(key, value);
-            }
+        if let Ok(value) = std::env::var(key)
+            && !value.trim().is_empty()
+        {
+            command.env(key, value);
         }
     }
 
@@ -916,10 +915,10 @@ fn local_brain_http_ready(
     if read_local_brain_pid(workshop_id) != Some(worker.pid) {
         return None;
     }
-    if let Some(model_id) = model_id.map(str::trim).filter(|value| !value.is_empty()) {
-        if worker.model_alias != model_id {
-            return None;
-        }
+    if let Some(model_id) = model_id.map(str::trim).filter(|value| !value.is_empty())
+        && worker.model_alias != model_id
+    {
+        return None;
     }
     Some(worker)
 }

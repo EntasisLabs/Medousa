@@ -47,6 +47,9 @@ export const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
 
 /** Curated frontier picks shown in composer and settings. */
 export const CURATED_MODEL_PICKS: ModelPick[] = [
+  { provider: "openai-codex", model: "gpt-6.3-astra", label: "GPT-6.3 Astra", hint: "ChatGPT account" },
+  { provider: "openai", model: "gpt-6.3-astra", label: "GPT-6.3 Astra", hint: "OpenAI API" },
+  { provider: "openrouter", model: "openai/gpt-6.3-astra", label: "GPT-6.3 Astra", hint: "OpenRouter" },
   {
     provider: "openai-codex",
     model: "gpt-6.1-sol",

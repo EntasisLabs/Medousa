@@ -746,7 +746,7 @@ code/param, and request ID and never silently fall back to API-key billing.
 
 Legacy catalog discovery sends `client_version` aligned with the `Version` and
 `User-Agent` headers on inference requests. The adapter follows the pinned
-[Codex 0.166.0 contract](https://github.com/openai/codex/releases/tag/rust-v0.166.0);
+[Codex 0.177.1 contract](https://github.com/openai/codex/releases/tag/rust-v0.177.1);
 older compatibility versions can omit or reject newer models even when the
 account has access. The selected connection's live catalog remains authoritative.
 

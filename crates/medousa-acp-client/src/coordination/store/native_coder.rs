@@ -1,6 +1,37 @@
 //! Native turn correlation. Claims and exact grants still own admission.
 use super::*;
-use medousa_types::{AuthorityId, coordination::ExternalPeerRuntime};
+use medousa_types::{AuthorityId, SessionId, SessionRef, coordination::ExternalPeerRuntime};
+
+const NATIVE_INDEX: &str = "native-sessions-v1";
+
+#[derive(Clone, Copy)]
+enum NativeSessionRole {
+    Owner,
+    Execution,
+}
+
+impl NativeSessionRole {
+    fn session(self, request: &ExternalPeerAssignmentRequest) -> &SessionRef {
+        match self {
+            Self::Owner => &request.owner_session,
+            Self::Execution => &request.execution_session,
+        }
+    }
+
+    fn bucket(self, authority: &AuthorityId, session: &SessionId) -> Result<String> {
+        let kind = match self {
+            Self::Owner => "owner-session",
+            Self::Execution => "execution-session",
+        };
+        Ok(object_path(
+            &CoordinationStore::native_coder_scope(authority),
+            kind,
+            session.as_str(),
+        )?
+        .file_name()
+        .to_owned())
+    }
+}
 
 impl CoordinationStore {
     /// Held by the daemon executing this native turn through its durable receipt.
@@ -50,14 +81,14 @@ impl CoordinationStore {
                 bail!("native Coder continuation changed its execution session");
             }
         }
-        for active in
-            self.native_coder_sessions(&request.target.authority_id, &request.owner_principal_id)?
-        {
+        for active in self.indexed_native_requests(
+            &request.target.authority_id,
+            &request.execution_session.session_id,
+            &request.owner_principal_id,
+            NativeSessionRole::Execution,
+        )? {
             if active.execution_session == request.execution_session
                 && active.assignment_id != request.assignment_id
-                && self
-                    .receipt_if_recorded(&active.channel, &active.assignment_id)?
-                    .is_none()
             {
                 bail!("native Coder session already has an unresolved assignment");
             }
@@ -67,9 +98,122 @@ impl CoordinationStore {
             "native-coder",
             turn_id,
         )?;
+        self.index_native_request(request, &path)?;
         self.create(&path, request)?;
         self.root.sync_parent_of(&path)?;
         Ok(())
+    }
+
+    fn index_native_request(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+        path: &StorePath,
+    ) -> Result<()> {
+        for (role, session) in [
+            (NativeSessionRole::Owner, &request.owner_session),
+            (NativeSessionRole::Execution, &request.execution_session),
+        ] {
+            let bucket = role.bucket(&request.target.authority_id, &session.session_id)?;
+            self.publish_index_marker(NATIVE_INDEX, &bucket, path.file_name())?;
+        }
+        Ok(())
+    }
+
+    fn backfill_native_index(&self) -> Result<()> {
+        let ready = StorePath::parse(&format!("{NATIVE_INDEX}/ready"))?;
+        if self.root.is_file(&ready)? {
+            return Ok(());
+        }
+        for name in self.record_names(&["nc1-"])? {
+            let path = StorePath::parse(&name?)?;
+            let request: ExternalPeerAssignmentRequest = self.read(&path)?;
+            self.check_native_path(&request, &path)?;
+            self.index_native_request(&request, &path)?;
+        }
+        self.root.atomic_write(&ready, b"1")?;
+        self.root.sync_parent_of(&StorePath::parse(NATIVE_INDEX)?)?;
+        Ok(())
+    }
+
+    fn check_native_path(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+        path: &StorePath,
+    ) -> Result<()> {
+        let turn_id = format!("medousa_coder_{}", request.assignment_id);
+        if object_path(
+            &Self::native_coder_scope(&request.target.authority_id),
+            "native-coder",
+            &turn_id,
+        )? != *path
+        {
+            bail!("native Coder discovery identity mismatch");
+        }
+        Ok(())
+    }
+
+    fn indexed_native_requests(
+        &self,
+        authority: &AuthorityId,
+        session: &SessionId,
+        owner: &str,
+        role: NativeSessionRole,
+    ) -> Result<Vec<ExternalPeerAssignmentRequest>> {
+        self.backfill_native_index()?;
+        let bucket = role.bucket(authority, session)?;
+        let dir = match self
+            .root
+            .open_subroot(&StorePath::parse(&format!("{NATIVE_INDEX}/{bucket}"))?)
+        {
+            Ok(dir) => dir,
+            Err(e) if e.is_not_found() => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut requests = Vec::new();
+        for name in dir.root_names()? {
+            let name = name?;
+            if !name.starts_with("nc1-") {
+                continue;
+            }
+            let path = StorePath::parse(&name)?;
+            let request: ExternalPeerAssignmentRequest = match self.read(&path) {
+                Ok(request) => request,
+                Err(e)
+                    if e.downcast_ref::<medousa_store::StoreRootError>()
+                        .is_some_and(|e| e.is_not_found()) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            self.check_native_path(&request, &path)?;
+            if request.owner_principal_id != owner
+                || &request.target.authority_id != authority
+                || &role.session(&request).session_id != session
+            {
+                continue;
+            }
+            self.require_owner(&request.channel, owner)?;
+            if matches!(role, NativeSessionRole::Execution)
+                && self
+                    .receipt_if_recorded(&request.channel, &request.assignment_id)?
+                    .is_some()
+            {
+                dir.remove_file(&path)?;
+                continue;
+            }
+            requests.push(request);
+        }
+        Ok(requests)
+    }
+
+    pub fn native_coder_sessions_for_owner_chat(
+        &self,
+        authority: &AuthorityId,
+        session: &SessionId,
+        owner: &str,
+    ) -> Result<Vec<ExternalPeerAssignmentRequest>> {
+        self.indexed_native_requests(authority, session, owner, NativeSessionRole::Owner)
     }
 
     /// Durable discovery, including completed sessions after daemon restart.
@@ -78,29 +222,12 @@ impl CoordinationStore {
         authority: &AuthorityId,
         owner: &str,
     ) -> Result<Vec<ExternalPeerAssignmentRequest>> {
-        let entries = self.root.list_root_utf8()?;
-        if entries.len() > 10_000 {
-            bail!("native Coder discovery scan budget exhausted");
-        }
         let mut requests = Vec::new();
-        for entry in entries {
-            if !entry.name.starts_with("nc1-") {
-                continue;
-            }
-            let request: ExternalPeerAssignmentRequest =
-                self.read(&StorePath::parse(&entry.name)?)?;
+        for name in self.record_names(&["nc1-"])? {
+            let name = name?;
+            let request: ExternalPeerAssignmentRequest = self.read(&StorePath::parse(&name)?)?;
             if request.owner_principal_id == owner && request.target.authority_id == *authority {
-                let turn_id = format!("medousa_coder_{}", request.assignment_id);
-                if object_path(
-                    &Self::native_coder_scope(authority),
-                    "native-coder",
-                    &turn_id,
-                )?
-                .file_name()
-                    != entry.name
-                {
-                    bail!("native Coder discovery identity mismatch");
-                }
+                self.check_native_path(&request, &StorePath::parse(&name)?)?;
                 self.require_owner(&request.channel, owner)?;
                 requests.push(request);
             }

@@ -17,6 +17,8 @@ use crate::workspace::retention::WorkspaceRetentionConfig;
 
 pub async fn get_stasis_job(runtime: &RuntimeComposition, job_id: &str) -> Option<Job> {
     match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(rt) => rt.job_store.get(job_id).await.ok().flatten(),
         RuntimeComposition::InMemory(rt) => rt.job_store.get(job_id).await.ok().flatten(),
         RuntimeComposition::Surreal(rt) => rt.job_store.get(job_id).await.ok().flatten(),
     }

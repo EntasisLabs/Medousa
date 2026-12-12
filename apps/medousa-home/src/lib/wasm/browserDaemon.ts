@@ -4,8 +4,9 @@ import type { SessionSummary } from "$lib/types/session";
 
 interface BrowserDaemonExports {
   default?: (input?: unknown) => Promise<unknown>;
+  installation_id: () => string;
   boot: () => Promise<void>;
-  configure_inference: (baseUrl: string, apiKey: string, model: string) => void;
+  configure_inference: (baseUrl: string, apiKey: string, model: string) => Promise<void>;
   list_sessions: () => Promise<string>;
   create_session: (title: string) => Promise<string>;
   list_notes: () => Promise<string>;
@@ -106,6 +107,62 @@ export function mapBrowserTurnEvent(event: BrowserTurnEvent): InteractiveTurnStr
   };
 }
 
+// Keep localStorage, portals, vault access and synchronous Grapheme calls on the page.
+// Only the worker opens the database. Never retry failed writes on a replacement worker.
+async function attachWorkshop(page: BrowserDaemonExports): Promise<BrowserDaemonExports> {
+  const installation = page.installation_id();
+  const worker = new Worker("/workshop-worker.js", { type: "module" });
+  const pending = new Map<number, {
+    resolve: (value: string) => void;
+    reject: (error: Error) => void;
+    onEvent?: (event: string) => void;
+  }>();
+  let sequence = 0;
+  let failure: Error | undefined;
+  function stop(error: Error) {
+    failure = error;
+    worker.terminate();
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+    daemonPromise = null;
+  }
+  worker.onerror = event => stop(new Error(event.message || "Workshop worker failed"));
+  worker.onmessageerror = () => stop(new Error("Unreadable workshop worker response"));
+  worker.onmessage = ({ data }) => {
+    const request = pending.get(data.id);
+    if (!request) return;
+    if (data.event !== undefined) return request.onEvent?.(data.event);
+    pending.delete(data.id);
+    if (data.error !== undefined) request.reject(new Error(data.error));
+    else request.resolve(data.result);
+  };
+  function call(method: string, args: string[], onEvent?: (event: string) => void) {
+    return new Promise<string>((resolve, reject) => {
+      if (failure) return reject(failure);
+      const id = ++sequence;
+      worker.postMessage({ id, method, args });
+      pending.set(id, { resolve, reject, onEvent });
+    });
+  }
+  const boot = call("boot", [installation]).then(() => {});
+  try {
+    await boot;
+  } catch (error) {
+    stop(error instanceof Error ? error : new Error(String(error)));
+    throw error;
+  }
+  return {
+    ...page,
+    boot: () => boot,
+    configure_inference: async (...args) => { await call("configure_inference", args); },
+    list_sessions: () => call("list_sessions", []),
+    create_session: title => call("create_session", [title]),
+    list_notes: () => call("list_notes", []),
+    save_note: (...args) => call("save_note", args),
+    start_turn: (session, text, onEvent) => call("start_turn", [session, text], onEvent),
+  };
+}
+
 export async function loadDaemon(): Promise<BrowserDaemonExports> {
   if (!daemonPromise) {
     daemonPromise = (async () => {
@@ -115,8 +172,7 @@ export async function loadDaemon(): Promise<BrowserDaemonExports> {
       ) as (specifier: string) => Promise<BrowserDaemonExports>;
       const mod = await loadGlue("/wasm/medousa_browser.js");
       if (typeof mod.default === "function") await mod.default();
-      await mod.boot();
-      return mod;
+      return attachWorkshop(mod);
     })().catch((error) => {
       daemonPromise = null;
       throw error;
@@ -131,7 +187,7 @@ export async function bootBrowserWorkshop(): Promise<void> {
 
 export function configureBrowserInference(baseUrl: string, apiKey: string, model: string): Promise<void> {
   return loadDaemon().then((daemon) => {
-    daemon.configure_inference(baseUrl, apiKey, model);
+    return daemon.configure_inference(baseUrl, apiKey, model);
   });
 }
 

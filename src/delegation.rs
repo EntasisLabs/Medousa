@@ -63,16 +63,22 @@ static OPERATOR_ASK_ADMISSION: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
 /// Maps Stasis' agent-turn wait contract onto its existing runtime-owned
 /// durable wait store. Medousa owns only the record shape and identity mapping.
 struct RuntimeDelegationWaitStore {
+    jobs: Arc<dyn stasis::ports::outbound::runtime::job_store::JobStore>,
     waits: Arc<dyn DurableWaitStore>,
 }
 
 impl RuntimeDelegationWaitStore {
     fn new(runtime: &RuntimeComposition) -> Self {
         let waits = match runtime {
+            #[cfg(feature = "full-daemon")]
+            RuntimeComposition::Sqlite(runtime) => Arc::new(runtime.wait_store.clone()) as _,
             RuntimeComposition::InMemory(runtime) => Arc::new(runtime.wait_store.clone()) as _,
             RuntimeComposition::Surreal(runtime) => Arc::new(runtime.wait_store.clone()) as _,
         };
-        Self { waits }
+        Self {
+            waits,
+            jobs: delegation_job_store(runtime),
+        }
     }
 
     fn job_id_for_turn(turn_id: &str) -> StasisResult<String> {
@@ -145,6 +151,11 @@ impl TurnWaitStore for RuntimeDelegationWaitStore {
         self.waits
             .insert_wait(DurableWaitRecord {
                 wait_id: record.turn_id.clone(),
+                incarnation: self
+                    .jobs
+                    .get(&record.job_id)
+                    .await?
+                    .map_or(0, |job| job.incarnation),
                 job_id: record.job_id,
                 signal_type: DELEGATION_WAIT_SIGNAL_TYPE.to_string(),
                 correlation_key: record.turn_id,
@@ -471,6 +482,8 @@ fn delegation_job_store(
     runtime: &RuntimeComposition,
 ) -> Arc<dyn stasis::ports::outbound::runtime::job_store::JobStore> {
     match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(runtime) => Arc::new(runtime.job_store.clone()),
         RuntimeComposition::InMemory(runtime) => Arc::new(runtime.job_store.clone()),
         RuntimeComposition::Surreal(runtime) => Arc::new(runtime.job_store.clone()),
     }
@@ -2783,6 +2796,10 @@ pub fn install_delegation_runtime_with_memory(
         dispatch_gates: dispatch_gates.clone(),
     };
     match runtime.as_ref() {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(inner) => inner.register_daemon_handler(handler)?,
         RuntimeComposition::Surreal(inner) => inner.register_daemon_handler(handler)?,
     }
@@ -3684,7 +3701,7 @@ mod tests {
                 .await
                 .expect("read canonical durable wait")
                 .expect("canonical durable wait"),
-            RuntimeComposition::Surreal(_) => unreachable!(),
+            _ => unreachable!(),
         };
         assert_eq!(durable.status, DurableWaitStatus::Signaled);
     }

@@ -474,6 +474,12 @@ pub async fn delete_recurring(
                 })?;
             clear_tombstone_recurring_id(recurring_id);
         }
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            return Err(StasisError::PortFailure(
+                "SQLite recurring deletion is unsupported".into(),
+            ));
+        }
         RuntimeComposition::InMemory(_) => {
             tombstone_recurring_id(recurring_id);
         }

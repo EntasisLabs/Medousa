@@ -716,6 +716,8 @@ pub async fn process_once(runtime: &RuntimeComposition, worker_id: &str) -> Resu
 pub async fn publish_pending(runtime: &RuntimeComposition, limit: usize) -> Result<usize> {
     let now = Utc::now();
     let published = match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(rt) => rt.publish_pending_events(limit, now).await?,
         RuntimeComposition::InMemory(rt) => rt.publish_pending_events(limit, now).await?,
         RuntimeComposition::Surreal(rt) => rt.publish_pending_events(limit, now).await?,
     };

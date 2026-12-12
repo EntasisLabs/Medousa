@@ -84,7 +84,8 @@ pub fn infer_supports_vision(provider: &str, model: &str) -> bool {
         return false;
     }
 
-    if model.contains("vision")
+    if medousa_runtime::credentialed_ai::is_gpt_6_3_astra(provider, &model)
+        || model.contains("vision")
         || model.contains("llava")
         || model.contains("bakllava")
         || model.contains("-vl")
@@ -226,6 +227,21 @@ mod tests {
         assert!(infer_supports_vision("openrouter", "openai/gpt-6.1-sol"));
         assert!(infer_supports_vision("openai-codex", "gpt-6-sol"));
         assert!(infer_supports_vision("openai-codex", "gpt-6-luna"));
+    }
+
+    #[test]
+    fn gpt6_3_astra_vision_fallback_respects_account_metadata() {
+        for provider in ["openai", "openai-codex", "azure-openai"] {
+            assert!(infer_supports_vision(provider, "gpt-6.3-astra"));
+        }
+        assert!(infer_supports_vision("openrouter", "openai/gpt-6.3-astra"));
+        assert!(!infer_supports_vision("openrouter", "other/gpt-6.3-astra"));
+        let record = chatgpt_catalog_record(&serde_json::json!({
+            "slug": "gpt-6.3-astra", "input_modalities": ["text"],
+            "supported_reasoning_levels": [{"effort": "high"}, {"effort": "persistent"}]
+        }));
+        assert!(!record.supports_vision);
+        assert_eq!(record.reasoning.unwrap().levels, ["high"]);
     }
 
     #[test]

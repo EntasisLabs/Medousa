@@ -296,6 +296,10 @@ async fn register_work_environment_job_handlers_inner(
 ) -> anyhow::Result<()> {
     let federated_terminal_enabled = federation.is_some();
     match composition {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(runtime) => {
             let jobs: Arc<dyn JobStore> = Arc::new(runtime.job_store.clone());
             runtime.register_handler(WorkEnvironmentJobHandler {
@@ -885,6 +889,7 @@ impl JobHandler for WorkEnvironmentCleanupJobHandler {
                 ),
             }),
             Err(failure) => Ok(JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message: failure.message(),
                 execution_id: Some(job.id.clone()),
                 diagnostics: Some(
@@ -929,6 +934,7 @@ impl JobHandler for WorkEnvironmentTerminalDeliveryJobHandler {
             };
         let Some(parent) = self.jobs.get(&payload.parent_job_id).await? else {
             return Ok(JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message: "federated parent job is not visible yet".to_string(),
                 execution_id: Some(job.id.clone()),
                 diagnostics: None,
@@ -939,6 +945,7 @@ impl JobHandler for WorkEnvironmentTerminalDeliveryJobHandler {
             JobState::Succeeded | JobState::Failed | JobState::DeadLetter | JobState::Canceled
         ) {
             return Ok(JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message: "federated parent job is not terminal yet".to_string(),
                 execution_id: Some(job.id.clone()),
                 diagnostics: None,
@@ -959,6 +966,7 @@ impl JobHandler for WorkEnvironmentTerminalDeliveryJobHandler {
                 Ok(result) => result,
                 Err(error) => {
                     return Ok(JobExecutionOutcome::RetryableFailure {
+                        retry_after_ms: None,
                         message: error.to_string(),
                         execution_id: Some(job.id.clone()),
                         diagnostics: None,
@@ -968,6 +976,7 @@ impl JobHandler for WorkEnvironmentTerminalDeliveryJobHandler {
         let output_provenance = result.output_provenance.clone();
         if let Err(error) = self.delivery.sign_and_deliver(result).await {
             return Ok(JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message: error.to_string(),
                 execution_id: Some(job.id.clone()),
                 diagnostics: None,
@@ -1081,6 +1090,7 @@ fn boundary_failure(job: &Job, failure: BoundaryFailure) -> JobExecutionOutcome 
         | BoundaryFailure::Deadline => fatal(job, message, None),
         BoundaryFailure::Port(_) | BoundaryFailure::Lease(_) => {
             JobExecutionOutcome::RetryableFailure {
+                retry_after_ms: None,
                 message,
                 execution_id: Some(job.id.clone()),
                 diagnostics: Some(

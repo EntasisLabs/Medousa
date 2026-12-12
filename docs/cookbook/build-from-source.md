@@ -140,8 +140,8 @@ The daemon is a slim catalog/scheduler process. **Offline Gemma inference runs i
 cd Medousa   # repo root with Cargo.toml
 
 # Build offline brain sidecar
-cargo build -p medousa-local-inference --bin medousa_local --features embedded-inference-metal
-cargo run -p medousa-local-inference --bin medousa_local --features embedded-inference-metal -- --load-recommended
+cargo build --manifest-path crates/medousa-local-inference/Cargo.toml --bin medousa_local --features embedded-inference-metal
+cargo run --manifest-path crates/medousa-local-inference/Cargo.toml --bin medousa_local --features embedded-inference-metal -- --load-recommended
 
 # Daemon (no embedded inference). Default features stay empty: Iroh and OTEL
 # are `--features iroh-transport` / `--features otel-export`. Channel adapters

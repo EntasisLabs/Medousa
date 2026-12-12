@@ -44,10 +44,10 @@ pub fn resolve_data_dir_with(
     if let Some(value) = env.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(value);
     }
-    if let Some(raw) = read_redirect(&default.join(DATA_DIR_REDIRECT_FILENAME)) {
-        if !raw.trim().is_empty() {
-            return PathBuf::from(raw.trim());
-        }
+    if let Some(raw) = read_redirect(&default.join(DATA_DIR_REDIRECT_FILENAME))
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw.trim());
     }
     default
 }

@@ -88,7 +88,7 @@ for model in "${models[@]}"; do
         run=$((run + 1))
         manifest="$output_dir/${safe_model}-c${context}-b${batch}-i${iteration}.json"
         echo "[$run/$total] $model context=$context batch=$batch iteration=$iteration"
-        if ! cargo run --quiet -p medousa-local-inference \
+        if ! cargo run --quiet --manifest-path crates/medousa-local-inference/Cargo.toml \
           --bin medousa_local_bench --features "$features" -- \
           --model-id "$model" --context "$context" --batch "$batch" \
           --prompt-tokens "$prompt_tokens" --output-tokens "$output_tokens" \

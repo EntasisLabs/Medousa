@@ -93,6 +93,10 @@ pub async fn build_daemon_stasis_composition(
     config: DaemonStasisWireConfig<'_>,
 ) -> anyhow::Result<(RuntimeComposition, MemoryAdapterBundle)> {
     match &config.backend {
+        #[cfg(feature = "full-daemon")]
+        RuntimeBackend::Sqlite { .. } => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeBackend::InMemory => {
             let memory = MemoryAdapterBundle::build_in_memory().await?;
             let composition = build_in_memory_daemon_composition(&config, &memory).await?;
@@ -207,6 +211,10 @@ pub async fn build_local_stasis_composition(
     config: LocalStasisWireConfig<'_>,
 ) -> anyhow::Result<(RuntimeComposition, MemoryAdapterBundle)> {
     match &config.backend {
+        #[cfg(feature = "full-daemon")]
+        RuntimeBackend::Sqlite { .. } => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeBackend::InMemory => {
             let memory = MemoryAdapterBundle::build_in_memory().await?;
             let composition = build_in_memory_local_composition(&config, &memory).await?;
@@ -302,6 +310,10 @@ async fn wire_local_stasis_composition(
     );
 
     match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(rt) => {
             let thread_store = RuntimeFactory::resolve_thread_store(
                 &RuntimeComposition::InMemory(rt.clone()),
@@ -411,6 +423,10 @@ async fn wire_existing_daemon_composition(
     };
 
     match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(_) => {
+            anyhow::bail!("Medousa does not support the Stasis SQLite backend")
+        }
         RuntimeComposition::InMemory(rt) => {
             let thread_store = RuntimeFactory::resolve_thread_store(
                 &RuntimeComposition::InMemory(rt.clone()),

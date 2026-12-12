@@ -524,6 +524,24 @@ fn silent_handoffs_return_to_the_origin_and_reconcile_after_restart() {
     store.record_peer(&binding).unwrap();
     store.record_handoff_acceptance(&binding).unwrap();
     let event = terminal(&store, &binding);
+    // Upgrade an old flat store after the Coder finished but before owner intake.
+    drop(store);
+    std::fs::remove_dir_all(root.path().join("pending-owner-v1")).unwrap();
+    for i in 0..10_001 {
+        std::fs::File::create(root.path().join(format!("c1-{i:064x}.json"))).unwrap();
+    }
+    let store = CoordinationStore::open(root.path()).unwrap();
+    let recovered = store
+        .pending_local_owner_events(&binding.channel.authority_id, "local", 1, None)
+        .unwrap();
+    assert_eq!(recovered, vec![event.clone()]);
+    let cursor = super::super::owner_inbox::owner_event_cursor_key(&event);
+    assert!(
+        store
+            .pending_local_owner_events(&binding.channel.authority_id, "local", 1, Some(&cursor))
+            .unwrap()
+            .is_empty()
+    );
     let session = CoordinationStore::handoff_wake_session(&record).unwrap();
     assert_eq!(session, record.request.owner_session);
     let lease = store.try_handoff_event_lease(&event).unwrap().unwrap();

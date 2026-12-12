@@ -149,6 +149,7 @@ impl ProviderRoute {
         self
     }
 
+    #[cfg(feature = "full-daemon")]
     pub fn native_coder_route(
         &self,
         depth: &str,

@@ -89,7 +89,7 @@ fn run(
 ) -> Result<DataResult, Error> {
     // A file that was moved, deleted or made unreadable since it was added
     // is reported as such, not as a rejected statement.
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -113,14 +113,14 @@ fn run(
         (Limit::SQLITE_LIMIT_VDBE_OP, 25_000),
         (Limit::SQLITE_LIMIT_ATTACHED, 0),
     ] {
-        db.set_limit(limit, ceiling);
+        db.set_limit(limit, ceiling).map_err(reject)?;
     }
     let progress_stop = stop.clone();
     db.progress_handler(
         1000,
         Some(move || check_stop(&progress_stop, started).is_err()),
-    );
-    db.authorizer(Some(authorize));
+    ).map_err(reject)?;
+    db.authorizer(Some(authorize)).map_err(reject)?;
     let describe = matches!(operation, DataOperation::Columns { .. });
     let (sql, row_limit) = match operation {
         DataOperation::Objects => ("SELECT name, type FROM main.sqlite_schema WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name".into(), ROWS),
@@ -162,7 +162,7 @@ fn run(
             return Err(Error::Rejected);
         }
     } else {
-        result.columns = stmt.column_names().into_iter().map(str::to_owned).collect();
+        result.columns = stmt.column_names().map(str::to_owned).collect();
         let mut budget = (BYTES - 1024)
             .checked_sub(
                 serde_json::to_vec(&result.columns)
