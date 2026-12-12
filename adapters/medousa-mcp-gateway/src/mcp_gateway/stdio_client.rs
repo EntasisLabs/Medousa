@@ -5,7 +5,7 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use rmcp::handler::client::ClientHandler;
-use rmcp::model::{CallToolRequestParams, ClientInfo, Implementation, Tool};
+use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation, Tool};
 use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
@@ -112,7 +112,7 @@ impl MedousaClientHandler {
 }
 
 impl ClientHandler for MedousaClientHandler {
-    fn get_info(&self) -> ClientInfo {
+    fn get_info(&self) -> ClientConfig {
         medousa_client_info()
     }
 
@@ -127,8 +127,8 @@ impl ClientHandler for MedousaClientHandler {
     }
 }
 
-pub(super) fn medousa_client_info() -> ClientInfo {
-    let mut info = ClientInfo::default();
+pub(super) fn medousa_client_info() -> ClientConfig {
+    let mut info = ClientConfig::default();
     info.client_info =
         Implementation::new("medousa-mcp-gateway", env!("CARGO_PKG_VERSION")).with_title("Medousa");
     info

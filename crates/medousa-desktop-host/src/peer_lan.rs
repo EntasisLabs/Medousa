@@ -202,14 +202,12 @@ fn process_alive(pid: u32) -> bool {
     if let Ok(output) = std::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
         .output()
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .starts_with('Z')
     {
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .starts_with('Z')
-        {
-            return false;
-        }
+        return false;
     }
     true
 }

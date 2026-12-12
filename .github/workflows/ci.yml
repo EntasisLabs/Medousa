@@ -74,7 +74,7 @@ jobs:
         run: ./scripts/ci/check-dependency-budget.sh
 
   ios-embedded-deps:
-    runs-on: macos-14
+    runs-on: macos-latest
     # Two Apple targets in series cold-compile past 30m after the 0.11.0 train;
     # split them and keep headroom for cache misses.
     timeout-minutes: 45

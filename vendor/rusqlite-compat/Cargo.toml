@@ -1,0 +1,11 @@
+[package]
+name = "rusqlite"
+version = "0.37.1"
+edition = "2024"
+publish = false
+
+[features]
+bundled = ["patched/bundled"]
+
+[dependencies]
+patched = { package = "rusqlite", version = "0.41" }

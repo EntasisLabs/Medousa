@@ -44,3 +44,7 @@ zeroize = "1"
 [dev-dependencies]
 axum = "0.8"
 tempfile = "3"
+
+[package.metadata.cargo-machete]
+# Shared #[path] modules: paths, local_inference_cli and local_daemon_auth.
+ignored = ["dirs", "medousa-sdk", "zeroize"]

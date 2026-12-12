@@ -49,7 +49,7 @@ async fn daemon_pair_refresh_delivery_and_forget_protocol() {
         .route("/pair/verify", post(|State(s): State<Arc<PairingService>>, Json(r): Json<PairVerifyRequest>| async move { Json(s.pair_verify(r, "127.0.0.1".parse().unwrap()).await.unwrap()) }))
         .route("/pair/session/challenge", post(|State(s): State<Arc<PairingService>>, Json(r): Json<PairSessionChallengeRequest>| async move { Json(s.pair_session_challenge(r, "127.0.0.1".parse().unwrap()).await.unwrap()) }))
         .route("/pair/session/refresh", post(|State(s): State<Arc<PairingService>>, Json(r): Json<PairSessionRefreshRequest>| async move { Json(s.pair_session_refresh(r, "127.0.0.1".parse().unwrap()).await.unwrap()) }))
-        .route("/v1/peer/messages", post(|State(s): State<Arc<PairingService>>, headers: axum::http::HeaderMap, Json(v): Json<Value>| async move {
+        .route(PEER_MESSAGES_PATH, post(|State(s): State<Arc<PairingService>>, headers: axum::http::HeaderMap, Json(v): Json<Value>| async move {
             let envelope: crate::mesh::MeshEnvelope = serde_json::from_value(v["envelope"].clone()).unwrap();
             let peers = s.pair_status().await.unwrap();
             let peer = peers.paired_devices.iter().find(|p| p.phone_id == envelope.sender_device_id).unwrap();

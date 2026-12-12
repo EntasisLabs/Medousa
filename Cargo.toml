@@ -96,7 +96,7 @@ medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 detamu = { version = "0.3.0", default-features = false, features = ["code", "surreal"], optional = true }
 detamu-source-git = { version = "0.3.0", optional = true }
 detamu-language-rust = { version = "0.3.0", optional = true }
@@ -158,7 +158,7 @@ urlencoding = { version = "2", optional = true }
 sysinfo = { version = "0.33", optional = true }
 fs2 = { version = "0.4", optional = true }
 flate2 = { version = "1", optional = true }
-calamine = { version = "0.36", optional = true }
+calamine = { version = "0.40", optional = true }
 pdf-extract = { version = "0.12", optional = true }
 iroh = { version = "1.6", optional = true }
 iroh-tickets = { version = "1.0", optional = true }
@@ -434,3 +434,8 @@ panic = "abort"
 
 [package.metadata.cargo-machete]
 ignored = []
+
+[patch.crates-io]
+# Remove once stasis-rs and locus-sqlite-adapter support rusqlite 0.41+.
+# Older bundled SQLite is affected by RUSTSEC-2026-0459.
+rusqlite = { path = "vendor/rusqlite-compat" }

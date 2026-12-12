@@ -19,6 +19,8 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static CEREMONY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+const PEER_MESSAGES_PATH: &str = "/v1/peer/messages";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Connection {
@@ -560,7 +562,7 @@ pub async fn message(service: Arc<PairingService>, device: &str, payload: Value)
         &row.lan_base,
         row.iroh_ticket.as_deref(),
         "POST",
-        "/v1/peer/messages",
+        PEER_MESSAGES_PATH,
         Some(&row.session_token),
         Some(&json!({"envelope":envelope,"payload":payload})),
     )
