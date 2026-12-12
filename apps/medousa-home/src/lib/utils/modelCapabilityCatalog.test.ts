@@ -82,7 +82,7 @@ describe("modelHasVision", () => {
 });
 
 describe("live model capability fallback", () => {
-  it.each(["gpt-5.6-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"])(
+  it.each(["gpt-6.3-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"])(
     "keeps ChatGPT account %s multimodal when the account catalog returns ids",
     (model) => {
       const [record] = recordsFromModelIds("openai-codex", [model], "chatgpt-account");
@@ -96,6 +96,11 @@ describe("live model capability fallback", () => {
   );
 
   it("recognizes GPT-6 image input without guessing about unknown models", () => {
+    expect(inferModelSupportsVision("openai", "gpt-6.3-astra")).toBe(true);
+    expect(inferModelSupportsVision("azure-openai", "gpt-6.3-astra")).toBe(true);
+    expect(inferModelSupportsVision("openrouter", "openai/gpt-6.3-astra")).toBe(true);
+    expect(inferModelSupportsVision("openrouter", "other/gpt-6.3-astra")).toBe(false);
+    expect(inferModelSupportsVision("openai", "gpt-6.3-astra-future")).toBe(false);
     expect(inferModelSupportsVision("openai", "gpt-6.1-sol")).toBe(true);
     expect(inferModelSupportsVision("openrouter", "openai/gpt-6.1-sol")).toBe(true);
     expect(inferModelSupportsVision("openai", "gpt-6-astra")).toBe(true);

@@ -155,6 +155,9 @@ pub fn reasoning_capability(provider: &str, model: &str) -> ReasoningCapability 
                 })
         })
     };
+    if medousa_runtime::credentialed_ai::is_gpt_6_3_astra(&provider, model) {
+        return ReasoningCapability::effort(&["low", "medium", "high", "xhigh", "max"]);
+    }
     match provider.as_str() {
         "openai" | "openai-codex" => {
             if is(&["gpt-6-astra", "gpt-6.1-sol"]) {
@@ -321,6 +324,29 @@ mod capability_tests {
             reasoning_capability("openai", "gpt-5.6-future").kind,
             "unknown"
         );
+    }
+
+    #[test]
+    fn gpt6_3_astra_effort_is_scoped_to_supported_routes() {
+        for (provider, model) in [
+            ("openai", "gpt-6.3-astra"),
+            ("openai-codex", "gpt-6.3-astra"),
+            ("openai", "gpt-6.3-astra-2026-12-11"),
+            ("openrouter", "openai/gpt-6.3-astra"),
+            ("azure-openai", "gpt-6.3-astra"),
+        ] {
+            let capability = reasoning_capability(provider, model);
+            assert_eq!(capability.levels, ["low", "medium", "high", "xhigh", "max"]);
+            assert!(!capability.accepts("none"));
+            assert!(!capability.accepts("minimal"));
+        }
+        for (provider, model) in [
+            ("openai", "gpt-6.3-astra-future"),
+            ("openrouter", "other/gpt-6.3-astra"),
+            ("custom", "gpt-6.3-astra"),
+        ] {
+            assert_eq!(reasoning_capability(provider, model).kind, "unknown");
+        }
     }
 
     #[test]

@@ -163,14 +163,22 @@ shows that link. Medousa does not automatically move a failed ChatGPT request to
 API-key billing. See OpenAI's [Sign in with ChatGPT guide](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
 and [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
-Choose **GPT-6.1 Sol**, **GPT-6 Astra**, **GPT-6 Sol**, or **GPT-6 Luna** under **OpenAI ·
-ChatGPT account** when your account has access. These models support streamed
-replies and Medousa's tools; the picker also keeps their image-input capability
-visible. GPT-6.1 Sol and Astra offer **Low**, **Medium**, **High**, **Extra high**, and **Max**;
+To use **GPT-6.3 Astra**, open the model picker and select your provider.
+
+- For **OpenAI · ChatGPT account**, choose **Refresh models** and select Astra if
+  your account lists it.
+- For **OpenAI · API key**, choose [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+  (`gpt-6.3-astra`). For **OpenRouter**, use [`openai/gpt-6.3-astra`](https://openrouter.ai/openai/gpt-6.3-astra).
+- For **Azure OpenAI**, use your deployment name. Medousa recognizes Astra's
+  capabilities automatically when the deployment is named `gpt-6.3-astra`.
+
+GPT-6.3 Astra, GPT-6.1 Sol, GPT-6 Astra, GPT-6 Sol, and GPT-6 Luna support
+streamed replies, image input, and Medousa's tools. The Astra models and
+GPT-6.1 Sol offer **Low**, **Medium**, **High**, **Extra high**, and **Max**.
 GPT-6 Sol and Luna also offer **Off**. **Model default** lets the model decide. An
 incompatible saved setting uses **Model default**, with a notice in the
 reasoning picker. Medousa omits temperature and top-p sampling settings for the
-GPT-6 reasoning models, as required by the [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model#update-api-and-model-parameters).
+GPT-6 reasoning models on the ChatGPT account route.
 Selecting one of these models does not change your other model assignments or
 grant account access; availability follows [OpenAI's account and rollout settings](https://learn.chatgpt.com/docs/models).
 

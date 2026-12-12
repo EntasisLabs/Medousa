@@ -17,8 +17,8 @@ use crate::daemon_api::ChatGptAuthMethod;
 const DEFAULT_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 const LEGACY_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 // Keep the catalog query and Responses headers on the same supported contract.
-// https://github.com/openai/codex/releases/tag/rust-v0.166.0
-pub(crate) const CODEX_COMPAT_VERSION: &str = "0.166.0";
+// https://github.com/openai/codex/releases/tag/rust-v0.177.1
+pub(crate) const CODEX_COMPAT_VERSION: &str = "0.177.1";
 pub(crate) const CODEX_COMPAT_ORIGINATOR: &str = "codex_cli_rs";
 
 pub(crate) fn codex_compat_user_agent() -> String {
@@ -174,7 +174,8 @@ impl OpenAiCodexChatClient {
             options,
         );
         let (_, model) = ReasoningEffort::from_model_name(self.model.trim());
-        if model.starts_with("gpt-6.1-sol")
+        if medousa_runtime::credentialed_ai::is_gpt_6_3_astra(OPENAI_CODEX_PROVIDER_ID, model)
+            || model.starts_with("gpt-6.1-sol")
             || model.starts_with("gpt-6-astra")
             || model.starts_with("gpt-6-sol")
             || model.starts_with("gpt-6-luna")
@@ -333,7 +334,7 @@ impl RoutedChatClient {
             let target = crate::genai_model_target(provider, bare_model, base_url);
             Self::Provider {
                 client: GenaiChatClient::from_provider_model_with_base_url(None, &target, base_url),
-                provider: provider.into(),
+                provider: provider.trim().to_ascii_lowercase(),
                 model: model.into(),
             }
         }
@@ -356,7 +357,7 @@ impl AiChatClient for RoutedChatClient {
                 provider,
                 model,
             } => {
-                let options = crate::reasoning_effort::model_chat_options(provider, model, options);
+                let options = provider_options(client, provider, model, options);
                 client.complete(request, Some(&options)).await
             }
             Self::ChatGpt(client) => client.complete(request, options).await,
@@ -379,7 +380,7 @@ impl AiChatClient for RoutedChatClient {
                 provider,
                 model,
             } => {
-                let options = crate::reasoning_effort::model_chat_options(provider, model, options);
+                let options = provider_options(client, provider, model, options);
                 let options = provider_stream_options(Some(&options));
                 client
                     .complete_stream(request, Some(&options), chunk_tx)
@@ -388,6 +389,22 @@ impl AiChatClient for RoutedChatClient {
             Self::ChatGpt(client) => client.complete_stream(request, options, chunk_tx).await,
         }
     }
+}
+
+#[cfg(feature = "full-daemon")]
+fn provider_options(
+    client: &GenaiChatClient,
+    provider: &str,
+    model: &str,
+    options: Option<&ChatOptions>,
+) -> ChatOptions {
+    let mut options = crate::reasoning_effort::model_chat_options(provider, model, options);
+    medousa_runtime::credentialed_ai::apply_gpt_6_3_astra_options(
+        provider,
+        client.model(),
+        &mut options,
+    );
+    options
 }
 
 /// Stream options that keep tool calls in `ChatResponse.content` for transcript authority.
@@ -521,6 +538,33 @@ mod tests {
             RoutedChatClient::new(OPENAI_CODEX_PROVIDER_ID, "gpt-5.6-sol", None),
             RoutedChatClient::ChatGpt(_)
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "full-daemon")]
+    fn gpt6_3_astra_api_clients_keep_their_own_route_and_drop_sampling() {
+        for (provider, model, target) in [
+            ("openai", "gpt-6.3-astra-max", "openai_resp::gpt-6.3-astra"),
+            (
+                "openrouter",
+                "openai/gpt-6.3-astra-max",
+                "open_router::openai/gpt-6.3-astra",
+            ),
+        ] {
+            let RoutedChatClient::Provider { client, .. } =
+                RoutedChatClient::new(provider, model, None)
+            else {
+                panic!("expected API-key route");
+            };
+            assert_eq!(client.model(), target);
+            let input = ChatOptions::default().with_temperature(0.2).with_top_p(0.9);
+            let options = provider_options(&client, provider, model, Some(&input));
+            assert!(options.temperature.is_none() && options.top_p.is_none());
+            assert!(matches!(
+                options.reasoning_effort,
+                Some(ReasoningEffort::Max)
+            ));
+        }
     }
 
     #[test]
@@ -678,6 +722,11 @@ mod tests {
             return;
         }
         for (model, effort, expected_effort) in [
+            ("gpt-6.3-astra", None, None),
+            ("gpt-6.3-astra", Some(ReasoningEffort::None), None),
+            ("gpt-6.3-astra", Some(ReasoningEffort::Minimal), None),
+            ("gpt-6.3-astra", Some(ReasoningEffort::XHigh), Some("xhigh")),
+            ("gpt-6.3-astra-max", None, Some("max")),
             ("gpt-6.1-sol", None, None),
             ("gpt-6.1-sol", Some(ReasoningEffort::None), None),
             ("gpt-6.1-sol", Some(ReasoningEffort::Minimal), None),
@@ -826,6 +875,10 @@ mod tests {
         }
         assert_eq!(body["model"], expected_model);
         assert_eq!(body["reasoning"]["effort"].as_str(), expected_effort);
+        if expected_model == "gpt-6.3-astra" {
+            assert_eq!(body["reasoning"]["summary"], "detailed");
+            assert_eq!(body["include"][0], "reasoning.encrypted_content");
+        }
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
         assert_eq!(body["instructions"], "use tools");

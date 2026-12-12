@@ -73,8 +73,36 @@ it("loads an existing workshop sign-in and selects its account model from an API
   await openAccount();
   const model = document.querySelector<HTMLButtonElement>('[data-model-key="openai-codex:gpt-6.1-sol"]');
   expect(model?.textContent).toContain("GPT-6.1 Sol");
+  expect(document.querySelector('[data-model-key="openai-codex:gpt-6.3-astra"]')).toBeNull();
   model!.click();
   expect(api.select).toHaveBeenCalledWith("openai-codex", "gpt-6.1-sol");
+});
+
+it.each([
+  ["openai", "gpt-6.3-astra"],
+  ["openrouter", "openai/gpt-6.3-astra"],
+])("selects the GPT-6.3 Astra ID for %s", async (provider, model) => {
+  component = mount(ChatModelPicker, { target: document.body });
+  await settle();
+  document.querySelector<HTMLButtonElement>(".composer-model-trigger")!.click();
+  await settle();
+  document.querySelector<HTMLButtonElement>(`[data-provider-id="${provider}"]`)!.click();
+  await settle();
+  const pick = document.querySelector<HTMLButtonElement>(`[data-model-key="${provider}:${model}"]`);
+  expect(pick?.textContent).toContain("GPT-6.3 Astra");
+  pick!.click();
+  expect(api.select).toHaveBeenCalledWith(provider, model);
+});
+
+it("selects GPT-6.3 Astra using the account's catalog ID and display name", async () => {
+  api.models.mockResolvedValue({ models: ["gpt-6.3-astra"], display_names: { "gpt-6.3-astra": "Account Astra" } });
+  component = mount(ChatModelPicker, { target: document.body });
+  await settle();
+  await openAccount();
+  const model = document.querySelector<HTMLButtonElement>('[data-model-key="openai-codex:gpt-6.3-astra"]');
+  expect(model?.textContent).toContain("Account Astra");
+  model!.click();
+  expect(api.select).toHaveBeenCalledWith("openai-codex", "gpt-6.3-astra");
 });
 
 it("updates the composer label on the first selection in a chat without a saved preference", async () => {
