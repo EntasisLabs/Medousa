@@ -6,6 +6,10 @@ No producer callbacks, scheduler, agent hooks, registration route or job executi
 The lockfile here has registry stasis-rs 0.13.0 and grapheme-sdk/runtime 0.7.1,
 not the dependency branch. No dependency change required.
 
+**Post-1A:** see [Crash recovery and module upgrade gate](recovery.md) for the
+implemented witness and durable admission adapter. The source traces below
+describe the original baseline, not the repaired paths.
+
 ## Source map
 
 * `src/agent_runtime/daemon_interactive_turn.rs`: run_daemon_interactive_turn →
