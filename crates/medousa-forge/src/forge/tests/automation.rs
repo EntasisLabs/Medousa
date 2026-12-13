@@ -259,3 +259,111 @@ fn isolation_and_corrupt_state_fail_closed() {
     assert!(rt.block_on(p.reconcile()).is_err());
     assert_eq!(fs::read(file).unwrap(), b"{");
 }
+
+struct Boot;
+impl crate::reconcile::LivenessProbe for Boot {
+    fn current_instance_id(&self) -> &str {
+        "restart"
+    }
+    fn is_process_alive(&self, _: u32, _: Option<&str>) -> bool {
+        false
+    }
+}
+
+#[test]
+fn witnessed_crash_recovers_only_the_authorized_transition() {
+    for (point, movement, merged) in [
+        ("before", "none", false),
+        ("before", "equal", false),
+        ("after", "none", true),
+        ("journal", "none", true),
+        ("after", "rewind", false),
+        ("after", "invalidate", false),
+    ] {
+        let fx = fixture();
+        let forge = Forge::open(&fx.forge_root).unwrap();
+        let (item, _, head, manifest) = to_awaiting_review(&fx, &forge);
+        let id = &item.id;
+        let rt = rt();
+        let p = open(&fx, id, None);
+        for name in ["one", "two"] {
+            rt.block_on(p.stage(name.into(), 0, Predicate::Merged))
+                .unwrap();
+        }
+        let d = decision_for(
+            &item,
+            &head,
+            &manifest,
+            IntegrationStrategy::FastForwardOnly,
+            &fx,
+        );
+        forge.decide(id, d.clone(), &actor()).unwrap();
+        STOP_INTEGRATION.set(point);
+        let err = forge.apply_decision(id, &d.id, &actor()).unwrap_err();
+        assert!(err.to_string().contains("integration interrupted"), "{err}");
+        assert!(rt.block_on(p.reconcile()).unwrap().is_empty());
+        match movement {
+            "equal" => fx
+                .git
+                .update_ref_cas(&fx.repo, "refs/heads/main", &head, &fx.baseline)
+                .unwrap(),
+            "rewind" => fx
+                .git
+                .update_ref_cas(&fx.repo, "refs/heads/main", &fx.baseline, &head)
+                .unwrap(),
+            "invalidate" => {
+                forge
+                    .store()
+                    .append(
+                        id,
+                        &actor(),
+                        EventPayload::DecisionInvalidated {
+                            decision_id: d.id,
+                            reason: "revoked".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+            _ => (),
+        }
+        drop(forge);
+        drop(p);
+        let tip = fx.git.head_oid(&fx.repo).unwrap();
+        fs::write(fx.repo.join("feature.txt"), "owner edit").unwrap();
+        let mut previous = None;
+        for _ in 0..3 {
+            let boot = Forge::open(&fx.forge_root).unwrap();
+            let report = boot.reconcile_on_boot(&Boot).unwrap();
+            assert!(report.item_errors.is_empty(), "{report:?}");
+            assert_eq!(
+                boot.load(id).unwrap().state,
+                if merged {
+                    WorkState::Accepted
+                } else {
+                    WorkState::AwaitingReview
+                }
+            );
+            assert_eq!(fx.git.head_oid(&fx.repo).unwrap(), tip);
+            assert_eq!(
+                fs::read_to_string(fx.repo.join("feature.txt")).unwrap(),
+                "owner edit"
+            );
+            let rows = rt.block_on(open(&fx, id, None).reconcile()).unwrap();
+            assert_eq!(rows.len(), if merged { 2 } else { 0 });
+            if merged {
+                assert_ne!(rows[0].subscription, rows[1].subscription);
+                assert_eq!(rows[0].event, rows[1].event);
+                assert_eq!(
+                    rows[0].event.fact,
+                    Fact::Merged {
+                        old_oid: fx.baseline.clone(),
+                        new_oid: head.clone()
+                    }
+                );
+            }
+            if let Some(last) = previous.replace(rows.clone()) {
+                assert_eq!(last, rows);
+            }
+        }
+    }
+}

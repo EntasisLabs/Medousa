@@ -92,6 +92,7 @@ impl Forge {
         probe: &dyn LivenessProbe,
         report: &mut ReconcileReport,
     ) -> Result<()> {
+        let _lock = self.store.lock_item(work_id)?;
         let events = self.store.replay(work_id)?;
         if events.is_empty() {
             return Ok(());
@@ -141,6 +142,23 @@ impl Forge {
                 }
             }
             return Ok(());
+        }
+
+        // A state append can be lost on either side of an integration.
+        if item.state == WorkState::ApplyingDecision {
+            let committed = matches!(
+                events.last().map(|e| &e.payload),
+                Some(EventPayload::OperationCommitted {
+                    resulting_state: WorkState::Accepted,
+                    ..
+                })
+            );
+            let state = if committed {
+                WorkState::Accepted
+            } else {
+                WorkState::AwaitingReview
+            };
+            return self.transition(&mut item.clone(), state, None, &actor);
         }
 
         // 2. Executing attempt from a previous boot → interrupt, preserve work.
@@ -506,103 +524,106 @@ impl Forge {
         report: &mut ReconcileReport,
     ) -> Result<()> {
         let mut item = self.load(work_id)?;
-        let advanced = open.effects.iter().find_map(|e| match e {
-            SideEffect::BaseRefAdvanced {
-                ref_name, new_oid, ..
-            } => Some((ref_name.clone(), new_oid.clone())),
-            _ => None,
-        });
-        let exported = open.effects.iter().find_map(|e| match e {
-            SideEffect::PatchExported { path, digest } => Some((path.clone(), digest.clone())),
-            _ => None,
-        });
-        let (disposition, outcome) = if let Some((ref_name, new_oid)) = advanced {
-            // Verify the ref actually moved before claiming the disposition.
-            let target = crate::forge::git_target(&item)?;
-            let actual = self.git.ref_oid(&target.repo_path, &ref_name)?;
-            if actual != new_oid {
-                // Ref update did not land: abort, back to review.
-                self.commit_event(
-                    work_id,
-                    actor,
-                    EventPayload::OperationAborted {
-                        operation_id: open.operation_id.clone(),
-                        reason: "base ref did not reach the recorded oid".into(),
-                    },
-                )?;
-                self.transition(&mut item, WorkState::AwaitingReview, None, actor)?;
-                report.rolled_forward.push(RolledForward {
-                    work_id: work_id.clone(),
+        use crate::model::IntegrationStrategy as Strategy;
+        let abort = |mut item: crate::model::WorkItem, reason: &str| -> Result<()> {
+            self.commit_event(
+                work_id,
+                actor,
+                EventPayload::OperationAborted {
                     operation_id: open.operation_id.clone(),
-                    kind: OperationKind::Integrate,
-                    outcome: "ref update not visible; back to review".into(),
-                });
-                return Ok(());
-            }
-            (
-                crate::model::AcceptedDisposition::BaseFastForwarded,
-                format!("{ref_name} verified at {new_oid}"),
+                    reason: reason.into(),
+                },
+            )?;
+            self.transition(
+                &mut item,
+                WorkState::AwaitingReview,
+                Some(reason.into()),
+                actor,
             )
-        } else if let Some((path, digest)) = exported {
-            if !path.exists() {
-                self.commit_event(
-                    work_id,
-                    actor,
-                    EventPayload::OperationAborted {
-                        operation_id: open.operation_id.clone(),
-                        reason: "exported patch missing".into(),
-                    },
-                )?;
-                self.transition(&mut item, WorkState::AwaitingReview, None, actor)?;
-                report.rolled_forward.push(RolledForward {
-                    work_id: work_id.clone(),
-                    operation_id: open.operation_id.clone(),
-                    kind: OperationKind::Integrate,
-                    outcome: "patch missing; back to review".into(),
-                });
-                return Ok(());
+        };
+        // Never guess the decision from the latest approval, or infer preserve
+        // from silence. Legacy open operations without a binding need review.
+        let Some((SideEffect::IntegrationPrepared { decision_id }, effects)) =
+            open.effects.split_first()
+        else {
+            return abort(item, "integration has no bound approval");
+        };
+        let mut decisions = item
+            .review_decisions
+            .iter()
+            .filter(|d| &d.id == decision_id);
+        let Some(decision) = decisions.next() else {
+            return abort(item, "integration approval missing");
+        };
+        if decisions.next().is_some()
+            || item.state != WorkState::ApplyingDecision
+            || item.uses_attached_checkout() != (decision.strategy == Strategy::KeepCheckout)
+        {
+            return abort(item, "ambiguous integration approval or scope");
+        }
+        self.verify_decision(&item, decision)?;
+        let (disposition, outcome) = match (decision.strategy, effects) {
+            (Strategy::FastForwardOnly, [] | [SideEffect::BaseRefAdvanced { .. }]) => {
+                let target = crate::forge::git_target(&item)?;
+                let witness =
+                    crate::forge::integration_witness(&item, &open.operation_id, decision)?;
+                let new = &decision.reviewed_head_oid;
+                let old = &decision.expected_base_oid;
+                if old == new
+                    || self
+                        .git
+                        .forge_ref_oid(&target.repo_path, &witness)?
+                        .as_ref()
+                        != Some(new)
+                    || self
+                        .git
+                        .local_branch_oid(&target.repo_path, &target.base_ref)?
+                        != *new
+                    || !self.git.is_ancestor(&target.repo_path, old, new)?
+                {
+                    return abort(
+                        item,
+                        "fast-forward not confirmed; inspect repository before review",
+                    );
+                }
+                let effect = SideEffect::BaseRefAdvanced {
+                    ref_name: format!("refs/heads/{}", target.base_ref),
+                    old_oid: old.clone(),
+                    new_oid: new.clone(),
+                };
+                if effects.is_empty() {
+                    self.commit_event(
+                        work_id,
+                        actor,
+                        EventPayload::OperationSideEffect {
+                            operation_id: open.operation_id.clone(),
+                            effect,
+                        },
+                    )?;
+                } else if effects[0] != effect {
+                    return abort(item, "inconsistent recorded ref update");
+                }
+                (
+                    crate::model::AcceptedDisposition::BaseFastForwarded,
+                    format!(
+                        "witnessed {} at {new}; inspect checkout sync",
+                        target.base_ref
+                    ),
+                )
             }
-            let _ = digest;
-            (
+            (Strategy::ExportPatch, [SideEffect::PatchExported { path, .. }]) if path.exists() => (
                 crate::model::AcceptedDisposition::PatchExported,
                 format!("patch verified at {}", path.display()),
-            )
-        } else if item.uses_attached_checkout() {
-            let Some(decision) = item.review_decisions.last().cloned() else {
-                return Err(ForgeError::EnvironmentDrift(
-                    "attached-checkout integration has no review decision".into(),
-                ));
-            };
-            if let Err(error) = self.verify_decision(&item, &decision) {
-                self.commit_event(
-                    work_id,
-                    actor,
-                    EventPayload::OperationAborted {
-                        operation_id: open.operation_id.clone(),
-                        reason: error.to_string(),
-                    },
-                )?;
-                self.transition(&mut item, WorkState::AwaitingReview, None, actor)?;
-                report.rolled_forward.push(RolledForward {
-                    work_id: work_id.clone(),
-                    operation_id: open.operation_id.clone(),
-                    kind: OperationKind::Integrate,
-                    outcome: "attached checkout changed; back to review".into(),
-                });
-                return Ok(());
-            }
-            (
+            ),
+            (Strategy::KeepCheckout, []) => (
                 crate::model::AcceptedDisposition::CheckoutRetained,
-                "no Git side effects; reviewed checkout retained".to_string(),
-            )
-        } else {
-            // No integration side effect landed: PreserveBranch was in flight
-            // (or nothing happened). PreserveBranch has no side effects, so
-            // any integrate op without effects completes as BranchPreserved.
-            (
+                "reviewed checkout retained".into(),
+            ),
+            (Strategy::PreserveBranch, []) => (
                 crate::model::AcceptedDisposition::BranchPreserved,
-                "no side effects; branch preserved".to_string(),
-            )
+                "branch preserved".into(),
+            ),
+            _ => return abort(item, "missing or inconsistent integration evidence"),
         };
 
         item.disposition = Some(disposition);
@@ -1065,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn open_integrate_with_advanced_ref_completes_as_fast_forwarded() {
+    fn legacy_open_advance_without_approval_returns_to_review() {
         let fx = fixture();
         let forge = Forge::open(&fx.forge_root).unwrap();
         let item = forge
@@ -1132,13 +1153,10 @@ mod tests {
 
         let forge2 = reopened(&fx.forge_root);
         let report = forge2.reconcile_on_boot(&probe()).unwrap();
-        assert_eq!(report.rolled_forward.len(), 1);
+        assert!(report.item_errors.is_empty());
         let item = forge2.load(&item.id).unwrap();
-        assert_eq!(item.state, WorkState::Accepted);
-        assert_eq!(
-            item.disposition,
-            Some(crate::model::AcceptedDisposition::BaseFastForwarded)
-        );
+        assert_eq!(item.state, WorkState::AwaitingReview);
+        assert_eq!(item.disposition, None);
     }
 
     #[test]

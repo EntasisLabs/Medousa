@@ -175,6 +175,10 @@ pub enum SideEffect {
         branch: String,
         oid: GitOid,
     },
+    /// Selected approval, not evidence of a Git write.
+    IntegrationPrepared {
+        decision_id: ReviewDecisionId,
+    },
     BaseRefAdvanced {
         ref_name: String,
         old_oid: GitOid,

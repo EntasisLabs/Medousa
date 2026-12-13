@@ -2676,11 +2676,22 @@ impl Forge {
             },
         )?;
 
+        self.commit_event(
+            work_id,
+            actor,
+            EventPayload::OperationSideEffect {
+                operation_id: operation_id.clone(),
+                effect: SideEffect::IntegrationPrepared {
+                    decision_id: decision.id.clone(),
+                },
+            },
+        )?;
+
         let (disposition, detail) = match decision.strategy {
             IntegrationStrategy::PreserveBranch => (AcceptedDisposition::BranchPreserved, None),
             IntegrationStrategy::FastForwardOnly => {
-                match self.integrate_fast_forward(&item, &decision, &operation_id, actor) {
-                    Ok(detail) => (AcceptedDisposition::BaseFastForwarded, Some(detail)),
+                let checkout = match self.prepare_fast_forward(&item, &decision) {
+                    Ok(checkout) => checkout,
                     Err(err) => {
                         let _ = self.commit_event(
                             work_id,
@@ -2695,7 +2706,12 @@ impl Forge {
                         let _ = self.transition(&mut item, WorkState::AwaitingReview, None, actor);
                         return Err(err);
                     }
-                }
+                };
+                // From submission onward even an error can mean lost acknowledgement.
+                // Leave the operation open for read-only boot reconciliation.
+                let detail =
+                    self.integrate_fast_forward(&item, &decision, &operation_id, actor, checkout)?;
+                (AcceptedDisposition::BaseFastForwarded, Some(detail))
             }
             IntegrationStrategy::ExportPatch => {
                 match self.integrate_export_patch(&item, &decision, &operation_id, actor) {
@@ -2741,22 +2757,12 @@ impl Forge {
         Ok(item)
     }
 
-    /// Fast-forward the base ref to the reviewed head. Guarded by the
-    /// decision's expected base OID + an atomic CAS ref update, and safe for a
-    /// base that is checked out in another worktree (that checkout must be
-    /// clean; it is synced after the ref moves).
-    fn integrate_fast_forward(
+    fn prepare_fast_forward(
         &self,
         item: &WorkItem,
         decision: &ReviewDecision,
-        operation_id: &OperationId,
-        actor: &ActorRef,
-    ) -> Result<String> {
+    ) -> Result<Option<PathBuf>> {
         let target = git_target(item)?;
-        let env = item
-            .environment_for_attempt(&decision.attempt_id)
-            .ok_or_else(|| ForgeError::EnvironmentDrift("no environment".into()))?;
-
         // Expected base OID: the approval authorizes integration against
         // exactly this base state.
         let current_base = self
@@ -2769,11 +2775,13 @@ impl Forge {
             });
         }
         // The reviewed head must strictly descend from the base.
-        if !self.git.is_ancestor(
-            &target.repo_path,
-            &current_base,
-            &decision.reviewed_head_oid,
-        )? {
+        if current_base == decision.reviewed_head_oid
+            || !self.git.is_ancestor(
+                &target.repo_path,
+                &current_base,
+                &decision.reviewed_head_oid,
+            )?
+        {
             return Err(ForgeError::DecisionInvalid {
                 reason: "reviewed head does not descend from base — not fast-forwardable".into(),
             });
@@ -2796,31 +2804,31 @@ impl Forge {
             )));
         }
 
-        // Atomic compare-and-swap: fails without touching the ref if the base
-        // moved between our check and the update.
+        Ok(base_checkout)
+    }
+
+    fn integrate_fast_forward(
+        &self,
+        item: &WorkItem,
+        decision: &ReviewDecision,
+        operation_id: &OperationId,
+        actor: &ActorRef,
+        base_checkout: Option<PathBuf>,
+    ) -> Result<String> {
+        let target = git_target(item)?;
         let ref_name = format!("refs/heads/{}", target.base_ref);
-        self.git
-            .update_ref_cas(
-                &target.repo_path,
-                &ref_name,
-                &decision.reviewed_head_oid,
-                &decision.expected_base_oid,
-            )
-            .map_err(|err| {
-                // A lock, permission, invalid-ref or Git failure is not proof
-                // that the base moved. Preserve its diagnostic unless an exact
-                // branch re-read demonstrates a genuine CAS mismatch.
-                match self
-                    .git
-                    .local_branch_oid(&target.repo_path, &target.base_ref)
-                {
-                    Ok(found) if found != decision.expected_base_oid => ForgeError::BaseAdvanced {
-                        expected: decision.expected_base_oid.clone(),
-                        found,
-                    },
-                    _ => err,
-                }
-            })?;
+        let witness = integration_witness(item, operation_id, decision)?;
+        #[cfg(test)]
+        interrupt_integration("before")?;
+        self.git.witnessed_cas(
+            &target.repo_path,
+            &ref_name,
+            &decision.expected_base_oid,
+            &decision.reviewed_head_oid,
+            &witness,
+        )?;
+        #[cfg(test)]
+        interrupt_integration("after")?;
         self.commit_event(
             &item.id,
             actor,
@@ -2833,11 +2841,13 @@ impl Forge {
                 },
             },
         )?;
+        #[cfg(test)]
+        interrupt_integration("journal")?;
         // Sync the checked-out working tree to the moved ref.
         if let Some(checkout) = &base_checkout {
             self.git.reset_hard(checkout, &decision.reviewed_head_oid)?;
         }
-        let _ = env; // environment is retained after fast-forward
+
         Ok(format!(
             "{} fast-forwarded {} → {}",
             ref_name, decision.expected_base_oid, decision.reviewed_head_oid
@@ -3788,6 +3798,38 @@ impl Forge {
         }
         Ok(())
     }
+}
+
+pub(crate) fn integration_witness(
+    item: &WorkItem,
+    op: &OperationId,
+    d: &ReviewDecision,
+) -> Result<String> {
+    let target = git_target(item)?;
+    let binding = serde_json::to_vec(&(
+        &item.id,
+        op,
+        &target.base_ref,
+        &d.id,
+        &d.evidence_digest,
+        &d.expected_base_oid,
+        &d.reviewed_head_oid,
+    ))?;
+    Ok(format!(
+        "refs/medousa/forge/integration/v1/{}",
+        Digest::sha256_hex(&binding)
+    ))
+}
+
+#[cfg(test)]
+thread_local! { static STOP_INTEGRATION: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+#[cfg(test)]
+fn interrupt_integration(point: &str) -> Result<()> {
+    if STOP_INTEGRATION.get() == point {
+        STOP_INTEGRATION.set("");
+        return Err(ForgeError::Store("integration interrupted".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn git_target(item: &WorkItem) -> Result<GitWorkTarget> {
