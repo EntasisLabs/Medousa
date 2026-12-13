@@ -1,5 +1,8 @@
 use super::*;
-use stasis::domain::runtime::job::JobState;
+use stasis::domain::runtime::{
+    execution::{CommitResult, JobExecutionOutcome},
+    job::JobState,
+};
 use std::{sync::Arc, time::Duration};
 use tempfile::TempDir;
 
@@ -79,22 +82,46 @@ async fn receipt_then_lost_ack_then_completed_reopen() {
     a.jobs.insert(other.clone()).await.unwrap();
     drop(a);
     let a = open(&dir, &e).await;
-    let mut actual = a.jobs.get(&other.id).await.unwrap().unwrap();
-    assert_eq!(a.admit_or_get(&e, "b", 1).await.unwrap().id, actual.id);
+    let actual = a.admit_or_get(&e, "b", 1).await.unwrap();
+    assert_eq!(other.id, actual.id);
     assert_ne!(job.id, actual.id);
-    actual.state = JobState::Succeeded;
-    actual.attempts = 1;
-    actual.finished_at = Some(chrono::Utc::now());
-    a.jobs.save(actual.clone()).await.unwrap();
+    assert!(actual.incarnation > 0);
+    // Only the fixture simulates a terminal transition. Both jobs are due;
+    // lease the other one too if it sorts first. No handler is registered.
+    let worker = Default::default();
+    let lease = || {
+        a.jobs
+            .lease_due(KIND, "fixture", chrono::Utc::now(), 60, &worker)
+    };
+    let mut snapshot = lease().await.unwrap().unwrap();
+    if snapshot.id == job.id {
+        snapshot = lease().await.unwrap().unwrap();
+    }
+    assert_eq!(snapshot.id, other.id);
+    let result = a
+        .jobs
+        .commit_execution(
+            &snapshot,
+            JobExecutionOutcome::Success {
+                output_provenance: None,
+                execution_id: None,
+                diagnostics: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, CommitResult::Committed);
+    let completed = a.jobs.get(&other.id).await.unwrap().unwrap();
+    assert_eq!(completed.state, JobState::Succeeded);
+    assert!(completed.finished_at.is_some());
     drop(a);
     let a = open(&dir, &e).await;
     // A racing caller may already have observed absence before completion.
-    // Pin CREATE-only behavior even if insert returns a misleading Ok.
-    let _duplicate = a.jobs.insert(other).await;
+    assert!(a.jobs.insert(other).await.is_err());
     let replay = a.admit_or_get(&e, "b", 1).await.unwrap();
     assert_eq!(
-        (replay.state, replay.attempts, replay.finished_at),
-        (JobState::Succeeded, 1, actual.finished_at)
+        serde_json::to_value(replay).unwrap(),
+        serde_json::to_value(completed).unwrap()
     );
     assert!(matches!(
         a.admit_or_get(&changed, "b", 1).await,
@@ -112,8 +139,15 @@ async fn receipt_then_lost_ack_then_completed_reopen() {
         a.admit_or_get(&changed, "a", 1).await,
         Err(Error::Scope)
     ));
-    actual.payload_ref = "collision".into();
-    a.jobs.save(actual).await.unwrap();
+    // Inject corruption directly: Stasis 0.16 rejects terminal save().
+    a.jobs
+        .db()
+        .query("UPDATE type::record('medousa_inert_job_v1',$key) SET payload_ref = 'collision'")
+        .bind(("key", actual.id))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
     assert!(matches!(
         a.admit_or_get(&e, "b", 1).await,
         Err(Error::Conflict)

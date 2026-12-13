@@ -1,9 +1,9 @@
 # Post-1A: recovery and the scripting upgrade gate
 
-Baseline `d47df45c9`. Tested with Git 2.54.0 (Apple Git-157), registry
-`stasis-rs =0.13.0` (`surreal`), SurrealDB 3.2.3 and embedded SurrealKV
-0.21.2. Grapheme SDK/runtime remain 0.7.1. The lock change adds the private
-workspace package, not new versions. No upstream edit required.
+Base `medousa/dependencies-update` at `6335cfedc`. Git 2.54.0 (Apple Git-157),
+registry `stasis-rs =0.16.0` (`surreal`), SurrealDB 4.1.0, embedded SurrealKV
+1.4.0 and Grapheme SDK/compiler/runtime 0.12.0. Only the private admission
+package is added to the lock; no existing resolution changes.
 
 ## Forge: prove the operation, not just the result
 
@@ -47,8 +47,13 @@ or execution registration is added.
 
 `medousa_admission::InertAdmission::open(Surreal<Any>, workshop, work)` takes
 an owner-selected, namespace/database-bound durable client. Use a dedicated
-client; don't switch its database. It initializes two isolated tables. No
-worker consumes them. `admit_or_get(&Envelope, subscriber, revision)` returns
+**database and client**, not just a table prefix; never switch databases.
+The adapter defines its reservation table and delegates job DDL to
+`SurrealJobStore::initialize_execution_schema`. This also creates generation,
+receipt and cleanup tables, initializes shared names (including `job_attempt`,
+`outbox_event`, `job_continuation`, `durable_wait`, `durable_signal`) and
+reconciles legacy identities. Do not point it at an existing worker database.
+No worker consumes these jobs. `admit_or_get(&Envelope, subscriber, revision)` returns
 the actual Stasis `Job` (including terminal state), not permission to run it.
 Only the trusted host supplies scoped, projected inputs. The adapter does not
 authenticate callers, authorize effects or convert denied history to pending.
@@ -61,8 +66,10 @@ authenticate callers, authorize effects or convert denied history to pending.
    This is a recoverable reservation, **not** evidence of a job.
 2. `SurrealJobStore::with_table` uses `medousa_inert_job_v1`. `JobStore::get`
    by the same key; on absence only, `insert(NewJob::into_job())` uses record
-   CREATE, not replace. Read back even on apparent success: the pinned port
-   can miss statement errors. Validate identity, payload digest reference,
+   CREATE, not replace. In `src/infrastructure/runtime/surreal_job_store.rs`
+   the generation counter UPSERT and job CREATE share a checked transaction.
+   Read back the actual incarnation and state even on success, and reconcile
+   lost replies and races by ID. Validate identity, payload digest reference,
    correlation, causation, placement and fixed job parameters. Never `save`
    on admission. Concurrent creators converge on the same record; a stale
    insert cannot reset a completed job. Different subscribers/revisions get
@@ -74,6 +81,16 @@ authenticate callers, authorize effects or convert denied history to pending.
    throughout the replay horizon. Deleting jobs makes completion indistinguishable
    from interruption before insert. Require tombstones before supporting GC.
 
+Why retain the reservation? In Stasis 0.16 `src/application/runtime/inbound_trigger.rs`
+returns `Duplicate` from `ReceiptInsert::Exists` without fetching the job.
+The Surreal backend inherits `src/ports/outbound/runtime/job_store.rs`'s
+`insert_if_new_idempotency_key` (lookup then insert; returns only an ID,
+no binding comparison). Native `commit_execution` and `recover_execution`
+concern an existing execution, not a missing admission. None recovers a
+reservation while rejecting changed inputs. The terminal test uses a fixture
+lease and native success commit, not `save` (which rejects terminal writes),
+then verifies a rejected duplicate insert and full job equality after reopen.
+
 This is a two-step convergent protocol, not a cross-table ACID transaction.
 It does not repair historical inbound receipts, change generic workflow enqueue,
 or prove the in-memory backend safe. No live handler, grant, registration,
@@ -82,6 +99,15 @@ stable idempotency key and result/reconciliation contract.
 
 ## Next: scripting/Grapheme module contract (proposal only)
 
+* Reuse `src/grapheme_host_catalog.rs::discover_modules_with_host` rather
+  than another registry. SDK `discover_module_manifests()` lists only
+  `core_v1_manifests()`; the host overlay wins case-insensitive ID clashes.
+  Compare `ModuleManifest` ABI, exported operations, effects and resource limits
+  against actual runtime registrations. Catalog visibility is not permission.
+* Use `GraphemeEngine::diagnostics` and `compile_artifact` with matching
+  compiler options for non-executing validation. For a future isolated preview,
+  verify builder `with_capability_policy`, `with_policy_guard` and `with_fuel`
+  under denial and exhaustion; never invoke real effectful host operations.
 * Expose typed discovery, validation and dry-run first. A proposed revision
   binds exact workshop/work, predicate and exclusive cutoff, subscriber ID,
   expected revision, immutable script ID/version/content digest, module ABI
@@ -95,7 +121,7 @@ stable idempotency key and result/reconciliation contract.
   Persist the returned job reference before acknowledging, pass a read-only
   v1 envelope and dispatch identity, bound fanout/recursion, and give Stasis
   ownership of retries. No ambient shell, secrets or Forge integration power.
-* Before upgrading, diff `Cargo.lock`, feature resolution, SDK/runtime ABI,
+* Before further upgrades, diff `Cargo.lock`, feature resolution, SDK/runtime ABI,
   `src/grapheme_host_catalog.rs` vs `grapheme_medousa_bridge` and
   `shell_grapheme` registrations. Check editor/LSP discovery parity, old saved
   script parsing, effect and resource enforcement, cancellation, revocation,
@@ -110,8 +136,8 @@ stable idempotency key and result/reconciliation contract.
 
 ```sh
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
-cargo fmt --check -p medousa-admission -p medousa-forge
-cargo clippy --locked -p medousa-admission -p medousa-forge --all-targets -- -D warnings
+cargo fmt --check -p medousa-admission -p medousa-forge -p medousa-store
+cargo clippy --locked -p medousa-admission -p medousa-forge -p medousa-store --all-targets -- -D warnings
 cargo test --locked -p medousa-admission -p medousa-forge -p medousa-store --lib
 ```
 

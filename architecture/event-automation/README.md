@@ -1,16 +1,16 @@
 # ADR: project committed Forge integrations, not notifications (0 → 1A)
 
-Decision for isolated main 1cb8b6b0b: use the Forge journal as the replayable
+Decision on `medousa/dependencies-update` (`6335cfedc`): use the Forge journal as the replayable
 source and medousa-store atomic publication for a per-work dispatch ledger.
 No producer callbacks, scheduler, agent hooks, registration route or job execution.
-The lockfile here has registry stasis-rs 0.13.0 and grapheme-sdk/runtime 0.7.1,
-not the dependency branch. No dependency change required.
+The private admission crate reuses locked Stasis 0.16.0 and SurrealDB 4.1.0.
+Grapheme SDK/runtime remain at 0.12.0; no scripting changes.
 
 **Post-1A:** see [Crash recovery and module upgrade gate](recovery.md) for the
 implemented witness and durable admission adapter. The source traces below
 describe the original baseline, not the repaired paths.
 
-## Source map
+## Historical source map (pre-recovery)
 
 * `src/agent_runtime/daemon_interactive_turn.rs`: run_daemon_interactive_turn →
   run_agent_turn → run_agent_turn_inner. The sink's tracked TurnCompleted covers
@@ -44,7 +44,7 @@ describe the original baseline, not the repaired paths.
 
 ## Admission counterexamples (source traces, not production incidents)
 
-1. Registry stasis-rs 0.13.0 `src/application/runtime/inbound_trigger.rs:133–190`:
+1. Registry stasis-rs 0.16.0 `src/application/runtime/inbound_trigger.rs:133–190`:
    insert_if_absent(K→J) succeeds → kill before jobs.insert → restart with K →
    Exists returns Duplicate(J) without checking J. Error rollback cannot run
    after death. Receipt and job are separate port calls.
@@ -52,9 +52,8 @@ describe the original baseline, not the repaired paths.
    optional child wiring → `runtime_composition_ext.rs:136` InMemory/Surreal
    enqueue. Kill after enqueue before local acknowledgment: retry generates a
    different wf-job UUID; workflow correlation isn't a uniqueness constraint.
-   Even reusing IDs isn't an adapter-independent guarantee: in_memory_runtime.rs:1409
-   replaces the map entry; surreal_job_store.rs:238 uses CREATE by id but doesn't
-   check statement errors. Neither is an atomic receipt + job contract.
+   Stasis 0.16 checks Surreal CREATE errors, but this is not an atomic
+   receipt + job contract. See the pinned API audit in [recovery](recovery.md).
 
 No upstream change for inert projection. Before live use require an upstream
 atomic admit-or-get (or proven equivalent durable adapter), verifying existing

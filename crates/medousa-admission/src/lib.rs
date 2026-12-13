@@ -32,7 +32,8 @@ pub enum Error {
 }
 
 /// Scope comes from the trusted owner, not the event. This adapter writes
-/// only an isolated Stasis table; it cannot target a runnable workflow.
+/// inert jobs; use a dedicated database because Stasis also initializes
+/// shared execution tables and reconciles legacy records.
 #[derive(Clone)]
 pub struct InertAdmission {
     jobs: SurrealJobStore,
@@ -44,14 +45,13 @@ impl InertAdmission {
     pub async fn open(db: Surreal<Any>, workshop: String, work: WorkId) -> Result<Self, Error> {
         WorkId::parse_storage(&workshop).map_err(|_| Error::Scope)?;
         WorkId::parse_storage(work.as_str()).map_err(|_| Error::Scope)?;
-        db.query(
-            "DEFINE TABLE IF NOT EXISTS medousa_inert_job_v1 SCHEMALESS;
-                  DEFINE TABLE IF NOT EXISTS medousa_inert_receipt_v1 SCHEMALESS",
-        )
-        .await?
-        .check()?;
+        db.query("DEFINE TABLE IF NOT EXISTS medousa_inert_receipt_v1 SCHEMALESS")
+            .await?
+            .check()?;
+        let jobs = SurrealJobStore::with_table(db, JOBS);
+        jobs.initialize_execution_schema().await?;
         Ok(Self {
-            jobs: SurrealJobStore::with_table(db, JOBS),
+            jobs,
             workshop,
             work,
         })
@@ -118,7 +118,8 @@ impl InertAdmission {
     }
 
     /// Returns the existing Job including its current state. Never save/upsert
-    /// on retry. 0.13's Surreal insert uses CREATE but can miss statement errors.
+    /// on retry. A checked CREATE can race another writer or lose its reply;
+    /// read back the winner, including its Stasis-assigned incarnation.
     pub async fn admit_or_get(
         &self,
         event: &Envelope,
