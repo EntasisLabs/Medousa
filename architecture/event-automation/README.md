@@ -82,3 +82,31 @@ then settles each independently. Crash before publish: replay; after publish:
 resume pending; after settlement: retain terminal row. No exactly-once effects.
 Future daemon startup and post-commit wake should call the same asynchronous
 reconciliation for each scoped work, outside producer locks. No live wiring here.
+
+## 1A integration seams and limits
+
+`medousa_forge::automation` requires a trusted `Arc<Forge>` with the existing
+`ForgeExecutionService` attached. `Projector::new` takes the daemon's workshop
+identity and exact WorkId, not request parameters. `stage` is an inert internal
+CAS (expected revision 0 creates); first staging pins one workshop per root via
+create-only binding. This cross-check is not authentication. The registration
+cut is the locked journal read, not the later response time. A stale expected
+revision, including after a lost success response, conflicts rather than
+creating another revision. No scope expansion, target or approval API.
+
+`recover_workshop` discovers scoped ledgers after restart, including when a
+commit wake was lost. It continues after a bad ledger and reports the first
+error. `Projector::reconcile` is the matching per-item call for a future wake;
+it returns **history**, not executable jobs. Both are explicit async calls,
+not daemon startup changes. Projection takes a confined ledger lock then the
+item lock only for replay; callers must never hold producer locks. Matching
+and synced atomic replacements happen outside the item lock. Full bounded
+journal replay verifies the stored dispatch prefix rather than trusting a
+high-water mark. Retain the journal; gaps, changed scope or corrupt state
+are errors, not an invitation to reset history.
+
+This low-volume path caps subscriptions at 64 total revisions per work and
+ledger bytes at Forge's 1 MiB StoreIo limit. Recovery scans the ledger
+directory and rewrites a snapshot per pending decision. Revisit pagination,
+retention and migration before higher-volume sources. No upstream Stasis
+change, live registrations, workflow jobs, or externally visible effects.

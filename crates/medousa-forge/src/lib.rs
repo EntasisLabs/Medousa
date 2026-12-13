@@ -10,6 +10,7 @@
 //! worktree, always.
 
 pub mod adapter;
+pub mod automation;
 pub mod catalog;
 pub mod compaction;
 pub mod error;

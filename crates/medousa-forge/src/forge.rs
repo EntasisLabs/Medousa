@@ -3820,6 +3820,7 @@ pub use crate::fold::{apply_payload, fold};
 
 #[cfg(test)]
 mod tests {
+    mod automation;
     use super::*;
     use crate::git::CheckpointAuthor;
     use crate::model::{AttemptId, Digest};
