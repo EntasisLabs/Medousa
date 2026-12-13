@@ -6,6 +6,8 @@ No producer callbacks, scheduler, agent hooks, registration route or job executi
 The private admission crate reuses locked Stasis 0.16.0 and SurrealDB 4.1.0.
 Grapheme SDK/runtime remain at 0.12.0; no scripting changes.
 
+**Current execution:** see [local event scripts](recovery.md#local-event-script-execution-after-the-static-gate). The original scope above is historical.
+
 **Post-1A:** see [Crash recovery and module upgrade gate](recovery.md) for the
 implemented witness and durable admission adapter. The source traces below
 describe the original baseline, not the repaired paths.

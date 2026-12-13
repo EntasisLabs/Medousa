@@ -233,8 +233,16 @@ impl GraphemeScriptStore {
     /// global store, creating directories or trusting paths from the index.
     #[cfg(feature = "full-daemon")]
     pub(crate) fn preview_snapshot(id: &str) -> Result<(GraphemeScriptEntry, String)> {
+        Self::snapshot_at(&Self::root_dir(), id)
+    }
+
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn snapshot_at(
+        path: &std::path::Path,
+        id: &str,
+    ) -> Result<(GraphemeScriptEntry, String)> {
         GraphemeScriptId::parse(id)?;
-        let root = StoreRoot::open_nofollow(&Self::root_dir())?;
+        let root = StoreRoot::open_nofollow(path)?;
         let raw = root.read_limited(&StorePath::parse(INDEX_FILE)?, 4 * 1024 * 1024)?;
         let mut found = None;
         for line in std::str::from_utf8(&raw)?
@@ -247,13 +255,16 @@ impl GraphemeScriptStore {
             }
         }
         let entry = found.context("missing script")?;
-        let body = Self::read_body_limited(&entry, 4097)?;
+        let body = Self::read_at(&root, &entry, 4097)?;
         Ok((entry, body))
     }
 
     fn read_body_limited(entry: &GraphemeScriptEntry, limit: u64) -> Result<String> {
+        Self::read_at(&StoreRoot::open_nofollow(&Self::root_dir())?, entry, limit)
+    }
+
+    fn read_at(root: &StoreRoot, entry: &GraphemeScriptEntry, limit: u64) -> Result<String> {
         let id = GraphemeScriptId::parse(&entry.id)?;
-        let root = StoreRoot::open_nofollow(&Self::root_dir())?;
         let path = Self::body_path_for(&id)?;
         let raw = match root.read_limited(&path, limit) {
             Ok(raw) => raw,

@@ -1076,6 +1076,7 @@ See [extensions.md](extensions.md).
 
 | Method | Path |
 |--------|------|
+| POST | `/v1/grapheme/automation` ([local owner commands](../guides/event-scripts.md); native loopback, admin.execute, content.read and workspace.write) |
 | GET | `/v1/grapheme/catalog` |
 | POST | `/v1/grapheme/preview/validate` |
 | POST | `/v1/grapheme/preview/dry-run` ([static preview](../guides/grapheme-preview.md)) |

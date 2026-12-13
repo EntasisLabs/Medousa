@@ -278,6 +278,7 @@ OPERATIONS: dict[str, Operation] = {
     "forge.stream.get": Operation("forge.stream.get", "GET", "/v1/forge/stream", True),
     "grapheme.allowlist.get": Operation("grapheme.allowlist.get", "GET", "/v1/grapheme/allowlist", False),
     "grapheme.allowlist.put": Operation("grapheme.allowlist.put", "PUT", "/v1/grapheme/allowlist", False),
+    "grapheme.automation.post": Operation("grapheme.automation.post", "POST", "/v1/grapheme/automation", False),
     "grapheme.catalog.get": Operation("grapheme.catalog.get", "GET", "/v1/grapheme/catalog", False),
     "grapheme.compile.post": Operation("grapheme.compile.post", "POST", "/v1/grapheme/compile", False),
     "grapheme.lifecycle.get": Operation("grapheme.lifecycle.get", "GET", "/v1/grapheme/lifecycle", False),

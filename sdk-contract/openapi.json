@@ -35715,6 +35715,57 @@
         }
       }
     },
+    "/v1/grapheme/automation": {
+      "post": {
+        "operationId": "grapheme.automation.post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "GRAPHEME_AUTOMATION_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "grapheme.automation.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "grapheme.automation.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "grapheme.automation.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 8192,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.execute"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "portal"
+        }
+      }
+    },
     "/v1/grapheme/catalog": {
       "get": {
         "operationId": "grapheme.catalog.get",

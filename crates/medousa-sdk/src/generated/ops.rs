@@ -1871,6 +1871,13 @@ pub const GRAPHEME_ALLOWLIST_PUT: Operation = Operation {
     streaming: false,
 };
 
+pub const GRAPHEME_AUTOMATION_POST: Operation = Operation {
+    id: "grapheme.automation.post",
+    method: "POST",
+    path: "/v1/grapheme/automation",
+    streaming: false,
+};
+
 pub const GRAPHEME_CATALOG_GET: Operation = Operation {
     id: "grapheme.catalog.get",
     method: "GET",
@@ -4154,6 +4161,7 @@ pub static ALL: &[Operation] = &[
     FORGE_STREAM_GET,
     GRAPHEME_ALLOWLIST_GET,
     GRAPHEME_ALLOWLIST_PUT,
+    GRAPHEME_AUTOMATION_POST,
     GRAPHEME_CATALOG_GET,
     GRAPHEME_COMPILE_POST,
     GRAPHEME_LIFECYCLE_GET,

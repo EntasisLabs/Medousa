@@ -1034,6 +1034,11 @@ async fn start_daemon() -> Result<()> {
         )
         .merge(medousa::grapheme_handlers::grapheme_surface().with_state(
             medousa::grapheme_handlers::GraphemeApiState {
+                automation: medousa::grapheme_handlers::Automation::start(
+                    state.forge.clone(),
+                    local_credentials.clone(),
+                    credential_lifecycle.clone(),
+                ),
                 composition: std::sync::Arc::new(state.composition().clone()),
             },
         ))

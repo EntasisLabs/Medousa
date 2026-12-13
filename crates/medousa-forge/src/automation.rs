@@ -163,6 +163,35 @@ impl Projector {
             work_id,
         })
     }
+    /// Read the same bounded authoritative source without staging or changing
+    /// inert receipts. Caller must already be on the StoreIo lane.
+    pub fn script_source(
+        &self,
+        owner: &str,
+    ) -> Result<(Vec<crate::events::TransitionEvent>, Vec<(u64, Envelope)>)> {
+        let store = self.forge.store();
+        workshop_bound(store, &self.workshop)?;
+        if !store.item_exists(&self.work_id) {
+            return Err(ForgeError::WorkNotFound(self.work_id.clone()));
+        }
+        let events = {
+            let _guard = store.lock_item(&self.work_id)?;
+            crate::compaction::replay_bounded(store, &self.work_id)?
+        };
+        let item = crate::fold(&events)?;
+        if item.owner != owner
+            || item.id != self.work_id
+            || events.iter().enumerate().any(|(i, e)| {
+                e.seq != i as u64 + 1
+                    || e.work_id != self.work_id
+                    || e.schema_version != crate::events::EVENT_SCHEMA_VERSION
+            })
+        {
+            return Err(invalid("source identity mismatch"));
+        }
+        let facts = facts::project(&self.workshop, &events)?;
+        Ok((events, facts))
+    }
     /// Stage an inert revision with compare-and-set semantics (zero for new).
     pub async fn stage(&self, id: String, expected: u64, predicate: Predicate) -> Result<u64> {
         WorkId::parse_storage(&id).map_err(invalid)?;

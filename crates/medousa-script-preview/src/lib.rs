@@ -1,4 +1,5 @@
-//! Static analysis only. No runtime session, host callbacks, storage or grants.
+//! Static preview and a separate, isolated event evaluator. Neither publishes effects.
+pub mod event;
 use grapheme_artifact::{MirFunctionKind, MirInst};
 use grapheme_runtime::{EffectKind, ModuleAbi, ModuleManifest};
 use grapheme_sdk::{Diagnostic, GraphemeEngine};
@@ -122,10 +123,20 @@ impl Snapshot {
             return Err(InvalidProposal);
         }
         let revision = p.expected_revision.checked_add(1).ok_or(InvalidProposal)?;
+        self.check(&p.script, p, revision, false)
+    }
+
+    fn check(
+        &self,
+        script: &Script,
+        scope: impl Serialize,
+        revision: u64,
+        live: bool,
+    ) -> Result<Plan, Denial> {
         if self.source.len() > 4096 || self.declared_modules.len() > 32 {
             return Err(Limit);
         }
-        if p.script != self.saved || digest(self.source.as_bytes()) != p.script.body_hash {
+        if script != &self.saved || digest(self.source.as_bytes()) != script.body_hash {
             return Err(ScriptDrift);
         }
         // Conservative before entering the recursive parser, including delimiters in literals.
@@ -225,10 +236,15 @@ impl Snapshot {
             let export = exports.next().ok_or(MissingOperation)?;
             // Even apparently pure host calls are outside this static preview profile.
             if exports.next().is_some()
-                || name != "core"
+                || (!live && name != "core")
+                || (live
+                    && !matches!(
+                        (name.as_str(), op.as_str()),
+                        ("core", "echo") | ("automation", "follow_up" | "notify")
+                    ))
                 || module.module_id != *name
                 || module.abi != ModuleAbi::MirV1
-                || !matches!(export.effect, EffectKind::Pure)
+                || (!matches!(export.effect, EffectKind::Pure) && !(live && name == "automation"))
             {
                 return Err(NotAllowed);
             }
@@ -249,8 +265,12 @@ impl Snapshot {
             &artifact.required_capabilities,
         ))?;
         let binding = fingerprint((
-            "medousa.static-core.v1",
-            p,
+            if live {
+                "medousa.event.v1"
+            } else {
+                "medousa.static-core.v1"
+            },
+            scope,
             revision,
             &manifest_digest,
             &artifact.artifact_id,

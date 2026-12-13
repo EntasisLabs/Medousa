@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod automation;
+pub use automation::Automation;
 mod preview;
 
 use axum::Json;
@@ -28,6 +30,7 @@ use crate::grapheme_workshop::{
 
 #[derive(Clone)]
 pub struct GraphemeApiState {
+    pub automation: Automation,
     pub composition: Arc<RuntimeComposition>,
 }
 
@@ -189,6 +192,16 @@ pub fn grapheme_surface() -> DeclaredRouter<GraphemeApiState> {
     use axum::routing::{delete, get, post, put};
 
     DeclaredRouter::default()
+        .route(
+            grapheme_policy(
+                axum::http::Method::POST,
+                "/v1/grapheme/automation",
+                Capability::AdminExecute,
+                8192,
+                RateLimitClass::Administration,
+            ),
+            post(automation::handle),
+        )
         .route(
             grapheme_read_policy("/v1/grapheme/catalog"),
             get(preview::catalog),

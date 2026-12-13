@@ -32,7 +32,7 @@ fn allowed_modules() -> Result<Vec<String>, Denial> {
     allowed_at(&capabilities_manifest_path())
 }
 
-fn allowed_at(path: &std::path::Path) -> Result<Vec<String>, Denial> {
+pub(super) fn allowed_at(path: &std::path::Path) -> Result<Vec<String>, Denial> {
     let overlay = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => embedded_capability_manifest(),
         Ok(metadata) if metadata.is_file() && metadata.len() <= 1024 * 1024 => {

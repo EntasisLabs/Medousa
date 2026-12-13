@@ -150,3 +150,11 @@ pre-advance journal prefix after real approved Git integration, then mirrors
 only the projected identities into inert admissions and interrupts the second
 subscriber. Ledger rows remain `DeniedNoGrant`. These are boundary simulations,
 not process-kill, power-loss, network-cluster or exactly-once effect tests.
+
+## Local event-script execution (after the static gate)
+
+[Native owner commands](../../docs/guides/event-scripts.md) are independent of preview. The full daemon starts a polling reader, not a subscription. Only explicit enablement creates an active revision. Its per-work ledger uses the existing confined Forge store and StoreIo lane. Source reads check the workshop fence, fold the bounded journal under its item lock and reuse the integration proof projector. Attempt completion requires a committed Seal with evidence and terminal state; neither a chat pause nor a torn terminal append qualifies. Failure uses the terminal failure record. No old inert dispatch is promoted.
+
+`event-scripts-v1` is a separate transactional consumer, **not** a second retry owner for Stasis jobs. There is no Stasis job or external effect in this profile. The reason is atomicity: the only host writes (review tasks and notices) live in the same snapshot as dispatch results. Splitting those across stores would introduce an ambiguous handoff. Under the per-work file lock, commit Pending before evaluation, then commit the entire result and inbox change together. On uncertain writes, reread before proceeding. A Pending run can only have staged in-memory values; a published run never calls the evaluator again. Failures are terminal. Future nonlocal effects still require the admission, authorization and reconciliation gates above.
+
+The automatic key is work-scoped subscription ID + monotonic revision + event ID. A replay key is a separate explicit owner request ID bound to that triple. The enabled revision pins the saved body, version, catalog and module policy, owner, installation, credential generation and deadline. No bearer is persisted. Activation and disablement share the worker lock; check authorization before and after evaluation. Backpressure is fail-closed at the retention limits, not eviction of deduplication history. Profile or journal mismatch pauses that work. See `grapheme_handlers::automation::tests` for the isolated recovery exercise.

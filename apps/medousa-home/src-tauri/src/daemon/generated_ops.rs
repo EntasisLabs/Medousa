@@ -536,6 +536,8 @@ pub enum DaemonOperation {
     GraphemeAllowlistGet,
     #[serde(rename = "grapheme.allowlist.put")]
     GraphemeAllowlistPut,
+    #[serde(rename = "grapheme.automation.post")]
+    GraphemeAutomationPost,
     #[serde(rename = "grapheme.catalog.get")]
     GraphemeCatalogGet,
     #[serde(rename = "grapheme.compile.post")]
@@ -1383,6 +1385,7 @@ impl DaemonOperation {
             Self::ForgeStreamGet => "forge.stream.get",
             Self::GraphemeAllowlistGet => "grapheme.allowlist.get",
             Self::GraphemeAllowlistPut => "grapheme.allowlist.put",
+            Self::GraphemeAutomationPost => "grapheme.automation.post",
             Self::GraphemeCatalogGet => "grapheme.catalog.get",
             Self::GraphemeCompilePost => "grapheme.compile.post",
             Self::GraphemeLifecycleGet => "grapheme.lifecycle.get",

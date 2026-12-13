@@ -275,6 +275,7 @@ export const OPERATIONS = {
   "forge.stream.get": { id: "forge.stream.get", method: "GET", path: "/v1/forge/stream", streaming: true },
   "grapheme.allowlist.get": { id: "grapheme.allowlist.get", method: "GET", path: "/v1/grapheme/allowlist", streaming: false },
   "grapheme.allowlist.put": { id: "grapheme.allowlist.put", method: "PUT", path: "/v1/grapheme/allowlist", streaming: false },
+  "grapheme.automation.post": { id: "grapheme.automation.post", method: "POST", path: "/v1/grapheme/automation", streaming: false },
   "grapheme.catalog.get": { id: "grapheme.catalog.get", method: "GET", path: "/v1/grapheme/catalog", streaming: false },
   "grapheme.compile.post": { id: "grapheme.compile.post", method: "POST", path: "/v1/grapheme/compile", streaming: false },
   "grapheme.lifecycle.get": { id: "grapheme.lifecycle.get", method: "GET", path: "/v1/grapheme/lifecycle", streaming: false },
