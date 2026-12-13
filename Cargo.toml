@@ -42,6 +42,7 @@ members = [
     "crates/medousa-browser",
     "crates/medousa-adapter-common",
     "crates/medousa-forge",
+    "crates/medousa-admission",
     "crates/medousa-code",
     "crates/medousa-session",
     "adapters/medousa-telegram",

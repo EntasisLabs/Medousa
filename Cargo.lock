@@ -6750,6 +6750,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "medousa-admission"
+version = "0.12.0"
+dependencies = [
+ "chrono",
+ "medousa-forge",
+ "serde_json",
+ "sha2 0.10.9",
+ "stasis-rs",
+ "surrealdb",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "medousa-api-contract"
 version = "0.12.0"
 dependencies = [
