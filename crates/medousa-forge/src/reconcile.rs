@@ -114,7 +114,7 @@ impl Forge {
         report: &mut ReconcileReport,
     ) -> Result<()> {
         let actor = Forge::system_actor();
-        let item = crate::forge::fold(events)?;
+        let mut item = crate::forge::fold(events)?;
         if item.state.is_terminal() {
             // Terminal items still may have an open discard operation.
             if let Some(open) = open_operation(events)
@@ -135,7 +135,7 @@ impl Forge {
                     self.roll_forward_seal(work_id, &item, &open, &actor, report)?
                 }
                 OperationKind::Integrate => {
-                    self.roll_forward_integrate(work_id, &item, &open, &actor, report)?
+                    self.roll_forward_integrate(work_id, item, &open, &actor, report)?
                 }
                 OperationKind::Discard => {
                     self.roll_forward_discard(work_id, &open, &actor, report)?
@@ -158,7 +158,10 @@ impl Forge {
             } else {
                 WorkState::AwaitingReview
             };
-            return self.transition(&mut item.clone(), state, None, &actor);
+            if !committed {
+                item.disposition = None;
+            }
+            return self.transition(&mut item, state, None, &actor);
         }
 
         // 2. Executing attempt from a previous boot → interrupt, preserve work.
@@ -518,12 +521,11 @@ impl Forge {
     fn roll_forward_integrate(
         &self,
         work_id: &WorkId,
-        _item: &crate::model::WorkItem,
+        mut item: crate::model::WorkItem,
         open: &OpenOperation,
         actor: &crate::model::ActorRef,
         report: &mut ReconcileReport,
     ) -> Result<()> {
-        let mut item = self.load(work_id)?;
         use crate::model::IntegrationStrategy as Strategy;
         let abort = |mut item: crate::model::WorkItem, reason: &str| -> Result<()> {
             self.commit_event(
@@ -534,6 +536,7 @@ impl Forge {
                     reason: reason.into(),
                 },
             )?;
+            item.disposition = None;
             self.transition(
                 &mut item,
                 WorkState::AwaitingReview,
@@ -561,7 +564,16 @@ impl Forge {
         {
             return abort(item, "ambiguous integration approval or scope");
         }
-        self.verify_decision(&item, decision)?;
+        if let Err(error) = self.verify_decision(&item, decision) {
+            // A transient read failure is not a negative authorization finding.
+            return match error {
+                ForgeError::DecisionInvalid { .. }
+                | ForgeError::EnvironmentDrift(_)
+                | ForgeError::EvidenceMismatch { .. }
+                | ForgeError::PolicyViolation(_) => abort(item, &error.to_string()),
+                other => Err(other),
+            };
+        }
         let (disposition, outcome) = match (decision.strategy, effects) {
             (Strategy::FastForwardOnly, [] | [SideEffect::BaseRefAdvanced { .. }]) => {
                 let target = crate::forge::git_target(&item)?;
@@ -569,16 +581,14 @@ impl Forge {
                     crate::forge::integration_witness(&item, &open.operation_id, decision)?;
                 let new = &decision.reviewed_head_oid;
                 let old = &decision.expected_base_oid;
+                let ref_name = format!("refs/heads/{}", target.base_ref);
                 if old == new
-                    || self
-                        .git
-                        .forge_ref_oid(&target.repo_path, &witness)?
-                        .as_ref()
-                        != Some(new)
-                    || self
-                        .git
-                        .local_branch_oid(&target.repo_path, &target.base_ref)?
-                        != *new
+                    || !self.git.confirms_integration(
+                        &target.repo_path,
+                        &ref_name,
+                        &witness,
+                        new,
+                    )?
                     || !self.git.is_ancestor(&target.repo_path, old, new)?
                 {
                     return abort(
@@ -587,7 +597,7 @@ impl Forge {
                     );
                 }
                 let effect = SideEffect::BaseRefAdvanced {
-                    ref_name: format!("refs/heads/{}", target.base_ref),
+                    ref_name,
                     old_oid: old.clone(),
                     new_oid: new.clone(),
                 };
@@ -626,15 +636,23 @@ impl Forge {
             _ => return abort(item, "missing or inconsistent integration evidence"),
         };
 
-        item.disposition = Some(disposition);
-        self.commit_event(
-            work_id,
-            actor,
-            EventPayload::DispositionApplied {
-                disposition,
-                detail: Some(outcome.clone()),
-            },
-        )?;
+        match item.disposition {
+            Some(recorded) if recorded != disposition => {
+                return abort(item, "conflicting disposition");
+            }
+            Some(_) => (),
+            None => {
+                item.disposition = Some(disposition);
+                self.commit_event(
+                    work_id,
+                    actor,
+                    EventPayload::DispositionApplied {
+                        disposition,
+                        detail: Some(outcome.clone()),
+                    },
+                )?;
+            }
+        }
         self.commit_event(
             work_id,
             actor,

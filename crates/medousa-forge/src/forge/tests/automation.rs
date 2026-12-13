@@ -203,7 +203,12 @@ fn actual_dispositions_and_approval_are_not_merge_proof() {
         let id = d.id.clone();
         forge.decide(&item.id, d, &actor()).unwrap();
         assert!(rt.block_on(p.reconcile()).unwrap().is_empty());
-        forge.apply_decision(&item.id, &id, &actor()).unwrap();
+        STOP_INTEGRATION.set("disposition");
+        assert!(forge.apply_decision(&item.id, &id, &actor()).is_err());
+        drop(forge);
+        let boot = Forge::open(&fx.forge_root).unwrap();
+        let report = boot.reconcile_on_boot(&Boot).unwrap();
+        assert!(report.item_errors.is_empty(), "{report:?}");
         let rows = rt.block_on(p.reconcile()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event.fact, Fact::Accepted { disposition });
@@ -277,7 +282,10 @@ fn witnessed_crash_recovers_only_the_authorized_transition() {
         ("before", "equal", false),
         ("after", "none", true),
         ("journal", "none", true),
+        ("disposition", "none", true),
+        ("commit", "none", true),
         ("after", "rewind", false),
+        ("disposition", "rewind", false),
         ("after", "invalidate", false),
     ] {
         let fx = fixture();
@@ -301,7 +309,10 @@ fn witnessed_crash_recovers_only_the_authorized_transition() {
         STOP_INTEGRATION.set(point);
         let err = forge.apply_decision(id, &d.id, &actor()).unwrap_err();
         assert!(err.to_string().contains("integration interrupted"), "{err}");
-        assert!(rt.block_on(p.reconcile()).unwrap().is_empty());
+        assert_eq!(
+            rt.block_on(p.reconcile()).unwrap().len(),
+            if point == "commit" { 2 } else { 0 }
+        );
         match movement {
             "equal" => fx
                 .git
@@ -343,6 +354,20 @@ fn witnessed_crash_recovers_only_the_authorized_transition() {
                     WorkState::AwaitingReview
                 }
             );
+            assert_eq!(
+                boot.load(id).unwrap().disposition,
+                merged.then_some(AcceptedDisposition::BaseFastForwarded)
+            );
+            if merged {
+                let events = boot.store().replay(id).unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e.payload, EventPayload::DispositionApplied { .. }))
+                        .count(),
+                    1
+                );
+            }
             assert_eq!(fx.git.head_oid(&fx.repo).unwrap(), tip);
             assert_eq!(
                 fs::read_to_string(fx.repo.join("feature.txt")).unwrap(),

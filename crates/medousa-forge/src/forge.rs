@@ -2745,6 +2745,8 @@ impl Forge {
                 detail,
             },
         )?;
+        #[cfg(test)]
+        interrupt_integration("disposition")?;
         self.commit_event(
             work_id,
             actor,
@@ -2753,6 +2755,8 @@ impl Forge {
                 resulting_state: WorkState::Accepted,
             },
         )?;
+        #[cfg(test)]
+        interrupt_integration("commit")?;
         self.transition(&mut item, WorkState::Accepted, None, actor)?;
         Ok(item)
     }

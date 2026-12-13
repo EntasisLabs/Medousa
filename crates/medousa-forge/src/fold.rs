@@ -59,7 +59,11 @@ pub fn apply_payload(item: &mut WorkItem, event: &TransitionEvent) -> Result<()>
             }
             Ok(())
         }
-        EventPayload::StateChanged { to, .. } => {
+        EventPayload::StateChanged { from, to, .. } => {
+            use crate::model::WorkState;
+            if *from == WorkState::ApplyingDecision && *to == WorkState::AwaitingReview {
+                item.disposition = None;
+            }
             item.state = *to;
             item.updated_at = event.at;
             Ok(())
