@@ -35868,6 +35868,74 @@
         }
       }
     },
+    "/v1/grapheme/hooks/{work}/{source}": {
+      "post": {
+        "operationId": "grapheme.hooks.by_work.by_source.post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "GRAPHEME_HOOKS_BY_WORK_BY_SOURCE_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "grapheme.hooks.by_work.by_source.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "grapheme.hooks.by_work.by_source.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "grapheme.hooks.by_work.by_source.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 262144,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "workshop.interact"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "portal"
+        }
+      }
+    },
     "/v1/grapheme/lifecycle": {
       "get": {
         "operationId": "grapheme.lifecycle.get",
@@ -40488,6 +40556,277 @@
           ],
           "credential_scheme": "bearer",
           "feature_profile": "core",
+          "rate_limit_class": "peer_exchange",
+          "trust_group": "peer_exchange"
+        }
+      }
+    },
+    "/v1/mesh/federation/blobs/{digest}": {
+      "get": {
+        "operationId": "mesh.federation.blobs.by_digest.get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "MESH_FEDERATION_BLOBS_BY_DIGEST_GETResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.get"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.get"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.get"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "peer.exchange"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "pairing",
+          "rate_limit_class": "peer_exchange",
+          "trust_group": "peer_exchange"
+        }
+      },
+      "put": {
+        "operationId": "mesh.federation.blobs.by_digest.put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "MESH_FEDERATION_BLOBS_BY_DIGEST_PUTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.put"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.put"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.blobs.by_digest.put"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 536870912,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "peer.exchange"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "pairing",
+          "rate_limit_class": "peer_exchange",
+          "trust_group": "peer_exchange"
+        }
+      }
+    },
+    "/v1/mesh/federation/terminal-results": {
+      "post": {
+        "operationId": "mesh.federation.terminal_results.post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "MESH_FEDERATION_TERMINAL_RESULTS_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "mesh.federation.terminal_results.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.terminal_results.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.terminal_results.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1048576,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "peer.exchange"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "pairing",
+          "rate_limit_class": "peer_exchange",
+          "trust_group": "peer_exchange"
+        }
+      }
+    },
+    "/v1/mesh/federation/work-environment-capabilities": {
+      "post": {
+        "operationId": "mesh.federation.work_environment_capabilities.post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "MESH_FEDERATION_WORK_ENVIRONMENT_CAPABILITIES_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "mesh.federation.work_environment_capabilities.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.work_environment_capabilities.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.work_environment_capabilities.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "peer.exchange"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "pairing",
+          "rate_limit_class": "peer_exchange",
+          "trust_group": "peer_exchange"
+        }
+      }
+    },
+    "/v1/mesh/federation/work-environments": {
+      "post": {
+        "operationId": "mesh.federation.work_environments.post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "MESH_FEDERATION_WORK_ENVIRONMENTS_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "mesh.federation.work_environments.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.work_environments.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "mesh.federation.work_environments.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1048576,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "peer.exchange"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "pairing",
           "rate_limit_class": "peer_exchange",
           "trust_group": "peer_exchange"
         }

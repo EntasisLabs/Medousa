@@ -1,7 +1,7 @@
 //! Evaluate into a value only. Publication belongs to the owner ledger, never
 //! the interceptor: a failed evaluation or lost write can be retried safely.
 use super::*;
-use grapheme_artifact::{Capability, CapabilityPolicy, ExecutionOutcome};
+pub use grapheme_artifact::{Capability, CapabilityPolicy, ExecutionOutcome};
 use grapheme_runtime::{ExportedOp, PolicyGuard, ResourceLimits, host::HostCallError};
 use grapheme_sdk::FuelBudget;
 use serde_json::{Value, json};

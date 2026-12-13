@@ -89,13 +89,16 @@ pub fn configure_grapheme_engine_builder(builder: GraphemeEngineBuilder) -> Grap
         .with_capability_interceptor(medousa_and_shell_capability_interceptor())
 }
 
-fn medousa_and_shell_capability_interceptor()
+pub(crate) fn medousa_and_shell_capability_interceptor()
 -> impl Fn(&CapabilityCall) -> Option<Result<Value, HostCallError>> + Send + Sync + 'static {
     move |call: &CapabilityCall| {
         if crate::shell_grapheme::workflow_cancellation_requested() {
             return Some(Err(HostCallError::Fatal(
                 "Grapheme execution was cancelled".to_string(),
             )));
+        }
+        if let Some(result) = crate::grapheme_secret_bridge::try_daemon_call(call) {
+            return Some(result);
         }
         if let Some(result) = crate::grapheme_secret_bridge::try_secret_capability_call(call) {
             return Some(result);
@@ -108,6 +111,8 @@ fn medousa_and_shell_capability_interceptor()
 }
 
 fn register_medousa_host_module(registry: &mut grapheme_runtime::ModuleRegistry) {
+    registry.register_host_module(crate::grapheme_daemon::manifest());
+    registry.register_host_module(medousa_script_preview::event::manifest());
     registry.register_host_module(crate::grapheme_host_catalog::medousa_host_module_manifest());
     registry.register_host_module(
         crate::grapheme_host_catalog::grapheme_secrets_host_module_manifest(),
@@ -160,7 +165,7 @@ impl MedousaWorkflowEngine {
         WORKFLOW_ENGINE.get_or_init(|| Self::build_engine(guardrails))
     }
 
-    fn validate_source(&self, source: &str) -> StasisResult<()> {
+    pub(crate) fn validate_source(&self, source: &str) -> StasisResult<()> {
         if source.len() > self.guardrails.max_source_bytes {
             return Err(StasisError::PortFailure(format!(
                 "grapheme policy violation: source size {} exceeds max {} bytes",
@@ -317,8 +322,12 @@ impl WorkflowEngine for MedousaWorkflowEngine {
                 || engine.execute_source_with_initial_state(&source_owned, state_current_owned);
             crate::shell_grapheme::with_blocking_cancellation_scope(Some(cancellation), || {
                 match secret_run_token {
-                    Some(token) => crate::grapheme_secret_bridge::with_run_scope(&token, execute)
-                        .map_err(GraphemeSdkError::Contract)?,
+                    Some(token) => crate::grapheme_secret_bridge::with_source_scope(
+                        &token,
+                        &source_owned,
+                        execute,
+                    )
+                    .map_err(GraphemeSdkError::Contract)?,
                     None => execute(),
                 }
             })

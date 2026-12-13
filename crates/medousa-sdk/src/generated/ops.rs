@@ -1892,6 +1892,13 @@ pub const GRAPHEME_COMPILE_POST: Operation = Operation {
     streaming: false,
 };
 
+pub const GRAPHEME_HOOKS_BY_WORK_BY_SOURCE_POST: Operation = Operation {
+    id: "grapheme.hooks.by_work.by_source.post",
+    method: "POST",
+    path: "/v1/grapheme/hooks/{work}/{source}",
+    streaming: false,
+};
+
 pub const GRAPHEME_LIFECYCLE_GET: Operation = Operation {
     id: "grapheme.lifecycle.get",
     method: "GET",
@@ -2484,6 +2491,41 @@ pub const MESH_EXECUTION_TARGET_POST: Operation = Operation {
     id: "mesh.execution_target.post",
     method: "POST",
     path: "/v1/mesh/execution-target",
+    streaming: false,
+};
+
+pub const MESH_FEDERATION_BLOBS_BY_DIGEST_GET: Operation = Operation {
+    id: "mesh.federation.blobs.by_digest.get",
+    method: "GET",
+    path: "/v1/mesh/federation/blobs/{digest}",
+    streaming: false,
+};
+
+pub const MESH_FEDERATION_BLOBS_BY_DIGEST_PUT: Operation = Operation {
+    id: "mesh.federation.blobs.by_digest.put",
+    method: "PUT",
+    path: "/v1/mesh/federation/blobs/{digest}",
+    streaming: false,
+};
+
+pub const MESH_FEDERATION_TERMINAL_RESULTS_POST: Operation = Operation {
+    id: "mesh.federation.terminal_results.post",
+    method: "POST",
+    path: "/v1/mesh/federation/terminal-results",
+    streaming: false,
+};
+
+pub const MESH_FEDERATION_WORK_ENVIRONMENT_CAPABILITIES_POST: Operation = Operation {
+    id: "mesh.federation.work_environment_capabilities.post",
+    method: "POST",
+    path: "/v1/mesh/federation/work-environment-capabilities",
+    streaming: false,
+};
+
+pub const MESH_FEDERATION_WORK_ENVIRONMENTS_POST: Operation = Operation {
+    id: "mesh.federation.work_environments.post",
+    method: "POST",
+    path: "/v1/mesh/federation/work-environments",
     streaming: false,
 };
 
@@ -4164,6 +4206,7 @@ pub static ALL: &[Operation] = &[
     GRAPHEME_AUTOMATION_POST,
     GRAPHEME_CATALOG_GET,
     GRAPHEME_COMPILE_POST,
+    GRAPHEME_HOOKS_BY_WORK_BY_SOURCE_POST,
     GRAPHEME_LIFECYCLE_GET,
     GRAPHEME_LSP_GET,
     GRAPHEME_LSP_WORKSPACE_GET,
@@ -4249,6 +4292,11 @@ pub static ALL: &[Operation] = &[
     MESH_ACTIVE_WORK_POST,
     MESH_AGENTS_MESSAGES_POST,
     MESH_EXECUTION_TARGET_POST,
+    MESH_FEDERATION_BLOBS_BY_DIGEST_GET,
+    MESH_FEDERATION_BLOBS_BY_DIGEST_PUT,
+    MESH_FEDERATION_TERMINAL_RESULTS_POST,
+    MESH_FEDERATION_WORK_ENVIRONMENT_CAPABILITIES_POST,
+    MESH_FEDERATION_WORK_ENVIRONMENTS_POST,
     MESH_INBOX_GET,
     MESH_INTROS_BY_INTRO_ID_ACCEPT_POST,
     MESH_INTROS_BY_INTRO_ID_DECLINE_POST,

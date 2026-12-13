@@ -1,0 +1,3 @@
+query Inspect {
+  daemon.discover(query: "grapheme.automation")
+}

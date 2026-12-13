@@ -84,7 +84,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | Guide | You want to… |
 |-------|----------------|
 | [Install & self-host](cookbook/install-and-self-host.md) | `install.sh`, setup, doctor, data paths |
-| [Run event scripts](guides/event-scripts.md) | Create a local review task on completion or replay one event |
+| [Run event scripts](guides/event-scripts.md) | Run Grapheme on Forge, turn, CI and webhook events; dispatch Bot reviews |
 | [Grapheme event preview](guides/grapheme-preview.md) | Check a saved script against a sample without running it |
 | [Configuration reference](configuration-reference.md) | **All env vars** — LLM, MCP, Locus, grapheme, channels |
 | [CLI & workspace](cookbook/cli-and-workspace.md) | Daemon control with the CLI and TUI, launcher commands, `start daemon --inference` |

@@ -616,6 +616,8 @@ impl InteractiveTurnStreamSink {
                 &event,
                 TurnStreamEventV3::ContentAppend { .. } | TurnStreamEventV3::ReasoningAppend { .. }
             );
+        let (_, phase, terminal) = stream_tracking(&event);
+        let ok = phase == "complete";
         let result = if deferred_append {
             self.pipeline.admit_v3(event).await
         } else {
@@ -626,6 +628,9 @@ impl InteractiveTurnStreamSink {
         };
         if let Err(error) = result {
             tracing::warn!(turn_id = %self.turn_id, %error, "turn pipeline rejected stream event");
+        } else if terminal {
+            crate::grapheme_handlers::publish_turn(&self.session_id, &self.turn_id, false, ok)
+                .await;
         }
     }
 

@@ -19,6 +19,8 @@ pub const MEDOUSA_MODULE: &str = "medousa";
 pub fn host_module_manifests() -> Vec<ModuleManifest> {
     vec![
         medousa_host_module_manifest(),
+        crate::grapheme_daemon::manifest(),
+        medousa_script_preview::event::manifest(),
         grapheme_secrets_host_module_manifest(),
         shell_host_module_manifest(),
     ]
@@ -269,6 +271,21 @@ fn host_op_row(module_id: &str, op: &ExportedOp) -> ModuleOpRow {
 
 fn host_op_arg_rows(module_id: &str, op: &str) -> Vec<grapheme_sdk::OperationArgRow> {
     match (module_id, op) {
+        ("daemon", "render") => vec![arg("template", "string", true)],
+        ("daemon", "context") => vec![],
+        ("daemon", "discover") => vec![arg("query", "string", false)],
+        ("daemon", _) => vec![
+            arg("path", "object", false),
+            arg("query", "object", false),
+            arg("body", "any", false),
+            arg("messages", "array", false),
+            arg("take", "number", false),
+            arg("until", "object", false),
+            arg("base64", "string", false),
+            arg("content_type", "string", false),
+            arg("signature", "string", false),
+        ],
+        ("automation", _) => vec![arg("message", "string", true)],
         (SHELL_MODULE, "run") => vec![
             arg("command", "string", false),
             arg("argv", "array", false),

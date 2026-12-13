@@ -1,6 +1,7 @@
-//! Local owner event scripts. One serialized ledger per work. Nothing outside
-//! the ledger is mutated by evaluation, including on ambiguous publication.
+//! Local owner event scripts. Commit dispatch intent before running host calls.
+pub(super) mod signals;
 use super::{GraphemeApiState, preview};
+use crate::grapheme_daemon as code;
 use crate::{
     grapheme_script::store::GraphemeScriptStore,
     request_principal::{Capability, PrincipalKind, RequestPrincipal, TransportClass},
@@ -16,10 +17,7 @@ use medousa_forge::{
     model::{AttemptState, WorkId},
 };
 use medousa_local_credential::LocalCredentialSet;
-use medousa_script_preview::{
-    Script, Snapshot,
-    event::{self, Action},
-};
+use medousa_script_preview::{Script, Snapshot, event::Action};
 use medousa_store::{DurabilityLevel, StorePath};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +43,24 @@ enum Command {
     Acknowledge {
         run_id: usize,
     },
+    Discover,
+    ProposeSource {
+        kind: Kind,
+        subject: String,
+    },
+    ApproveSource {
+        id: String,
+        revision: u64,
+        expires_at: DateTime<Utc>,
+        reusable: bool,
+    },
+    RevokeSource {
+        id: String,
+        revision: u64,
+    },
     Register {
+        #[serde(default)]
+        source: Option<String>,
         id: String,
         script: Script,
         kind: Kind,
@@ -77,6 +92,10 @@ enum Kind {
     AttemptFailed,
     Accepted,
     Merged,
+    AfterToolLoop,
+    TurnEnded,
+    GithubCi,
+    Webhook,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Event {
@@ -118,6 +137,8 @@ impl Credential {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Subscription {
+    #[serde(default)]
+    source: Option<String>,
     id: String,
     revision: u64,
     kind: Kind,
@@ -143,6 +164,7 @@ struct Run {
 #[serde(rename_all = "snake_case", tag = "state")]
 enum Status {
     Pending,
+    Running,
     Failed { error: String },
     Succeeded { result: Value },
 }
@@ -155,6 +177,10 @@ struct Notice {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ledger {
+    #[serde(default)]
+    signals: Vec<Event>,
+    #[serde(default)]
+    sources: Vec<signals::Source>,
     next: u64,
     workshop: String,
     owner: String,
@@ -163,7 +189,24 @@ struct Ledger {
     runs: Vec<Run>,
     inbox: Vec<Notice>,
 }
+impl Subscription {
+    fn matches(&self, event: &Event) -> bool {
+        self.kind == event.kind
+            && (!self.kind.signal() || event.fact["source"].as_str() == self.source.as_deref())
+    }
+}
 impl Ledger {
+    fn check_source(&self, host: &Automation, s: &Subscription) -> Result<()> {
+        if matches!(s.kind, Kind::GithubCi | Kind::Webhook) {
+            self.sources
+                .iter()
+                .find(|a| Some(&a.id) == s.source.as_ref() && a.kind == s.kind)
+                .context("unknown source")?
+                .active(host)?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         use std::collections::HashSet;
         let mut ids = HashSet::new();
@@ -221,7 +264,7 @@ impl Ledger {
     }
     fn cancel(&mut self, id: &str) {
         for r in &mut self.runs {
-            if r.subscriber == id && matches!(r.status, Status::Pending) {
+            if r.subscriber == id && matches!(r.status, Status::Pending | Status::Running) {
                 r.status = Status::Failed {
                     error: "subscription revoked".into(),
                 }
@@ -232,6 +275,8 @@ impl Ledger {
 
 #[derive(Clone)]
 pub struct Automation {
+    #[cfg(test)]
+    fixture: Option<Arc<code::Host>>,
     forge: Arc<Forge>,
     credentials: Arc<LocalCredentialSet>,
     lifecycle: crate::credential_lifecycle::CredentialLifecycle,
@@ -246,6 +291,8 @@ impl Automation {
         lifecycle: crate::credential_lifecycle::CredentialLifecycle,
     ) -> Self {
         let host = Self {
+            #[cfg(test)]
+            fixture: None,
             forge,
             credentials,
             lifecycle,
@@ -253,14 +300,24 @@ impl Automation {
             policy: crate::capability_catalog::capabilities_manifest_path(),
             owner: crate::user_profiles::resolve_workshop_identity_user_id,
         };
+        let _ = signals::BUS.set(host.clone());
         host.spawn();
         host
+    }
+    fn router(&self) -> Result<Arc<code::Host>> {
+        #[cfg(test)]
+        if let Some(host) = &self.fixture {
+            return Ok(host.clone());
+        }
+        code::host()
     }
     fn spawn(&self) -> tokio::task::JoinHandle<()> {
         let host = self.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = host.sweep().await {
+                if host.router().is_ok()
+                    && let Err(e) = host.sweep().await
+                {
                     tracing::warn!(error=%e,"event script recovery failed");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -304,6 +361,25 @@ impl Automation {
         }
         Ok(())
     }
+    pub(super) fn manual_scope(
+        &self,
+        p: &RequestPrincipal,
+        source: &str,
+    ) -> Result<Arc<dyn Fn() -> Result<()> + Send + Sync>> {
+        let this = self.clone();
+        let lease = self.lifecycle.lease(p).context("credential required")?;
+        let source = source.to_owned();
+        Ok(Arc::new(move || {
+            ensure!(
+                !this
+                    .lifecycle
+                    .is_revoked(lease.credential_id(), lease.generation()),
+                "credential revoked"
+            );
+            crate::grapheme_workshop::enforce_grapheme_allowlist(&source)
+                .map_err(anyhow::Error::msg)
+        }))
+    }
     fn current(&self, c: &Credential) -> Result<()> {
         ensure!(
             self.credentials.is_current(&c.id, c.generation)
@@ -322,8 +398,11 @@ impl Automation {
             preview::allowed_at(&self.policy).map_err(|_| anyhow::anyhow!("policy unavailable"))?;
         let (entry, source) = GraphemeScriptStore::snapshot_at(&self.scripts, &script.id)
             .map_err(|_| anyhow::anyhow!("saved script unavailable"))?;
-        let mut catalog = grapheme_sdk::discover_module_manifests();
-        catalog.push(event::manifest());
+        ensure!(
+            entry.body_hash == crate::grapheme_script::store::content_hash(&source),
+            "script bytes changed"
+        );
+        let catalog = crate::grapheme_host_catalog::discover_modules_with_host();
         Ok(Snapshot {
             authority: authority()?,
             allowed,
@@ -434,11 +513,18 @@ impl Automation {
             })
         }
         events.sort_by_key(|e| e.seq);
+        events.extend(l.signals.iter().cloned());
         ensure!(
-            l.subscriptions.iter().all(|s| s.after_seq <= tail)
+            l.subscriptions.iter().all(|s| s.after_seq
+                <= if s.kind.signal() {
+                    l.signals.len() as u64
+                } else {
+                    tail
+                })
                 && l.runs.iter().all(|r| events.contains(&r.event)),
             "journal changed"
         );
+
         Ok((tail, events))
     }
     fn access(&self, key: &str, request: Option<(Credential, Request)>) -> Result<Value> {
@@ -462,6 +548,8 @@ impl Automation {
                 let (_, r) = request.as_ref().context("missing ledger")?;
                 Ledger {
                     next: 1,
+                    signals: vec![],
+                    sources: vec![],
                     work_id: r.work_id.clone(),
                     owner: (self.owner)(),
                     workshop: authority()?,
@@ -503,6 +591,15 @@ impl Automation {
             }
             return Ok(response.1);
         }
+        for run in &mut l.runs {
+            if matches!(run.status, Status::Running) {
+                run.status = Status::Failed {
+                    error: "outcome unknown after interruption; reconcile before replay".into(),
+                };
+                save(&l)?;
+                return Ok(Value::Null);
+            }
+        }
         // One dispatch per pass per work. Read the durable reservation before
         // deriving more. The source is append-only; no volatile cursor or wake.
         let index = if let Some(i) = l
@@ -518,7 +615,7 @@ impl Automation {
                     .position(|s| {
                         s.enabled
                             && e.seq > s.after_seq
-                            && s.kind == e.kind
+                            && s.matches(e)
                             && !l.runs.iter().any(|r| {
                                 r.subscriber == s.id
                                     && r.revision == s.revision
@@ -535,8 +632,26 @@ impl Automation {
             save(&l)?;
             id - 1
         };
+        // Persist intent before leaving the transaction. A crash during a
+        // non-idempotent call is indeterminate; never retry it on restart.
+        l.runs[index].status = Status::Running;
+        save(&l)?;
+        drop(lock);
+        let outcome = self.evaluate(&l, &l.runs[index]);
+        let claimed = l.runs[index].run_id;
+        let lock = root.open_lock_file(&StorePath::parse(&format!("{DIR}/{key}.lock"))?)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut l: Ledger =
+            serde_json::from_slice(&root.read_limited(&path, MAX_STORE_PAYLOAD_BYTES as u64)?)?;
+        let index = l
+            .runs
+            .iter()
+            .position(|r| r.run_id == claimed)
+            .context("missing claim")?;
         let run = &l.runs[index];
-        let outcome = self.evaluate(&l, run);
+        if !matches!(run.status, Status::Running) {
+            return Ok(Value::Null);
+        }
         l.runs[index].status = match outcome {
             Ok((result, action)) => {
                 if let Some(action) = action {
@@ -563,14 +678,57 @@ impl Automation {
                 && (r.request_id.is_some() || r.event.seq > s.after_seq),
             "dispatch mismatch"
         );
+        l.check_source(self, s)?;
         let snapshot = self.check(s)?;
         let mut input = json!(r.event);
         input["work_id"] = json!(l.work_id);
         input["workshop"] = json!(l.workshop);
         input["run_id"] = json!(r.run_id);
-        let outcome = snapshot
-            .evaluate(&s.script, &s.binding, input)
-            .map_err(|e| anyhow::anyhow!("evaluation: {e:?}"))?;
+
+        let scope_self = self.clone();
+        let sub = s.clone();
+        let key = l.work_id.storage_key();
+        let check = Arc::new(move || {
+            let root = scope_self.forge.store().store_root();
+            let path = StorePath::parse(&format!("{DIR}/{key}.json"))?;
+            let live: Ledger =
+                serde_json::from_slice(&root.read_limited(&path, MAX_STORE_PAYLOAD_BYTES as u64)?)?;
+            let i = live.find(&sub.id, sub.revision)?;
+            ensure!(
+                live.owner == (scope_self.owner)() && live.workshop == authority()?,
+                "owner changed"
+            );
+            live.check_source(&scope_self, &live.subscriptions[i])?;
+            scope_self.check(&live.subscriptions[i])?;
+            Ok(())
+        });
+        let allowed = code::capabilities(&snapshot.source, &snapshot.allowed)?;
+        let host = self.router()?;
+        let scope = code::Scope {
+            host,
+            principal: RequestPrincipal::worker(l.owner.clone()),
+            input,
+            check,
+            runtime: tokio::runtime::Handle::try_current()?,
+        };
+        let (state, mut action) = code::execute(scope, &snapshot.source, &allowed)?;
+        ensure!(
+            serde_json::to_vec(&state)?.len() <= 32768,
+            "output exceeds history limit"
+        );
+        if let Some(a) = &mut action {
+            a.message = a
+                .message
+                .replace("{work_id}", &l.work_id.to_string())
+                .replace("{kind}", json!(r.event.kind).as_str().unwrap_or_default())
+                .replace("{event_id}", &r.event.id);
+        }
+        // The notice receipt is independent of any later call's return value.
+        let result = match &action {
+            Some(a) => json!({"action":a.kind,"event_id":r.event.id,"output":state}),
+            None => state,
+        };
+        let outcome = (result, action);
         self.check(s)?;
         ensure!(
             l.owner == (self.owner)() && l.workshop == authority()?,
@@ -599,7 +757,108 @@ impl Automation {
                     .context("notice not found")?
                     .acknowledged = true;
             }
-            Register { id, kind, script } => {
+            Discover => {
+                return Ok((
+                    false,
+                    json!({"kinds":[Kind::AttemptCompleted,Kind::AttemptFailed,Kind::Merged,Kind::Accepted,Kind::AfterToolLoop,Kind::TurnEnded,Kind::GithubCi,Kind::Webhook],"sources":l.sources}),
+                ));
+            }
+            ProposeSource { kind, subject } => {
+                ensure!(
+                    matches!(kind, Kind::GithubCi | Kind::Webhook)
+                        && !subject.trim().is_empty()
+                        && subject.len() <= 200
+                        && l.sources.len() < 32,
+                    "invalid source"
+                );
+                if let Some(source) = l.sources.iter().find(|s| {
+                    s.kind == kind && s.subject == subject && s.reusable && s.active(self).is_ok()
+                }) {
+                    return Ok((false, json!({"source":source})));
+                }
+                let source = signals::Source {
+                    id: uuid::Uuid::new_v4().simple().to_string(),
+                    revision: l.next,
+                    kind,
+                    subject,
+                    approved_until: None,
+                    reusable: false,
+                    credential: c,
+                };
+                l.next = l.next.checked_add(1).context("revision exhausted")?;
+                l.sources.push(source.clone());
+                return Ok((true, json!({"source":source})));
+            }
+            ApproveSource {
+                id,
+                revision,
+                expires_at,
+                reusable,
+            } => {
+                let source = l
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.id == id && s.revision == revision)
+                    .context("source revision changed")?;
+                ensure!(
+                    source.approved_until.is_none()
+                        && expires_at > Utc::now()
+                        && expires_at <= Utc::now() + chrono::Duration::days(30),
+                    "invalid approval"
+                );
+                source.revision = l.next;
+                source.credential = c;
+                source.reusable = reusable;
+                source.approved_until = Some(expires_at);
+            }
+            RevokeSource { id, revision } => {
+                let i = l
+                    .sources
+                    .iter()
+                    .position(|s| s.id == id && s.revision == revision)
+                    .context("source revision changed")?;
+                l.sources.remove(i);
+                let mut cancelled = vec![];
+                for s in &mut l.subscriptions {
+                    if s.source.as_ref() == Some(&id) {
+                        s.enabled = false;
+                        s.revision = l.next;
+                        cancelled.push(s.id.clone())
+                    }
+                }
+                for sub in cancelled {
+                    l.cancel(&sub)
+                }
+            }
+            Register {
+                id,
+                kind,
+                script,
+                source,
+            } => {
+                ensure!(
+                    if kind.signal() {
+                        source
+                            .as_ref()
+                            .is_some_and(|x| !x.trim().is_empty() && x.len() <= 256)
+                    } else {
+                        source.is_none()
+                    },
+                    "session or approved source required for signals only"
+                );
+                if matches!(kind, Kind::GithubCi | Kind::Webhook) {
+                    let provider = l
+                        .sources
+                        .iter()
+                        .find(|s| Some(&s.id) == source.as_ref() && s.kind == kind)
+                        .context("source not found")?;
+                    provider.active(self)?;
+                    ensure!(
+                        provider.reusable || !l.subscriptions.iter().any(|s| s.source == source),
+                        "source not reusable"
+                    );
+                }
+
                 WorkId::parse_storage(&id).map_err(anyhow::Error::msg)?;
                 ensure!(
                     script.version > 0
@@ -610,13 +869,18 @@ impl Automation {
                 );
                 let binding = binding(&self.snapshot(&script)?, &script)?;
                 l.subscriptions.push(Subscription {
+                    source,
                     id,
                     kind,
                     script,
                     binding,
                     revision: l.next,
                     enabled: false,
-                    after_seq: tail,
+                    after_seq: if kind.signal() {
+                        l.signals.len() as u64
+                    } else {
+                        tail
+                    },
                     expires_at: None,
                     credential: c,
                 });
@@ -634,10 +898,15 @@ impl Automation {
                 );
                 s.expires_at = Some(expires_at);
                 s.enabled = true;
-                s.after_seq = tail;
+                s.after_seq = if s.kind.signal() {
+                    l.signals.len() as u64
+                } else {
+                    tail
+                };
                 s.credential = c;
                 s.revision = l.next;
                 self.check(s)?;
+                l.check_source(self, &l.subscriptions[i])?;
             }
             Disable { id, revision } => {
                 let i = l.find(&id, revision)?;
@@ -664,9 +933,10 @@ impl Automation {
                     "different credential"
                 );
                 self.check(s)?;
+                l.check_source(self, &l.subscriptions[i])?;
                 let event = events
                     .iter()
-                    .find(|e| e.id == event_id && e.kind == s.kind)
+                    .find(|e| e.id == event_id && s.matches(e))
                     .context("no matching event")?;
                 let (changed, run_id) = if let Some(r) = l
                     .runs
@@ -694,10 +964,18 @@ fn authority() -> Result<String> {
         .to_string())
 }
 fn binding(snapshot: &Snapshot, script: &Script) -> Result<String> {
-    snapshot
-        .event_plan(script)
-        .map(|p| p.binding)
-        .map_err(|e| anyhow::anyhow!("script denied: {e:?}"))
+    use sha2::{Digest, Sha256};
+    ensure!(&snapshot.saved == script, "script changed");
+    let caps = code::capabilities(&snapshot.source, &snapshot.allowed)?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            script,
+            caps,
+            &snapshot.allowed,
+            &snapshot.authority
+        ))?)
+    ))
 }
 impl Automation {
     async fn request(
@@ -732,8 +1010,15 @@ impl Automation {
 pub(super) async fn handle(
     State(state): State<GraphemeApiState>,
     Extension(p): Extension<RequestPrincipal>,
+    nested: Option<Extension<code::ScriptCall>>,
     Json(r): Json<Request>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    if nested.is_some() && matches!(r.command, Command::ApproveSource { .. }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct owner approval required".into(),
+        ));
+    }
     state.automation.request(p, r).await
 }
 

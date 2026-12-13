@@ -36,6 +36,7 @@ pub use crate::grapheme_grants::{
 static RUNS: Lazy<Mutex<HashMap<String, PendingRun>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 struct PendingRun {
+    daemon: Option<(String, crate::grapheme_daemon::Scope)>,
     #[allow(dead_code)]
     session_id: String,
     expires_at_utc: chrono::DateTime<Utc>,
@@ -51,6 +52,8 @@ struct ActiveSecret {
 }
 
 struct ActiveScope {
+    daemon: Option<crate::grapheme_daemon::Scope>,
+    expires_at_utc: chrono::DateTime<Utc>,
     secrets: Vec<ActiveSecret>,
     authorized_http_calls: usize,
 }
@@ -75,7 +78,14 @@ pub fn register_run(
     session_id: String,
     secrets: Vec<GraphemeSecretMaterial>,
 ) -> Result<String, String> {
-    if secrets.is_empty() {
+    register_scoped(session_id, secrets, None)
+}
+fn register_scoped(
+    session_id: String,
+    secrets: Vec<GraphemeSecretMaterial>,
+    daemon: Option<(String, crate::grapheme_daemon::Scope)>,
+) -> Result<String, String> {
+    if secrets.is_empty() && daemon.is_none() {
         return Err("a Grapheme secret run requires at least one grant".to_string());
     }
     let now = Utc::now();
@@ -88,6 +98,7 @@ pub fn register_run(
     runs.insert(
         token.clone(),
         PendingRun {
+            daemon,
             session_id,
             expires_at_utc: now + chrono::Duration::seconds(RUN_TTL_SECS),
             secrets,
@@ -139,7 +150,13 @@ pub fn prepare_run_guard(
     if source_contains_secret_grant(&prepared_source) {
         return Err("Grapheme source contains an unattached secret grant".to_string());
     }
-    let guard = register_run_guard(session_id, secrets)?;
+    let guard = if crate::grapheme_daemon::uses(&prepared_source) {
+        let scope = crate::grapheme_daemon::agent_scope(&prepared_source)?;
+        let token = register_scoped(session_id, secrets, Some((prepared_source.clone(), scope)))?;
+        GraphemeRunTokenGuard { token }
+    } else {
+        register_run_guard(session_id, secrets)?
+    };
     Ok((guard, prepared_source))
 }
 
@@ -173,6 +190,24 @@ pub fn split_execution_state(
 /// Install one token's values for the duration of a single blocking Grapheme
 /// execution. Capability interception runs on this same thread.
 pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, String> {
+    with_source_scope(token, "", execute)
+}
+pub(crate) fn manual_guard(
+    source: &str,
+    scope: crate::grapheme_daemon::Scope,
+) -> Result<GraphemeRunTokenGuard, String> {
+    register_scoped(
+        "workshop_grapheme_run".into(),
+        vec![],
+        Some((source.to_owned(), scope)),
+    )
+    .map(|token| GraphemeRunTokenGuard { token })
+}
+pub(crate) fn with_source_scope<T>(
+    token: &str,
+    source: &str,
+    execute: impl FnOnce() -> T,
+) -> Result<T, String> {
     let run = {
         let now = Utc::now();
         let mut runs = RUNS.lock().expect("Grapheme secret run store");
@@ -181,6 +216,16 @@ pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, 
             .ok_or_else(|| "Grapheme secret run token is unknown or expired".to_string())?
     };
     let scope = ActiveScope {
+        daemon: match run.daemon {
+            Some((expected, scope)) => {
+                if expected != source {
+                    return Err("Grapheme run source mismatch".into());
+                }
+                Some(scope)
+            }
+            None => None,
+        },
+        expires_at_utc: run.expires_at_utc,
         secrets: run
             .secrets
             .into_iter()
@@ -717,4 +762,63 @@ query UnauthorizedCall {
         assert_eq!(format!("{:?}", result.execution.outcome), "FatalFailure");
         assert!(result.final_state.to_string().contains("not approved"));
     }
+}
+
+pub(crate) fn try_daemon_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError>> {
+    if call.module.as_deref() != Some("daemon") {
+        return None;
+    }
+    Some(ACTIVE_SCOPE.with(|slot| {
+        let run = slot.borrow();
+        let run = run
+            .as_ref()
+            .ok_or_else(|| HostCallError::Fatal("no active Grapheme run".into()))?;
+        if run.expires_at_utc <= Utc::now() {
+            return Err(HostCallError::Fatal("expired Grapheme run".into()));
+        }
+        let scope = run
+            .daemon
+            .as_ref()
+            .ok_or_else(|| HostCallError::Fatal("no admitted caller".into()))?;
+        scope
+            .dispatch(&call.op, &call.args)
+            .map_err(|e| HostCallError::Fatal(e.to_string()))
+    }))
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+async fn normal_daemon_run_is_one_shot_and_bound() {
+    use crate::{grapheme_daemon as code, request_principal::RequestPrincipal};
+    let (host, log) = code::tests::fixture("CLEAN");
+    let scope = code::Scope {
+        host,
+        runtime: tokio::runtime::Handle::current(),
+        principal: RequestPrincipal::worker("fixture"),
+        check: std::sync::Arc::new(|| Ok(())),
+        input: json!({}),
+    };
+    let source = r#"query Ask {
+        daemon.bots__ask__post(body: {bot: "Reviewer", prompt: "request", request_id: "unique"})
+        daemon.bots__ask__by_job_id__get(path: {job_id: $state.ticket.job_id})
+    }"#;
+    let guard = manual_guard(source, scope).unwrap();
+    let payload = secure_payload_ref(source, guard.token());
+    let job: Value = serde_json::from_str(payload.strip_prefix("grapheme:json:").unwrap()).unwrap();
+    let engine = crate::grapheme_medousa_bridge::medousa_workflow_engine();
+    let output = engine
+        .execute_grapheme_source(job["source"].as_str().unwrap(), Some(&job["state_current"]))
+        .await
+        .unwrap();
+    assert_eq!(output.final_state["current"]["result"], "CLEAN");
+    assert!(!output.final_state.to_string().contains(guard.token()));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert!(
+        engine
+            .execute_grapheme_source(source, Some(&job["state_current"]))
+            .await
+            .is_err()
+    );
+    let _ = engine.execute_grapheme_source(source, None).await;
+    assert_eq!(log.lock().unwrap().len(), 1);
 }

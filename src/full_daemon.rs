@@ -28,6 +28,7 @@ pub mod engine_adapters;
 pub mod engine_recovery;
 pub mod feed_sink;
 pub mod grapheme_api;
+pub mod grapheme_daemon;
 pub mod grapheme_grants;
 pub mod grapheme_handlers;
 pub mod grapheme_host_catalog;

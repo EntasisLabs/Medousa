@@ -1762,6 +1762,15 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         }
     }
 
+    if let Some(result) = &first_attempt {
+        crate::grapheme_handlers::publish_turn(
+            &session_id,
+            &turn_id.to_string(),
+            true,
+            result.is_ok(),
+        )
+        .await;
+    }
     let first_attempt = first_attempt;
 
     match first_attempt {

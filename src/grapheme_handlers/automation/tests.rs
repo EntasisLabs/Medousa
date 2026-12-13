@@ -88,6 +88,10 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         let allowed = "[grapheme]\nallowed_modules=[\"automation\"]";
         fs::write(&policy, allowed).unwrap();
         let mut host = Automation {
+            fixture: Some(Arc::new(code::Host::new(
+                crate::daemon::router::build_liveness_surface(),
+                Default::default(),
+            ))),
             forge,
             credentials,
             lifecycle: Default::default(),
@@ -168,7 +172,7 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         let worker = runtime.block_on(async { host.spawn() });
         finish(&host.forge, &item.id, true);
         for _ in 0..100 {
-            if !history(&host).is_empty() {
+            if !inbox(&host).is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -199,12 +203,14 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         // Reopen and sweep twice: never reissue a published effect.
         let lost = medousa_store::FileTransaction::with_faults(
             host.forge.store().store_root_arc().clone(),
-            Arc::new(LostConfirmation),
+            Arc::new(LostConfirmation(Default::default())),
         );
+        let _enter = runtime.enter();
         let error = host
             .transact(&item.id.storage_key(), None, &lost)
             .unwrap_err();
         assert!(error.to_string().contains("confirmation lost"), "{error}");
+        drop(_enter);
         host.forge = open(&root);
         for _ in 0..2 {
             runtime.block_on(host.sweep()).unwrap();
@@ -217,11 +223,32 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
             format!("Review {} after attempt_failed", item.id)
         );
         assert_eq!(events, control(&host, json!({"op":"events"})));
+        // Simulate loss after the durable running claim, before the call.
+        // Recovery must not infer that no side effects took place.
+        control(&host, replay("uncertain"));
+        let lost = medousa_store::FileTransaction::with_faults(
+            host.forge.store().store_root_arc().clone(),
+            Arc::new(LostConfirmation(true.into())),
+        );
+        let error = host
+            .transact(&item.id.storage_key(), None, &lost)
+            .unwrap_err();
+        assert!(error.to_string().contains("confirmation lost"));
+        host.forge = open(&root);
+        runtime.block_on(host.sweep()).unwrap();
+        assert!(
+            history(&host)[2]["status"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("outcome unknown")
+        );
+        assert_eq!(inbox(&host).len(), 2);
+        assert_eq!(control(&host, replay("uncertain"))["run_id"], 3);
         control(&host, replay("policy"));
         fs::write(&policy, "[grapheme]\nallowed_modules=[\"core\"]").unwrap();
         assert!(call(&host, &p, replay("blocked")).is_err());
         runtime.block_on(host.sweep()).unwrap();
-        assert_eq!(history(&host)[2]["status"]["state"], "failed");
+        assert_eq!(history(&host)[3]["status"]["state"], "failed");
         fs::write(&policy, allowed).unwrap();
         control(
             &host,
@@ -229,7 +256,7 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         );
         control(&host, json!({"op":"disable","id":"review","revision":3}));
         control(&host, json!({"op":"remove","id":"review","revision":6}));
-        assert_eq!(history(&host)[3]["status"]["error"], "subscription revoked");
+        assert_eq!(history(&host)[4]["status"]["error"], "subscription revoked");
         control(&host, replay("version"));
         control(&host, replay("revocation"));
         GraphemeScriptService::save(
@@ -258,8 +285,8 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         let new =
             RequestPrincipal::local_app(fresh.credential_id().into(), TransportClass::Loopback);
         let runs = call(&host, &new, json!({"op":"history"})).unwrap();
-        assert_eq!(runs["runs"][4]["status"]["state"], "failed");
-        assert_eq!(runs["runs"][5]["status"]["error"], "credential revoked");
+        assert_eq!(runs["runs"][5]["status"]["state"], "failed");
+        assert_eq!(runs["runs"][6]["status"]["error"], "credential revoked");
         assert_eq!(
             call(&host, &new, json!({"op":"inbox"})).unwrap()["inbox"]
                 .as_array()
@@ -280,7 +307,256 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
     });
 }
 
-struct LostConfirmation;
+#[test]
+fn subscription_matrix() {
+    for answer in ["CLEAN", "work needs changes"] {
+        with_temp_grapheme_scripts(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().canonicalize().unwrap();
+            let repo = dir.join("repo");
+            let root = dir.join("forge");
+            fs::create_dir(&repo).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "fixture"])
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            medousa_forge::git::GitEngine::detect()
+                .unwrap()
+                .bootstrap_empty_repository(&repo, "fixture")
+                .unwrap();
+            let forge = open(&root);
+            let actor = Forge::system_actor();
+            let item = forge
+                .register(
+                    "fixture",
+                    "local",
+                    &repo,
+                    "fixture",
+                    "fixture-owner",
+                    &actor,
+                )
+                .unwrap();
+            forge.provision(&item.id, &actor).unwrap();
+            let installation = medousa_types::secrets::InstallationId::parse(
+                crate::workshop_authority::TEST_INSTALLATION_ID,
+            )
+            .unwrap();
+            crate::workshop_authority::initialize(&installation).unwrap();
+            let credentials = Arc::new(LocalCredentialSet::new([]));
+            let secret = credentials.provision_process_credential();
+            let p = RequestPrincipal::local_app(
+                secret.credential_id().into(),
+                TransportClass::Loopback,
+            );
+            let policy = dir.join("policy.toml");
+            let allowed = "[grapheme]\nallowed_modules=[\"automation\",\"daemon\",\"flow\"]";
+            fs::write(&policy, allowed).unwrap();
+            let mut host = Automation {
+                fixture: Some(Arc::new(code::Host::new(
+                    crate::daemon::router::build_liveness_surface(),
+                    Default::default(),
+                ))),
+                forge,
+                credentials,
+                lifecycle: Default::default(),
+                policy: policy.clone(),
+                scripts: GraphemeScriptStore::root_dir(),
+                owner: || "fixture-owner".into(),
+            };
+
+            let (router, log) = code::tests::fixture(answer);
+            host.fixture = Some(router);
+            let source = include_str!("../../../examples/grapheme/review.graph");
+            let entry = GraphemeScriptService::save(
+                None,
+                "review",
+                source,
+                vec!["automation".into(), "daemon".into(), "flow".into()],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let req = |command: Value| {
+                serde_json::from_value(
+                    json!({"workshop":authority().unwrap(),"work_id":item.id,"command":command}),
+                )
+                .unwrap()
+            };
+            let call = |host: &Automation, p: &RequestPrincipal, cmd: Value| {
+                runtime
+                    .block_on(host.request(p.clone(), req(cmd)))
+                    .map(|v| v.0)
+            };
+            let control = |host: &Automation, cmd: Value| call(host, &p, cmd).unwrap();
+            let history = |host: &Automation| {
+                control(host, json!({"op":"history"}))["runs"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            };
+            let inbox = |host: &Automation| {
+                control(host, json!({"op":"inbox"}))["inbox"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            };
+
+            let enable = |id: &str, kind: &str, source: Option<&str>| {
+                let registered = control(
+                    &host,
+                    json!({"op":"register","id":id,"kind":kind,"source":source,"script":{"id":entry.id,"version":entry.version,"body_hash":entry.body_hash}}),
+                );
+                let revision = &registered["subscriptions"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["revision"];
+                control(
+                    &host,
+                    json!({"op":"enable","id":id,"revision":revision,"expires_at":Utc::now()+chrono::Duration::hours(1)}),
+                );
+            };
+            enable("review", "attempt_completed", None);
+            enable("merge", "merged", None);
+            finish(&host.forge, &item.id, true);
+            runtime.block_on(host.sweep()).unwrap();
+            let result = history(&host);
+            assert_eq!(result[0]["status"]["state"], "succeeded", "{result:?}");
+            assert_eq!(inbox(&host).len(), usize::from(answer == "CLEAN"));
+            {
+                let log = log.lock().unwrap();
+                assert_eq!(log[0]["bot"], "Reviewer");
+                assert!(
+                    log[0]["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains(item.id.as_str())
+                );
+                if answer != "CLEAN" {
+                    assert_eq!(log[1]["bot"], "Coder");
+                    assert_eq!(log[1]["prompt"], answer);
+                }
+            }
+            // Local temp repo only: observe actual Forge decision/apply events.
+            {
+                use medousa_forge::model::*;
+                let project = host.forge.load(&item.id).unwrap();
+                let attempt = &project.attempts[0];
+                let m = host
+                    .forge
+                    .evidence_manifest_for_attempt(&item.id, &attempt.id)
+                    .unwrap();
+                let actor = ActorRef {
+                    kind: ActorKind::User,
+                    id: "owner".into(),
+                };
+                let id = ReviewDecisionId::new();
+                host.forge
+                    .decide(
+                        &item.id,
+                        ReviewDecision {
+                            id: id.clone(),
+                            actor: actor.clone(),
+                            attempt_id: attempt.id.clone(),
+                            environment_generation: 1,
+                            evidence_id: m.evidence_id,
+                            evidence_digest: m.bundle_digest.unwrap(),
+                            baseline_oid: m.baseline_oid.clone(),
+                            expected_base_oid: m.baseline_oid,
+                            reviewed_head_oid: m.sealed_head_oid,
+                            acknowledged_violations: vec![],
+                            strategy: IntegrationStrategy::FastForwardOnly,
+                            rationale: None,
+                            decided_at: Utc::now(),
+                        },
+                        &actor,
+                    )
+                    .unwrap();
+                runtime.block_on(host.sweep()).unwrap();
+                assert_eq!(history(&host).len(), 1);
+                host.forge.apply_decision(&item.id, &id, &actor).unwrap();
+                runtime.block_on(host.sweep()).unwrap();
+                assert_eq!(history(&host)[1]["event"]["kind"], "merged");
+            }
+            for (kind, name) in [
+                (Kind::AfterToolLoop, "after_tool_loop"),
+                (Kind::TurnEnded, "turn_ended"),
+            ] {
+                enable(name, name, Some("session"));
+                for _ in 0..2 {
+                    runtime
+                        .block_on(host.emit(kind, "session".into(), "123".into(), true))
+                        .unwrap();
+                }
+                runtime.block_on(host.sweep()).unwrap();
+            }
+            for (kind, subject, body) in [
+                (
+                    "github_ci",
+                    "owner/repo",
+                    json!({"repository":{"full_name":"owner/repo"},"action":"completed","workflow_run":{"id":3,"run_attempt":1,"status":"completed","conclusion":"success"}}),
+                ),
+                (
+                    "webhook",
+                    "build",
+                    json!({"id":"evt","topic":"build","data":{}}),
+                ),
+            ] {
+                use hmac::{Hmac, Mac};
+                let proposal = json!({"op":"propose_source","kind":kind,"subject":subject});
+                let proposed = control(&host, proposal.clone());
+                let src = &proposed["source"];
+                let id = src["id"].as_str().unwrap();
+                let raw = serde_json::to_vec(&body).unwrap();
+                let secret = [42; 32];
+                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&secret).unwrap();
+                mac.update(&raw);
+                let sig = format!("sha256={:x}", mac.finalize().into_bytes());
+                let send = |sig: &str| {
+                    host.signal(&item.id.storage_key(), |l| {
+                        l.deliver(&host, id, &secret, &raw, sig).map(|_| ())
+                    })
+                };
+                assert!(send(&sig).is_err());
+                control(
+                    &host,
+                    json!({"op":"approve_source","id":id,"revision":src["revision"],"expires_at":Utc::now()+chrono::Duration::hours(1),"reusable":true}),
+                );
+                let current = control(&host, proposal);
+                assert_eq!(current["source"]["id"], id);
+                enable(kind, kind, Some(id));
+                assert!(send(&format!("sha256={:064}", 0)).is_err());
+                send(&sig).unwrap();
+                send(&sig).unwrap();
+                runtime.block_on(host.sweep()).unwrap();
+                control(
+                    &host,
+                    json!({"op":"revoke_source","id":id,"revision":current["source"]["revision"]}),
+                );
+                assert!(send(&sig).is_err());
+            }
+            runtime.block_on(host.sweep()).unwrap();
+            let runs = history(&host);
+            assert_eq!(runs.len(), 6, "{runs:?}");
+            assert!(
+                runs.iter().all(|r| r["status"]["state"] == "succeeded"),
+                "{runs:?}"
+            );
+        });
+    }
+}
+
+struct LostConfirmation(std::sync::atomic::AtomicBool);
 impl medousa_store::TransactionFaults for LostConfirmation {
     fn check(
         &self,
@@ -289,7 +565,8 @@ impl medousa_store::TransactionFaults for LostConfirmation {
         if matches!(
             point,
             medousa_store::TransactionFaultPoint::AfterSnapshotPublish
-        ) {
+        ) && self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(medousa_store::PersistenceError::new(
                 medousa_store::PersistenceErrorKind::PermanentIo,
                 "confirmation lost",

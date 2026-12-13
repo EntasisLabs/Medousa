@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 mod automation;
 pub use automation::Automation;
+pub(crate) use automation::signals::publish_turn;
 mod preview;
 
 use axum::Json;
@@ -91,9 +92,59 @@ pub async fn get_grapheme_script(
 }
 
 pub async fn run_grapheme_source(
+    axum::Extension(principal): axum::Extension<crate::request_principal::RequestPrincipal>,
+    nested: Option<axum::Extension<crate::grapheme_daemon::ScriptCall>>,
     State(state): State<GraphemeApiState>,
     Json(request): Json<GraphemeRunRequest>,
 ) -> Result<Json<GraphemeRunResponse>, (StatusCode, String)> {
+    if nested.is_some() {
+        return Err((StatusCode::CONFLICT, "recursive script execution".into()));
+    }
+    if crate::grapheme_daemon::uses(&request.source) {
+        use crate::grapheme_daemon as code;
+        let runtime = tokio::runtime::Handle::current();
+        let source = request.source.trim().to_owned();
+        let composition = state.composition.clone();
+        let (source, guard) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            anyhow::ensure!(
+                !crate::grapheme_grants::source_contains_secret_grant(&source),
+                "use grapheme.invoke with attached grants"
+            );
+            let check = state.automation.manual_scope(&principal, &source)?;
+            check()?;
+            code::capabilities(
+                &source,
+                &crate::capability_catalog::grapheme_allowed_modules(),
+            )?;
+            let scope = code::Scope {
+                host: code::host()?,
+                principal,
+                runtime,
+                input: serde_json::json!({}),
+                check,
+            };
+            let guard = crate::grapheme_secret_bridge::manual_guard(&source, scope)
+                .map_err(anyhow::Error::msg)?;
+            Ok((source, guard))
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "preflight interrupted".to_owned(),
+            )
+        })?
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+        let result = crate::grapheme_runtime::submit(
+            &composition,
+            &source,
+            "workshop_grapheme_run",
+            Some(Arc::new(guard)),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(Json(GraphemeRunResponse { result }));
+    }
     crate::grapheme_api::run_source(&state.composition, &request.source)
         .await
         .map(Json)
@@ -192,6 +243,16 @@ pub fn grapheme_surface() -> DeclaredRouter<GraphemeApiState> {
     use axum::routing::{delete, get, post, put};
 
     DeclaredRouter::default()
+        .route(
+            grapheme_policy(
+                axum::http::Method::POST,
+                "/v1/grapheme/hooks/{work}/{source}",
+                Capability::WorkshopInteract,
+                256 * 1024,
+                RateLimitClass::Administration,
+            ),
+            post(automation::signals::ingress),
+        )
         .route(
             grapheme_policy(
                 axum::http::Method::POST,

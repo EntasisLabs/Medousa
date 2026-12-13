@@ -454,20 +454,25 @@ impl CognitionGraphemeRunTool {
             &self.session_id,
         )
         .await?;
-        let (secret_run, execution_source) = if input.secret_grant_ids.is_empty() {
-            (None, source.to_string())
-        } else {
-            let materials = crate::agent_secret_request::agent_secret_request_store()
-                .consume_grapheme_grants(&input.secret_grant_ids, &session_id)
+        let (secret_run, execution_source) =
+            if input.secret_grant_ids.is_empty() && !crate::grapheme_daemon::uses(source) {
+                (None, source.to_string())
+            } else {
+                let materials = if input.secret_grant_ids.is_empty() {
+                    vec![]
+                } else {
+                    crate::agent_secret_request::agent_secret_request_store()
+                        .consume_grapheme_grants(&input.secret_grant_ids, &session_id)
+                        .map_err(StasisError::PortFailure)?
+                };
+                let (guard, prepared_source) = crate::grapheme_secret_bridge::prepare_run_guard(
+                    session_id.clone(),
+                    source,
+                    materials,
+                )
                 .map_err(StasisError::PortFailure)?;
-            let (guard, prepared_source) = crate::grapheme_secret_bridge::prepare_run_guard(
-                session_id.clone(),
-                source,
-                materials,
-            )
-            .map_err(StasisError::PortFailure)?;
-            (Some(guard), prepared_source)
-        };
+                (Some(guard), prepared_source)
+            };
 
         if secret_run.is_none() {
             remember_last_grapheme_source(source).await;
