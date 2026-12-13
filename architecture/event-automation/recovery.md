@@ -97,22 +97,22 @@ or prove the in-memory backend safe. No live handler, grant, registration,
 scheduler or external effect. Workers may retry; each effect needs its own
 stable idempotency key and result/reconciliation contract.
 
-## Next: scripting/Grapheme module contract (proposal only)
+## Scripting: static proposal only
 
-* Reuse `src/grapheme_host_catalog.rs::discover_modules_with_host` rather
-  than another registry. SDK `discover_module_manifests()` lists only
-  `core_v1_manifests()`; the host overlay wins case-insensitive ID clashes.
-  Compare `ModuleManifest` ABI, exported operations, effects and resource limits
-  against actual runtime registrations. Catalog visibility is not permission.
-* Use `GraphemeEngine::diagnostics` and `compile_artifact` with matching
-  compiler options for non-executing validation. For a future isolated preview,
-  verify builder `with_capability_policy`, `with_policy_guard` and `with_fuel`
-  under denial and exhaustion; never invoke real effectful host operations.
-* Expose typed discovery, validation and dry-run first. A proposed revision
-  binds exact workshop/work, predicate and exclusive cutoff, subscriber ID,
-  expected revision, immutable script ID/version/content digest, module ABI
-  and capability/effect manifest digest. No arbitrary code or destination in
-  an event. Emit a bounded typed preview or denial, not a registration.
+[Native discovery, validation and dry run](../../docs/guides/grapheme-preview.md)
+use `discover_modules_with_host` and a private `medousa-script-preview` crate.
+Re-read bounded saved bytes (including legacy paths), verify SHA-256 and
+compile with the same 0.12 engine as diagnostics. Match Forge's v1 envelope
+and predicate against an explicit hypothetical scope and exclusive cutoff.
+The binding covers the whole proposal, derived revision, compiled identity,
+ordered catalog (including ABI/effects/limits), declared modules, required
+capabilities and workshop allowlist. It detects drift, not authority. There
+is no compare-and-swap, cursor, admission, session or evaluation. Only a
+bounded static list of pure core calls is returned. Host modules are visible
+but never callable. Before any simulated evaluation, verify isolation,
+`with_capability_policy`, `with_policy_guard` and `with_fuel` under denial and
+exhaustion; no real effectful host operations.
+
 * Separate owner authorization must bind principal, scope, target, limits,
   expiry and revocation. Recheck on admission and execution; script edits or
   changed permissions require new approval. Never replay historical denials.

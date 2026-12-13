@@ -1076,6 +1076,9 @@ See [extensions.md](extensions.md).
 
 | Method | Path |
 |--------|------|
+| GET | `/v1/grapheme/catalog` |
+| POST | `/v1/grapheme/preview/validate` |
+| POST | `/v1/grapheme/preview/dry-run` ([static preview](../guides/grapheme-preview.md)) |
 | GET | `/v1/grapheme/modules` |
 | GET | `/v1/grapheme/modules/{module_id}` |
 | GET | `/v1/grapheme/modules/{module_id}/ops` |

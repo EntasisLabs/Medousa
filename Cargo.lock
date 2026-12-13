@@ -6664,6 +6664,7 @@ dependencies = [
  "medousa-mcp-gateway",
  "medousa-mcp-server",
  "medousa-runtime",
+ "medousa-script-preview",
  "medousa-sdk",
  "medousa-secrets",
  "medousa-session",
@@ -7203,6 +7204,20 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "medousa-script-preview"
+version = "0.1.0"
+dependencies = [
+ "grapheme-artifact",
+ "grapheme-compiler",
+ "grapheme-runtime",
+ "grapheme-sdk",
+ "medousa-forge",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -114,6 +114,19 @@ fn register_medousa_host_module(registry: &mut grapheme_runtime::ModuleRegistry)
     );
 }
 
+#[test]
+fn preview_catalog_matches_runtime_registrations() {
+    let mut registry = grapheme_runtime::ModuleRegistry::from_core_v1();
+    register_medousa_host_module(&mut registry);
+    crate::shell_grapheme::register_shell_host_module(&mut registry);
+    for manifest in crate::grapheme_host_catalog::discover_modules_with_host() {
+        assert_eq!(
+            serde_json::to_value(registry.manifest_for(&manifest.module_id)).unwrap(),
+            serde_json::to_value(manifest).unwrap()
+        );
+    }
+}
+
 pub fn medousa_workflow_engine() -> Arc<dyn WorkflowEngine> {
     Arc::new(MedousaWorkflowEngine::new())
 }

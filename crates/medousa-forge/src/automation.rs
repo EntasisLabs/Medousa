@@ -13,7 +13,7 @@ use medousa_store::{DurabilityLevel, StorePath};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const MAX_REVISIONS: usize = 64;
+pub const MAX_REVISIONS: usize = 64;
 fn invalid(e: impl std::fmt::Display) -> ForgeError {
     ForgeError::Store(format!("automation: {e}"))
 }
@@ -27,7 +27,7 @@ pub enum Predicate {
     Merged,
 }
 impl Predicate {
-    fn matches(&self, fact: &Fact) -> bool {
+    pub fn matches(&self, fact: &Fact) -> bool {
         match (self, fact) {
             (Self::Merged, Fact::Merged { .. }) => true,
             (

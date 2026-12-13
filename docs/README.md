@@ -84,6 +84,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | Guide | You want to… |
 |-------|----------------|
 | [Install & self-host](cookbook/install-and-self-host.md) | `install.sh`, setup, doctor, data paths |
+| [Grapheme event preview](guides/grapheme-preview.md) | Check a saved script against a sample without running it |
 | [Configuration reference](configuration-reference.md) | **All env vars** — LLM, MCP, Locus, grapheme, channels |
 | [CLI & workspace](cookbook/cli-and-workspace.md) | Daemon control with the CLI and TUI, launcher commands, `start daemon --inference` |
 | [Channels & chat commands](cookbook/channels-and-chat.md) | Discord, Telegram, Slack, WhatsApp, slash commands |

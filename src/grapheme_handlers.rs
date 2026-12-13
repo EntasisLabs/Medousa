@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod preview;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -187,6 +189,30 @@ pub fn grapheme_surface() -> DeclaredRouter<GraphemeApiState> {
     use axum::routing::{delete, get, post, put};
 
     DeclaredRouter::default()
+        .route(
+            grapheme_read_policy("/v1/grapheme/catalog"),
+            get(preview::catalog),
+        )
+        .route(
+            grapheme_policy(
+                axum::http::Method::POST,
+                "/v1/grapheme/preview/validate",
+                Capability::AdminExecute,
+                8192,
+                RateLimitClass::Administration,
+            ),
+            post(preview::validate),
+        )
+        .route(
+            grapheme_policy(
+                axum::http::Method::POST,
+                "/v1/grapheme/preview/dry-run",
+                Capability::AdminExecute,
+                8192,
+                RateLimitClass::Administration,
+            ),
+            post(preview::dry_run),
+        )
         .route(
             grapheme_read_policy("/v1/grapheme/modules"),
             get(list_grapheme_modules),

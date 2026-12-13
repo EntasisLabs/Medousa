@@ -43,6 +43,7 @@ members = [
     "crates/medousa-adapter-common",
     "crates/medousa-forge",
     "crates/medousa-admission",
+    "crates/medousa-script-preview",
     "crates/medousa-code",
     "crates/medousa-session",
     "adapters/medousa-telegram",
@@ -94,6 +95,7 @@ medousa-store = { path = "crates/medousa-store", optional = true }
 medousa-work = { path = "crates/medousa-work", optional = true }
 medousa-sdk = { path = "crates/medousa-sdk", optional = true }
 medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
+medousa-script-preview = { path = "crates/medousa-script-preview", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
@@ -241,6 +243,7 @@ grapheme-extended = [
     "dep:grapheme-lsp",
 ]
 full-daemon = [
+    "dep:medousa-script-preview",
     "medousa-types/json-schema",
     "stasis-rs/llm-genai",
     "surrealdb/kv-surrealkv",
