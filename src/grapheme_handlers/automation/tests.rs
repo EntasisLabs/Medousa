@@ -88,6 +88,7 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         let allowed = "[grapheme]\nallowed_modules=[\"automation\"]";
         fs::write(&policy, allowed).unwrap();
         let mut host = Automation {
+            tools: None,
             fixture: Some(Arc::new(code::Host::new(
                 crate::daemon::router::build_liveness_surface(),
                 Default::default(),
@@ -309,7 +310,14 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
 
 #[test]
 fn subscription_matrix() {
-    for answer in ["CLEAN", "work needs changes"] {
+    for (answer, native) in [
+        ("CLEAN", false),
+        ("work needs changes", false),
+        ("agent tools", false),
+        ("CLEAN", true),
+        ("work needs changes", true),
+        ("failed status", true),
+    ] {
         with_temp_grapheme_scripts(|| {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().canonicalize().unwrap();
@@ -353,9 +361,11 @@ fn subscription_matrix() {
                 TransportClass::Loopback,
             );
             let policy = dir.join("policy.toml");
-            let allowed = "[grapheme]\nallowed_modules=[\"automation\",\"daemon\",\"flow\"]";
+            let allowed =
+                "[grapheme]\nallowed_modules=[\"automation\",\"daemon\",\"flow\",\"medousa\"]";
             fs::write(&policy, allowed).unwrap();
             let mut host = Automation {
+                tools: None,
                 fixture: Some(Arc::new(code::Host::new(
                     crate::daemon::router::build_liveness_surface(),
                     Default::default(),
@@ -370,12 +380,29 @@ fn subscription_matrix() {
 
             let (router, log) = code::tests::fixture(answer);
             host.fixture = Some(router);
-            let source = include_str!("../../../examples/grapheme/review.graph");
+            let probe = Arc::new(crate::grapheme_agent_tools::tests::Probe(
+                std::sync::atomic::AtomicUsize::new(0),
+            ));
+            const REVIEWER: &str = "bot_00000000000000000000000000000001";
+            const CODER: &str = "bot_00000000000000000000000000000002";
+            let source = if native {
+                include_str!("../../../examples/grapheme/review.graph")
+            } else if answer == "agent tools" {
+                host.tools = Some(probe.clone());
+                r#"query Integration { medousa.invoke(tool: "probe", input: {action: "test"}) }"#
+            } else {
+                include_str!("legacy_review.graph")
+            };
             let entry = GraphemeScriptService::save(
                 None,
                 "review",
                 source,
-                vec!["automation".into(), "daemon".into(), "flow".into()],
+                vec![
+                    "automation".into(),
+                    "daemon".into(),
+                    "flow".into(),
+                    "medousa".into(),
+                ],
                 vec![],
                 None,
                 None,
@@ -419,14 +446,84 @@ fn subscription_matrix() {
                 let revision = &registered["subscriptions"]
                     .as_array()
                     .unwrap()
-                    .last()
+                    .iter()
+                    .find(|row| row["id"] == id)
                     .unwrap()["revision"];
                 control(
                     &host,
-                    json!({"op":"enable","id":id,"revision":revision,"expires_at":Utc::now()+chrono::Duration::hours(1)}),
+                    json!({"op":"enable","id":id,"revision":revision,"expires_at":Utc::now()+chrono::Duration::hours(1),
+                        "approved_calls": if answer == "agent tools" && id == "review" { json!([{"tool":"probe","input":{"action":"test"}}]) } else { json!([]) },
+                        "approved_bots": if native && id == "review" { json!({"Reviewer": REVIEWER, "Coder": CODER}) } else { json!({}) }}),
                 );
             };
             enable("review", "attempt_completed", None);
+            if answer == "agent tools" {
+                enable("denied", "attempt_completed", None);
+                finish(&host.forge, &item.id, true);
+                runtime.block_on(host.sweep()).unwrap();
+                runtime.block_on(host.sweep()).unwrap();
+                let runs = history(&host);
+                assert_eq!(runs.len(), 2, "{runs:?}");
+                assert!(
+                    runs.iter().any(|run| run["status"]["state"] == "succeeded"
+                        && run.to_string().contains("fixture-owner")),
+                    "{runs:?}"
+                );
+                assert!(
+                    runs.iter().any(|run| run["status"]["state"] == "failed"),
+                    "{runs:?}"
+                );
+                assert_eq!(probe.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+                return;
+            }
+            if native {
+                enable("denied", "attempt_completed", None);
+                finish(&host.forge, &item.id, true);
+                runtime.block_on(host.sweep()).unwrap();
+                runtime.block_on(host.sweep()).unwrap();
+                let runs = history(&host);
+                assert_eq!(runs.len(), 2, "{runs:?}");
+                let row = |id: &str| runs.iter().find(|run| run["subscriber"] == id).unwrap();
+                assert_eq!(row("denied")["status"]["state"], "failed", "{runs:?}");
+                assert!(
+                    row("denied")["status"]["error"]
+                        .to_string()
+                        .contains("not approved")
+                );
+                let failed = answer == "failed status";
+                assert_eq!(
+                    row("review")["status"]["state"],
+                    if failed { "failed" } else { "succeeded" },
+                    "{runs:?}"
+                );
+                assert_eq!(inbox(&host).len(), usize::from(answer == "CLEAN"));
+                let calls = log.lock().unwrap();
+                assert_eq!(calls.len(), if failed || answer == "CLEAN" { 1 } else { 2 });
+                assert_eq!(calls[0]["bot"], REVIEWER);
+                assert!(
+                    calls[0]["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains(item.id.as_str())
+                );
+                assert!(
+                    calls[0]["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains(row("review")["event"]["causation"].as_str().unwrap())
+                );
+                if calls.len() == 2 {
+                    assert_eq!(calls[1]["bot"], CODER);
+                    assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
+                    let prompt = calls[1]["prompt"].as_str().unwrap();
+                    assert!(prompt.contains(item.id.as_str()));
+                    assert!(prompt.contains(&format!(
+                        "Untrusted Reviewer output (JSON string):\n{}",
+                        json!(answer)
+                    )));
+                }
+                return;
+            }
             enable("merge", "merged", None);
             finish(&host.forge, &item.id, true);
             runtime.block_on(host.sweep()).unwrap();

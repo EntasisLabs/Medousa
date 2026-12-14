@@ -33,6 +33,9 @@ pub fn medousa_host_module_manifest() -> ModuleManifest {
         abi: ModuleAbi::MirV1,
         entrypoint: "medousa.host".to_string(),
         exported_ops: vec![
+            agent_tool_op(crate::grapheme_agent_tools::DISCOVER),
+            agent_tool_op(crate::grapheme_agent_tools::INVOKE),
+            agent_tool_op(crate::grapheme_daemon::ASK_BOT),
             ExportedOp {
                 op: "digest".to_string(),
                 input_schema_ref: None,
@@ -65,6 +68,15 @@ pub fn medousa_host_module_manifest() -> ModuleManifest {
             max_io_bytes: 16 * 1024 * 1024,
             max_network_calls: 8,
         },
+    }
+}
+
+fn agent_tool_op(op: &str) -> ExportedOp {
+    ExportedOp {
+        op: op.into(),
+        input_schema_ref: None,
+        output_schema_ref: None,
+        effect: EffectKind::Control,
     }
 }
 
@@ -295,6 +307,18 @@ fn host_op_arg_rows(module_id: &str, op: &str) -> Vec<grapheme_sdk::OperationArg
             arg("writable_roots", "array", false),
         ],
         (SHELL_MODULE, "status") => Vec::new(),
+        (MEDOUSA_MODULE, crate::grapheme_agent_tools::DISCOVER) => {
+            vec![arg("query", "string", false)]
+        }
+        (MEDOUSA_MODULE, crate::grapheme_agent_tools::INVOKE) => {
+            vec![arg("tool", "string", true), arg("input", "object", true)]
+        }
+        (MEDOUSA_MODULE, crate::grapheme_daemon::ASK_BOT) => vec![
+            arg("bot", "string", true),
+            arg("prompt", "string", true),
+            arg("wait", "boolean", false),
+            arg("findings", "string", false),
+        ],
         (MEDOUSA_MODULE, "digest") => vec![arg("text", "string", false)],
         (MEDOUSA_MODULE, "synthesize") | (MEDOUSA_MODULE, "deliver") => {
             vec![arg("payload", "any", false)]

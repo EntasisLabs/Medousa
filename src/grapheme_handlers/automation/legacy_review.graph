@@ -1,0 +1,15 @@
+query Review {
+  daemon.render(template: "Review Forge work {work_id}, sealed attempt {causation}. Inspect its diff. Return exactly CLEAN only if verified clean. Otherwise report findings including the work ID, or explain why inspection failed. Do not approve or merge.")
+  daemon.bots__ask__post(body: {bot: "Reviewer", request_id: $state.context.id, prompt: $state.text})
+  daemon.bots__ask__by_job_id__get(path: {job_id: $state.ticket.job_id}, until: {pointer: "/status", equals: "completed"})
+  Decide
+}
+iterator Decide on Any {
+  flow.branch(when: { field: "result", eq: "CLEAN" }, then: "Ready", else: "Revise")
+}
+iterator Ready on Any {
+  automation.notify(message: "Review clean: ready for merge review")
+}
+iterator Revise on Any {
+  daemon.bots__ask__post(body: {bot: "Coder", request_id: $state.job_id, prompt: $state.result})
+}

@@ -30,27 +30,29 @@ Use one command per request. `list` returns the current subscriptions. `events` 
 - `{"op":"disable","id":"review","revision":2}` stops new runs and cancels pending runs. It doesn't undo a committed task. `{"op":"remove","id":"review","revision":3}` deletes the subscription, not its history. Register again to change the filter or script. Disable then explicitly enable to renew.
 - `history` reports pending, running, failed (with error) or succeeded (with result). A revoked credential, changed script or changed module policy won't authorize pending work. Don't edit the ledger. If the journal is unavailable or damaged the worker stops for that work rather than guessing.
 
-## Run a script manually
+## Use agent tools from Grapheme
 
-Start with [inspect.graph](../../examples/grapheme/inspect.graph). Send the source, **not** a file path, to `POST /v1/grapheme/run` as an authenticated native operator (`admin.execute`). For example:
+Run [inspect.graph](../../examples/grapheme/inspect.graph) from an admitted agent turn using `grapheme.invoke`. `medousa.tools(query: "cognition_store")` returns the matching tool names and input schemas from that turn’s registry. Use those names and ordinary tool arguments with `medousa.invoke`:
 
-```json
-{"source":"query Inspect { daemon.discover(query: \"grapheme.automation\") }"}
+```graphql
+query ReadNote {
+  medousa.invoke(tool: "cognition_store_read", input: {action: "vault.read", path: "Notes/Example.md", intent: "Read example note"})
+}
 ```
 
-Check `result.succeeded` and `result.diagnostics.final_state.current`. If the wait ends without a terminal receipt, inspect the returned job ID before resubmitting. [compose.graph](../../examples/grapheme/compose.graph) shows a read with query parameters. An authenticated non-isolated turn can also use `grapheme.invoke` with attached run grants. The HTTP endpoint doesn't accept secret grants. A saved script or a job payload alone carries no caller authority. Recursive `/run` calls are rejected.
+You get the same tool result or tool error as a direct call. Grapheme does not grant workspace access, an approval, or a client connection. A saved script or a raw `/v1/grapheme/run` request does not run as an agent and cannot use these functions. [compose.graph](../../examples/grapheme/compose.graph) shows the same interface for saved-script discovery.
 
-`daemon.discover` matches part of an operation ID or route. Use the returned `op` after `daemon.`; for example `bots.ask.post` becomes `daemon.bots__ask__post`. The [published inventory](../../sdk-contract/route-inventory.json) describes 537 base operations plus 24 with pairing (including five federation methods). `mounted` means this daemon registered the method, **not** that you can use it. Compatibility-only browser aliases and the Stasis dashboard aren't contract operations. Grapheme checks script capabilities; native route and handler checks still apply, including preview grants, peer signatures, resource ownership and approvals. Event runs use the owner's member-level worker, not the enabling operator. A script cannot grant itself a merge.
+## Approve an event script’s tool calls
 
-- Pass named `path` and scalar `query` fields, JSON `body` or raw `base64` with `content_type`. Each call replaces `$state` with its result. Use `until: {pointer: "/status", equals: "completed"}` only on GETs. Polling checks once per second for up to about two minutes; a timeout doesn't cancel the remote job.
-- SSE returns `events`; WebSockets accept `messages` and return `frames`. Set `take` (default 1, maximum 64). These are bounded samples, not persistent connections. Responses are limited to 1 MiB; keep subscription results under 32 KiB. Narrow discovery queries.
-- `daemon.context()` retrieves the original event (`id`, `kind`, `seq`, `at`, `causation`, `fact`, `work_id`, `workshop`, `run_id`); `daemon.render(template: "Review {work_id}")` returns `text` and `context`. Manual context is empty. Use at most one inbox action per subscription run.
+Automatic runs use the subscription owner’s worker identity, not the enabling operator’s session or Coder checkout. In the direct owner `enable` request, set `approved_calls` to an array of exact `{ "tool": "...", "input": {...} }` calls. Discovery shows only the approved tools present in the registry. A different input, missing approval, expired subscription, or revoked credential denies the call. The tool can still deny an approved call under its own rules. Use non-secret arguments: approvals are saved with the subscription.
 
-## Dispatch a reviewer and act on the answer
+## Run the Reviewer → Coder workflow
 
-Configure reachable Bots named `Reviewer` and `Coder` (or edit the names). Give the reviewer access to inspect the work and use a Coder authorized for it. Save [review.graph](../../examples/grapheme/review.graph) as the body with modules `daemon`, `flow`, `automation`. Register its exact version and hash for `attempt_completed`, then enable as above. This is an executing script, not the static [event preview](grapheme-preview.md).
+For [review.graph](../../examples/grapheme/review.graph), save the script with `medousa`, `flow`, and `automation`; register its exact version and hash on `attempt_completed`. On `enable`, pass `approved_bots` as an object mapping the script's `Reviewer` and `Coder` aliases to your enrolled external-agent Bot IDs (the stable `bot_…` IDs, not display names). The approval is scoped to the enabled script revision; it does not grant a new Bot, checkout, or workshop permission.
 
-It sends the work and attempt to the Reviewer, polls the returned ticket, and stages a notice only for the exact reply `CLEAN`. Otherwise it sends the findings to the Coder. Neither path approves or applies work. Inspect `history` and the Bot jobs; the second request queues a response, not proof that fixes landed. The event ID and reviewer job ID are Bot idempotency keys, so replay can return an existing ticket. Treat Bot replies as untrusted input.
+`medousa.ask_bot` uses the event owner's identity and the existing Bot-backed job admission. The review script waits for the Reviewer: `CLEAN` creates an inbox notice, other completed review text goes to the Coder as attributed findings, and a missing approval or failed review stops the run. It never approves or applies the work. `medousa.ask_bot` is event-only; it is not channel `ingest`, which starts or resumes a channel conversation rather than selecting an enrolled Bot.
+
+Previously saved `daemon.*` scripts retain their existing route-based behavior and checks. They are not automatically rewritten or granted agent-tool approvals. Keep using the exact saved revision until you explicitly migrate and enable the replacement.
 
 ## Turn and merge signals
 

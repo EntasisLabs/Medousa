@@ -1,6 +1,7 @@
 //! Local owner event scripts. Commit dispatch intent before running host calls.
 pub(super) mod signals;
 use super::{GraphemeApiState, preview};
+use crate::grapheme_agent_tools::{self as agent_tools, ToolCall};
 use crate::grapheme_daemon as code;
 use crate::{
     grapheme_script::store::GraphemeScriptStore,
@@ -21,6 +22,7 @@ use medousa_script_preview::{Script, Snapshot, event::Action};
 use medousa_store::{DurabilityLevel, StorePath};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use stasis::application::orchestration::tool_registry::ToolRegistry;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const DIR: &str = "event-scripts-v1";
@@ -69,6 +71,10 @@ enum Command {
         id: String,
         revision: u64,
         expires_at: DateTime<Utc>,
+        #[serde(default)]
+        approved_calls: Vec<ToolCall>,
+        #[serde(default)]
+        approved_bots: code::BotApproval,
     },
     Disable {
         id: String,
@@ -144,6 +150,10 @@ struct Subscription {
     kind: Kind,
     script: Script,
     binding: String,
+    #[serde(default)]
+    approved_calls: Vec<ToolCall>,
+    #[serde(default)]
+    approved_bots: code::BotApproval,
     after_seq: u64,
     enabled: bool,
     expires_at: Option<DateTime<Utc>>,
@@ -275,6 +285,7 @@ impl Ledger {
 
 #[derive(Clone)]
 pub struct Automation {
+    tools: Option<Arc<dyn ToolRegistry>>,
     #[cfg(test)]
     fixture: Option<Arc<code::Host>>,
     forge: Arc<Forge>,
@@ -289,8 +300,14 @@ impl Automation {
         forge: Arc<Forge>,
         credentials: Arc<LocalCredentialSet>,
         lifecycle: crate::credential_lifecycle::CredentialLifecycle,
+        tools: Arc<dyn ToolRegistry>,
     ) -> Self {
         let host = Self {
+            tools: Some(Arc::new(crate::tools::PolicyAwareToolRegistry::new(
+                tools,
+                vec![],
+                crate::engine_context::EngineExecutionLane::Scheduled,
+            ))),
             #[cfg(test)]
             fixture: None,
             forge,
@@ -703,15 +720,35 @@ impl Automation {
             Ok(())
         });
         let allowed = code::capabilities(&snapshot.source, &snapshot.allowed)?;
-        let host = self.router()?;
+        let runtime = tokio::runtime::Handle::try_current()?;
+        let principal = RequestPrincipal::worker(l.owner.clone());
+        let agent = if agent_tools::uses(&snapshot.source)? {
+            let registry = self
+                .tools
+                .clone()
+                .context("event agent tools are unavailable")?;
+            let id = format!("event-script-{}-{}", l.work_id.storage_key(), r.run_id);
+            let turn = agent_tools::event_turn(&id, &l.owner, principal.clone())?;
+            Some(agent_tools::Scope::event(
+                registry,
+                turn,
+                runtime.clone(),
+                check.clone(),
+                s.approved_calls.clone(),
+            ))
+        } else {
+            None
+        };
         let scope = code::Scope {
-            host,
-            principal: RequestPrincipal::worker(l.owner.clone()),
+            host: self.router()?,
+            principal,
             input,
             check,
-            runtime: tokio::runtime::Handle::try_current()?,
+            runtime,
         };
-        let (state, mut action) = code::execute(scope, &snapshot.source, &allowed)?;
+        let (state, mut action) = agent_tools::with_scope(agent, || {
+            code::execute_event(scope, &snapshot.source, &allowed, s.approved_bots.clone())
+        })?;
         ensure!(
             serde_json::to_vec(&state)?.len() <= 32768,
             "output exceeds history limit"
@@ -874,6 +911,8 @@ impl Automation {
                     kind,
                     script,
                     binding,
+                    approved_calls: Vec::new(),
+                    approved_bots: code::BotApproval::default(),
                     revision: l.next,
                     enabled: false,
                     after_seq: if kind.signal() {
@@ -889,6 +928,8 @@ impl Automation {
                 id,
                 revision,
                 expires_at,
+                approved_calls,
+                approved_bots,
             } => {
                 let i = l.find(&id, revision)?;
                 let s = &mut l.subscriptions[i];
@@ -896,6 +937,17 @@ impl Automation {
                     !s.enabled && expires_at <= Utc::now() + chrono::Duration::days(30),
                     "disable first or shorten expiry"
                 );
+                ensure!(
+                    approved_calls.len() <= 16
+                        && serde_json::to_vec(&approved_calls)?.len() <= 16_384
+                        && approved_calls
+                            .iter()
+                            .all(|call| !call.tool.is_empty() && call.input.is_object()),
+                    "invalid approved tool calls"
+                );
+                approved_bots.validate()?;
+                s.approved_bots = approved_bots;
+                s.approved_calls = approved_calls;
                 s.expires_at = Some(expires_at);
                 s.enabled = true;
                 s.after_seq = if s.kind.signal() {
@@ -1013,7 +1065,12 @@ pub(super) async fn handle(
     nested: Option<Extension<code::ScriptCall>>,
     Json(r): Json<Request>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if nested.is_some() && matches!(r.command, Command::ApproveSource { .. }) {
+    if nested.is_some()
+        && matches!(
+            r.command,
+            Command::ApproveSource { .. } | Command::Enable { .. }
+        )
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "direct owner approval required".into(),

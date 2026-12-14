@@ -38,11 +38,17 @@ pub async fn run_grapheme_via_runtime(
                 .to_string(),
         ));
     }
-    let guard = if crate::grapheme_daemon::uses(source) {
+    let (agent, _lease) = crate::grapheme_agent_tools::interactive_scope(source).await?;
+    let guard = if agent.is_some() || crate::grapheme_daemon::uses(source) {
         Some(Arc::new(
-            crate::grapheme_secret_bridge::prepare_run_guard(causation.into(), source, vec![])
-                .map_err(StasisError::PortFailure)?
-                .0,
+            crate::grapheme_secret_bridge::prepare_agent_run_guard(
+                causation.into(),
+                source,
+                vec![],
+                agent,
+            )
+            .map_err(StasisError::PortFailure)?
+            .0,
         ))
     } else {
         None

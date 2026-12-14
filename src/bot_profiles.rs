@@ -136,6 +136,7 @@ impl BotProfileStore {
         if selector.is_none() && runtime.is_none() {
             return Err("Bot name or external-agent runtime is required".to_string());
         }
+        let exact_id = selector.and_then(|value| BotId::parse(value).ok());
         let mut matches = self
             .list(owner_profile_id)?
             .into_iter()
@@ -148,7 +149,11 @@ impl BotProfileStore {
             })
             .filter(|bot| {
                 selector.is_none_or(|value| {
-                    bot.bot_id.as_str() == value || bot.display_name.eq_ignore_ascii_case(value)
+                    if let Some(id) = &exact_id {
+                        &bot.bot_id == id
+                    } else {
+                        bot.display_name.eq_ignore_ascii_case(value)
+                    }
                 })
             })
             .collect::<Vec<_>>();
@@ -922,6 +927,20 @@ mod tests {
                 Some("unpaired-workshop"),
             )
             .is_err()
+        );
+        let missing_id = "bot_00000000000000000000000000000000";
+        let mut alias = create_request(missing_id);
+        alias.external_agent = Some(codex_executor("workshop-mini"));
+        bots.create("user:alice", "session-alias", alias).unwrap();
+        assert!(
+            bots.resolve_external("user:alice", Some(missing_id), None, None)
+                .is_err()
+        );
+        assert_eq!(
+            bots.resolve_external("user:alice", Some(first.bot.bot_id.as_str()), None, None)
+                .unwrap()
+                .bot_id,
+            first.bot.bot_id
         );
         let copy = bots
             .duplicate(

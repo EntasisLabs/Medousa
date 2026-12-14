@@ -27,6 +27,7 @@ pub mod agent_messaging;
 pub mod engine_adapters;
 pub mod engine_recovery;
 pub mod feed_sink;
+mod grapheme_agent_tools;
 pub mod grapheme_api;
 pub mod grapheme_daemon;
 pub mod grapheme_grants;

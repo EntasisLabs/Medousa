@@ -85,6 +85,37 @@ where
         .map_err(|error| turn_boundary_failure(operation, error))?
 }
 
+tokio::task_local! {
+    static ACTIVE_TOOL_REGISTRY: Arc<dyn ToolRegistry>;
+}
+
+/// The exact filtered registry dispatching the current tool call. A host tool
+/// may explicitly borrow it for a scoped nested invocation; background jobs
+/// do not inherit it.
+pub fn active_tool_registry() -> Option<Arc<dyn ToolRegistry>> {
+    ACTIVE_TOOL_REGISTRY.try_with(Arc::clone).ok()
+}
+
+/// Bind the selected registry for the duration of one dispatch.
+pub async fn with_tool_registry<F: Future>(
+    registry: Arc<dyn ToolRegistry>,
+    future: F,
+) -> F::Output {
+    ACTIVE_TOOL_REGISTRY.scope(registry, future).await
+}
+
+async fn invoke_registered_tool(
+    registry: Arc<dyn ToolRegistry>,
+    name: &str,
+    input: Value,
+) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
+    with_tool_registry(
+        registry.clone(),
+        await_turn_boundary(registry.invoke_tool(name, input)),
+    )
+    .await
+}
+
 #[derive(Clone)]
 pub struct MedousaToolLoopPipeline {
     prompt_pipeline: PromptExecutionPipeline,
@@ -1198,9 +1229,10 @@ impl MedousaToolLoopPipeline {
                         join_set.spawn(async move {
                             let invocation =
                                 with_turn_execution_boundary(execution_boundary, async {
-                                    await_turn_boundary(
-                                        registry
-                                            .invoke_tool(&call.fn_name, call.fn_arguments.clone()),
+                                    invoke_registered_tool(
+                                        registry,
+                                        &call.fn_name,
+                                        call.fn_arguments.clone(),
                                     )
                                     .await
                                 });
@@ -1285,9 +1317,10 @@ impl MedousaToolLoopPipeline {
                             rounds_executed,
                         )
                         .await;
-                        let output = await_turn_boundary(
-                            self.tool_registry
-                                .invoke_tool(&call.fn_name, call.fn_arguments.clone()),
+                        let output = invoke_registered_tool(
+                            self.tool_registry.clone(),
+                            &call.fn_name,
+                            call.fn_arguments.clone(),
                         )
                         .await
                         .map_err(|error| turn_boundary_failure("tool invocation", error))?;
@@ -2002,10 +2035,11 @@ impl MedousaToolLoopPipeline {
             .await?
             .text
         };
-        let tool_result = await_turn_boundary(self.tool_registry.invoke_tool(
+        let tool_result = invoke_registered_tool(
+            self.tool_registry.clone(),
             shared_inputs.selected_tool_name(),
             (*shared_inputs.tool_input).clone(),
-        ))
+        )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;
         let tool_output = tool_output_from_invoke(tool_result);
@@ -2383,7 +2417,7 @@ fn bounded_metadata_token(value: &str) -> String {
 }
 
 /// Map tool-registry failures into JSON receipts so the model can recover in-loop.
-fn tool_output_from_invoke(result: Result<Value>) -> Value {
+pub fn tool_output_from_invoke(result: Result<Value>) -> Value {
     match result {
         Ok(value) => value,
         Err(err) => recoverable_tool_error_value(&err.to_string()),

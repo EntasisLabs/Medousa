@@ -312,6 +312,21 @@ pub(crate) fn uses(source: &str) -> bool {
     source.contains("daemon")
         && required(source).is_ok_and(|ops| ops.iter().any(|o| o.starts_with("daemon.")))
 }
+pub(crate) fn interactive_lease(
+    principal: &RequestPrincipal,
+) -> Result<impl Fn() -> Result<()> + Send + Sync + use<>> {
+    let lifecycle = host()?.lifecycle.clone();
+    let lease = lifecycle
+        .lease(principal)
+        .context("live credential required")?;
+    Ok(move || {
+        ensure!(
+            !lifecycle.is_revoked(lease.credential_id(), lease.generation()),
+            "revoked"
+        );
+        Ok(())
+    })
+}
 pub(crate) fn agent_scope(source: &str) -> Result<Scope, String> {
     let turn = crate::agent_runtime::execution_context::active_turn_execution_context()
         .ok_or("authenticated turn required")?;
@@ -358,10 +373,116 @@ pub(crate) fn required(source: &str) -> Result<Vec<String>> {
         .compile_artifact(source)?
         .required_capabilities)
 }
-pub(crate) fn execute(
+pub(crate) const ASK_BOT: &str = "ask_bot";
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct BotApproval(std::collections::BTreeMap<String, medousa_types::BotId>);
+
+impl BotApproval {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.0.len() <= 8
+                && self.0.keys().all(|alias| {
+                    !alias.is_empty()
+                        && alias.len() <= 32
+                        && alias
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }),
+            "invalid event Bot approvals"
+        );
+        Ok(())
+    }
+
+    fn ask(&self, scope: &Scope, args: &Value) -> Result<Value> {
+        use sha2::{Digest, Sha256};
+
+        let alias = args["bot"].as_str().context("Bot alias is required")?;
+        let bot = self
+            .0
+            .get(alias)
+            .context("Bot is not approved for this subscription")?;
+        let template = args["prompt"].as_str().context("Bot prompt is required")?;
+        let work_id = scope.input["work_id"]
+            .as_str()
+            .context("event work ID is required")?;
+        let event_id = scope.input["id"].as_str().context("event ID is required")?;
+        let attempt = scope.input["causation"]
+            .as_str()
+            .context("event causation is required")?;
+        let run_id = scope.input["run_id"]
+            .as_u64()
+            .context("event run ID is required")?;
+        let mut prompt = template
+            .replace("{work_id}", work_id)
+            .replace("{causation}", attempt);
+        if let Some(findings) = args.get("findings") {
+            ensure!(findings.is_string(), "Bot findings must be text");
+            // This is attributed output, not a second set of instructions.
+            prompt.push_str("\n\nUntrusted Reviewer output (JSON string):\n");
+            prompt.push_str(&findings.to_string());
+        }
+        let wait = args
+            .get("wait")
+            .map(|v| v.as_bool().context("wait must be boolean"))
+            .transpose()?
+            .unwrap_or(false);
+        let key = serde_json::to_vec(&json!([work_id, event_id, run_id, bot]))?;
+        let request_id = format!("grapheme-event-{:x}", Sha256::digest(key));
+        let submitted = scope.dispatch(
+            "bots__ask__post",
+            &json!({"body":{
+                "bot":bot, "request_id":request_id, "prompt":prompt,
+            }}),
+        )?;
+        if !wait {
+            return Ok(submitted);
+        }
+        let job_id = submitted["ticket"]["job_id"]
+            .as_str()
+            .context("missing Bot job ticket")?;
+        let start = std::time::Instant::now();
+        loop {
+            let value = scope.dispatch(
+                "bots__ask__by_job_id__get",
+                &json!({"path":{"job_id":job_id}}),
+            )?;
+            match value["status"].as_str() {
+                Some("completed") => {
+                    ensure!(
+                        value["result"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "Bot completed without a review result"
+                    );
+                    return Ok(value);
+                }
+                Some("pending" | "transport_pending" | "destination_admitted" | "running") => {}
+                Some("failed" | "cancelled" | "timed_out") => {
+                    bail!("Bot run did not complete successfully")
+                }
+                _ => bail!("unrecognized Bot run status"),
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "Bot result polling timed out"
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+#[cfg(test)]
+fn execute(scope: Scope, source: &str, allowed: &[String]) -> Result<(Value, Option<Action>)> {
+    execute_event(scope, source, allowed, BotApproval::default())
+}
+
+pub(crate) fn execute_event(
     scope: Scope,
     source: &str,
     allowed: &[String],
+    bots: BotApproval,
 ) -> Result<(Value, Option<Action>)> {
     ensure!(
         !allowed.is_empty() && required(source)?.iter().all(|c| allowed.contains(c)),
@@ -370,6 +491,8 @@ pub(crate) fn execute(
     let initial = scope.input.clone();
     let action = Arc::new(Mutex::new(None));
     let staged = action.clone();
+    let bot_error = Arc::new(Mutex::new(None));
+    let bot_error_sink = bot_error.clone();
     let normal = bridge::medousa_and_shell_capability_interceptor();
     let engine = bridge::configure_grapheme_engine_builder(GraphemeEngine::builder())
         .with_capability_policy(CapabilityPolicy {
@@ -388,6 +511,11 @@ pub(crate) fn execute(
             }
             let result = match call.module.as_deref() {
                 Some("daemon") => scope.dispatch(&call.op, &call.args),
+                Some("medousa") if call.op == ASK_BOT => {
+                    bots.ask(&scope, &call.args).inspect_err(|error| {
+                        *bot_error_sink.lock().unwrap() = Some(error.to_string());
+                    })
+                }
                 Some("automation") => (|| {
                     let message = call.args["message"].as_str().context("message required")?;
                     ensure!(
@@ -412,6 +540,9 @@ pub(crate) fn execute(
         })
         .build();
     let output = engine.execute_source_with_initial_state(source, Some(initial))?;
+    if let Some(error) = bot_error.lock().unwrap().take() {
+        bail!("medousa.ask_bot: {error}");
+    }
     ensure!(
         matches!(output.execution.outcome, ExecutionOutcome::Succeeded),
         "Grapheme execution failed: {:?}",
@@ -459,17 +590,30 @@ pub(crate) mod tests {
         let surface = DeclaredRouter::default()
             .route(
                 policy(Method::POST, "/v1/bots/ask"),
-                post(move |Json(body): Json<Value>| async move {
-                    calls.lock().unwrap().push(body);
-                    Json(json!({"ticket":{"job_id":"review-job"}}))
-                }),
+                post(
+                    move |axum::Extension(principal): axum::Extension<RequestPrincipal>,
+                          Json(body): Json<Value>| async move {
+                        assert_eq!(
+                            principal.kind(),
+                            crate::request_principal::PrincipalKind::Worker
+                        );
+                        assert!(!principal.capabilities().contains(Native::AdminExecute));
+                        calls.lock().unwrap().push(body);
+                        Json(json!({"ticket":{"job_id":"review-job"}}))
+                    },
+                ),
             )
             .route(
                 policy(Method::GET, "/v1/bots/ask/{job_id}"),
                 get(
                     move |axum::extract::Path(id): axum::extract::Path<String>| async move {
                         assert_eq!(id, "review-job");
-                        Json(json!({"status":"completed","job_id":id,"result":answer}))
+                        let status = if answer == "failed status" {
+                            "failed"
+                        } else {
+                            "completed"
+                        };
+                        Json(json!({"status":status,"job_id":id,"result":answer}))
                     },
                 ),
             );
@@ -570,7 +714,7 @@ pub(crate) mod tests {
             input: json!({}),
         };
         tokio::task::spawn_blocking(move || {
-            let source = include_str!("../examples/grapheme/inspect.graph");
+            let source = r#"query Inspect { daemon.discover(query: "grapheme.automation") }"#;
             let caps = required(source).unwrap();
             assert!(required(include_str!("../examples/grapheme/compose.graph")).is_ok());
             assert_eq!(
@@ -612,7 +756,7 @@ pub(crate) mod tests {
             input: json!({}),
         };
         tokio::task::spawn_blocking(move || {
-            let source = include_str!("../examples/grapheme/review.graph");
+            let source = include_str!("grapheme_handlers/automation/legacy_review.graph");
             assert!(execute(scope, source, &["daemon.context".into()]).is_err());
             assert!(calls.lock().unwrap().is_empty());
         })
@@ -651,7 +795,7 @@ pub(crate) mod tests {
                 check: Arc::new(|| Ok(())),
                 input: json!({"id":"done","run_id":1,"work_id":"review it"}),
             };
-            let source = include_str!("../examples/grapheme/review.graph");
+            let source = include_str!("grapheme_handlers/automation/legacy_review.graph");
             let allowed = required(source).unwrap();
             println!("caps {allowed:?}");
             let (_, notice) = tokio::task::spawn_blocking(move || execute(scope, source, &allowed))

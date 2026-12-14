@@ -365,11 +365,17 @@ fn try_medousa_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError
     }
     let op = resolve_medousa_op(call);
     Some(match op.as_str() {
+        crate::grapheme_agent_tools::DISCOVER | crate::grapheme_agent_tools::INVOKE => {
+            crate::grapheme_agent_tools::dispatch(&op, &call.args)
+        }
+        crate::grapheme_daemon::ASK_BOT => Err(HostCallError::Fatal(
+            "medousa.ask_bot requires an enabled event subscription with Bot approval".into(),
+        )),
         "digest" => handle_digest(&call.args),
         "synthesize" => handle_synthesize(&call.args),
         "deliver" => handle_deliver(&call.args),
         other => Err(HostCallError::Fatal(format!(
-            "unsupported medousa op '{other}' (expected digest, synthesize, or deliver)"
+            "unsupported medousa op '{other}'"
         ))),
     })
 }

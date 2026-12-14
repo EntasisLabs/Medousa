@@ -1038,6 +1038,7 @@ async fn start_daemon() -> Result<()> {
                     state.forge.clone(),
                     local_credentials.clone(),
                     credential_lifecycle.clone(),
+                    state.platform.agent().tool_registry.clone(),
                 ),
                 composition: std::sync::Arc::new(state.composition().clone()),
             },
