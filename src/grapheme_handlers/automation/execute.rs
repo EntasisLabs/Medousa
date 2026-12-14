@@ -151,7 +151,7 @@ impl BotApproval {
             .map(|v| v.as_bool().context("wait must be boolean"))
             .transpose()?
             .unwrap_or(false);
-        let key = serde_json::to_vec(&json!([work_id, event_id, run_id, bot]))?;
+        let key = serde_json::to_vec(&json!([work_id, event_id, run_id, bot, &prompt]))?;
         let request_id = format!("grapheme-event-{:x}", Sha256::digest(key));
         let bots = scope.bots.as_ref().context("Bot dispatcher unavailable")?;
         let submitted = scope.runtime.block_on(async {
