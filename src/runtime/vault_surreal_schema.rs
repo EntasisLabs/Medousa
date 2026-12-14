@@ -29,12 +29,9 @@ async fn apply_schema_statements(db: &Surreal<Any>, statements: &[&str]) -> anyh
 }
 
 pub async fn ensure_vault_surreal_schema(runtime: &RuntimeComposition) -> anyhow::Result<()> {
-    match runtime {
-        RuntimeComposition::Surreal(rt) => {
-            apply_schema_statements(&rt.job_store.db(), VAULT_LINK_TABLES).await?;
-            eprintln!("Vault Surreal tables ensured (vault_note_link)");
-        }
-        _ => {}
+    if let RuntimeComposition::Surreal(rt) = runtime {
+        apply_schema_statements(&rt.job_store.db(), VAULT_LINK_TABLES).await?;
+        eprintln!("Vault Surreal tables ensured (vault_note_link)");
     }
     Ok(())
 }
