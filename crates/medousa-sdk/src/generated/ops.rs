@@ -1878,13 +1878,6 @@ pub const GRAPHEME_AUTOMATION_POST: Operation = Operation {
     streaming: false,
 };
 
-pub const GRAPHEME_CATALOG_GET: Operation = Operation {
-    id: "grapheme.catalog.get",
-    method: "GET",
-    path: "/v1/grapheme/catalog",
-    streaming: false,
-};
-
 pub const GRAPHEME_COMPILE_POST: Operation = Operation {
     id: "grapheme.compile.post",
     method: "POST",
@@ -1945,20 +1938,6 @@ pub const GRAPHEME_MODULES_LOAD_POST: Operation = Operation {
     id: "grapheme.modules.load.post",
     method: "POST",
     path: "/v1/grapheme/modules/load",
-    streaming: false,
-};
-
-pub const GRAPHEME_PREVIEW_DRY_RUN_POST: Operation = Operation {
-    id: "grapheme.preview.dry_run.post",
-    method: "POST",
-    path: "/v1/grapheme/preview/dry-run",
-    streaming: false,
-};
-
-pub const GRAPHEME_PREVIEW_VALIDATE_POST: Operation = Operation {
-    id: "grapheme.preview.validate.post",
-    method: "POST",
-    path: "/v1/grapheme/preview/validate",
     streaming: false,
 };
 
@@ -4204,7 +4183,6 @@ pub static ALL: &[Operation] = &[
     GRAPHEME_ALLOWLIST_GET,
     GRAPHEME_ALLOWLIST_PUT,
     GRAPHEME_AUTOMATION_POST,
-    GRAPHEME_CATALOG_GET,
     GRAPHEME_COMPILE_POST,
     GRAPHEME_HOOKS_BY_WORK_BY_SOURCE_POST,
     GRAPHEME_LIFECYCLE_GET,
@@ -4214,8 +4192,6 @@ pub static ALL: &[Operation] = &[
     GRAPHEME_MODULES_BY_MODULE_ID_OPS_GET,
     GRAPHEME_MODULES_GET,
     GRAPHEME_MODULES_LOAD_POST,
-    GRAPHEME_PREVIEW_DRY_RUN_POST,
-    GRAPHEME_PREVIEW_VALIDATE_POST,
     GRAPHEME_RUN_POST,
     GRAPHEME_SCRIPTS_BY_SCRIPT_ID_DELETE,
     GRAPHEME_SCRIPTS_BY_SCRIPT_ID_GET,

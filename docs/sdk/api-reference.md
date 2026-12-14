@@ -613,7 +613,6 @@ See [python.md](python.md).
 - Runtime worker capacity (`GET/PUT /v1/runtime/workers`)
 - [Code Mode and signed deliveries](../guides/event-scripts.md): `grapheme.run.post` takes `source`; `grapheme.hooks.by_work.by_source.post` requires the original signed bytes and `X-Hub-Signature-256`, not a reserialized JSON object.
 - [Event subscriptions, inbox and replay](../guides/event-scripts.md): `grapheme.automation.post` (native loopback operator only).
-- [Static script preview](../guides/grapheme-preview.md): `grapheme.catalog.get`, `grapheme.preview.validate.post`, `grapheme.preview.dry_run.post` (native only).
 - Identity, grapheme, workflows (full surface)
 - Ingest SSE stream
 - Environment patch semantics (`cognition_environment_patch` ops — no HTTP patch route; use `environment().put_spec`)

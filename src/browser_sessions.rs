@@ -217,7 +217,9 @@ fn verify_world_driver(
     let Some(expected) = session.world_driver_id.as_deref() else {
         return Ok(());
     };
-    let provided = world_driver_id.map(str::trim).filter(|value| !value.is_empty());
+    let provided = world_driver_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     if provided == Some(expected) {
         return Ok(());
     }

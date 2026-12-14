@@ -338,7 +338,9 @@ fn estimate_single_tool_chars(tool: &genai::chat::Tool) -> usize {
         .unwrap_or_else(|_| tool.name.to_string().chars().count() + 64)
 }
 
-pub use medousa_types::context_display::{operator_summary, usage_fill_percent, format_context_usage_text};
+pub use medousa_types::context_display::{
+    format_context_usage_text, operator_summary, usage_fill_percent,
+};
 
 /// Latest inference accounting and safe projections, also for non-first rounds.
 pub fn inference_usage_report(

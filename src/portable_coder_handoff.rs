@@ -419,8 +419,9 @@ impl PortableCoderHandoffService {
         validate_id("target_runtime_id", &request.target_runtime_id)?;
         let graph = checkpoint_graph(self.blobs.as_ref(), &checkpoint).await?;
         let manifest_bytes = self.blobs.get(&checkpoint.manifest).await?;
-        let manifest: WorkEnvironmentCheckpointManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|error| invalid(format!("decode retry checkpoint: {error}")))?;
+        let manifest: WorkEnvironmentCheckpointManifest =
+            serde_json::from_slice(&manifest_bytes)
+                .map_err(|error| invalid(format!("decode retry checkpoint: {error}")))?;
         if manifest.base_commit != prior.origin_checkpoint.expected_base_oid.as_str() {
             return Err(invalid(
                 "portable Coder retry checkpoint changed the exact source base",
@@ -430,9 +431,8 @@ impl PortableCoderHandoffService {
         let mut plan = prior.clone();
         let suffix = stable_suffix(&request.operation_id);
         plan.target_runtime_id = request.target_runtime_id.clone();
-        plan.work.spec.environment_id =
-            WorkEnvironmentId::parse(format!("portable-env-{suffix}"))
-                .map_err(|error| invalid(error.to_string()))?;
+        plan.work.spec.environment_id = WorkEnvironmentId::parse(format!("portable-env-{suffix}"))
+            .map_err(|error| invalid(error.to_string()))?;
         // The checkpoint manifest owns the logical workspace identity. A new
         // destination gets a fresh environment while reconstructing that same
         // immutable workspace.
@@ -471,15 +471,18 @@ impl PortableCoderHandoffService {
         plan.validate(prior_task(plan)?.requested_at)?;
         validate_returned_result(plan, result, checkpoint, signed_result_provenance)?;
         let manifest_bytes = self.blobs.get(&checkpoint.manifest).await?;
-        let manifest: WorkEnvironmentCheckpointManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|error| invalid(format!("decode returned Coder checkpoint: {error}")))?;
+        let manifest: WorkEnvironmentCheckpointManifest =
+            serde_json::from_slice(&manifest_bytes)
+                .map_err(|error| invalid(format!("decode returned Coder checkpoint: {error}")))?;
         manifest
             .validate()
             .map_err(|error| invalid(error.to_string()))?;
         validate_returned_manifest(plan, &manifest)?;
         let bundle_bytes = self.blobs.get(&manifest.source_bundle).await?;
         if !manifest.source_bundle.verify(&bundle_bytes) {
-            return Err(invalid("returned Coder bundle failed descriptor verification"));
+            return Err(invalid(
+                "returned Coder bundle failed descriptor verification",
+            ));
         }
 
         let forge = Arc::clone(&self.forge);
@@ -575,10 +578,7 @@ impl PortableCoderHandoffService {
         if let Some(retention) = self.retention.as_ref() {
             retention
                 .pin_root(
-                    &format!(
-                        "portable-coder-input:{}",
-                        prior_task(plan)?.operation_id
-                    ),
+                    &format!("portable-coder-input:{}", prior_task(plan)?.operation_id),
                     graph,
                     retention_deadline(&plan.work.spec.retention),
                 )
@@ -687,14 +687,17 @@ impl JobHandler for PortableCoderHandoffJobHandler {
                 .remote_result
                 .as_ref()
                 .ok_or_else(|| invalid("successful portable Coder proxy has no typed result"))?;
-            let checkpoint = progress
-                .checkpoint
-                .as_ref()
-                .ok_or_else(|| invalid("successful portable Coder proxy has no durable checkpoint"))?;
+            let checkpoint = progress.checkpoint.as_ref().ok_or_else(|| {
+                invalid("successful portable Coder proxy has no durable checkpoint")
+            })?;
             let signed = progress.signed_result_provenance.as_ref().ok_or_else(|| {
                 invalid("successful portable Coder proxy has no signed result provenance")
             })?;
-            match self.service.reconcile(&plan, result, checkpoint, signed).await {
+            match self
+                .service
+                .reconcile(&plan, result, checkpoint, signed)
+                .await
+            {
                 Ok(reconciliation) => progress.reconciliation = Some(reconciliation),
                 Err(error) => {
                     progress.error_message = Some(error.to_string());
@@ -720,7 +723,10 @@ impl JobHandler for PortableCoderHandoffJobHandler {
             return Ok(fatal(
                 job,
                 remote.last_error.unwrap_or_else(|| {
-                    format!("portable Coder proxy ended as {}", state_name(&remote.state))
+                    format!(
+                        "portable Coder proxy ended as {}",
+                        state_name(&remote.state)
+                    )
                 }),
                 Some(json!({ "portable_coder": progress }).to_string()),
             ));
@@ -779,10 +785,9 @@ fn reconcile_in_forge(
     let local_checkpoint = forge.export_portable_checkpoint(&work_id, &local_bundle);
     let _ = fs::remove_file(&local_bundle);
     let local_checkpoint = local_checkpoint?;
-    let origin_tree = forge.git().tree_oid(
-        &target.repo_path,
-        &plan.origin_checkpoint.checkpoint_oid,
-    )?;
+    let origin_tree = forge
+        .git()
+        .tree_oid(&target.repo_path, &plan.origin_checkpoint.checkpoint_oid)?;
     let local_tree = forge
         .git()
         .tree_oid(&target.repo_path, &local_checkpoint.checkpoint_oid)?;
@@ -812,7 +817,11 @@ fn reconcile_in_forge(
         work_id: result.work_id.clone(),
         operation_id: result.operation_id.clone(),
         destination_runtime_id: result.destination_runtime_id.clone(),
-        expected_base_oid: plan.origin_checkpoint.expected_base_oid.as_str().to_string(),
+        expected_base_oid: plan
+            .origin_checkpoint
+            .expected_base_oid
+            .as_str()
+            .to_string(),
         found_base_oid: found_base.as_str().to_string(),
         origin_checkpoint_oid: plan.origin_checkpoint.checkpoint_oid.as_str().to_string(),
         local_checkpoint_oid: local_checkpoint.checkpoint_oid.as_str().to_string(),
@@ -973,7 +982,9 @@ fn validate_portable_checkpoint(checkpoint: &PortableForgeCheckpoint) -> StasisR
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err(invalid("portable Forge checkpoint is invalid or path-bearing"));
+        return Err(invalid(
+            "portable Forge checkpoint is invalid or path-bearing",
+        ));
     }
     Ok(())
 }
@@ -1113,12 +1124,8 @@ mod tests {
         run_git(repo_root.path(), &["init", "-b", "main", "--template="]);
         fs::write(repo_root.path().join("app.txt"), "v1\n").unwrap();
         run_git(repo_root.path(), &["add", "-A"]);
-        git.commit_checkpoint(
-            repo_root.path(),
-            "initial",
-            &CheckpointAuthor::default(),
-        )
-        .unwrap();
+        git.commit_checkpoint(repo_root.path(), "initial", &CheckpointAuthor::default())
+            .unwrap();
         let forge = Arc::new(Forge::open(forge_root.path()).unwrap());
         let actor: ActorRef = Forge::system_actor();
         let item = forge
@@ -1313,7 +1320,12 @@ mod tests {
         assert!(!encoded.contains(&fixture.repo.display().to_string()));
         assert!(!encoded.contains(&fixture.workspace.display().to_string()));
         assert!(!encoded.contains(fixture.forge.store().root().to_string_lossy().as_ref()));
-        assert!(plan.origin_checkpoint.repository_id.as_str().starts_with("repo1-"));
+        assert!(
+            plan.origin_checkpoint
+                .repository_id
+                .as_str()
+                .starts_with("repo1-")
+        );
         assert_eq!(
             plan.work.spec.requirements.placement.target_node.as_deref(),
             Some("remote-runtime")
@@ -1370,7 +1382,11 @@ mod tests {
             fs::read_to_string(fixture.repo.join("app.txt")).unwrap(),
             source_file
         );
-        assert!(git.forge_ref_oid(&fixture.repo, &remote_ref).unwrap().is_some());
+        assert!(
+            git.forge_ref_oid(&fixture.repo, &remote_ref)
+                .unwrap()
+                .is_some()
+        );
 
         let (_remote, stale_result, stale_checkpoint) =
             remote_output(&fixture, &plan, "different stale result\n").await;
@@ -1396,8 +1412,7 @@ mod tests {
             .prepare(fixture.request("operation-conflict"))
             .await
             .unwrap();
-        let (_remote, result, checkpoint) =
-            remote_output(&fixture, &plan, "remote branch\n").await;
+        let (_remote, result, checkpoint) = remote_output(&fixture, &plan, "remote branch\n").await;
         fs::write(fixture.workspace.join("app.txt"), "newer local work\n").unwrap();
 
         let reconciliation = service
@@ -1448,10 +1463,9 @@ mod tests {
             .await
             .unwrap();
         let retry_task = prior_task(&retry).unwrap();
-        let output_manifest: WorkEnvironmentCheckpointManifest = serde_json::from_slice(
-            &fixture.blobs.get(&checkpoint.manifest).await.unwrap(),
-        )
-        .unwrap();
+        let output_manifest: WorkEnvironmentCheckpointManifest =
+            serde_json::from_slice(&fixture.blobs.get(&checkpoint.manifest).await.unwrap())
+                .unwrap();
         assert_eq!(
             retry_task.expected_checkpoint_oid,
             output_manifest.checkpoint_commit

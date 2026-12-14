@@ -538,10 +538,10 @@ pub fn prior_turn_content(turn: &ConversationTurn, max_chars: usize) -> String {
     let raw = if turn.role == "user" {
         #[cfg(feature = "full-daemon")]
         {
-        crate::agent_runtime::host_context::append_host_context(
-            &turn.content,
-            crate::agent_runtime::host_context::host_context_from_turn(turn),
-        )
+            crate::agent_runtime::host_context::append_host_context(
+                &turn.content,
+                crate::agent_runtime::host_context::host_context_from_turn(turn),
+            )
         }
         #[cfg(not(feature = "full-daemon"))]
         {
@@ -650,7 +650,10 @@ mod tests {
         let mut turn = assistant_with_tools();
         turn.slice_summary = Some(TurnSliceSummary {
             goal: "scope research workers".to_string(),
-            working_notes: vec!["Previous turn goal (context only): obsolete acknowledgment".into(), "Preserve the regression test".into()],
+            working_notes: vec![
+                "Previous turn goal (context only): obsolete acknowledgment".into(),
+                "Preserve the regression test".into(),
+            ],
             open_gaps: vec!["spawn workers".to_string()],
             tool_rounds: 2,
             tools: vec!["cognition_manuscript_list".to_string()],
@@ -661,8 +664,16 @@ mod tests {
         assert!(seed.open_gaps.is_empty());
         assert_eq!(seed.step, 0);
         assert!(seed.delegate.is_none());
-        assert!(seed.working_notes.iter().all(|note| !note.contains("obsolete acknowledgment")));
-        assert!(seed.working_notes.iter().any(|note| note == "Preserve the regression test"));
+        assert!(
+            seed.working_notes
+                .iter()
+                .all(|note| !note.contains("obsolete acknowledgment"))
+        );
+        assert!(
+            seed.working_notes
+                .iter()
+                .any(|note| note == "Preserve the regression test")
+        );
         assert!(
             seed.working_notes
                 .iter()

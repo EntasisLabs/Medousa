@@ -6841,7 +6841,11 @@ fn review_hunk_provenance(
         status: attribution.status,
         method: attribution.method,
         source: attribution.source.and_then(view),
-        contributors: attribution.contributors.iter().filter_map(|i| view(*i)).collect(),
+        contributors: attribution
+            .contributors
+            .iter()
+            .filter_map(|i| view(*i))
+            .collect(),
         unknown_lines: attribution.unknown_lines,
     }
 }
@@ -12422,10 +12426,22 @@ mod source_tests {
                 path: "src/lib.rs".into(),
                 method: AttributionMethod::Replay,
                 added: vec![
-                    LineAttribution { start: 2, end: 2, source: Some(0) },
-                    LineAttribution { start: 4, end: 4, source: None },
+                    LineAttribution {
+                        start: 2,
+                        end: 2,
+                        source: Some(0),
+                    },
+                    LineAttribution {
+                        start: 4,
+                        end: 4,
+                        source: None,
+                    },
                 ],
-                deleted: vec![LineAttribution { start: 2, end: 2, source: Some(0) }],
+                deleted: vec![LineAttribution {
+                    start: 2,
+                    end: 2,
+                    source: Some(0),
+                }],
                 hunks: Vec::new(),
             }],
             rejected_records: 0,

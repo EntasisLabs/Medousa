@@ -5236,7 +5236,9 @@ mod tests {
                 ),
             ]
         );
-        let first = provenance.source(sealed.hunks[0].attribution.source.unwrap()).unwrap();
+        let first = provenance
+            .source(sealed.hunks[0].attribution.source.unwrap())
+            .unwrap();
         assert_eq!(first.attempt_id, turn_one_attempt.to_string());
         assert_eq!(first.author.tool, crate::public_api::COGNITION_STORE_WRITE);
         // The tool call id joins the Coder tool receipt in the attempt's log.

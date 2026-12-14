@@ -14,21 +14,21 @@ use serde_json::Value;
 #[cfg(feature = "full-daemon")]
 use crate::agent_runtime::turn_worker::TurnWorkerScheduler;
 use crate::public_api::COGNITION_TURN;
-use medousa_types::ReactionIntent;
 use crate::schema_api::{
     TypedActionSchema, advertised_object_schema, string_enum_schema, typed_action_schema,
-};
-use crate::turn_control_tools::{
-    CognitionTurnCheckpointTool, CognitionTurnFinishTool, CognitionTurnRequestMoreRoundsTool,
-    CognitionTurnUpdateUserTool, TurnCheckpointInput, TurnFinishInput, TurnModeInput,
-    TurnModeScopeInput, TurnRequestMoreRoundsInput, TurnUpdateUserInput,
 };
 #[cfg(feature = "full-daemon")]
 use crate::turn_control_tools::{
     CognitionTurnBeginWorkTool, CognitionTurnProposeModeTool, TurnBeginWorkInput,
     TurnProposeModeInput,
 };
+use crate::turn_control_tools::{
+    CognitionTurnCheckpointTool, CognitionTurnFinishTool, CognitionTurnRequestMoreRoundsTool,
+    CognitionTurnUpdateUserTool, TurnCheckpointInput, TurnFinishInput, TurnModeInput,
+    TurnModeScopeInput, TurnRequestMoreRoundsInput, TurnUpdateUserInput,
+};
 use crate::typed_tools::{ExternalJson, ToolId, TypedTool, medousa_tool, serialize_output};
+use medousa_types::ReactionIntent;
 
 const TURN_ID: ToolId = ToolId::new(COGNITION_TURN);
 
@@ -203,8 +203,7 @@ pub struct CognitionTurnTool {
 
 impl CognitionTurnTool {
     pub fn new(
-        #[cfg(feature = "full-daemon")]
-        scheduler: Arc<TurnWorkerScheduler>,
+        #[cfg(feature = "full-daemon")] scheduler: Arc<TurnWorkerScheduler>,
         bootstrap_session_id: String,
         turn_scope: crate::agent_runtime::execution_context::TurnScopeAccess,
     ) -> Self {
@@ -278,14 +277,14 @@ impl TurnBeginWork {
     async fn execute(self, tool: &CognitionTurnTool) -> stasis::prelude::Result<Value> {
         #[cfg(feature = "full-daemon")]
         {
-        let output = CognitionTurnBeginWorkTool::new(tool.scheduler.clone())
-            .invoke_typed(TurnBeginWorkInput {
-                message: Some(self.message),
-                goal: Some(self.goal),
-                intent: self.intent,
-            })
-            .await?;
-        serialize_output(CognitionTurnBeginWorkTool::tool_id(), output)
+            let output = CognitionTurnBeginWorkTool::new(tool.scheduler.clone())
+                .invoke_typed(TurnBeginWorkInput {
+                    message: Some(self.message),
+                    goal: Some(self.goal),
+                    intent: self.intent,
+                })
+                .await?;
+            serialize_output(CognitionTurnBeginWorkTool::tool_id(), output)
         }
         #[cfg(not(feature = "full-daemon"))]
         {
@@ -370,18 +369,18 @@ impl TurnProposeMode {
     async fn execute(self, tool: &CognitionTurnTool) -> stasis::prelude::Result<Value> {
         #[cfg(feature = "full-daemon")]
         {
-        let output = CognitionTurnProposeModeTool::new(
-            tool.bootstrap_session_id.clone(),
-            tool.turn_scope.clone(),
-        )
-        .invoke_typed(TurnProposeModeInput {
-            mode: self.mode,
-            scope: self.scope,
-            task_id: self.task_id,
-            reason: self.reason,
-        })
-        .await?;
-        serialize_output(CognitionTurnProposeModeTool::tool_id(), output)
+            let output = CognitionTurnProposeModeTool::new(
+                tool.bootstrap_session_id.clone(),
+                tool.turn_scope.clone(),
+            )
+            .invoke_typed(TurnProposeModeInput {
+                mode: self.mode,
+                scope: self.scope,
+                task_id: self.task_id,
+                reason: self.reason,
+            })
+            .await?;
+            serialize_output(CognitionTurnProposeModeTool::tool_id(), output)
         }
         #[cfg(not(feature = "full-daemon"))]
         {

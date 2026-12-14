@@ -128,15 +128,16 @@ impl CognitionBrowserFetchTool {
         let scope =
             crate::agent_runtime::execution_context::turn_continuation_scope(&self.turn_scope)
                 .await;
-        let active_world = crate::world_execution::active_world_for(
-            medousa_world::WorldSurfaceKind::Browser,
-        );
+        let active_world =
+            crate::world_execution::active_world_for(medousa_world::WorldSurfaceKind::Browser);
         let selected_driver_id = active_world
             .as_ref()
             .map(|binding| binding.driver_id().as_str())
-            .or_else(|| scope
-            .as_ref()
-            .and_then(|scope| scope.browser_driver_id.as_deref()));
+            .or_else(|| {
+                scope
+                    .as_ref()
+                    .and_then(|scope| scope.browser_driver_id.as_deref())
+            });
 
         let _ = self
             .event_tx
@@ -147,9 +148,7 @@ impl CognitionBrowserFetchTool {
             .await;
 
         let shared_driver_matches = match selected_driver_id {
-            Some(driver_id)
-                if crate::browser_tools::is_isolated_browser_driver_id(driver_id) =>
-            {
+            Some(driver_id) if crate::browser_tools::is_isolated_browser_driver_id(driver_id) => {
                 false
             }
             Some(driver_id) => browser_host_current_context()
@@ -169,9 +168,7 @@ impl CognitionBrowserFetchTool {
                     &context.tab_group_id,
                 )
                 .map_err(|error| {
-                    StasisError::PortFailure(format!(
-                        "{COGNITION_BROWSER_FETCH}: {error}"
-                    ))
+                    StasisError::PortFailure(format!("{COGNITION_BROWSER_FETCH}: {error}"))
                 })?;
             }
             let fetched = browser_host_fetch(&url, max_chars)

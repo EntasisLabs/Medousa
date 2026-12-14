@@ -1777,14 +1777,14 @@ mod tests {
             .chain(&grapheme)
             .collect::<Vec<_>>();
 
-        assert_eq!(entries.len(), 29);
+        assert_eq!(entries.len(), 26);
         for (capability, count) in [
-            ("workshop.read", 10),
+            ("workshop.read", 9),
             ("workshop.interact", 2),
             ("content.read", 2),
             ("content.write", 3),
             ("admin.runtime", 3),
-            ("admin.execute", 9),
+            ("admin.execute", 7),
         ] {
             assert_eq!(
                 entries

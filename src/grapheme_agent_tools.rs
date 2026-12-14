@@ -3,10 +3,11 @@
 //! a principal, session, registry, or approval override.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use grapheme_runtime::host::HostCallError;
+use grapheme_sdk::GraphemeEngine;
 use medousa_runtime::{
     TurnExecutionBoundary, active_turn_execution_boundary, await_turn_boundary,
     tool_loop::{active_tool_registry, tool_output_from_invoke},
@@ -17,14 +18,73 @@ use stasis::application::orchestration::tool_registry::ToolRegistry;
 use tokio::runtime::Handle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::credential_lifecycle::CredentialLifecycle;
+use crate::request_principal::RequestPrincipal;
+
 pub(crate) const DISCOVER: &str = "tools";
 pub(crate) const INVOKE: &str = "invoke";
+pub(crate) const ASK_BOT: &str = "ask_bot";
+pub(crate) const CONTEXT: &str = "context";
+
+static CREDENTIAL_LIFECYCLE: OnceLock<CredentialLifecycle> = OnceLock::new();
+
+pub(crate) fn install_credential_lifecycle(lifecycle: CredentialLifecycle) {
+    let _ = CREDENTIAL_LIFECYCLE.set(lifecycle);
+}
+
+fn interactive_lease(
+    principal: &RequestPrincipal,
+) -> Result<impl Fn() -> Result<()> + Send + Sync + use<>> {
+    let lifecycle = CREDENTIAL_LIFECYCLE
+        .get()
+        .cloned()
+        .context("credential lifecycle unavailable")?;
+    let lease = lifecycle
+        .lease(principal)
+        .context("live credential required")?;
+    Ok(move || {
+        ensure!(
+            !lifecycle.is_revoked(lease.credential_id(), lease.generation()),
+            "revoked"
+        );
+        Ok(())
+    })
+}
+
+pub(crate) fn required_capabilities(source: &str) -> Result<Vec<String>> {
+    crate::grapheme_medousa_bridge::MedousaWorkflowEngine::new()
+        .validate_source(source)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    Ok(GraphemeEngine::builder()
+        .build()
+        .compile_artifact(source)?
+        .required_capabilities)
+}
+
+pub(crate) fn allowed_capabilities(
+    source: &str,
+    allowed_modules: &[String],
+) -> Result<Vec<String>> {
+    let ops = required_capabilities(source)?;
+    for op in &ops {
+        let module = op.split('.').next().unwrap_or_default();
+        ensure!(
+            module == "call"
+                || allowed_modules.is_empty()
+                || allowed_modules
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(module)),
+            "Grapheme module outside workshop allowlist: {module}"
+        );
+    }
+    Ok(ops)
+}
 
 pub(crate) fn uses(source: &str) -> Result<bool> {
     if !source.contains("medousa") {
         return Ok(false);
     }
-    Ok(crate::grapheme_daemon::required(source)?
+    Ok(required_capabilities(source)?
         .iter()
         .any(|cap| matches!(cap.as_str(), "medousa.tools" | "medousa.invoke")))
 }
@@ -106,7 +166,7 @@ impl Scope {
             .principal()
             .credential_id()
             .is_some()
-            .then(|| crate::grapheme_daemon::interactive_lease(turn.principal()))
+            .then(|| interactive_lease(turn.principal()))
             .transpose()?;
         let check = Arc::new(move || {
             if let Some(check) = &lifecycle {

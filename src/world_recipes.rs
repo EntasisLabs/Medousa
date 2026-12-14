@@ -341,8 +341,7 @@ fn validate_persisted_recipe_hint(
                 || value.trim() != value
                 || value.len() > MAX_RECIPE_SEMANTIC_TEXT_BYTES
                 || value.contains('\0')
-        })
-        {
+        }) {
             return Err(WorldRecipeDerivationError::NotReplayable(format!(
                 "admission {admission_sequence} has malformed semantic target metadata"
             )));
@@ -407,11 +406,7 @@ mod tests {
         WorldRecipeOperationHint, WorldResourceId, WorldTraceId,
     };
 
-    fn durable_event(
-        sequence: u64,
-        intent_id: &str,
-        event: WorldEventKind,
-    ) -> DurableWorldEvent {
+    fn durable_event(sequence: u64, intent_id: &str, event: WorldEventKind) -> DurableWorldEvent {
         DurableWorldEvent {
             schema_version: crate::world_trace_store::WORLD_TIMELINE_SCHEMA_VERSION,
             ledger_sequence: sequence,
@@ -485,13 +480,22 @@ mod tests {
     fn derives_only_semantic_inert_recipe_material() {
         let recipe = derive_world_recipe(
             "trace:test",
-            &[admission("intent:test", true), completion("intent:test", WorldActionStatus::Confirmed)],
+            &[
+                admission("intent:test", true),
+                completion("intent:test", WorldActionStatus::Confirmed),
+            ],
         )
         .expect("confirmed trace derives");
 
         assert_eq!(recipe.steps.len(), 1);
-        assert_eq!(recipe.steps[0].operations[0].target_role.as_deref(), Some("textbox"));
-        assert_eq!(recipe.steps[0].operations[0].input_kind, Some(WorldRecipeInputKind::Text));
+        assert_eq!(
+            recipe.steps[0].operations[0].target_role.as_deref(),
+            Some("textbox")
+        );
+        assert_eq!(
+            recipe.steps[0].operations[0].input_kind,
+            Some(WorldRecipeInputKind::Text)
+        );
         assert!(recipe.steps[0].requires_operator_confirmation);
         assert!(recipe.steps[0].requires_fresh_observation);
         assert!(recipe.steps[0].requires_fresh_admission);

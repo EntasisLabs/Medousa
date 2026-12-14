@@ -71,10 +71,7 @@ pub fn resolve_surreal_connection_metadata(
 }
 
 /// Resolve only the non-secret Surreal endpoint for diagnostics and status UI.
-pub fn resolve_surreal_endpoint(
-    product: &ProductConfig,
-    defaults: &TuiDefaults,
-) -> Option<String> {
+pub fn resolve_surreal_endpoint(product: &ProductConfig, defaults: &TuiDefaults) -> Option<String> {
     product
         .surreal
         .endpoint

@@ -20,7 +20,8 @@ fn with_worker_transcript(detail: WorkCardDetail) -> WorkCardDetail {
     if detail.kind != crate::daemon_api::WorkCardKind::TurnWorker {
         return detail;
     }
-    if let Some(record) = crate::agent_runtime::turn_worker::turn_worker_store().get(&detail.card.id.0)
+    if let Some(record) =
+        crate::agent_runtime::turn_worker::turn_worker_store().get(&detail.card.id.0)
     {
         return attach_worker_record(detail, record);
     }

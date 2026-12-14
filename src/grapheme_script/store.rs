@@ -232,11 +232,6 @@ impl GraphemeScriptStore {
     /// Read a bounded, authoritative snapshot without initializing the writable
     /// global store, creating directories or trusting paths from the index.
     #[cfg(feature = "full-daemon")]
-    pub(crate) fn preview_snapshot(id: &str) -> Result<(GraphemeScriptEntry, String)> {
-        Self::snapshot_at(&Self::root_dir(), id)
-    }
-
-    #[cfg(feature = "full-daemon")]
     pub(crate) fn snapshot_at(
         path: &std::path::Path,
         id: &str,

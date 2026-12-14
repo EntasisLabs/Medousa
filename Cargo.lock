@@ -6627,6 +6627,7 @@ dependencies = [
  "futures-util",
  "genai",
  "getrandom 0.2.17",
+ "grapheme-artifact",
  "grapheme-compiler",
  "grapheme-lsp",
  "grapheme-runtime",
@@ -6664,7 +6665,6 @@ dependencies = [
  "medousa-mcp-gateway",
  "medousa-mcp-server",
  "medousa-runtime",
- "medousa-script-preview",
  "medousa-sdk",
  "medousa-secrets",
  "medousa-session",
@@ -6747,21 +6747,6 @@ dependencies = [
  "medousa-types",
  "reqwest 0.12.28",
  "telegram-escape",
- "tokio",
-]
-
-[[package]]
-name = "medousa-admission"
-version = "0.12.0"
-dependencies = [
- "chrono",
- "medousa-forge",
- "serde_json",
- "sha2 0.10.9",
- "stasis-rs",
- "surrealdb",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -7204,20 +7189,6 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
-]
-
-[[package]]
-name = "medousa-script-preview"
-version = "0.1.0"
-dependencies = [
- "grapheme-artifact",
- "grapheme-compiler",
- "grapheme-runtime",
- "grapheme-sdk",
- "medousa-forge",
- "serde",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

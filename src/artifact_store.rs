@@ -394,22 +394,17 @@ pub fn fetch_artifact(session_id: &str, artifact_id: &str) -> Option<FetchedArti
     fetch_artifact_at_id(session_id, &latest_id)
 }
 
-pub fn fetch_binary_artifact(
-    session_id: &str,
-    artifact_id: &str,
-) -> Option<FetchedBinaryArtifact> {
+pub fn fetch_binary_artifact(session_id: &str, artifact_id: &str) -> Option<FetchedBinaryArtifact> {
     let query = artifact_id.trim();
     if query.is_empty() {
         return None;
     }
     let records = read_index_records();
-    let record = records
-        .into_iter()
-        .find(|record| {
-            record.session_id == session_id
-                && record.artifact_id == query
-                && record.content_type.starts_with("image/")
-        })?;
+    let record = records.into_iter().find(|record| {
+        record.session_id == session_id
+            && record.artifact_id == query
+            && record.content_type.starts_with("image/")
+    })?;
     let parsed_session = crate::session_storage::SessionId::parse(&record.session_id).ok()?;
     let bytes = ARTIFACT_FILES
         .read_limited(
@@ -946,8 +941,7 @@ pub fn find_artifact(session_id: &str, query: Option<&str>) -> Option<StoredArti
         .into_iter()
         .filter(|record| {
             record.session_id == session_id
-                && (record.content_type.is_empty()
-                    || record.content_type == "application/json")
+                && (record.content_type.is_empty() || record.content_type == "application/json")
         })
         .collect();
 

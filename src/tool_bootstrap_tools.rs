@@ -115,10 +115,7 @@ mod tests {
         use crate::request_principal::PrincipalKind;
 
         assert_eq!(
-            lane_for_principal(
-                Some(PrincipalKind::Worker),
-                Some(DiscoverLaneInput::Host)
-            ),
+            lane_for_principal(Some(PrincipalKind::Worker), Some(DiscoverLaneInput::Host)),
             ToolSurfaceLane::Worker
         );
         assert_eq!(

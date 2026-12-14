@@ -1035,10 +1035,9 @@ async fn start_daemon() -> Result<()> {
         .merge(medousa::grapheme_handlers::grapheme_surface().with_state(
             medousa::grapheme_handlers::GraphemeApiState {
                 automation: medousa::grapheme_handlers::Automation::start(
-                    state.forge.clone(),
+                    state.clone(),
                     local_credentials.clone(),
                     credential_lifecycle.clone(),
-                    state.platform.agent().tool_registry.clone(),
                 ),
                 composition: std::sync::Arc::new(state.composition().clone()),
             },
@@ -1176,13 +1175,6 @@ async fn start_daemon() -> Result<()> {
             medousa::mesh::work_environment_federation::surface().with_state(federation_state),
         );
     }
-    medousa::grapheme_daemon::install(
-        declared
-            .clone()
-            .merge(bootstrap.clone())
-            .merge(preview.clone()),
-        credential_lifecycle.clone(),
-    )?;
     app = medousa::peer_scope::assemble_daemon_access_boundary_with_declared(
         app,
         declared,

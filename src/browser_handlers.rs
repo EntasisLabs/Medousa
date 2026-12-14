@@ -8,11 +8,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
-use medousa_browser_lite::SearchResponse;
 use medousa_browser_bridge::{BrowserObservation, BrowserScreenshotCapture};
+use medousa_browser_lite::SearchResponse;
 use medousa_types::{
-    BROWSER_PRESENTATION_SCHEMA_VERSION, BrowserPresentationFrame,
-    BrowserPresentationObservation, BrowserPresentationScreenshot, BrowserPresentationViewport,
+    BROWSER_PRESENTATION_SCHEMA_VERSION, BrowserPresentationFrame, BrowserPresentationObservation,
+    BrowserPresentationScreenshot, BrowserPresentationViewport,
 };
 use medousa_world::WorldEffectClass;
 use serde::Deserialize;
@@ -92,11 +92,7 @@ pub async fn create_isolated_browser_world(
         .to_string();
     let world = state
         .isolated_browser
-        .create(
-            &principal_profile_id(&principal),
-            &authority_id,
-            request,
-        )
+        .create(&principal_profile_id(&principal), &authority_id, request)
         .await
         .map_err(isolated_browser_error)?;
     Ok((
@@ -126,11 +122,7 @@ pub async fn control_isolated_browser_world(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let world = state
         .isolated_browser
-        .lifecycle(
-            &principal_profile_id(&principal),
-            &world_id,
-            request.action,
-        )
+        .lifecycle(&principal_profile_id(&principal), &world_id, request.action)
         .await
         .map_err(isolated_browser_error)?;
     Ok(Json(serde_json::json!({ "ok": true, "world": world })))
@@ -235,10 +227,9 @@ pub async fn observe_isolated_browser_world(
             return Err(isolated_browser_error(error));
         }
     };
-    if let Err(initial_error) = crate::world_authority::record_browser_observation(
-        &admission,
-        observation.clone(),
-    ) {
+    if let Err(initial_error) =
+        crate::world_authority::record_browser_observation(&admission, observation.clone())
+    {
         if observation.full {
             let _ = crate::world_authority::fail_browser_action(&admission, &initial_error);
             return Err(isolated_browser_authority_error(initial_error));
@@ -250,17 +241,13 @@ pub async fn observe_isolated_browser_world(
         {
             Ok(observation) => observation,
             Err(error) => {
-                let _ = crate::world_authority::fail_browser_action(
-                    &admission,
-                    &error.to_string(),
-                );
+                let _ = crate::world_authority::fail_browser_action(&admission, &error.to_string());
                 return Err(isolated_browser_error(error));
             }
         };
-        if let Err(error) = crate::world_authority::record_browser_observation(
-            &admission,
-            observation.clone(),
-        ) {
+        if let Err(error) =
+            crate::world_authority::record_browser_observation(&admission, observation.clone())
+        {
             let _ = crate::world_authority::fail_browser_action(&admission, &error);
             return Err(isolated_browser_authority_error(format!(
                 "could not recover browser mirror after {initial_error}: {error}"
@@ -311,9 +298,7 @@ pub async fn stream_isolated_browser_world_presentation(
         .get(&profile_id, &world_id)
         .await
         .map_err(isolated_browser_error)?;
-    if world.run_state
-        != crate::daemon::isolated_browser_host::IsolatedBrowserRunState::Running
-    {
+    if world.run_state != crate::daemon::isolated_browser_host::IsolatedBrowserRunState::Running {
         return Err(isolated_browser_error(IsolatedBrowserError::Conflict(
             "resume the isolated browser before watching it".to_string(),
         )));
@@ -1060,7 +1045,13 @@ pub fn browser_surface() -> DeclaredRouter<AppState> {
             post(capture_isolated_browser_design),
         )
         .route(
-            browser_policy(axum::http::Method::POST, "/v1/browser/worlds/isolated/{world_id}/design-capture/page", Capability::WorkshopRead, 1024, RateLimitClass::Read),
+            browser_policy(
+                axum::http::Method::POST,
+                "/v1/browser/worlds/isolated/{world_id}/design-capture/page",
+                Capability::WorkshopRead,
+                1024,
+                RateLimitClass::Read,
+            ),
             post(capture_isolated_browser_page),
         )
         .route(

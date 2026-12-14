@@ -398,7 +398,7 @@ async fn fetch_ollama(client: &Client) -> Result<(String, Vec<ModelCapabilityRec
                         max_output_tokens: None,
                         supports_tool_calling: None,
                         supports_vision,
-        reasoning: None,
+                        reasoning: None,
                         pricing: None,
                         source: "ollama.tags".to_string(),
                         fetched_at: Utc::now(),

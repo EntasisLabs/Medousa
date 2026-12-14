@@ -19,9 +19,7 @@ pub const BROWSER_COGNITION_TOOLS: &[&str] = &[
 /// Embedded clients need this to fail closed instead of redirecting an exact
 /// Workshop-world request into the device WebView.
 pub fn is_isolated_browser_driver_id(driver_id: &str) -> bool {
-    driver_id
-        .trim()
-        .starts_with(ISOLATED_BROWSER_DRIVER_PREFIX)
+    driver_id.trim().starts_with(ISOLATED_BROWSER_DRIVER_PREFIX)
 }
 
 #[derive(Debug)]

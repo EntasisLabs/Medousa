@@ -1,8 +1,8 @@
 //! Local owner event scripts. Commit dispatch intent before running host calls.
+mod execute;
 pub(super) mod signals;
-use super::{GraphemeApiState, preview};
+use super::GraphemeApiState;
 use crate::grapheme_agent_tools::{self as agent_tools, ToolCall};
-use crate::grapheme_daemon as code;
 use crate::{
     grapheme_script::store::GraphemeScriptStore,
     request_principal::{Capability, PrincipalKind, RequestPrincipal, TransportClass},
@@ -10,15 +10,18 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Utc};
+use execute::{
+    Action, AppStateBotDispatcher, BotApproval, BotDispatcher, EventScope, Script, Snapshot,
+    allowed_at, execute_event,
+};
 use medousa_forge::{
-    automation::{Fact, Projector},
+    automation::{Fact, script_source},
     events::EventPayload,
     execution::{ExecutionClass, MAX_STORE_PAYLOAD_BYTES},
     forge::Forge,
     model::{AttemptState, WorkId},
 };
 use medousa_local_credential::LocalCredentialSet;
-use medousa_script_preview::{Script, Snapshot, event::Action};
 use medousa_store::{DurabilityLevel, StorePath};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,7 +77,7 @@ enum Command {
         #[serde(default)]
         approved_calls: Vec<ToolCall>,
         #[serde(default)]
-        approved_bots: code::BotApproval,
+        approved_bots: BotApproval,
     },
     Disable {
         id: String,
@@ -153,7 +156,7 @@ struct Subscription {
     #[serde(default)]
     approved_calls: Vec<ToolCall>,
     #[serde(default)]
-    approved_bots: code::BotApproval,
+    approved_bots: BotApproval,
     after_seq: u64,
     enabled: bool,
     expires_at: Option<DateTime<Utc>>,
@@ -286,8 +289,7 @@ impl Ledger {
 #[derive(Clone)]
 pub struct Automation {
     tools: Option<Arc<dyn ToolRegistry>>,
-    #[cfg(test)]
-    fixture: Option<Arc<code::Host>>,
+    bots: Option<Arc<dyn BotDispatcher>>,
     forge: Arc<Forge>,
     credentials: Arc<LocalCredentialSet>,
     lifecycle: crate::credential_lifecycle::CredentialLifecycle,
@@ -297,20 +299,19 @@ pub struct Automation {
 }
 impl Automation {
     pub fn start(
-        forge: Arc<Forge>,
+        state: crate::daemon::state::AppState,
         credentials: Arc<LocalCredentialSet>,
         lifecycle: crate::credential_lifecycle::CredentialLifecycle,
-        tools: Arc<dyn ToolRegistry>,
     ) -> Self {
+        agent_tools::install_credential_lifecycle(lifecycle.clone());
         let host = Self {
             tools: Some(Arc::new(crate::tools::PolicyAwareToolRegistry::new(
-                tools,
+                state.platform.agent().tool_registry.clone(),
                 vec![],
                 crate::engine_context::EngineExecutionLane::Scheduled,
             ))),
-            #[cfg(test)]
-            fixture: None,
-            forge,
+            bots: Some(Arc::new(AppStateBotDispatcher(state.clone()))),
+            forge: state.forge.clone(),
             credentials,
             lifecycle,
             scripts: GraphemeScriptStore::root_dir(),
@@ -321,20 +322,11 @@ impl Automation {
         host.spawn();
         host
     }
-    fn router(&self) -> Result<Arc<code::Host>> {
-        #[cfg(test)]
-        if let Some(host) = &self.fixture {
-            return Ok(host.clone());
-        }
-        code::host()
-    }
     fn spawn(&self) -> tokio::task::JoinHandle<()> {
         let host = self.clone();
         tokio::spawn(async move {
             loop {
-                if host.router().is_ok()
-                    && let Err(e) = host.sweep().await
-                {
+                if let Err(e) = host.sweep().await {
                     tracing::warn!(error=%e,"event script recovery failed");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -378,25 +370,6 @@ impl Automation {
         }
         Ok(())
     }
-    pub(super) fn manual_scope(
-        &self,
-        p: &RequestPrincipal,
-        source: &str,
-    ) -> Result<Arc<dyn Fn() -> Result<()> + Send + Sync>> {
-        let this = self.clone();
-        let lease = self.lifecycle.lease(p).context("credential required")?;
-        let source = source.to_owned();
-        Ok(Arc::new(move || {
-            ensure!(
-                !this
-                    .lifecycle
-                    .is_revoked(lease.credential_id(), lease.generation()),
-                "credential revoked"
-            );
-            crate::grapheme_workshop::enforce_grapheme_allowlist(&source)
-                .map_err(anyhow::Error::msg)
-        }))
-    }
     fn current(&self, c: &Credential) -> Result<()> {
         ensure!(
             self.credentials.is_current(&c.id, c.generation)
@@ -412,20 +385,17 @@ impl Automation {
     }
     fn snapshot(&self, script: &Script) -> Result<Snapshot> {
         let allowed =
-            preview::allowed_at(&self.policy).map_err(|_| anyhow::anyhow!("policy unavailable"))?;
+            allowed_at(&self.policy).map_err(|_| anyhow::anyhow!("policy unavailable"))?;
         let (entry, source) = GraphemeScriptStore::snapshot_at(&self.scripts, &script.id)
             .map_err(|_| anyhow::anyhow!("saved script unavailable"))?;
         ensure!(
             entry.body_hash == crate::grapheme_script::store::content_hash(&source),
             "script bytes changed"
         );
-        let catalog = crate::grapheme_host_catalog::discover_modules_with_host();
         Ok(Snapshot {
             authority: authority()?,
             allowed,
-            catalog,
             source,
-            declared_modules: entry.modules,
             saved: Script {
                 id: entry.id,
                 version: entry.version,
@@ -451,9 +421,8 @@ impl Automation {
             l.owner == (self.owner)() && l.workshop == authority()?,
             "scope changed"
         );
-        let (journal, facts) =
-            Projector::new(self.forge.clone(), l.workshop.clone(), l.work_id.clone())?
-                .script_source(&l.owner)?;
+        let source = script_source(&self.forge, &l.workshop, &l.work_id, &l.owner)?;
+        let (journal, facts) = (source.events, source.facts);
         let tail = journal.last().context("missing journal")?.seq;
         let mut events = Vec::new();
         // Recovery can repeat AttemptEnded after a torn seal. Only publish
@@ -719,7 +688,7 @@ impl Automation {
             scope_self.check(&live.subscriptions[i])?;
             Ok(())
         });
-        let allowed = code::capabilities(&snapshot.source, &snapshot.allowed)?;
+        let allowed = agent_tools::allowed_capabilities(&snapshot.source, &snapshot.allowed)?;
         let runtime = tokio::runtime::Handle::try_current()?;
         let principal = RequestPrincipal::worker(l.owner.clone());
         let agent = if agent_tools::uses(&snapshot.source)? {
@@ -739,15 +708,15 @@ impl Automation {
         } else {
             None
         };
-        let scope = code::Scope {
-            host: self.router()?,
+        let scope = EventScope {
+            bots: self.bots.clone(),
             principal,
             input,
             check,
             runtime,
         };
         let (state, mut action) = agent_tools::with_scope(agent, || {
-            code::execute_event(scope, &snapshot.source, &allowed, s.approved_bots.clone())
+            execute_event(scope, &snapshot.source, &allowed, s.approved_bots.clone())
         })?;
         ensure!(
             serde_json::to_vec(&state)?.len() <= 32768,
@@ -912,7 +881,7 @@ impl Automation {
                     script,
                     binding,
                     approved_calls: Vec::new(),
-                    approved_bots: code::BotApproval::default(),
+                    approved_bots: BotApproval::default(),
                     revision: l.next,
                     enabled: false,
                     after_seq: if kind.signal() {
@@ -1018,7 +987,7 @@ fn authority() -> Result<String> {
 fn binding(snapshot: &Snapshot, script: &Script) -> Result<String> {
     use sha2::{Digest, Sha256};
     ensure!(&snapshot.saved == script, "script changed");
-    let caps = code::capabilities(&snapshot.source, &snapshot.allowed)?;
+    let caps = agent_tools::allowed_capabilities(&snapshot.source, &snapshot.allowed)?;
     Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
@@ -1062,20 +1031,8 @@ impl Automation {
 pub(super) async fn handle(
     State(state): State<GraphemeApiState>,
     Extension(p): Extension<RequestPrincipal>,
-    nested: Option<Extension<code::ScriptCall>>,
     Json(r): Json<Request>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if nested.is_some()
-        && matches!(
-            r.command,
-            Command::ApproveSource { .. } | Command::Enable { .. }
-        )
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "direct owner approval required".into(),
-        ));
-    }
     state.automation.request(p, r).await
 }
 

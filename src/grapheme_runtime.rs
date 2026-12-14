@@ -38,8 +38,10 @@ pub async fn run_grapheme_via_runtime(
                 .to_string(),
         ));
     }
+    #[cfg(feature = "full-daemon")]
     let (agent, _lease) = crate::grapheme_agent_tools::interactive_scope(source).await?;
-    let guard = if agent.is_some() || crate::grapheme_daemon::uses(source) {
+    #[cfg(feature = "full-daemon")]
+    let guard = if agent.is_some() {
         Some(Arc::new(
             crate::grapheme_secret_bridge::prepare_agent_run_guard(
                 causation.into(),
@@ -53,9 +55,11 @@ pub async fn run_grapheme_via_runtime(
     } else {
         None
     };
+    #[cfg(not(feature = "full-daemon"))]
+    let guard = None;
     submit(runtime, source, causation, guard).await
 }
-pub(crate) async fn submit(
+async fn submit(
     runtime: &Arc<RuntimeComposition>,
     source: &str,
     causation: &str,

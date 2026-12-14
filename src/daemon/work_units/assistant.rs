@@ -693,7 +693,11 @@ mod loop_tests {
         let a = o.delegate("coder-a");
         let b = o.delegate("coder-b");
         let unit = o.host.store.work_unit(&o.domain, UNIT).unwrap();
-        assert_eq!(unit.assignments.len(), 2, "both Coders belong to one outcome");
+        assert_eq!(
+            unit.assignments.len(),
+            2,
+            "both Coders belong to one outcome"
+        );
         assert_eq!(unit.state, WorkUnitState::Active);
 
         // Both Coders running: nothing to decide, no wake.
@@ -715,18 +719,29 @@ mod loop_tests {
         o.review(&b, PeerHandoffVerdict::ChangesRequested);
         let wake = o.wake().expect("a requested change keeps the outcome open");
         assert_eq!(state_of(&wake, "coder-b"), "changes_requested");
-        assert!(o.may_satisfy().is_err(), "cannot finish with a failed integration");
+        assert!(
+            o.may_satisfy().is_err(),
+            "cannot finish with a failed integration"
+        );
 
         // Repair under the same outcome; the unit stays open while it runs.
         let fix = o.delegate("coder-fix");
         assert_eq!(
-            o.host.store.work_unit(&o.domain, UNIT).unwrap().assignments.len(),
+            o.host
+                .store
+                .work_unit(&o.domain, UNIT)
+                .unwrap()
+                .assignments
+                .len(),
             3
         );
         o.returns(&fix, "integration fixed, all tests pass");
         assert!(o.wake().is_some());
         o.review(&fix, PeerHandoffVerdict::Accept);
-        assert!(o.may_satisfy().is_err(), "B's requested change is still open");
+        assert!(
+            o.may_satisfy().is_err(),
+            "B's requested change is still open"
+        );
         o.review(&b, PeerHandoffVerdict::Accept);
         o.may_satisfy().expect("every contribution is accepted");
     }

@@ -35,13 +35,8 @@ pub fn session_visible_to_profile(session_id: &str, profile_id: &str) -> bool {
 pub fn list_sessions_for_profile(profile_id: &str, limit: usize) -> Vec<SessionHistorySummary> {
     #[cfg(feature = "full-daemon")]
     {
-        crate::session::list_history_sessions_page_for_profile(
-            Some(profile_id),
-            limit,
-            None,
-            None,
-        )
-        .sessions
+        crate::session::list_history_sessions_page_for_profile(Some(profile_id), limit, None, None)
+            .sessions
     }
     #[cfg(not(feature = "full-daemon"))]
     {

@@ -7,6 +7,54 @@ use medousa_forge::{
 };
 use std::{fs, path::Path};
 
+use std::sync::Mutex;
+
+struct MockBots {
+    answer: String,
+    log: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait::async_trait]
+impl BotDispatcher for MockBots {
+    async fn ask(
+        &self,
+        _principal: RequestPrincipal,
+        bot: medousa_types::BotId,
+        prompt: String,
+        request_id: String,
+    ) -> Result<Value> {
+        let mut log = self.log.lock().unwrap();
+        let job_id = format!("job-{}", log.len() + 1);
+        log.push(json!({
+            "bot": bot.to_string(),
+            "prompt": prompt,
+            "request_id": request_id,
+            "job_id": job_id,
+        }));
+        Ok(json!({ "ticket": { "job_id": job_id } }))
+    }
+
+    async fn status(&self, _principal: RequestPrincipal, job_id: String) -> Result<Value> {
+        if self.answer == "failed status" {
+            return Ok(json!({ "job_id": job_id, "status": "failed" }));
+        }
+        Ok(json!({
+            "job_id": job_id,
+            "status": "completed",
+            "result": self.answer,
+        }))
+    }
+}
+
+fn mock_bots(answer: &str) -> (Arc<dyn BotDispatcher>, Arc<Mutex<Vec<Value>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let bots = Arc::new(MockBots {
+        answer: answer.to_owned(),
+        log: log.clone(),
+    });
+    (bots, log)
+}
+
 fn open(dir: &Path) -> Arc<Forge> {
     let mut forge = Forge::open(dir).unwrap();
     forge.attach_execution(Arc::new(ForgeExecutionService::new()));
@@ -89,10 +137,7 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         fs::write(&policy, allowed).unwrap();
         let mut host = Automation {
             tools: None,
-            fixture: Some(Arc::new(code::Host::new(
-                crate::daemon::router::build_liveness_surface(),
-                Default::default(),
-            ))),
+            bots: None,
             forge,
             credentials,
             lifecycle: Default::default(),
@@ -170,7 +215,10 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         control(&host, enable("failure", 2));
         runtime.block_on(host.sweep()).unwrap();
         assert!(history(&host).is_empty());
-        let worker = runtime.block_on(async { host.spawn() });
+        let worker = {
+            let _guard = runtime.enter();
+            host.spawn()
+        };
         finish(&host.forge, &item.id, true);
         for _ in 0..100 {
             if !inbox(&host).is_empty() {
@@ -310,13 +358,11 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
 
 #[test]
 fn subscription_matrix() {
-    for (answer, native) in [
-        ("CLEAN", false),
-        ("work needs changes", false),
-        ("agent tools", false),
-        ("CLEAN", true),
-        ("work needs changes", true),
-        ("failed status", true),
+    for answer in [
+        "CLEAN",
+        "work needs changes",
+        "failed status",
+        "agent tools",
     ] {
         with_temp_grapheme_scripts(|| {
             let temp = tempfile::tempdir().unwrap();
@@ -361,15 +407,12 @@ fn subscription_matrix() {
                 TransportClass::Loopback,
             );
             let policy = dir.join("policy.toml");
-            let allowed =
-                "[grapheme]\nallowed_modules=[\"automation\",\"daemon\",\"flow\",\"medousa\"]";
+            let allowed = "[grapheme]\nallowed_modules=[\"automation\",\"flow\",\"medousa\"]";
             fs::write(&policy, allowed).unwrap();
+            let (bots, log) = mock_bots(answer);
             let mut host = Automation {
                 tools: None,
-                fixture: Some(Arc::new(code::Host::new(
-                    crate::daemon::router::build_liveness_surface(),
-                    Default::default(),
-                ))),
+                bots: Some(bots),
                 forge,
                 credentials,
                 lifecycle: Default::default(),
@@ -378,31 +421,22 @@ fn subscription_matrix() {
                 owner: || "fixture-owner".into(),
             };
 
-            let (router, log) = code::tests::fixture(answer);
-            host.fixture = Some(router);
             let probe = Arc::new(crate::grapheme_agent_tools::tests::Probe(
                 std::sync::atomic::AtomicUsize::new(0),
             ));
             const REVIEWER: &str = "bot_00000000000000000000000000000001";
             const CODER: &str = "bot_00000000000000000000000000000002";
-            let source = if native {
-                include_str!("../../../examples/grapheme/review.graph")
-            } else if answer == "agent tools" {
+            let source = if answer == "agent tools" {
                 host.tools = Some(probe.clone());
                 r#"query Integration { medousa.invoke(tool: "probe", input: {action: "test"}) }"#
             } else {
-                include_str!("legacy_review.graph")
+                include_str!("../../../examples/grapheme/review.graph")
             };
             let entry = GraphemeScriptService::save(
                 None,
                 "review",
                 source,
-                vec![
-                    "automation".into(),
-                    "daemon".into(),
-                    "flow".into(),
-                    "medousa".into(),
-                ],
+                vec!["automation".into(), "flow".into(), "medousa".into()],
                 vec![],
                 None,
                 None,
@@ -453,7 +487,7 @@ fn subscription_matrix() {
                     &host,
                     json!({"op":"enable","id":id,"revision":revision,"expires_at":Utc::now()+chrono::Duration::hours(1),
                         "approved_calls": if answer == "agent tools" && id == "review" { json!([{"tool":"probe","input":{"action":"test"}}]) } else { json!([]) },
-                        "approved_bots": if native && id == "review" { json!({"Reviewer": REVIEWER, "Coder": CODER}) } else { json!({}) }}),
+                        "approved_bots": if id != "denied" { json!({"Reviewer": REVIEWER, "Coder": CODER}) } else { json!({}) }}),
                 );
             };
             enable("review", "attempt_completed", None);
@@ -476,27 +510,28 @@ fn subscription_matrix() {
                 assert_eq!(probe.0.load(std::sync::atomic::Ordering::SeqCst), 1);
                 return;
             }
-            if native {
-                enable("denied", "attempt_completed", None);
-                finish(&host.forge, &item.id, true);
-                runtime.block_on(host.sweep()).unwrap();
-                runtime.block_on(host.sweep()).unwrap();
-                let runs = history(&host);
-                assert_eq!(runs.len(), 2, "{runs:?}");
-                let row = |id: &str| runs.iter().find(|run| run["subscriber"] == id).unwrap();
-                assert_eq!(row("denied")["status"]["state"], "failed", "{runs:?}");
-                assert!(
-                    row("denied")["status"]["error"]
-                        .to_string()
-                        .contains("not approved")
-                );
-                let failed = answer == "failed status";
-                assert_eq!(
-                    row("review")["status"]["state"],
-                    if failed { "failed" } else { "succeeded" },
-                    "{runs:?}"
-                );
-                assert_eq!(inbox(&host).len(), usize::from(answer == "CLEAN"));
+            enable("denied", "attempt_completed", None);
+            enable("merge", "merged", None);
+            finish(&host.forge, &item.id, true);
+            runtime.block_on(host.sweep()).unwrap();
+            runtime.block_on(host.sweep()).unwrap();
+            let runs = history(&host);
+            assert_eq!(runs.len(), 2, "{runs:?}");
+            let row = |id: &str| runs.iter().find(|run| run["subscriber"] == id).unwrap();
+            assert_eq!(row("denied")["status"]["state"], "failed", "{runs:?}");
+            assert!(
+                row("denied")["status"]["error"]
+                    .to_string()
+                    .contains("not approved")
+            );
+            let failed = answer == "failed status";
+            assert_eq!(
+                row("review")["status"]["state"],
+                if failed { "failed" } else { "succeeded" },
+                "{runs:?}"
+            );
+            assert_eq!(inbox(&host).len(), usize::from(answer == "CLEAN"));
+            {
                 let calls = log.lock().unwrap();
                 assert_eq!(calls.len(), if failed || answer == "CLEAN" { 1 } else { 2 });
                 assert_eq!(calls[0]["bot"], REVIEWER);
@@ -522,27 +557,9 @@ fn subscription_matrix() {
                         json!(answer)
                     )));
                 }
-                return;
             }
-            enable("merge", "merged", None);
-            finish(&host.forge, &item.id, true);
-            runtime.block_on(host.sweep()).unwrap();
-            let result = history(&host);
-            assert_eq!(result[0]["status"]["state"], "succeeded", "{result:?}");
-            assert_eq!(inbox(&host).len(), usize::from(answer == "CLEAN"));
-            {
-                let log = log.lock().unwrap();
-                assert_eq!(log[0]["bot"], "Reviewer");
-                assert!(
-                    log[0]["prompt"]
-                        .as_str()
-                        .unwrap()
-                        .contains(item.id.as_str())
-                );
-                if answer != "CLEAN" {
-                    assert_eq!(log[1]["bot"], "Coder");
-                    assert_eq!(log[1]["prompt"], answer);
-                }
+            if failed {
+                return;
             }
             // Local temp repo only: observe actual Forge decision/apply events.
             {
@@ -580,10 +597,10 @@ fn subscription_matrix() {
                     )
                     .unwrap();
                 runtime.block_on(host.sweep()).unwrap();
-                assert_eq!(history(&host).len(), 1);
+                assert_eq!(history(&host).len(), 2);
                 host.forge.apply_decision(&item.id, &id, &actor).unwrap();
                 runtime.block_on(host.sweep()).unwrap();
-                assert_eq!(history(&host)[1]["event"]["kind"], "merged");
+                assert_eq!(history(&host)[2]["event"]["kind"], "merged");
             }
             for (kind, name) in [
                 (Kind::AfterToolLoop, "after_tool_loop"),
@@ -644,9 +661,11 @@ fn subscription_matrix() {
             }
             runtime.block_on(host.sweep()).unwrap();
             let runs = history(&host);
-            assert_eq!(runs.len(), 6, "{runs:?}");
+            assert_eq!(runs.len(), 7, "{runs:?}");
             assert!(
-                runs.iter().all(|r| r["status"]["state"] == "succeeded"),
+                runs.iter()
+                    .filter(|r| r["subscriber"] != "denied")
+                    .all(|r| r["status"]["state"] == "succeeded"),
                 "{runs:?}"
             );
         });

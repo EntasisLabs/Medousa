@@ -1,7 +1,7 @@
 //! HTTP client for desktop Home BrowserHost (`127.0.0.1:7422`).
 
-use medousa_browser_lite::{FetchResult, SearchResponse};
 use medousa_browser_bridge::{BrowserObservation, BrowserScreenshotCapture};
+use medousa_browser_lite::{FetchResult, SearchResponse};
 use serde::Deserialize;
 
 const DEFAULT_BROWSER_HOST_URL: &str = "http://127.0.0.1:7422";

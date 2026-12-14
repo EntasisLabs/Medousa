@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "notes": "FRONT-001 regression ceilings for kit.output.bundleStrategy=single (one packaged client JS/CSS payload). Source-level H09 tests enforce platform shell isolation. The 2026-12-12 build with Astra support measured 14399465 JS bytes. The ceilings allow 256 bytes above each measurement for runner drift.",
+  "notes": "FRONT-001 regression ceilings for kit.output.bundleStrategy=single (one packaged client JS/CSS payload). Platform shell isolation is enforced by source-level H09 tests, not chunk walks.",
   "manifest": ".svelte-kit/output/client/.vite/manifest.json",
   "bundleStrategy": "single",
   "ceilings": {
@@ -8,21 +8,21 @@
       "shellEntry": "src/lib/components/layout/WorkshopShell.svelte",
       "jsFiles": 1,
       "cssFiles": 1,
-      "jsBytes": 14399721,
-      "jsGzipBytes": 4176490,
-      "cssBytes": 1601311,
-      "cssGzipBytes": 223485,
-      "largestJsChunkBytes": 14399721
+      "jsBytes": 14400549,
+      "jsGzipBytes": 4176303,
+      "cssBytes": 1601055,
+      "cssGzipBytes": 223229,
+      "largestJsChunkBytes": 14400549
     },
     "mobile": {
       "shellEntry": "src/lib/components/mobile/MobileShell.svelte",
       "jsFiles": 1,
       "cssFiles": 1,
-      "jsBytes": 14399721,
-      "jsGzipBytes": 4176490,
-      "cssBytes": 1601311,
-      "cssGzipBytes": 223485,
-      "largestJsChunkBytes": 14399721
+      "jsBytes": 14400549,
+      "jsGzipBytes": 4176303,
+      "cssBytes": 1601055,
+      "cssGzipBytes": 223229,
+      "largestJsChunkBytes": 14400549
     }
   },
   "measured": {
@@ -34,21 +34,21 @@
       "shellEntry": "src/lib/components/layout/WorkshopShell.svelte",
       "jsFiles": 1,
       "cssFiles": 1,
-      "jsBytes": 14399465,
-      "jsGzipBytes": 4176234,
+      "jsBytes": 14400549,
+      "jsGzipBytes": 4176303,
       "cssBytes": 1601055,
       "cssGzipBytes": 223229,
-      "largestJsChunkBytes": 14399465
+      "largestJsChunkBytes": 14400549
     },
     "mobile": {
       "shellEntry": "src/lib/components/mobile/MobileShell.svelte",
       "jsFiles": 1,
       "cssFiles": 1,
-      "jsBytes": 14399465,
-      "jsGzipBytes": 4176234,
+      "jsBytes": 14400549,
+      "jsGzipBytes": 4176303,
       "cssBytes": 1601055,
       "cssGzipBytes": 223229,
-      "largestJsChunkBytes": 14399465
+      "largestJsChunkBytes": 14400549
     }
   }
 }

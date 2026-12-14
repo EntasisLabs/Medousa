@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use medousa_forge::execution::{
     ExecutionClass, ForgeExecutionService, MAX_CAPTURE_BYTES,
-    supervise_command_with_input_optional_timeout,
-    supervise_command_with_optional_timeout, supervise_git,
+    supervise_command_with_input_optional_timeout, supervise_command_with_optional_timeout,
+    supervise_git,
 };
 use medousa_forge::git::{CheckpointAuthor, GitEngine};
 use medousa_runtime::{
@@ -413,14 +413,8 @@ impl OciCliWorkEnvironmentPort {
         timeout: Duration,
         max_output: usize,
     ) -> Result<CommandOutput, WorkEnvironmentError> {
-        self.run_runtime_with_optional_timeout(
-            args,
-            environment,
-            stdin,
-            Some(timeout),
-            max_output,
-        )
-        .await
+        self.run_runtime_with_optional_timeout(args, environment, stdin, Some(timeout), max_output)
+            .await
     }
 
     async fn run_runtime_with_optional_timeout(
@@ -2143,11 +2137,9 @@ mod tests {
 
         let execution = Arc::new(ForgeExecutionService::new());
         let adapter_root = root.join("adapter");
-        let blobs = FsBlobTransferPort::open(
-            &adapter_root.join("durable/blobs"),
-            Arc::clone(&execution),
-        )
-        .unwrap();
+        let blobs =
+            FsBlobTransferPort::open(&adapter_root.join("durable/blobs"), Arc::clone(&execution))
+                .unwrap();
         let source_bundle = blobs
             .put(
                 &std::fs::read(&bundle_path).unwrap(),

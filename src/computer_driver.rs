@@ -11,8 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use medousa_computer_bridge::{
     COMPUTER_DRIVER_PROTOCOL_VERSION, ComputerAction, ComputerActionReceipt, ComputerActionRequest,
-    ComputerDriverPreflight, ComputerObservation, ComputerObservationRequest, ComputerSemanticNode,
+    ComputerDriverPreflight, ComputerObservation, ComputerObservationRequest,
     ComputerPermissionKind, ComputerScreenshotCapture, ComputerScreenshotRequest,
+    ComputerSemanticNode,
 };
 use medousa_world::{
     WORLD_ACTION_RECIPE_HINT_SCHEMA_VERSION, WorldActionIntent, WorldActionOutcome,
