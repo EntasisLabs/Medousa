@@ -9,8 +9,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use medousa_browser_bridge::BrowserObservation;
-use medousa_types::WorldEvidenceRecord;
 use medousa_world::{
     WorldActionIntent, WorldActionOutcome, WorldActionPermit, WorldActionRecipeHint,
     WorldAdmission, WorldAuthority, WorldAuthorityError, WorldAuthorityId, WorldCapability,
@@ -18,6 +16,8 @@ use medousa_world::{
     WorldPrincipal, WorldPrincipalId, WorldResourceId, WorldResourceScope, WorldSessionSpec,
     WorldSurfaceKind, WorldTraceId,
 };
+use medousa_browser_bridge::BrowserObservation;
+use medousa_types::WorldEvidenceRecord;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -44,10 +44,7 @@ enum WorldTimelineState {
     #[default]
     Disabled,
     Active(WorldTraceStore),
-    Failed {
-        store: WorldTraceStore,
-        error: String,
-    },
+    Failed { store: WorldTraceStore, error: String },
 }
 
 impl WorldAuthorityService {
@@ -256,11 +253,8 @@ pub fn resolve_world_session(world_id: &str) -> Result<medousa_world::WorldSessi
     if world_id.trim().is_empty() || world_id.trim() != world_id {
         return Err("selected world id is missing or invalid".to_string());
     }
-    AUTHORITY.read(|authority| {
-        authority
-            .world(&WorldId::new(world_id))
-            .map_err(|error| error.to_string())
-    })
+    AUTHORITY
+        .read(|authority| authority.world(&WorldId::new(world_id)).map_err(|error| error.to_string()))
 }
 
 pub fn validate_browser_world_binding(
@@ -358,9 +352,7 @@ pub fn admit_browser_action(
                 now_ms,
             )
             .map_err(|error| error.to_string())?;
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         let operation_id = Uuid::new_v4().to_string();
         let idempotency_key = format!("browser-action:{operation_id}");
         let intent = WorldActionIntent {
@@ -382,9 +374,9 @@ pub fn admit_browser_action(
             .map_err(|error| error.to_string())?
         {
             WorldAdmission::Admitted { permit } => Ok(BrowserWorldAdmission { permit }),
-            WorldAdmission::Replay { .. } => {
-                Err("new browser action unexpectedly resolved as an idempotent replay".to_string())
-            }
+            WorldAdmission::Replay { .. } => Err(
+                "new browser action unexpectedly resolved as an idempotent replay".to_string(),
+            ),
         }
     })
 }
@@ -408,9 +400,7 @@ pub fn admit_browser_observation(
             WorldOwnership::Managed,
             now_ms,
         )?;
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         let operation_id = Uuid::new_v4().to_string();
         let intent = WorldActionIntent {
             intent_id: medousa_world::WorldIntentId::new(format!("intent:{operation_id}")),
@@ -456,9 +446,7 @@ pub fn admit_browser_pixel_observation(
             WorldOwnership::Managed,
             now_ms,
         )?;
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         let operation_id = Uuid::new_v4().to_string();
         let intent = WorldActionIntent {
             intent_id: medousa_world::WorldIntentId::new(format!("intent:{operation_id}")),
@@ -494,13 +482,16 @@ fn ensure_browser_world(
     now_ms: u64,
 ) -> Result<(WorldId, WorldPrincipal, Option<u64>), String> {
     let world_id = browser_world_id(authority_id, driver_id, tab_group_id);
-    let system = WorldPrincipal::system(WorldPrincipalId::new(format!("runtime:{authority_id}")));
+    let system = WorldPrincipal::system(WorldPrincipalId::new(format!(
+        "runtime:{authority_id}"
+    )));
     let default_agent = WorldPrincipal::agent(WorldPrincipalId::new(BROWSER_AGENT_PRINCIPAL));
-    let (agent, grant_expires_at_ms) =
-        crate::world_execution::active_world_for(WorldSurfaceKind::Browser)
-            .filter(|binding| binding.world_id() == &world_id)
-            .map(|binding| (binding.principal().clone(), binding.expires_at_ms()))
-            .unwrap_or((default_agent, None));
+    let (agent, grant_expires_at_ms) = crate::world_execution::active_world_for(
+        WorldSurfaceKind::Browser,
+    )
+    .filter(|binding| binding.world_id() == &world_id)
+    .map(|binding| (binding.principal().clone(), binding.expires_at_ms()))
+    .unwrap_or((default_agent, None));
     if matches!(
         authority.world(&world_id),
         Err(WorldAuthorityError::WorldNotFound(_))
@@ -519,16 +510,12 @@ fn ensure_browser_world(
             )
             .map_err(|error| error.to_string())?;
     } else {
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         if state.authority_id.as_str() != authority_id
             || state.driver_id.as_str() != driver_id
             || state.surface != WorldSurfaceKind::Browser
         {
-            return Err(
-                "browser world identity conflicts with its registered authority".to_string(),
-            );
+            return Err("browser world identity conflicts with its registered authority".to_string());
         }
     }
     let grant_id = if agent.principal_id.as_str() == BROWSER_AGENT_PRINCIPAL {
@@ -550,8 +537,8 @@ fn ensure_browser_world(
                 WorldCapability::ObservePixels,
                 WorldCapability::Interact,
             ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
             resource_scope: WorldResourceScope::All,
             expires_at_ms: grant_expires_at_ms,
         },
@@ -583,16 +570,15 @@ pub fn register_owned_browser_world(
             WorldOwnership::Owned,
             now_ms,
         )?;
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         if state.ownership != WorldOwnership::Owned {
             return Err(
                 "isolated browser driver is already bound to a non-owned world".to_string(),
             );
         }
-        let system =
-            WorldPrincipal::system(WorldPrincipalId::new(format!("runtime:{authority_id}")));
+        let system = WorldPrincipal::system(WorldPrincipalId::new(format!(
+            "runtime:{authority_id}"
+        )));
         let owner = WorldPrincipal::human(WorldPrincipalId::new(owner_principal_id));
         let grant_id = WorldGrantId::new(format!("grant:browser-owner:{tab_group_id}"));
         match authority.grant_capabilities(
@@ -653,9 +639,7 @@ pub fn admit_owned_browser_human_intent(
         } else {
             None
         };
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         let operation_id = Uuid::new_v4().to_string();
         let intent = WorldActionIntent {
             intent_id: medousa_world::WorldIntentId::new(format!("intent:{operation_id}")),
@@ -719,38 +703,38 @@ pub fn return_owned_browser_control(
     let world_id = browser_world_id(authority_id, driver_id, tab_group_id);
     let owner = WorldPrincipal::human(WorldPrincipalId::new(owner_principal_id));
     AUTHORITY.write(|authority| {
-        let state = authority
-            .world(&world_id)
-            .map_err(|error| error.to_string())?;
+        let state = authority.world(&world_id).map_err(|error| error.to_string())?;
         match state.active_control_lease {
             Some(lease) if lease.principal == owner => authority
                 .release_control(&world_id, &owner, now_ms)
                 .map_err(|error| error.to_string()),
-            Some(lease) if lease.principal.kind == medousa_world::WorldPrincipalKind::Human => {
-                Err("owned browser is controlled by another human principal".to_string())
-            }
+            Some(lease) if lease.principal.kind == medousa_world::WorldPrincipalKind::Human => Err(
+                "owned browser is controlled by another human principal".to_string(),
+            ),
             _ => Ok(state.control_generation),
         }
     })
 }
 
 pub fn validate_browser_action_permit(permit: &WorldActionPermit) -> Result<(), String> {
-    AUTHORITY.read(|authority| {
-        authority
-            .validate_action_permit(permit, now_ms())
-            .map_err(|error| error.to_string())
-    })
+    AUTHORITY
+        .read(|authority| {
+            authority
+                .validate_action_permit(permit, now_ms())
+                .map_err(|error| error.to_string())
+        })
 }
 
-pub fn forget_owned_browser_world(world_id: &str, owner_principal_id: &str) -> Result<(), String> {
+pub fn forget_owned_browser_world(
+    world_id: &str,
+    owner_principal_id: &str,
+) -> Result<(), String> {
     let world_id = WorldId::new(world_id);
     let owner = WorldPrincipal::human(WorldPrincipalId::new(owner_principal_id));
-    AUTHORITY.write(
-        |authority| match authority.remove_world(&world_id, &owner, now_ms()) {
-            Ok(_) | Err(WorldAuthorityError::WorldNotFound(_)) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        },
-    )?;
+    AUTHORITY.write(|authority| match authority.remove_world(&world_id, &owner, now_ms()) {
+        Ok(_) | Err(WorldAuthorityError::WorldNotFound(_)) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    })?;
     AUTHORITY
         .browser_observations
         .lock()
@@ -770,7 +754,10 @@ pub fn complete_browser_action(
     })
 }
 
-pub fn fail_browser_action(admission: &BrowserWorldAdmission, error: &str) -> Result<(), String> {
+pub fn fail_browser_action(
+    admission: &BrowserWorldAdmission,
+    error: &str,
+) -> Result<(), String> {
     AUTHORITY.write(|authority| {
         authority
             .fail_action(&admission.permit, error, now_ms())
@@ -885,7 +872,12 @@ pub fn validate_browser_element_refs(
             .nodes
             .iter()
             .find(|node| node.element_ref == *element_ref)
-            .ok_or_else(|| format!("opaque element ref is not in revision {}", fence.revision))?;
+            .ok_or_else(|| {
+                format!(
+                    "opaque element ref is not in revision {}",
+                    fence.revision
+                )
+            })?;
         if node.sensitive {
             return Err("credential, payment, and file inputs remain operator-only".to_string());
         }
@@ -965,9 +957,7 @@ fn merge_browser_observation(
         return Ok(());
     }
     if next.revision < current.revision
-        || next
-            .base_revision
-            .is_none_or(|base| base > current.revision)
+        || next.base_revision.is_none_or(|base| base > current.revision)
     {
         return Err("browser observation delta does not extend the daemon mirror".to_string());
     }
@@ -1089,10 +1079,7 @@ mod tests {
             1,
             None,
             true,
-            vec![
-                semantic_node("ref-one", "Before"),
-                semantic_node("ref-two", "Remove"),
-            ],
+            vec![semantic_node("ref-one", "Before"), semantic_node("ref-two", "Remove")],
             Vec::new(),
         );
         merge_browser_observation(
@@ -1330,9 +1317,7 @@ mod tests {
                 let lease = authority
                     .acquire_control(&world_id, human.clone(), None, 11)
                     .map_err(|error| error.to_string())?;
-                let state = authority
-                    .world(&world_id)
-                    .map_err(|error| error.to_string())?;
+                let state = authority.world(&world_id).map_err(|error| error.to_string())?;
                 authority
                     .admit_action(
                         &world_id,

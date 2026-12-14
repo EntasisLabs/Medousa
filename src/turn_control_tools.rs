@@ -10,8 +10,8 @@ use stasis::application::orchestration::tool_loop_pipeline::ToolInvocation;
 use stasis::application::orchestration::tool_registry::StasisTool;
 
 use crate::semantic_values::TrimmedText;
-use crate::typed_tools::{CompatOption, ToolId, medousa_tool};
 use medousa_types::ReactionIntent;
+use crate::typed_tools::{CompatOption, ToolId, medousa_tool};
 
 /// Canonical registry name (snake_case). Inner tools stay unregistered; the
 /// public wire is `cognition_turn` + `action`. These names remain termination
@@ -46,10 +46,10 @@ pub use medousa_runtime::turn_control::{
     begin_work_note_from_invocations, checkpoint_turn_from_invocations,
     finish_turn_from_invocations, is_begin_work_tool_name, is_checkpoint_turn_tool_name,
     is_finish_turn_tool_name, is_propose_mode_tool_name, is_request_more_rounds_tool_name,
-    is_turn_control_call, is_update_user_tool_name, reaction_intents_from_invocations,
-    request_more_rounds_from_invocations, terminal_text_for_fsm_end,
-    turn_progress_message_from_invocations, update_user_message_from_invocations,
-    workshop_entered_from_invocations,
+    is_turn_control_call, is_update_user_tool_name, request_more_rounds_from_invocations,
+    terminal_text_for_fsm_end, turn_progress_message_from_invocations,
+    update_user_message_from_invocations, workshop_entered_from_invocations,
+    reaction_intents_from_invocations,
 };
 
 fn optional_trimmed(value: Option<String>) -> Option<TrimmedText> {
@@ -158,10 +158,10 @@ struct TurnRequestMoreRoundsCommand {
 impl From<TurnRequestMoreRoundsInput> for TurnRequestMoreRoundsCommand {
     fn from(input: TurnRequestMoreRoundsInput) -> Self {
         Self {
-            requested_rounds: input.requested_rounds.unwrap_or(0).clamp(
-                1,
-                medousa_runtime::turn_control::MAX_REQUESTED_ROUNDS_PER_ASK,
-            ),
+            requested_rounds: input
+                .requested_rounds
+                .unwrap_or(0)
+                .clamp(1, medousa_runtime::turn_control::MAX_REQUESTED_ROUNDS_PER_ASK),
             reason: optional_trimmed(input.reason),
             progress_summary: optional_trimmed(input.progress_summary),
         }

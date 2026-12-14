@@ -175,7 +175,10 @@ pub fn load_tui_api_key() -> Option<String> {
 }
 
 pub fn tui_api_key_configured() -> bool {
-    crate::integration_connection::kind_secret_configured("openai", IntegrationSecretSlot::ApiKey)
+    crate::integration_connection::kind_secret_configured(
+        "openai",
+        IntegrationSecretSlot::ApiKey,
+    )
 }
 
 /// Per-provider API key (Phase 3). Falls back to legacy workshop key when provider matches main.
@@ -309,7 +312,10 @@ pub fn save_discord_bot_token(token: Option<&str>) {
 
 pub fn load_telegram_bot_token() -> Option<String> {
     telegram_bot_token_from_env().or_else(|| {
-        crate::integration_connection::load_kind_secret("telegram", IntegrationSecretSlot::BotToken)
+        crate::integration_connection::load_kind_secret(
+            "telegram",
+            IntegrationSecretSlot::BotToken,
+        )
     })
 }
 
@@ -350,7 +356,10 @@ pub fn load_slack_bot_token() -> Option<String> {
 }
 
 pub fn slack_bot_token_configured() -> bool {
-    crate::integration_connection::kind_secret_configured("slack", IntegrationSecretSlot::BotToken)
+    crate::integration_connection::kind_secret_configured(
+        "slack",
+        IntegrationSecretSlot::BotToken,
+    )
 }
 
 pub fn save_slack_bot_token(token: Option<&str>) {
@@ -366,7 +375,10 @@ pub fn load_slack_app_token() -> Option<String> {
 }
 
 pub fn slack_app_token_configured() -> bool {
-    crate::integration_connection::kind_secret_configured("slack", IntegrationSecretSlot::AppToken)
+    crate::integration_connection::kind_secret_configured(
+        "slack",
+        IntegrationSecretSlot::AppToken,
+    )
 }
 
 pub fn save_slack_app_token(token: Option<&str>) {
@@ -525,7 +537,10 @@ pub async fn try_append_turn_with_scratch(
 
 pub async fn try_append_turn_batch_with_scratch(
     session_id: &str,
-    turns: &[(ConversationTurn, Option<medousa_engine::TurnScratchpad>)],
+    turns: &[(
+        ConversationTurn,
+        Option<medousa_engine::TurnScratchpad>,
+    )],
 ) -> Result<crate::session_store::CommitReceipt, crate::session_store::StoreError> {
     let entries = turns
         .iter()

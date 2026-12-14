@@ -9,8 +9,8 @@ use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
 use medousa_types::{
-    HomeNotificationIntent, HomeNotificationKind, TurnCompletionOutcomeV3, TurnStreamEnvelopeV3,
-    TurnStreamEventV3,
+    HomeNotificationIntent, HomeNotificationKind, TurnCompletionOutcomeV3,
+    TurnStreamEnvelopeV3, TurnStreamEventV3,
 };
 use tokio::sync::broadcast;
 
@@ -53,7 +53,9 @@ pub fn publish_turn_envelope(envelope: &TurnStreamEnvelopeV3) {
     }
 }
 
-pub fn intent_for_turn_envelope(envelope: &TurnStreamEnvelopeV3) -> Option<HomeNotificationIntent> {
+pub fn intent_for_turn_envelope(
+    envelope: &TurnStreamEnvelopeV3,
+) -> Option<HomeNotificationIntent> {
     let turn_id = envelope.turn_id.trim();
     if turn_id.is_empty() {
         return None;
@@ -70,10 +72,7 @@ pub fn intent_for_turn_envelope(envelope: &TurnStreamEnvelopeV3) -> Option<HomeN
             HomeNotificationKind::FatalTurn,
             turn_id.to_string(),
             "Medousa — turn stopped".to_string(),
-            preview(
-                operator_message.as_deref().unwrap_or(aggregate_text),
-                "Turn stopped",
-            ),
+            preview(operator_message.as_deref().unwrap_or(aggregate_text), "Turn stopped"),
             Some(turn_id.to_string()),
         ),
         TurnStreamEventV3::TurnCompleted {
@@ -122,16 +121,11 @@ pub fn intent_for_turn_envelope(envelope: &TurnStreamEnvelopeV3) -> Option<HomeN
             HomeNotificationKind::NeedsInput,
             request_id.trim().to_string(),
             "Medousa — approve more rounds?".to_string(),
-            preview(
-                progress_summary.as_deref().unwrap_or(reason),
-                "Turn needs approval",
-            ),
+            preview(progress_summary.as_deref().unwrap_or(reason), "Turn needs approval"),
             Some(request_id.trim().to_string()),
         ),
         TurnStreamEventV3::PermissionRequest {
-            request_id,
-            message,
-            ..
+            request_id, message, ..
         } if !request_id.trim().is_empty() => (
             format!("needs-input:{}", request_id.trim()),
             HomeNotificationKind::NeedsInput,
@@ -216,8 +210,11 @@ pub async fn maybe_publish_processed_recurring_job(
     if recurring_id.is_empty() {
         return;
     }
-    let Ok(Some(definition)) =
-        crate::recurring_handlers::get_recurring_definition(runtime, recurring_id).await
+    let Ok(Some(definition)) = crate::recurring_handlers::get_recurring_definition(
+        runtime,
+        recurring_id,
+    )
+    .await
     else {
         return;
     };
@@ -239,9 +236,10 @@ pub async fn maybe_publish_processed_recurring_job(
         .as_ref()
         .and_then(|value| value.get("turn_outcome"))
         .and_then(serde_json::Value::as_str);
-    let title =
-        crate::recurring_handlers::display_name_from_payload(&definition.payload_template_ref)
-            .unwrap_or_else(|| "scheduled result ready".to_string());
+    let title = crate::recurring_handlers::display_name_from_payload(
+        &definition.payload_template_ref,
+    )
+    .unwrap_or_else(|| "scheduled result ready".to_string());
 
     if job.state != stasis::domain::runtime::job::JobState::Succeeded {
         if turn_outcome == Some("fatal") {
@@ -259,8 +257,9 @@ pub async fn maybe_publish_processed_recurring_job(
         }
         return;
     }
-    if !crate::recurring_handlers::notify_on_delivery_from_payload(&definition.payload_template_ref)
-    {
+    if !crate::recurring_handlers::notify_on_delivery_from_payload(
+        &definition.payload_template_ref,
+    ) {
         return;
     }
     // A linked external channel owns presentation for that delivery choice.
@@ -294,10 +293,7 @@ pub async fn maybe_publish_processed_recurring_job(
 }
 
 fn preview(value: &str, fallback: &str) -> String {
-    let line = value
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim);
+    let line = value.lines().find(|line| !line.trim().is_empty()).map(str::trim);
     let value = line.unwrap_or(fallback);
     if value.chars().count() <= 120 {
         return value.to_string();
@@ -387,8 +383,8 @@ mod tests {
             HomeNotificationKind::NeedsInput
         );
 
-        let scheduled =
-            scheduled_delivery_intent("job-1", "Daily brief", "ready").expect("scheduled intent");
+        let scheduled = scheduled_delivery_intent("job-1", "Daily brief", "ready")
+            .expect("scheduled intent");
         assert_eq!(scheduled.notification_id, "scheduled-delivery:job-1");
         assert_eq!(scheduled.kind, HomeNotificationKind::ScheduledDelivery);
     }

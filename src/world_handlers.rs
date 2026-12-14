@@ -1,12 +1,12 @@
 //! Authenticated review surface for the daemon's governed-world causal ledger.
 
-use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::routing::{get, post};
+use axum::Json;
 use medousa_types::{
     WORLD_TIMELINE_EVENT_SCHEMA_VERSION, WorldEvidenceResponse, WorldRecipeDeriveResponse,
-    WorldRecipeRunRequest, WorldRecipeRunResponse, WorldTimelineCheckpoint,
-    WorldTimelineCompensation, WorldTimelineEvent, WorldTimelineRecovery, WorldTimelineResponse,
+    WorldRecipeRunRequest, WorldRecipeRunResponse, WorldTimelineCheckpoint, WorldTimelineEvent,
+    WorldTimelineCompensation, WorldTimelineRecovery, WorldTimelineResponse,
 };
 use medousa_world::{
     WorldActionCheckpoint, WorldActionStatus, WorldCompensationPlan, WorldCompensationStrategy,
@@ -264,7 +264,9 @@ type PublicEventDetails<'a> = (
 
 fn public_event_details(event: &WorldEventKind) -> PublicEventDetails<'_> {
     match event {
-        WorldEventKind::WorldCreated { .. } => ("world_created", None, None, None, None, None),
+        WorldEventKind::WorldCreated { .. } => {
+            ("world_created", None, None, None, None, None)
+        }
         WorldEventKind::CapabilityGranted { subject, .. } => (
             "capability_granted",
             None,
@@ -363,7 +365,9 @@ fn public_recovery(recovery: &WorldRecoveryPlan) -> WorldTimelineRecovery {
     }
 }
 
-fn public_compensation(compensation: &WorldCompensationPlan) -> Option<WorldTimelineCompensation> {
+fn public_compensation(
+    compensation: &WorldCompensationPlan,
+) -> Option<WorldTimelineCompensation> {
     if compensation.strategy == WorldCompensationStrategy::Unspecified {
         return None;
     }
@@ -425,7 +429,9 @@ fn status_label(status: WorldActionStatus) -> &'static str {
 fn recovery_strategy_label(strategy: WorldRecoveryStrategy) -> &'static str {
     match strategy {
         WorldRecoveryStrategy::Reobserve => "reobserve",
-        WorldRecoveryStrategy::ReconcileFromFreshObservation => "reconcile_from_fresh_observation",
+        WorldRecoveryStrategy::ReconcileFromFreshObservation => {
+            "reconcile_from_fresh_observation"
+        }
         WorldRecoveryStrategy::OperatorReview => "operator_review",
     }
 }
@@ -434,7 +440,9 @@ fn compensation_strategy_label(strategy: WorldCompensationStrategy) -> &'static 
     match strategy {
         WorldCompensationStrategy::Unspecified => "unspecified",
         WorldCompensationStrategy::NotApplicable => "not_applicable",
-        WorldCompensationStrategy::ReconcileThenDomainAction => "reconcile_then_domain_action",
+        WorldCompensationStrategy::ReconcileThenDomainAction => {
+            "reconcile_then_domain_action"
+        }
         WorldCompensationStrategy::OperatorDirected => "operator_directed",
         WorldCompensationStrategy::Unavailable => "unavailable",
     }
@@ -538,10 +546,7 @@ mod tests {
         assert_eq!(event.principal_kind.as_deref(), Some("agent"));
         assert_eq!(event.status.as_deref(), Some("indeterminate"));
         assert_eq!(
-            event
-                .recovery
-                .as_ref()
-                .map(|recovery| recovery.strategy.as_str()),
+            event.recovery.as_ref().map(|recovery| recovery.strategy.as_str()),
             Some("reconcile_from_fresh_observation")
         );
         let compensation = event

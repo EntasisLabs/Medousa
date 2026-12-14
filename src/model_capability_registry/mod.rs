@@ -54,22 +54,14 @@ impl ModelCapabilityRegistry {
         }
     }
 
-    pub fn reasoning(
-        &self,
-        provider: &str,
-        model: &str,
-    ) -> crate::reasoning_effort::ReasoningCapability {
+    pub fn reasoning(&self, provider: &str, model: &str) -> crate::reasoning_effort::ReasoningCapability {
         let provider = provider.trim().to_ascii_lowercase();
         // Catalog reasoning is only authoritative for its exact provider route.
         if provider == "openai-codex" {
             let snapshots = self.snapshots.read().expect("catalog snapshots lock");
             if let Some(record) = snapshots.get(&provider).and_then(|snapshot| {
-                snapshot
-                    .models
-                    .iter()
-                    .find(|record| record.model_id == model.trim())
-            }) && let Some(reasoning) = &record.reasoning
-            {
+                snapshot.models.iter().find(|record| record.model_id == model.trim())
+            }) && let Some(reasoning) = &record.reasoning {
                 return reasoning.clone();
             }
         }
@@ -164,10 +156,7 @@ impl ModelCapabilityRegistry {
                 }
                 let mut record = record.clone();
                 if record.reasoning.is_none() {
-                    record.reasoning = Some(crate::reasoning_effort::reasoning_capability(
-                        provider,
-                        &record.model_id,
-                    ));
+                    record.reasoning = Some(crate::reasoning_effort::reasoning_capability(provider, &record.model_id));
                 }
                 models.push(record);
             }
@@ -491,16 +480,10 @@ mod tests {
         api.max_input_tokens = Some(1_000_000);
         let registry = ModelCapabilityRegistry {
             index: RwLock::new(CatalogIndex::default()),
-            snapshots: RwLock::new(HashMap::from([(
-                "openrouter".into(),
-                ProviderCatalogSnapshot {
-                    provider: "openrouter".into(),
-                    fetched_at: Utc::now(),
-                    source: "openrouter".into(),
-                    models: vec![api],
-                    error: None,
-                },
-            )])),
+            snapshots: RwLock::new(HashMap::from([("openrouter".into(), ProviderCatalogSnapshot {
+                provider: "openrouter".into(), fetched_at: Utc::now(),
+                source: "openrouter".into(), models: vec![api], error: None,
+            })])),
         };
         let result = registry.resolve("openai-codex", "gpt-6.1-sol");
         assert!(!result.found);
@@ -519,32 +502,23 @@ mod tests {
     #[test]
     fn generic_refresh_cannot_replace_account_reasoning_metadata() {
         let reasoning = crate::reasoning_effort::ReasoningCapability::advertised(
-            &["low".into(), "high".into()],
-            Some("high".into()),
+            &["low".into(), "high".into()], Some("high".into()),
         );
         let mut model = infer_capability("openai-codex", "account-model");
         model.reasoning = Some(reasoning.clone());
         let snapshot = ProviderCatalogSnapshot {
-            provider: "openai-codex".into(),
-            fetched_at: Utc::now(),
-            source: "chatgpt_account".into(),
-            models: vec![model],
-            error: None,
+            provider: "openai-codex".into(), fetched_at: Utc::now(),
+            source: "chatgpt_account".into(), models: vec![model], error: None,
         };
         let registry = ModelCapabilityRegistry {
             index: RwLock::new(CatalogIndex::default()),
             snapshots: RwLock::new(HashMap::from([("openai-codex".into(), snapshot.clone())])),
         };
         registry.persist_snapshot(ProviderCatalogSnapshot {
-            source: "openai_compatible".into(),
-            models: vec![],
-            error: Some("not authorized".into()),
+            source: "openai_compatible".into(), models: vec![], error: Some("not authorized".into()),
             ..snapshot
         });
-        assert_eq!(
-            registry.reasoning("openai-codex", "account-model"),
-            reasoning
-        );
+        assert_eq!(registry.reasoning("openai-codex", "account-model"), reasoning);
     }
 
     #[test]

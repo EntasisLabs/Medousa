@@ -298,60 +298,58 @@ impl AgentSecretRequestStore {
 
         #[cfg(feature = "full-daemon")]
         {
-            let provider_name = reservation
-                .provider_name
-                .ok_or_else(|| "OpenShell fulfillment is missing a provider name".to_string())?;
-            let provider_type = reservation.provider_type;
-            let credential_key = reservation.credential_key;
-            let provisioned = match tokio::task::spawn_blocking({
-                let provider_name = provider_name.clone();
-                move || {
-                    crate::openshell_sandbox_run::provision_openshell_provider(
-                        &provider_name,
-                        &provider_type,
-                        &credential_key,
-                        secret,
-                    )
-                }
-            })
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    self.reopen_after_failed_fulfillment(request_id);
-                    return Err(format!("OpenShell provider task failed: {error}"));
-                }
-            };
-
-            if let Err(error) = provisioned {
+        let provider_name = reservation
+            .provider_name
+            .ok_or_else(|| "OpenShell fulfillment is missing a provider name".to_string())?;
+        let provider_type = reservation.provider_type;
+        let credential_key = reservation.credential_key;
+        let provisioned = match tokio::task::spawn_blocking({
+            let provider_name = provider_name.clone();
+            move || {
+                crate::openshell_sandbox_run::provision_openshell_provider(
+                    &provider_name,
+                    &provider_type,
+                    &credential_key,
+                    secret,
+                )
+            }
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
                 self.reopen_after_failed_fulfillment(request_id);
-                return Err(error);
+                return Err(format!("OpenShell provider task failed: {error}"));
             }
-            let cleanup_provider_name = provider_name.clone();
-            match self.complete_fulfillment(
-                request_id,
-                SecretGrantMaterial::OpenshellProvider { provider_name },
-                resolved_by,
-            ) {
-                Ok(record) => Ok(record),
-                Err(error) => {
-                    let cleanup = tokio::task::spawn_blocking(move || {
-                        crate::openshell_sandbox_run::delete_openshell_provider(
-                            &cleanup_provider_name,
-                        )
-                    })
-                    .await;
-                    match cleanup {
-                        Ok(Ok(())) => Err(error),
-                        Ok(Err(cleanup_error)) => Err(format!(
-                            "{error}; OpenShell provider rollback also failed: {cleanup_error}"
-                        )),
-                        Err(cleanup_error) => Err(format!(
-                            "{error}; OpenShell provider rollback task failed: {cleanup_error}"
-                        )),
-                    }
+        };
+
+        if let Err(error) = provisioned {
+            self.reopen_after_failed_fulfillment(request_id);
+            return Err(error);
+        }
+        let cleanup_provider_name = provider_name.clone();
+        match self.complete_fulfillment(
+            request_id,
+            SecretGrantMaterial::OpenshellProvider { provider_name },
+            resolved_by,
+        ) {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                let cleanup = tokio::task::spawn_blocking(move || {
+                    crate::openshell_sandbox_run::delete_openshell_provider(&cleanup_provider_name)
+                })
+                .await;
+                match cleanup {
+                    Ok(Ok(())) => Err(error),
+                    Ok(Err(cleanup_error)) => Err(format!(
+                        "{error}; OpenShell provider rollback also failed: {cleanup_error}"
+                    )),
+                    Err(cleanup_error) => Err(format!(
+                        "{error}; OpenShell provider rollback task failed: {cleanup_error}"
+                    )),
                 }
             }
+        }
         }
     }
 

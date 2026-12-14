@@ -8,7 +8,8 @@
 use std::future::Future;
 
 use medousa_world::{
-    WorldDriverId, WorldId, WorldPrincipal, WorldPrincipalId, WorldPrincipalKind, WorldSurfaceKind,
+    WorldDriverId, WorldId, WorldPrincipal, WorldPrincipalId, WorldPrincipalKind,
+    WorldSurfaceKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ impl WorldExecutionBinding {
             Ok(session) => {
                 if session.authority_id.as_str() != local_authority {
                     return Err(
-                        "selected world is not owned by this destination workshop".to_string()
+                        "selected world is not owned by this destination workshop".to_string(),
                     );
                 }
                 Ok(Self {
@@ -137,9 +138,7 @@ pub fn require_active_world(
     let binding = active_world_for(surface)
         .ok_or_else(|| "governed world execution context is unavailable".to_string())?;
     if binding.world_id.as_str() != world_id {
-        return Err(
-            "governed world execution context does not match the requested world".to_string(),
-        );
+        return Err("governed world execution context does not match the requested world".to_string());
     }
     Ok(binding)
 }

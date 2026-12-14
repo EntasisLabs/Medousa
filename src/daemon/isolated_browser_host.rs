@@ -16,7 +16,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use image::GenericImageView as _;
 use medousa_browser_bridge::{
     BROWSER_SCREENSHOT_SCHEMA_VERSION, BrowserControl, BrowserObservation,
     BrowserObservationCapture, BrowserObservationViewport, BrowserScreenshotCapture,
@@ -29,6 +28,7 @@ use medousa_world::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use image::GenericImageView as _;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -102,7 +102,8 @@ pub struct IsolatedBrowserWorld {
 
 impl IsolatedBrowserWorld {
     pub fn agent_operable(&self) -> bool {
-        self.run_state == IsolatedBrowserRunState::Running && self.control == BrowserControl::Agent
+        self.run_state == IsolatedBrowserRunState::Running
+            && self.control == BrowserControl::Agent
     }
 }
 
@@ -282,9 +283,11 @@ impl IsolatedBrowserHost {
         &self,
         world_id: &str,
     ) -> Result<IsolatedBrowserWorld, IsolatedBrowserError> {
-        let binding =
-            crate::world_execution::require_active_world(world_id, WorldSurfaceKind::Browser)
-                .map_err(IsolatedBrowserError::Conflict)?;
+        let binding = crate::world_execution::require_active_world(
+            world_id,
+            WorldSurfaceKind::Browser,
+        )
+        .map_err(IsolatedBrowserError::Conflict)?;
         let state = self.state.lock().await;
         let world = state.worlds.get(world_id).cloned().ok_or_else(|| {
             IsolatedBrowserError::NotFound("isolated browser world was not found".to_string())
@@ -307,15 +310,19 @@ impl IsolatedBrowserHost {
         &self,
         world_id: &str,
     ) -> Result<(), IsolatedBrowserError> {
-        let binding =
-            crate::world_execution::require_active_world(world_id, WorldSurfaceKind::Browser)
-                .map_err(IsolatedBrowserError::Conflict)?;
+        let binding = crate::world_execution::require_active_world(
+            world_id,
+            WorldSurfaceKind::Browser,
+        )
+        .map_err(IsolatedBrowserError::Conflict)?;
         let _mutation = self.mutation.lock().await;
         self.refresh_exited_processes().await;
         let snapshot = {
             let state = self.state.lock().await;
             let world = state.worlds.get(world_id).cloned().ok_or_else(|| {
-                IsolatedBrowserError::NotFound("isolated browser world was not found".to_string())
+                IsolatedBrowserError::NotFound(
+                    "isolated browser world was not found".to_string(),
+                )
             })?;
             if world.authority_id != binding.authority_id()
                 || world.driver.driver_id != *binding.driver_id()
@@ -340,7 +347,9 @@ impl IsolatedBrowserHost {
         {
             let mut state = self.state.lock().await;
             let world = state.worlds.get_mut(world_id).ok_or_else(|| {
-                IsolatedBrowserError::NotFound("isolated browser world was not found".to_string())
+                IsolatedBrowserError::NotFound(
+                    "isolated browser world was not found".to_string(),
+                )
             })?;
             world.run_state = IsolatedBrowserRunState::Starting;
             world.control_epoch = world.control_epoch.saturating_add(1);
@@ -366,18 +375,18 @@ impl IsolatedBrowserHost {
 
         let catalog_path = root.join("worlds.json");
         let mut catalog = match tokio::fs::read(&catalog_path).await {
-            Ok(bytes) => {
-                serde_json::from_slice::<IsolatedBrowserCatalog>(&bytes).map_err(|error| {
-                    IsolatedBrowserError::Store(format!(
-                        "decode isolated browser catalog {}: {error}",
-                        catalog_path.display()
-                    ))
-                })?
+            Ok(bytes) => serde_json::from_slice::<IsolatedBrowserCatalog>(&bytes).map_err(|error| {
+                IsolatedBrowserError::Store(format!(
+                    "decode isolated browser catalog {}: {error}",
+                    catalog_path.display()
+                ))
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                IsolatedBrowserCatalog {
+                    schema_version: CATALOG_SCHEMA_VERSION,
+                    worlds: Vec::new(),
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => IsolatedBrowserCatalog {
-                schema_version: CATALOG_SCHEMA_VERSION,
-                worlds: Vec::new(),
-            },
             Err(error) => return Err(store_error("read isolated browser catalog", error)),
         };
         if catalog.schema_version != CATALOG_SCHEMA_VERSION {
@@ -440,12 +449,7 @@ impl IsolatedBrowserHost {
     }
 
     pub async fn open_default() -> Result<Arc<Self>, IsolatedBrowserError> {
-        Self::open(
-            crate::paths::medousa_data_dir()
-                .join("browser")
-                .join("isolated"),
-        )
-        .await
+        Self::open(crate::paths::medousa_data_dir().join("browser").join("isolated")).await
     }
 
     pub async fn list(&self, owner_profile_id: &str) -> Vec<IsolatedBrowserWorld> {
@@ -574,7 +578,10 @@ impl IsolatedBrowserHost {
                             world.control_epoch = world.control_epoch.saturating_add(1);
                             world.failure = None;
                             world.updated_at_ms = now_ms();
-                            TabGroupManager::set_control(&world.tab_group_id, control);
+                            TabGroupManager::set_control(
+                                &world.tab_group_id,
+                                control,
+                            );
                             false
                         }
                         _ => {
@@ -679,8 +686,8 @@ impl IsolatedBrowserHost {
         )
         .map_err(IsolatedBrowserError::Conflict)?;
 
-        let should_delete_profile =
-            matches!(removed.profile, IsolatedBrowserProfile::Ephemeral) || delete_profile;
+        let should_delete_profile = matches!(removed.profile, IsolatedBrowserProfile::Ephemeral)
+            || delete_profile;
         if should_delete_profile {
             let directory = self.profile_directory(&removed);
             match tokio::fs::remove_dir_all(&directory).await {
@@ -757,7 +764,9 @@ impl IsolatedBrowserHost {
             driver_id: world.driver.driver_id.to_string(),
             tab_group_id: world.tab_group_id.clone(),
             tab_id: world.tab_id.clone().ok_or_else(|| {
-                IsolatedBrowserError::Unavailable("isolated browser has no active page".to_string())
+                IsolatedBrowserError::Unavailable(
+                    "isolated browser has no active page".to_string(),
+                )
             })?,
             url: world.url.clone(),
             control: world.control,
@@ -1082,15 +1091,18 @@ impl IsolatedBrowserHost {
         let tab_id = world.tab_id.clone().ok_or_else(|| {
             IsolatedBrowserError::Unavailable("isolated browser has no active page".to_string())
         })?;
-        let permit: WorldActionPermit =
-            serde_json::from_value(body.get("world_permit").cloned().ok_or_else(|| {
-                IsolatedBrowserError::Invalid(
-                    "isolated browser action is missing its world permit".to_string(),
-                )
-            })?)
-            .map_err(|error| {
-                IsolatedBrowserError::Invalid(format!("decode isolated browser permit: {error}"))
-            })?;
+        let permit: WorldActionPermit = serde_json::from_value(
+            body.get("world_permit")
+                .cloned()
+                .ok_or_else(|| {
+                    IsolatedBrowserError::Invalid(
+                        "isolated browser action is missing its world permit".to_string(),
+                    )
+                })?,
+        )
+        .map_err(|error| {
+            IsolatedBrowserError::Invalid(format!("decode isolated browser permit: {error}"))
+        })?;
         validate_action_permit(&world, &permit, &body, &tab_id)?;
         let steps = parse_action_steps(&body)?;
         let expected_epoch = world.control_epoch;
@@ -1101,11 +1113,19 @@ impl IsolatedBrowserHost {
         for step in &steps {
             self.validate_action_boundary(&world_id, expected_epoch, &permit)
                 .await?;
-            execute_action_step(&mut connection, &session_id, context_id, step).await?;
+            execute_action_step(
+                &mut connection,
+                &session_id,
+                context_id,
+                step,
+            )
+            .await?;
             executed_steps = executed_steps.saturating_add(1);
         }
 
-        let observation = self.observe(owner_profile_id, &world_id, None, 256).await?;
+        let observation = self
+            .observe(owner_profile_id, &world_id, None, 256)
+            .await?;
         Ok(json!({
             "ok": true,
             "url": observation.url,
@@ -1159,7 +1179,9 @@ impl IsolatedBrowserHost {
             ));
         }
         let runtime = state.runtimes.get(world_id).ok_or_else(|| {
-            IsolatedBrowserError::Unavailable("isolated browser process is unavailable".to_string())
+            IsolatedBrowserError::Unavailable(
+                "isolated browser process is unavailable".to_string(),
+            )
         })?;
         Ok((
             world.clone(),
@@ -1209,7 +1231,12 @@ impl IsolatedBrowserHost {
             world.url = url.to_string();
             world.title = title.to_string();
             world.updated_at_ms = now_ms();
-            TabGroupManager::navigate_active_tab(&world.tab_group_id, url, Some(title), opened_by);
+            TabGroupManager::navigate_active_tab(
+                &world.tab_group_id,
+                url,
+                Some(title),
+                opened_by,
+            );
             return true;
         }
         false
@@ -1259,7 +1286,8 @@ impl IsolatedBrowserHost {
     async fn launch_world(&self, world_id: &str) -> Result<(), IsolatedBrowserError> {
         let world = {
             let state = self.state.lock().await;
-            if !state.runtimes.contains_key(world_id) && state.runtimes.len() >= MAX_RUNNING_WORLDS
+            if !state.runtimes.contains_key(world_id)
+                && state.runtimes.len() >= MAX_RUNNING_WORLDS
             {
                 return Err(IsolatedBrowserError::Unavailable(format!(
                     "workshop is at its {MAX_RUNNING_WORLDS}-browser runtime limit"
@@ -1791,13 +1819,8 @@ async fn wait_for_devtools_endpoint(
         }
         if let Ok(contents) = tokio::fs::read_to_string(active_port_path).await {
             let mut lines = contents.lines();
-            let port = lines
-                .next()
-                .and_then(|value| value.trim().parse::<u16>().ok());
-            let websocket_path = lines
-                .next()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
+            let port = lines.next().and_then(|value| value.trim().parse::<u16>().ok());
+            let websocket_path = lines.next().map(str::trim).filter(|value| !value.is_empty());
             if let (Some(port), Some(websocket_path)) = (port, websocket_path) {
                 return Ok(format!("ws://127.0.0.1:{port}{websocket_path}"));
             }
@@ -1826,7 +1849,9 @@ impl CdpConnection {
                 )
             })?
             .map_err(|error| {
-                IsolatedBrowserError::Driver(format!("connect isolated browser DevTools: {error}"))
+                IsolatedBrowserError::Driver(format!(
+                    "connect isolated browser DevTools: {error}"
+                ))
             })?;
         Ok(Self { socket, next_id: 1 })
     }
@@ -1859,12 +1884,11 @@ impl CdpConnection {
                 })?;
                 match message {
                     Message::Text(text) => {
-                        let value: Value =
-                            serde_json::from_str(text.as_ref()).map_err(|error| {
-                                IsolatedBrowserError::Driver(format!(
-                                    "decode DevTools response for {method}: {error}"
-                                ))
-                            })?;
+                        let value: Value = serde_json::from_str(text.as_ref()).map_err(|error| {
+                            IsolatedBrowserError::Driver(format!(
+                                "decode DevTools response for {method}: {error}"
+                            ))
+                        })?;
                         if value.get("id").and_then(Value::as_u64) != Some(id) {
                             continue;
                         }
@@ -1876,14 +1900,11 @@ impl CdpConnection {
                         return Ok(value.get("result").cloned().unwrap_or(Value::Null));
                     }
                     Message::Ping(payload) => {
-                        self.socket
-                            .send(Message::Pong(payload))
-                            .await
-                            .map_err(|error| {
-                                IsolatedBrowserError::Driver(format!(
-                                    "reply to DevTools ping for {method}: {error}"
-                                ))
-                            })?;
+                        self.socket.send(Message::Pong(payload)).await.map_err(|error| {
+                            IsolatedBrowserError::Driver(format!(
+                                "reply to DevTools ping for {method}: {error}"
+                            ))
+                        })?;
                     }
                     Message::Close(_) => {
                         return Err(IsolatedBrowserError::Driver(format!(
@@ -2053,7 +2074,11 @@ async fn navigate_target(
 ) -> Result<(), IsolatedBrowserError> {
     let (mut connection, session_id) = connect_page(websocket_url, target_id).await?;
     let result = connection
-        .call(Some(&session_id), "Page.navigate", json!({ "url": url }))
+        .call(
+            Some(&session_id),
+            "Page.navigate",
+            json!({ "url": url }),
+        )
         .await?;
     if let Some(error) = result.get("errorText").and_then(Value::as_str) {
         return Err(IsolatedBrowserError::Driver(format!(
@@ -2308,7 +2333,11 @@ async fn capture_screenshot(
         parameters["quality"] = json!(quality);
     }
     let captured = connection
-        .call(Some(&session_id), "Page.captureScreenshot", parameters)
+        .call(
+            Some(&session_id),
+            "Page.captureScreenshot",
+            parameters,
+        )
         .await;
     let _ = evaluate(
         &mut connection,
@@ -2659,7 +2688,10 @@ struct BrowserActionStep {
 }
 
 fn parse_action_steps(body: &Value) -> Result<Vec<BrowserActionStep>, IsolatedBrowserError> {
-    let raw = body.get("actions").cloned().unwrap_or_else(|| body.clone());
+    let raw = body
+        .get("actions")
+        .cloned()
+        .unwrap_or_else(|| body.clone());
     let steps = if raw.is_array() {
         serde_json::from_value::<Vec<BrowserActionStep>>(raw)
     } else {
@@ -2876,19 +2908,15 @@ mod tests {
 
     #[test]
     fn persistent_profile_ids_are_path_components_not_paths() {
-        assert!(
-            validate_profile(&IsolatedBrowserProfile::Persistent {
-                profile_id: "work-profile_2".to_string(),
-            })
-            .is_ok()
-        );
+        assert!(validate_profile(&IsolatedBrowserProfile::Persistent {
+            profile_id: "work-profile_2".to_string(),
+        })
+        .is_ok());
         for value in ["../escape", "nested/profile", "", "spaces are loud"] {
-            assert!(
-                validate_profile(&IsolatedBrowserProfile::Persistent {
-                    profile_id: value.to_string(),
-                })
-                .is_err()
-            );
+            assert!(validate_profile(&IsolatedBrowserProfile::Persistent {
+                profile_id: value.to_string(),
+            })
+            .is_err());
         }
     }
 
@@ -2910,52 +2938,44 @@ mod tests {
             scroll_y: 0,
             device_scale_factor: 3.0,
         };
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Click {
-                    x: 195.0,
-                    y: 422.0,
-                    button: None,
-                },
-                &viewport,
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Click {
-                    x: 391.0,
-                    y: 422.0,
-                    button: None,
-                },
-                &viewport,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Scroll {
-                    x: None,
-                    y: None,
-                    delta_x: 0.0,
-                    delta_y: 240.0,
-                },
-                &viewport,
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Scroll {
-                    x: Some(10.0),
-                    y: None,
-                    delta_x: 0.0,
-                    delta_y: 240.0,
-                },
-                &viewport,
-            )
-            .is_err()
-        );
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Click {
+                x: 195.0,
+                y: 422.0,
+                button: None,
+            },
+            &viewport,
+        )
+        .is_ok());
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Click {
+                x: 391.0,
+                y: 422.0,
+                button: None,
+            },
+            &viewport,
+        )
+        .is_err());
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Scroll {
+                x: None,
+                y: None,
+                delta_x: 0.0,
+                delta_y: 240.0,
+            },
+            &viewport,
+        )
+        .is_ok());
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Scroll {
+                x: Some(10.0),
+                y: None,
+                delta_x: 0.0,
+                delta_y: 240.0,
+            },
+            &viewport,
+        )
+        .is_err());
     }
 
     #[test]
@@ -2967,25 +2987,21 @@ mod tests {
             scroll_y: 0,
             device_scale_factor: 1.0,
         };
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Text {
-                    text: "x".repeat(MAX_HUMAN_INPUT_TEXT_BYTES + 1),
-                },
-                &viewport,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_human_input(
-                &IsolatedBrowserHumanInput::Key {
-                    key: "Enter".to_string(),
-                    modifiers: vec!["hyper".to_string()],
-                },
-                &viewport,
-            )
-            .is_err()
-        );
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Text {
+                text: "x".repeat(MAX_HUMAN_INPUT_TEXT_BYTES + 1),
+            },
+            &viewport,
+        )
+        .is_err());
+        assert!(validate_human_input(
+            &IsolatedBrowserHumanInput::Key {
+                key: "Enter".to_string(),
+                modifiers: vec!["hyper".to_string()],
+            },
+            &viewport,
+        )
+        .is_err());
     }
 
     #[test]
@@ -3118,10 +3134,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let observation = host
-            .observe(&owner, &world.world_id, None, 16)
-            .await
-            .unwrap();
+        let observation = host.observe(&owner, &world.world_id, None, 16).await.unwrap();
         assert_eq!(observation.url, "about:blank");
         let input_ref = observation
             .nodes
@@ -3178,13 +3191,11 @@ mod tests {
             .unwrap();
         assert_eq!(action["executed_steps"], 2);
         assert_eq!(action["observation"]["title"], "saved");
-        assert!(
-            action["observation"]["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|node| node["value"] == "Medousa")
-        );
+        assert!(action["observation"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["value"] == "Medousa"));
         crate::world_authority::complete_browser_action(
             &action_admission,
             "smoke action completed",
@@ -3266,8 +3277,11 @@ mod tests {
             )
             .await
             .unwrap();
-        crate::world_authority::complete_browser_action(&click_admission, "human click completed")
-            .unwrap();
+        crate::world_authority::complete_browser_action(
+            &click_admission,
+            "human click completed",
+        )
+        .unwrap();
         assert_eq!(clicked.control, BrowserControl::User);
 
         let text_admission = crate::world_authority::admit_owned_browser_human_intent(
@@ -3297,8 +3311,11 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::world_authority::complete_browser_action(&text_admission, "human text completed")
-            .unwrap();
+        crate::world_authority::complete_browser_action(
+            &text_admission,
+            "human text completed",
+        )
+        .unwrap();
         let human_observation = host
             .observe(&owner, &world.world_id, None, 16)
             .await
@@ -3313,95 +3330,35 @@ mod tests {
         evaluate(&mut connection, &session_id, Some(context_id), r##"document.body.innerHTML = '<section style="background:#f1e6cf;border:2px solid #735b31;border-radius:12px;padding:24px"><h1 style="font:700 24px Arial;color:oklch(50% 0.15 150)">Hello design</h1><input type="password" value="never-copy-this"><svg width="32" height="32"><circle cx="16" cy="16" r="12" fill="red"/></svg></section>'; true"##.to_string()).await.unwrap();
         let (design, _, pixels) = host.capture_design(&owner, &world.world_id).await.unwrap();
         assert!(pixels.byte_size > 0);
-        let scene: medousa_types::CreativeScene =
-            serde_json::from_value(design["scene"].clone()).unwrap();
+        let scene: medousa_types::CreativeScene = serde_json::from_value(design["scene"].clone()).unwrap();
         assert!(scene.nodes.iter().any(|node| matches!(&node.content, medousa_types::CreativeContent::Text { text, .. } if text.contains("Hello design"))));
         assert!(scene.nodes.iter().any(|node| matches!(&node.content, medousa_types::CreativeContent::Text { text, color, .. } if text.contains("Hello design") && color != "transparent")));
-        assert!(scene.nodes.iter().any(|node| {
-            node.appearance
-                .as_ref()
-                .is_some_and(|a| a.corner_radius == 12.)
-        }));
+        assert!(scene.nodes.iter().any(|node| node.appearance.as_ref().is_some_and(|a| a.corner_radius == 12.)));
         assert!(!design["scene"].to_string().contains("never-copy-this"));
         assert_eq!(design["raster_regions"].as_array().unwrap().len(), 1);
-        assert!(
-            host.capture_design("another-owner", &world.world_id)
-                .await
-                .is_err()
-        );
+        assert!(host.capture_design("another-owner", &world.world_id).await.is_err());
         evaluate(&mut connection, &session_id, Some(context_id), r##"document.body.innerHTML = '<header style="position:fixed;top:0">Pinned nav</header><main style="height:1750px"><h1 style="font:500 40px Georgia;letter-spacing:-2px">Software that <i style="color:rgb(167,68,45)">keeps promises.</i></h1><p style="position:absolute;top:900px">Middle section</p><p style="position:absolute;top:1600px">Last section</p></main>'; window.scrollTo(0, 100); true"##.into()).await.unwrap();
-        let before_page = host
-            .observe(&owner, &world.world_id, None, 1024)
-            .await
-            .unwrap();
-        let slices = host
-            .capture_page_design(&owner, &world.world_id)
-            .await
-            .unwrap();
+        let before_page = host.observe(&owner, &world.world_id, None, 1024).await.unwrap();
+        let slices = host.capture_page_design(&owner, &world.world_id).await.unwrap();
         assert!(slices.len() >= 3);
         let mut end = 0;
         for (raw, observation, screenshot, clip_top, height, page_y) in slices {
-            assert_eq!(page_y, end);
-            end += height;
+            assert_eq!(page_y, end); end += height;
             assert!(clip_top + height <= observation.viewport.height);
-            let capture = crate::browser_handlers::design_capture_response(
-                &world.world_id,
-                raw,
-                observation,
-                screenshot,
-            )
-            .unwrap();
+            let capture = crate::browser_handlers::design_capture_response(&world.world_id, raw, observation, screenshot).unwrap();
             if page_y == 0 {
                 let text = capture.scene.nodes.iter().find(|n| matches!(&n.content, medousa_types::CreativeContent::Text{text,..} if text.contains("Software that"))).unwrap();
                 let layout = text.text_layout.as_ref().unwrap();
                 assert_eq!(layout.letter_spacing, Some(-2.));
-                assert!(
-                    layout
-                        .spans
-                        .iter()
-                        .any(|s| s.font_style == Some(medousa_types::CreativeFontStyle::Italic))
-                );
-            } else {
-                assert!(!capture.scene.nodes.iter().any(|n| matches!(&n.content, medousa_types::CreativeContent::Text{text,..} if text.contains("Pinned nav"))));
-            }
+                assert!(layout.spans.iter().any(|s| s.font_style == Some(medousa_types::CreativeFontStyle::Italic)));
+            } else { assert!(!capture.scene.nodes.iter().any(|n| matches!(&n.content, medousa_types::CreativeContent::Text{text,..} if text.contains("Pinned nav")))); }
         }
-        assert_eq!(
-            host.observe(&owner, &world.world_id, None, 1024)
-                .await
-                .unwrap()
-                .viewport
-                .scroll_y,
-            before_page.viewport.scroll_y
-        );
+        assert_eq!(host.observe(&owner, &world.world_id, None, 1024).await.unwrap().viewport.scroll_y, before_page.viewport.scroll_y);
         if let Ok(url) = std::env::var("MEDOUSA_TEST_CREATE_URL") {
             host.navigate(&owner, &world.world_id, &url).await.unwrap();
-            let slices = host
-                .capture_page_design(&owner, &world.world_id)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|(raw, observation, screenshot, clip_top, height, page_y)| {
-                    medousa_types::BrowserDesignSlice {
-                        capture: crate::browser_handlers::design_capture_response(
-                            &world.world_id,
-                            raw,
-                            observation,
-                            screenshot,
-                        )
-                        .unwrap(),
-                        clip_top,
-                        height,
-                        page_y,
-                    }
-                })
-                .collect();
-            let result = medousa_types::BrowserDesignPageCapture { slices };
-            tokio::fs::write(
-                std::env::temp_dir().join("medousa-create-page-trial.json"),
-                serde_json::to_vec(&result).unwrap(),
-            )
-            .await
-            .unwrap();
+            let slices = host.capture_page_design(&owner, &world.world_id).await.unwrap().into_iter().map(|(raw, observation, screenshot, clip_top, height, page_y)| medousa_types::BrowserDesignSlice { capture: crate::browser_handlers::design_capture_response(&world.world_id,raw,observation,screenshot).unwrap(), clip_top,height,page_y }).collect();
+            let result=medousa_types::BrowserDesignPageCapture{slices};
+            tokio::fs::write(std::env::temp_dir().join("medousa-create-page-trial.json"),serde_json::to_vec(&result).unwrap()).await.unwrap();
         }
         let detached = host
             .lifecycle(

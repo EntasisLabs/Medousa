@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use genai::chat::Tool;
 use medousa_world::{
-    WorldDriverId, WorldDriverKind, WorldDriverRegistration, WorldDriverTransport, WorldSurfaceKind,
+    WorldDriverId, WorldDriverKind, WorldDriverRegistration, WorldDriverTransport,
+    WorldSurfaceKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -690,7 +691,8 @@ fn validate_registration(registration: &ClientRegistration) -> Result<(), String
         let valid_id = !driver_id.is_empty()
             && driver_id.chars().count() <= MAX_DRIVER_ID_CHARS
             && driver_id.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '-' | '.')
+                character.is_ascii_alphanumeric()
+                    || matches!(character, ':' | '_' | '-' | '.')
             });
         if !valid_id {
             return Err(format!(

@@ -72,7 +72,9 @@ fn safe_error(error: Error) -> StasisError {
             Error::Busy => "Data Workbench is busy",
             Error::Cancelled => "Query cancelled",
             Error::Timeout => "Query deadline exceeded",
-            Error::Rejected | Error::SqlServerRejected | Error::PostgresRejected => {
+            Error::Rejected
+            | Error::SqlServerRejected
+            | Error::PostgresRejected => {
                 "The database rejected the statement or exceeded a limit"
             }
             Error::InvalidRequest => "Invalid Data Workbench request",
@@ -359,12 +361,7 @@ mod tests {
             .execute("INSERT INTO signups VALUES ('2026-12-02')", [])
             .unwrap();
         assert_eq!(
-            json!(
-                api.run(&sql("SELECT count(*) FROM signups"))
-                    .await
-                    .unwrap()
-                    .rows
-            ),
+            json!(api.run(&sql("SELECT count(*) FROM signups")).await.unwrap().rows),
             json!([[3]])
         );
         api.set_agent_grant(&grant(false, false)).await.unwrap();

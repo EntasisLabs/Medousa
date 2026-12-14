@@ -12,13 +12,13 @@ use stasis::prelude::RuntimeComposition;
 use crate::component_runtime_diagnostics::{
     RuntimeDiagnosticOptions, build_component_runtime_diagnostic,
 };
-pub use crate::environment_navigation::{
-    active_preset_surface_ids, nav_visibility_hint, surface_nav_visible,
-};
 use crate::environment_store::EnvironmentHub;
 use crate::feed_store::feed_store;
 use crate::recurring_feed::{self, RecurringFeedBinding, feeds_binding_to_json};
 use crate::runtime_composition_ext::RuntimeCompositionExt;
+pub use crate::environment_navigation::{
+    active_preset_surface_ids, nav_visibility_hint, surface_nav_visible,
+};
 
 fn presentation_artifact_id(config: &Value) -> Option<String> {
     config

@@ -14,15 +14,8 @@ pub fn extract_output_text_from_diagnostics(diagnostics_raw: Option<&str>) -> Op
 
 fn find_output_text(payload: &Value) -> Option<String> {
     const ROOT_KEYS: [&str; 9] = [
-        "output_text",
-        "final_output_text",
-        "response_text",
-        "assistant_message",
-        "final_text",
-        "answer",
-        "content",
-        "text",
-        "transcript_preview",
+        "output_text", "final_output_text", "response_text", "assistant_message", "final_text",
+        "answer", "content", "text", "transcript_preview",
     ];
     for key in ROOT_KEYS {
         if let Some(text) = read_non_empty_text(payload.get(key)) {
@@ -37,9 +30,7 @@ fn find_output_text(payload: &Value) -> Option<String> {
         }
     }
     for key in ["result", "response", "output", "final", "completion"] {
-        let Some(section) = payload.get(key) else {
-            continue;
-        };
+        let Some(section) = payload.get(key) else { continue };
         for nested_key in ROOT_KEYS {
             if let Some(text) = read_non_empty_text(section.get(nested_key)) {
                 return Some(text);
@@ -52,9 +43,7 @@ fn find_output_text(payload: &Value) -> Option<String> {
                 return Some(text);
             }
             if let Some(text) = read_non_empty_text(
-                choice
-                    .get("message")
-                    .and_then(|message| message.get("content")),
+                choice.get("message").and_then(|message| message.get("content")),
             ) {
                 return Some(text);
             }
@@ -83,3 +72,4 @@ fn read_non_empty_text(value: Option<&Value>) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
 }
+

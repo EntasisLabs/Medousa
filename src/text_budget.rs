@@ -20,3 +20,4 @@ pub fn truncate_text_for_budget(text: &str, max_chars: usize) -> String {
         .collect::<String>();
     format!("{head_part}\n...\n{tail_part}")
 }
+

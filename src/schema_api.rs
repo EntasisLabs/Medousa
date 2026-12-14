@@ -209,10 +209,7 @@ fn catalog() -> Vec<CatalogItem> {
             capability_type_schemas(),
         ))
         .chain(generated_items(SchemaDomain::Memory, memory_type_schemas()))
-        .chain(generated_items(
-            SchemaDomain::Sticky,
-            crate::chat_sticky_tools::sticky_type_schemas(),
-        ))
+        .chain(generated_items(SchemaDomain::Sticky, crate::chat_sticky_tools::sticky_type_schemas()))
         .chain(generated_items(
             SchemaDomain::Calendar,
             calendar_type_schemas(),

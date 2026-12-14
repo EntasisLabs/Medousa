@@ -6,9 +6,10 @@
 
 use base64::Engine as _;
 use medousa_computer_bridge::{
-    ComputerAction, ComputerPermissionKind, ComputerScreenshotCapture,
     MAX_COMPUTER_SCREENSHOT_BASE64_BYTES, MAX_COMPUTER_SCREENSHOT_BYTES,
-    MAX_COMPUTER_SCREENSHOT_HEIGHT, MAX_COMPUTER_SCREENSHOT_PIXELS, MAX_COMPUTER_SCREENSHOT_WIDTH,
+    MAX_COMPUTER_SCREENSHOT_HEIGHT, MAX_COMPUTER_SCREENSHOT_PIXELS,
+    MAX_COMPUTER_SCREENSHOT_WIDTH, ComputerAction, ComputerPermissionKind,
+    ComputerScreenshotCapture,
 };
 use medousa_world::{WorldDriverId, WorldPrincipal, WorldPrincipalId};
 use schemars::JsonSchema;
@@ -291,7 +292,10 @@ impl CognitionComputerSnapshotTool {
 #[medousa_tool(id = COGNITION_COMPUTER_ACT_ID)]
 impl CognitionComputerActTool {
     /// Perform one desktop action against an exact opaque ref from the daemon's latest cognition_computer_snapshot; semantic actions stay preferred, foreground_click requires explicit operator intent, stale targets fail, and ambiguous actions are never retried.
-    async fn invoke_typed(&self, input: ComputerActInput) -> stasis::prelude::Result<ExternalJson> {
+    async fn invoke_typed(
+        &self,
+        input: ComputerActInput,
+    ) -> stasis::prelude::Result<ExternalJson> {
         let broker = global_broker(COGNITION_COMPUTER_ACT)?;
         let driver_id =
             select_driver(&broker, Some(&input.driver_id), COGNITION_COMPUTER_ACT).await?;
@@ -365,9 +369,15 @@ pub fn register_computer_tools(
     Ok(())
 }
 
-fn global_broker(tool: &str) -> stasis::prelude::Result<std::sync::Arc<ComputerDriverBroker>> {
-    crate::daemon::computer_driver_host::global_computer_broker()
-        .ok_or_else(|| tool_error(tool, "native computer broker is unavailable on this daemon"))
+fn global_broker(
+    tool: &str,
+) -> stasis::prelude::Result<std::sync::Arc<ComputerDriverBroker>> {
+    crate::daemon::computer_driver_host::global_computer_broker().ok_or_else(|| {
+        tool_error(
+            tool,
+            "native computer broker is unavailable on this daemon",
+        )
+    })
 }
 
 async fn select_driver(
@@ -378,9 +388,14 @@ async fn select_driver(
     let registrations = broker.registrations().await;
     if let Some(requested) = requested {
         let requested = requested.trim();
-        if requested.is_empty() || requested.len() > 256 || requested.chars().any(char::is_control)
+        if requested.is_empty()
+            || requested.len() > 256
+            || requested.chars().any(char::is_control)
         {
-            return Err(tool_error(tool, "computer driver id is invalid"));
+            return Err(tool_error(
+                tool,
+                "computer driver id is invalid",
+            ));
         }
         return registrations
             .into_iter()
@@ -724,10 +739,6 @@ mod tests {
         let error = select_driver(&broker, None, COGNITION_COMPUTER_SNAPSHOT)
             .await
             .expect_err("selection must be explicit");
-        assert!(
-            error
-                .to_string()
-                .contains("multiple native computer drivers")
-        );
+        assert!(error.to_string().contains("multiple native computer drivers"));
     }
 }

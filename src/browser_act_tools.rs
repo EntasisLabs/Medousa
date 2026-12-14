@@ -389,7 +389,10 @@ impl TryFrom<BrowserActStepInput> for BrowserActCommand {
             action,
             target_ref,
             selector,
-            guard: input.guard.into_option().filter(|guard| !guard.is_empty()),
+            guard: input
+                .guard
+                .into_option()
+                .filter(|guard| !guard.is_empty()),
             text: input.text.into_option(),
             key: input.key.into_option(),
             delta_y: input.delta_y.into_option(),
@@ -698,8 +701,9 @@ impl CognitionBrowserActTool {
         let scope =
             crate::agent_runtime::execution_context::turn_continuation_scope(&self.turn_scope)
                 .await;
-        let active_world =
-            crate::world_execution::active_world_for(medousa_world::WorldSurfaceKind::Browser);
+        let active_world = crate::world_execution::active_world_for(
+            medousa_world::WorldSurfaceKind::Browser,
+        );
         let selected_driver_id = active_world
             .as_ref()
             .map(|binding| binding.driver_id().as_str().to_string())
@@ -722,7 +726,9 @@ impl CognitionBrowserActTool {
                 host.authorized_world(binding.world_id().as_str())
                     .await
                     .map_err(|error| {
-                        StasisError::PortFailure(format!("{COGNITION_BROWSER_ACT}: {error}"))
+                        StasisError::PortFailure(format!(
+                            "{COGNITION_BROWSER_ACT}: {error}"
+                        ))
                     })?
                     .owner_profile_id
             } else {
@@ -736,7 +742,9 @@ impl CognitionBrowserActTool {
                 .context_for_driver(&owner_profile_id, driver_id)
                 .await
                 .map_err(|error| {
-                    StasisError::PortFailure(format!("{COGNITION_BROWSER_ACT}: {error}"))
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_ACT}: {error}"
+                    ))
                 })?;
             if let Some(binding) = active_world.as_ref() {
                 crate::world_authority::validate_browser_world_binding(
@@ -746,7 +754,9 @@ impl CognitionBrowserActTool {
                     &browser_context.tab_group_id,
                 )
                 .map_err(|error| {
-                    StasisError::PortFailure(format!("{COGNITION_BROWSER_ACT}: {error}"))
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_ACT}: {error}"
+                    ))
                 })?;
             }
             let authority_id = crate::workshop_authority::current()
@@ -797,11 +807,12 @@ impl CognitionBrowserActTool {
                     "{COGNITION_BROWSER_ACT}: world admission denied: {error}"
                 ))
             })?;
-            body["world_permit"] = serde_json::to_value(&admission.permit).map_err(|error| {
-                StasisError::PortFailure(format!(
-                    "{COGNITION_BROWSER_ACT}: could not encode world permit: {error}"
-                ))
-            })?;
+            body["world_permit"] =
+                serde_json::to_value(&admission.permit).map_err(|error| {
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_ACT}: could not encode world permit: {error}"
+                    ))
+                })?;
             body["world_expected_url"] = json!(browser_context.url);
             let mut outcome = match host
                 .act_for_driver(&owner_profile_id, driver_id, body)
@@ -809,11 +820,12 @@ impl CognitionBrowserActTool {
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    let world_outcome = crate::world_authority::mark_browser_action_indeterminate(
-                        &admission,
-                        &format!("isolated browser result unavailable: {error}"),
-                    )
-                    .map_err(StasisError::PortFailure)?;
+                    let world_outcome =
+                        crate::world_authority::mark_browser_action_indeterminate(
+                            &admission,
+                            &format!("isolated browser result unavailable: {error}"),
+                        )
+                        .map_err(StasisError::PortFailure)?;
                     return Err(StasisError::PortFailure(format!(
                         "{error}; world action {} is indeterminate at revision {}",
                         world_outcome.intent_id, world_outcome.committed_revision
@@ -1003,7 +1015,8 @@ impl CognitionBrowserActTool {
             || matches!(
                 code.as_str(),
                 "act_failed" | "stale_surface_lease" | "batch_partial"
-            ) {
+            )
+        {
             Some(
                 crate::world_authority::mark_browser_action_indeterminate(
                     &admission,
@@ -1264,14 +1277,11 @@ mod tests {
     fn browser_act_batch_is_bounded_and_classifies_the_strongest_effect() {
         let invocation = BrowserActInvocation::try_from(BrowserActInput {
             action: None.into(),
-            actions: Some(vec![
-                batch_step("wait"),
-                BrowserActStepInput {
-                    action: Some("click".to_string()).into(),
-                    target_ref: Some("el:doc:1".to_string()).into(),
-                    ..BrowserActStepInput::default()
-                },
-            ])
+            actions: Some(vec![batch_step("wait"), BrowserActStepInput {
+                action: Some("click".to_string()).into(),
+                target_ref: Some("el:doc:1".to_string()).into(),
+                ..BrowserActStepInput::default()
+            }])
             .into(),
             target_ref: None.into(),
             selector: None.into(),
@@ -1427,8 +1437,11 @@ mod tests {
         })
         .expect("legacy selector invocation");
         assert!(
-            browser_recipe_hint(&browser_recipe_operation_drafts(&selector_invocation), &[])
-                .is_none()
+            browser_recipe_hint(
+                &browser_recipe_operation_drafts(&selector_invocation),
+                &[]
+            )
+            .is_none()
         );
     }
 }

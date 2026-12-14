@@ -279,15 +279,12 @@ fn semantic_output(observation: &BrowserObservation) -> BrowserSemanticObservati
                 disabled: node.disabled,
                 checked: node.checked,
                 selected: node.selected,
-                bounds: node
-                    .bounds
-                    .as_ref()
-                    .map(|bounds| BrowserSemanticBoundsOutput {
-                        x: bounds.x,
-                        y: bounds.y,
-                        width: bounds.width,
-                        height: bounds.height,
-                    }),
+                bounds: node.bounds.as_ref().map(|bounds| BrowserSemanticBoundsOutput {
+                    x: bounds.x,
+                    y: bounds.y,
+                    width: bounds.width,
+                    height: bounds.height,
+                }),
                 sensitive: node.sensitive,
             })
             .collect(),
@@ -335,9 +332,14 @@ async fn capture_screenshot_artifact(
         trace_id,
         "capture current browser viewport pixels",
     )?;
-    let result =
-        capture_screenshot_artifact_inner(&admission, context, session_id, observation, max_width)
-            .await;
+    let result = capture_screenshot_artifact_inner(
+        &admission,
+        context,
+        session_id,
+        observation,
+        max_width,
+    )
+    .await;
     match result {
         Ok(output) => {
             crate::world_authority::complete_browser_action(
@@ -394,9 +396,7 @@ async fn validate_and_persist_screenshot_capture(
         || capture.mime != "image/png"
         || !capture.untrusted_content
     {
-        return Err(
-            "BrowserHost returned screenshot metadata for the wrong browser state".to_string(),
-        );
+        return Err("BrowserHost returned screenshot metadata for the wrong browser state".to_string());
     }
     if capture.image_width == 0
         || capture.image_height == 0
@@ -408,7 +408,10 @@ async fn validate_and_persist_screenshot_capture(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&capture.image_base64)
         .map_err(|error| format!("BrowserHost returned invalid screenshot bytes: {error}"))?;
-    if bytes.is_empty() || bytes.len() > MAX_SCREENSHOT_BYTES || bytes.len() != capture.byte_size {
+    if bytes.is_empty()
+        || bytes.len() > MAX_SCREENSHOT_BYTES
+        || bytes.len() != capture.byte_size
+    {
         return Err("BrowserHost screenshot payload does not match its receipt".to_string());
     }
     let (png_width, png_height) = png_dimensions(&bytes)
@@ -566,8 +569,9 @@ impl CognitionBrowserSnapshotTool {
         let scope =
             crate::agent_runtime::execution_context::turn_continuation_scope(&self.turn_scope)
                 .await;
-        let active_world =
-            crate::world_execution::active_world_for(medousa_world::WorldSurfaceKind::Browser);
+        let active_world = crate::world_execution::active_world_for(
+            medousa_world::WorldSurfaceKind::Browser,
+        );
         let selected_driver_id = active_world
             .as_ref()
             .map(|binding| binding.driver_id().as_str().to_string())
@@ -600,7 +604,9 @@ impl CognitionBrowserSnapshotTool {
                 host.authorized_world(binding.world_id().as_str())
                     .await
                     .map_err(|error| {
-                        StasisError::PortFailure(format!("{COGNITION_BROWSER_SNAPSHOT}: {error}"))
+                        StasisError::PortFailure(format!(
+                            "{COGNITION_BROWSER_SNAPSHOT}: {error}"
+                        ))
                     })?
                     .owner_profile_id
             } else {
@@ -614,7 +620,9 @@ impl CognitionBrowserSnapshotTool {
                 .observation_context_for_driver(&owner_profile_id, driver_id)
                 .await
                 .map_err(|error| {
-                    StasisError::PortFailure(format!("{COGNITION_BROWSER_SNAPSHOT}: {error}"))
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_SNAPSHOT}: {error}"
+                    ))
                 })?;
             if let Some(binding) = active_world.as_ref() {
                 crate::world_authority::validate_browser_world_binding(
@@ -624,7 +632,9 @@ impl CognitionBrowserSnapshotTool {
                     &isolated_context.tab_group_id,
                 )
                 .map_err(|error| {
-                    StasisError::PortFailure(format!("{COGNITION_BROWSER_SNAPSHOT}: {error}"))
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_SNAPSHOT}: {error}"
+                    ))
                 })?;
             }
             if !same_browser_url(&isolated_context.url, &url) {
@@ -641,7 +651,9 @@ impl CognitionBrowserSnapshotTool {
                 control: match isolated_context.control {
                     medousa_browser_bridge::BrowserControl::Agent => "agent",
                     medousa_browser_bridge::BrowserControl::User => "user",
-                    medousa_browser_bridge::BrowserControl::AwaitingOperator => "awaiting_operator",
+                    medousa_browser_bridge::BrowserControl::AwaitingOperator => {
+                        "awaiting_operator"
+                    }
                 }
                 .to_string(),
             };
@@ -667,18 +679,24 @@ impl CognitionBrowserSnapshotTool {
             {
                 Ok(observation) => observation,
                 Err(error) => {
-                    let _ =
-                        crate::world_authority::fail_browser_action(&admission, &error.to_string());
+                    let _ = crate::world_authority::fail_browser_action(
+                        &admission,
+                        &error.to_string(),
+                    );
                     return Err(StasisError::PortFailure(format!(
                         "{COGNITION_BROWSER_SNAPSHOT}: {error}"
                     )));
                 }
             };
-            if let Err(initial_error) =
-                crate::world_authority::record_browser_observation(&admission, observation.clone())
-            {
+            if let Err(initial_error) = crate::world_authority::record_browser_observation(
+                &admission,
+                observation.clone(),
+            ) {
                 if observation.full {
-                    let _ = crate::world_authority::fail_browser_action(&admission, &initial_error);
+                    let _ = crate::world_authority::fail_browser_action(
+                        &admission,
+                        &initial_error,
+                    );
                     return Err(StasisError::PortFailure(format!(
                         "{COGNITION_BROWSER_SNAPSHOT}: could not advance isolated browser mirror: {initial_error}"
                     )));
@@ -779,7 +797,9 @@ impl CognitionBrowserSnapshotTool {
                         &context.tab_group_id,
                     )
                     .map_err(|error| {
-                        StasisError::PortFailure(format!("{COGNITION_BROWSER_SNAPSHOT}: {error}"))
+                        StasisError::PortFailure(format!(
+                            "{COGNITION_BROWSER_SNAPSHOT}: {error}"
+                        ))
                     })?;
                 }
                 let authority_id = crate::workshop_authority::current()
@@ -825,7 +845,8 @@ impl CognitionBrowserSnapshotTool {
                                     )
                                 {
                                     let _ = crate::world_authority::fail_browser_action(
-                                        &admission, &error,
+                                        &admission,
+                                        &error,
                                     );
                                     return Err(StasisError::PortFailure(format!(
                                         "{COGNITION_BROWSER_SNAPSHOT}: could not recover browser mirror after {initial_error}: {error}"
@@ -909,7 +930,9 @@ impl CognitionBrowserSnapshotTool {
                     &context.tab_group_id,
                 )
                 .map_err(|error| {
-                    StasisError::PortFailure(format!("{COGNITION_BROWSER_SNAPSHOT}: {error}"))
+                    StasisError::PortFailure(format!(
+                        "{COGNITION_BROWSER_SNAPSHOT}: {error}"
+                    ))
                 })?;
             }
             let fetched = browser_host_fetch(&url, max_chars)

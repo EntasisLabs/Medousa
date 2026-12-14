@@ -296,7 +296,10 @@ impl TurnWorkerSummary {
     fn from_record(record: TurnWorkRecord, offset: usize) -> Self {
         fn bounded(value: &str) -> String {
             let mut chars = value.chars();
-            let mut text: String = chars.by_ref().take(RESULT_PAGE_CHARS).collect();
+            let mut text: String = chars
+                .by_ref()
+                .take(RESULT_PAGE_CHARS)
+                .collect();
             if chars.next().is_some() {
                 text.push('…');
             }

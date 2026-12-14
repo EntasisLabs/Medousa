@@ -909,13 +909,8 @@ mod tests {
                 None,
                 timeout_ms,
                 1024,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                port.requests.lock().unwrap()[0].0.timeout_seconds,
-                timeout_seconds
-            );
+            ).await.unwrap();
+            assert_eq!(port.requests.lock().unwrap()[0].0.timeout_seconds, timeout_seconds);
         }
     }
 

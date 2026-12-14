@@ -16,7 +16,9 @@ use medousa_types::secrets::{
 use crate::daemon::route_policy::{
     BrowserPolicy, DeclaredRouter, RateLimitClass, RouteGroup, RoutePolicy,
 };
-use crate::integration_connection::{ensure_secrets_bootstrapped, integration_connection_service};
+use crate::integration_connection::{
+    ensure_secrets_bootstrapped, integration_connection_service,
+};
 use crate::paths::medousa_data_dir;
 use crate::request_principal::Capability;
 
@@ -190,8 +192,8 @@ async fn put_secret(
     if value.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let installation_id = ensure_installation_id(&medousa_data_dir())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let installation_id =
+        ensure_installation_id(&medousa_data_dir()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let service = integration_connection_service();
     let _ = service
         .get(&id)
@@ -221,8 +223,8 @@ async fn delete_secret(
 ) -> Result<Json<IntegrationSecretWriteResponse>, StatusCode> {
     let id = ConnectionId::parse(&connection_id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let slot = IntegrationSecretSlot::parse(&slot).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let installation_id = ensure_installation_id(&medousa_data_dir())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let installation_id =
+        ensure_installation_id(&medousa_data_dir()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let service = integration_connection_service();
     let _ = service
         .get(&id)

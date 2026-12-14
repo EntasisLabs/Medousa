@@ -93,7 +93,9 @@ impl WorldTraceStore {
                 let mut reader = BufReader::new(file);
                 loop {
                     let mut raw = Vec::new();
-                    let mut bounded = reader.by_ref().take((MAX_TIMELINE_LINE_BYTES + 2) as u64);
+                    let mut bounded = reader
+                        .by_ref()
+                        .take((MAX_TIMELINE_LINE_BYTES + 2) as u64);
                     let read = bounded.read_until(b'\n', &mut raw).map_err(|error| {
                         format!("read world causal timeline {}: {error}", path.display())
                     })?;
@@ -270,10 +272,7 @@ impl WorldTraceStore {
             .append(true)
             .open(&self.path)
             .map_err(|error| {
-                format!(
-                    "open world causal timeline {}: {error}",
-                    self.path.display()
-                )
+                format!("open world causal timeline {}: {error}", self.path.display())
             })?;
         let mut appended = Vec::with_capacity(envelopes.len());
         for envelope in envelopes {
@@ -294,10 +293,7 @@ impl WorldTraceStore {
             file.write_all(&raw)
                 .and_then(|_| file.write_all(b"\n"))
                 .map_err(|error| {
-                    format!(
-                        "append world causal timeline {}: {error}",
-                        self.path.display()
-                    )
+                    format!("append world causal timeline {}: {error}", self.path.display())
                 })?;
             self.next_sequence = self.next_sequence.saturating_add(1);
             appended.push(record);
@@ -305,10 +301,7 @@ impl WorldTraceStore {
         // The action admission must reach disk before the driver receives its
         // permit. One sync covers every event produced by the kernel mutation.
         file.sync_data().map_err(|error| {
-            format!(
-                "sync world causal timeline {}: {error}",
-                self.path.display()
-            )
+            format!("sync world causal timeline {}: {error}", self.path.display())
         })?;
         drop(file);
 
@@ -425,7 +418,11 @@ impl WorldTraceStore {
             .iter()
             .filter(|record| record.ledger_sequence > last_evidence_sequence)
             .filter_map(|record| {
-                promoted_evidence(record, action_elapsed_ms(&self.events, &[], record), None)
+                promoted_evidence(
+                    record,
+                    action_elapsed_ms(&self.events, &[], record),
+                    None,
+                )
             })
             .collect();
         self.append_evidence(repaired)
@@ -516,10 +513,7 @@ impl WorldTraceStore {
             raw.push(b'\n');
         }
         crate::session::atomic_write(&self.path, &raw).map_err(|error| {
-            format!(
-                "compact world causal timeline {}: {error}",
-                self.path.display()
-            )
+            format!("compact world causal timeline {}: {error}", self.path.display())
         })
     }
 
@@ -863,7 +857,9 @@ fn public_recovery(recovery: &WorldRecoveryPlan) -> WorldTimelineRecovery {
     }
 }
 
-fn public_compensation(compensation: &WorldCompensationPlan) -> Option<WorldTimelineCompensation> {
+fn public_compensation(
+    compensation: &WorldCompensationPlan,
+) -> Option<WorldTimelineCompensation> {
     if compensation.strategy == WorldCompensationStrategy::Unspecified {
         return None;
     }
@@ -925,7 +921,9 @@ fn action_status_label(status: WorldActionStatus) -> &'static str {
 fn recovery_strategy_label(strategy: WorldRecoveryStrategy) -> &'static str {
     match strategy {
         WorldRecoveryStrategy::Reobserve => "reobserve",
-        WorldRecoveryStrategy::ReconcileFromFreshObservation => "reconcile_from_fresh_observation",
+        WorldRecoveryStrategy::ReconcileFromFreshObservation => {
+            "reconcile_from_fresh_observation"
+        }
         WorldRecoveryStrategy::OperatorReview => "operator_review",
     }
 }
@@ -934,7 +932,9 @@ fn compensation_strategy_label(strategy: WorldCompensationStrategy) -> &'static 
     match strategy {
         WorldCompensationStrategy::Unspecified => "unspecified",
         WorldCompensationStrategy::NotApplicable => "not_applicable",
-        WorldCompensationStrategy::ReconcileThenDomainAction => "reconcile_then_domain_action",
+        WorldCompensationStrategy::ReconcileThenDomainAction => {
+            "reconcile_then_domain_action"
+        }
         WorldCompensationStrategy::OperatorDirected => "operator_directed",
         WorldCompensationStrategy::Unavailable => "unavailable",
     }
@@ -974,8 +974,8 @@ mod tests {
     use medousa_world::{
         WORLD_ACTION_CHECKPOINT_SCHEMA_VERSION, WORLD_EVENT_ENVELOPE_SCHEMA_VERSION,
         WorldActionCheckpoint, WorldAuthorityId, WorldCompensationStrategy, WorldDriverId,
-        WorldOwnership, WorldPrincipal, WorldRecoveryPlan, WorldRecoveryStrategy, WorldResourceId,
-        WorldSurfaceKind, WorldTraceId,
+        WorldOwnership, WorldPrincipal, WorldRecoveryPlan, WorldRecoveryStrategy,
+        WorldResourceId, WorldSurfaceKind, WorldTraceId,
     };
 
     fn admission(intent: &str, effect_class: WorldEffectClass) -> WorldEventEnvelope {
@@ -1128,9 +1128,13 @@ mod tests {
     fn bounded_ledger_compacts_without_reusing_global_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("timeline.jsonl");
-        let (mut store, _) = WorldTraceStore::open_with_limits(path.clone(), 10, 3, 1).unwrap();
+        let (mut store, _) =
+            WorldTraceStore::open_with_limits(path.clone(), 10, 3, 1).unwrap();
         for index in 0..5 {
-            let mut envelope = admission(&format!("intent:{index}"), WorldEffectClass::Observe);
+            let mut envelope = admission(
+                &format!("intent:{index}"),
+                WorldEffectClass::Observe,
+            );
             envelope.event.intent_id = None;
             envelope.event.event = WorldEventKind::ExternalMutationObserved {
                 summary: format!("event {index}"),
@@ -1147,9 +1151,13 @@ mod tests {
         );
         drop(store);
 
-        let (store, recovered) = WorldTraceStore::open_with_limits(path, 30, 3, 1).unwrap();
+        let (store, recovered) =
+            WorldTraceStore::open_with_limits(path, 30, 3, 1).unwrap();
         assert_eq!(recovered, 0);
-        assert_eq!(store.events_after(0, 10).last().unwrap().ledger_sequence, 5);
+        assert_eq!(
+            store.events_after(0, 10).last().unwrap().ledger_sequence,
+            5
+        );
     }
 
     #[test]
@@ -1342,8 +1350,10 @@ mod tests {
         let path = dir.path().join("timeline.jsonl");
         let (mut store, _) = WorldTraceStore::open(&path, 10).unwrap();
         for index in 0..5 {
-            let mut envelope =
-                admission(&format!("intent:{index}"), WorldEffectClass::ExternalEffect);
+            let mut envelope = admission(
+                &format!("intent:{index}"),
+                WorldEffectClass::ExternalEffect,
+            );
             envelope.event.sequence = index + 1;
             store.append_envelopes(vec![envelope], 10 + index).unwrap();
         }
