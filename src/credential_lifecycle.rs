@@ -183,7 +183,7 @@ impl CredentialLifecycle {
         }
     }
 
-    fn is_revoked(&self, credential_id: &str, generation: u64) -> bool {
+    pub(crate) fn is_revoked(&self, credential_id: &str, generation: u64) -> bool {
         self.state
             .lock()
             .expect("credential lifecycle lock")

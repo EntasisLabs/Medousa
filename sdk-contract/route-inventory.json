@@ -4491,6 +4491,22 @@
       "trust_group": "portal"
     },
     {
+      "body_limit": 8192,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.execute"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "grapheme.automation.post",
+      "path": "/v1/grapheme/automation",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
       "body_limit": 1048576,
       "bootstrap_public": false,
       "browser_policy": "native_only",
@@ -4501,6 +4517,22 @@
       "method": "POST",
       "operation_id": "grapheme.compile.post",
       "path": "/v1/grapheme/compile",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
+      "body_limit": 262144,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "workshop.interact"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "grapheme.hooks.by_work.by_source.post",
+      "path": "/v1/grapheme/hooks/{work}/{source}",
       "rate_limit_class": "administration",
       "stream_transport": null,
       "streaming": false,
@@ -5813,6 +5845,86 @@
       "method": "POST",
       "operation_id": "mesh.execution_target.post",
       "path": "/v1/mesh/execution-target",
+      "rate_limit_class": "peer_exchange",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "peer_exchange"
+    },
+    {
+      "body_limit": 1024,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "peer.exchange"
+      ],
+      "feature_profile": "pairing",
+      "method": "GET",
+      "operation_id": "mesh.federation.blobs.by_digest.get",
+      "path": "/v1/mesh/federation/blobs/{digest}",
+      "rate_limit_class": "peer_exchange",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "peer_exchange"
+    },
+    {
+      "body_limit": 536870912,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "peer.exchange"
+      ],
+      "feature_profile": "pairing",
+      "method": "PUT",
+      "operation_id": "mesh.federation.blobs.by_digest.put",
+      "path": "/v1/mesh/federation/blobs/{digest}",
+      "rate_limit_class": "peer_exchange",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "peer_exchange"
+    },
+    {
+      "body_limit": 1048576,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "peer.exchange"
+      ],
+      "feature_profile": "pairing",
+      "method": "POST",
+      "operation_id": "mesh.federation.terminal_results.post",
+      "path": "/v1/mesh/federation/terminal-results",
+      "rate_limit_class": "peer_exchange",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "peer_exchange"
+    },
+    {
+      "body_limit": 1024,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "peer.exchange"
+      ],
+      "feature_profile": "pairing",
+      "method": "POST",
+      "operation_id": "mesh.federation.work_environment_capabilities.post",
+      "path": "/v1/mesh/federation/work-environment-capabilities",
+      "rate_limit_class": "peer_exchange",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "peer_exchange"
+    },
+    {
+      "body_limit": 1048576,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "peer.exchange"
+      ],
+      "feature_profile": "pairing",
+      "method": "POST",
+      "operation_id": "mesh.federation.work_environments.post",
+      "path": "/v1/mesh/federation/work-environments",
       "rate_limit_class": "peer_exchange",
       "stream_transport": null,
       "streaming": false,

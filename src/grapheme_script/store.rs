@@ -226,13 +226,45 @@ impl GraphemeScriptStore {
     }
 
     pub fn read_body(&self, entry: &GraphemeScriptEntry) -> Result<String> {
+        Self::read_body_limited(entry, 4 * 1024 * 1024)
+    }
+
+    /// Read a bounded, authoritative snapshot without initializing the writable
+    /// global store, creating directories or trusting paths from the index.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn snapshot_at(
+        path: &std::path::Path,
+        id: &str,
+    ) -> Result<(GraphemeScriptEntry, String)> {
+        GraphemeScriptId::parse(id)?;
+        let root = StoreRoot::open_nofollow(path)?;
+        let raw = root.read_limited(&StorePath::parse(INDEX_FILE)?, 4 * 1024 * 1024)?;
+        let mut found = None;
+        for line in std::str::from_utf8(&raw)?
+            .lines()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let entry: GraphemeScriptEntry = serde_json::from_str(line)?;
+            if entry.id == id && found.replace(entry).is_some() {
+                bail!("ambiguous script index");
+            }
+        }
+        let entry = found.context("missing script")?;
+        let body = Self::read_at(&root, &entry, 4097)?;
+        Ok((entry, body))
+    }
+
+    fn read_body_limited(entry: &GraphemeScriptEntry, limit: u64) -> Result<String> {
+        Self::read_at(&StoreRoot::open_nofollow(&Self::root_dir())?, entry, limit)
+    }
+
+    fn read_at(root: &StoreRoot, entry: &GraphemeScriptEntry, limit: u64) -> Result<String> {
         let id = GraphemeScriptId::parse(&entry.id)?;
-        let root = StoreRoot::open_nofollow(&Self::root_dir())?;
         let path = Self::body_path_for(&id)?;
-        let raw = match root.read_limited(&path, 4 * 1024 * 1024) {
+        let raw = match root.read_limited(&path, limit) {
             Ok(raw) => raw,
             Err(error) if error.is_not_found() => {
-                root.read_limited(&Self::legacy_body_path_for(&id)?, 4 * 1024 * 1024)?
+                root.read_limited(&Self::legacy_body_path_for(&id)?, limit)?
             }
             Err(error) => return Err(error.into()),
         };

@@ -48,6 +48,9 @@ pub fn build_declared_route_inventory(pairing_enabled: bool) -> RouteInventory {
         .expect("duplicate liveness route policy");
     if pairing_enabled {
         inventory
+            .extend(crate::mesh::work_environment_federation::surface().inventory())
+            .expect("duplicate work environment federation route policy");
+        inventory
             .extend(crate::pairing_handlers::bootstrap_surface().inventory())
             .expect("duplicate pairing bootstrap route policy");
         inventory
@@ -1474,13 +1477,13 @@ mod tests {
         let without_pairing = build_declared_route_inventory(false);
         let with_pairing = build_declared_route_inventory(true);
         // Includes chat stickies and the native-only legacy Forge target repair route.
-        // Pairing still adds 19 routes.
-        assert_eq!(without_pairing.entries().len(), 502);
-        assert_eq!(with_pairing.entries().len(), 521);
+        // Pairing adds 19 pairing and five federation routes.
+        assert_eq!(without_pairing.entries().len(), 537);
+        assert_eq!(with_pairing.entries().len(), 561);
 
         let json = with_pairing.to_pretty_json().expect("serialize inventory");
         let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
-        assert_eq!(rows.len(), 521);
+        assert_eq!(rows.len(), 561);
         assert_eq!(rows[0]["path"], "/health");
         for method in ["POST", "DELETE"] {
             assert!(rows.iter().any(|row| {
@@ -1774,14 +1777,14 @@ mod tests {
             .chain(&grapheme)
             .collect::<Vec<_>>();
 
-        assert_eq!(entries.len(), 24);
+        assert_eq!(entries.len(), 26);
         for (capability, count) in [
             ("workshop.read", 9),
-            ("workshop.interact", 1),
+            ("workshop.interact", 2),
             ("content.read", 2),
             ("content.write", 3),
             ("admin.runtime", 3),
-            ("admin.execute", 6),
+            ("admin.execute", 7),
         ] {
             assert_eq!(
                 entries

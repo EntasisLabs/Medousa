@@ -1,0 +1,3 @@
+query Compose {
+  medousa.invoke(tool: "cognition_store_read", input: {action: "scripts.list", intent: "List saved Grapheme scripts"})
+}

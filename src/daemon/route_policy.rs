@@ -116,6 +116,7 @@ pub struct RouteInventory {
     entries: Vec<RoutePolicy>,
 }
 
+#[derive(Clone)]
 pub struct DeclaredRouter<S = ()> {
     router: Router<S>,
     inventory: RouteInventory,

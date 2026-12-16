@@ -6627,6 +6627,7 @@ dependencies = [
  "futures-util",
  "genai",
  "getrandom 0.2.17",
+ "grapheme-artifact",
  "grapheme-compiler",
  "grapheme-lsp",
  "grapheme-runtime",

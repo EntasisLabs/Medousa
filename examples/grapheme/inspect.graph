@@ -1,0 +1,3 @@
+query Inspect {
+  medousa.tools(query: "cognition_store")
+}

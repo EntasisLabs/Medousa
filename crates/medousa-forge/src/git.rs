@@ -1379,6 +1379,63 @@ impl GitEngine {
         }
     }
 
+    /// Revision parsing can fall back to a tag or branch named after a
+    /// missing full ref. Require exact, direct refs for crash attribution.
+    pub(crate) fn confirms_integration(
+        &self,
+        cwd: &Path,
+        branch: &str,
+        witness: &str,
+        new: &GitOid,
+    ) -> Result<bool> {
+        self.validate_forge_ref(cwd, witness)?;
+        self.run(cwd, &["check-ref-format", branch])?;
+        let refs = self.run(
+            cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)END",
+                branch,
+                witness,
+            ],
+        )?;
+        Ok([branch, witness].iter().all(|name| {
+            let expected = format!("{name} {new} END");
+            refs.lines().any(|line| line == expected)
+        }))
+    }
+
+    /// Create-only attribution in the same transaction as the guarded update.
+    pub(crate) fn witnessed_cas(
+        &self,
+        cwd: &Path,
+        branch: &str,
+        old: &GitOid,
+        new: &GitOid,
+        witness: &str,
+    ) -> Result<()> {
+        self.validate_forge_ref(cwd, witness)?;
+        self.run(cwd, &["check-ref-format", branch])?;
+        if !branch.starts_with("refs/heads/")
+            || old == new
+            || old.as_str().len() != new.as_str().len()
+            || [old, new].iter().any(|oid| {
+                !matches!(oid.as_str().len(), 40 | 64)
+                    || !oid.as_str().bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(ForgeError::Git("invalid witnessed ref transition".into()));
+        }
+        let input = format!(
+            "start\nupdate {branch} {new} {old}\ncreate {witness} {new}\nprepare\ncommit\n"
+        );
+        self.run_with_stdin(
+            cwd,
+            &["update-ref", "--stdin", "--no-deref"],
+            input.as_bytes(),
+        )
+    }
+
     /// Atomic compare-and-swap ref update — the integration guard. Fails
     /// (without touching the ref) if the ref is not exactly `expected_old`.
     pub fn update_ref_cas(

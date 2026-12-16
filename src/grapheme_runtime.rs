@@ -38,8 +38,35 @@ pub async fn run_grapheme_via_runtime(
                 .to_string(),
         ));
     }
+    #[cfg(feature = "full-daemon")]
+    let (agent, _lease) = crate::grapheme_agent_tools::interactive_scope(source).await?;
+    #[cfg(feature = "full-daemon")]
+    let guard = if agent.is_some() {
+        Some(Arc::new(
+            crate::grapheme_secret_bridge::prepare_agent_run_guard(
+                causation.into(),
+                source,
+                vec![],
+                agent,
+            )
+            .map_err(StasisError::PortFailure)?
+            .0,
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "full-daemon"))]
+    let guard = None;
+    submit(runtime, source, causation, guard).await
+}
+async fn submit(
+    runtime: &Arc<RuntimeComposition>,
+    source: &str,
+    causation: &str,
+    guard: Option<Arc<crate::grapheme_secret_bridge::GraphemeRunTokenGuard>>,
+) -> stasis::prelude::Result<Value> {
     let job_id = format!("cognition-gph-runtime-{}", Uuid::new_v4().simple());
-    let job = ToolJobSpec::new(
+    let mut job = ToolJobSpec::new(
         job_id.clone(),
         "default",
         "workflow.grapheme.run",
@@ -49,8 +76,11 @@ pub async fn run_grapheme_via_runtime(
     )
     .build();
 
+    if let Some(g) = &guard {
+        job.payload_ref = crate::grapheme_secret_bridge::secure_payload_ref(source, g.token())
+    }
     runtime.enqueue_job(job).await?;
-    wait_for_grapheme_job(runtime, &job_id, causation, None).await
+    wait_for_grapheme_job(runtime, &job_id, causation, guard).await
 }
 
 const JOB_WAIT_BUDGET: Duration = Duration::from_secs(60);
@@ -97,34 +127,8 @@ async fn wait_for_job(
                 "Grapheme job {job_id} is missing"
             )));
         };
-        let terminal = matches!(
-            job.state,
-            JobState::Succeeded | JobState::Failed | JobState::DeadLetter
-        );
-        if terminal {
-            let expected_attempt = job.attempts + u32::from(job.state == JobState::Succeeded);
-            // Stasis writes the terminal job state before its attempt receipt.
-            // A Deferred/retry receipt is not evidence for the terminal state.
-            if let Some(attempt) = attempts.iter().rev().find(|attempt| {
-                attempt.attempt_number == expected_attempt
-                    && matches!(
-                        (&job.state, &attempt.outcome),
-                        (JobState::Succeeded, JobAttemptOutcome::Succeeded)
-                            | (
-                                JobState::Failed | JobState::DeadLetter,
-                                JobAttemptOutcome::FatalFailure
-                                    | JobAttemptOutcome::RetryableFailure
-                            )
-                    )
-            }) {
-                return Ok(attempt_result(job_id, attempt));
-            }
-        } else if job.state == JobState::Canceled {
-            return Ok(json!({
-                "mode": "runtime", "job_id": job_id, "status": "canceled",
-                "completed": true, "succeeded": false, "attempt_outcome": Value::Null,
-                "execution_id": Value::Null, "diagnostics": {"raw": "Grapheme job was canceled"}
-            }));
+        if let Some(result) = terminal_result(&job, &attempts) {
+            return Ok(result);
         }
         if Instant::now() >= deadline {
             let status = match job.state {
@@ -156,6 +160,43 @@ async fn wait_for_job(
     }
 }
 
+// Observe state and receipts independently. The store can publish the job
+// before the last receipt is visible, but it rejects synthetic terminal saves.
+fn terminal_result(
+    job: &stasis::domain::runtime::job::Job,
+    attempts: &[JobAttempt],
+) -> Option<Value> {
+    let job_id = &job.id;
+    let terminal = matches!(
+        job.state,
+        JobState::Succeeded | JobState::Failed | JobState::DeadLetter
+    );
+    if terminal {
+        let expected_attempt = job.attempts + u32::from(job.state == JobState::Succeeded);
+        // Stasis writes the terminal job state before its attempt receipt.
+        // A Deferred/retry receipt is not evidence for the terminal state.
+        if let Some(attempt) = attempts.iter().rev().find(|attempt| {
+            attempt.attempt_number == expected_attempt
+                && matches!(
+                    (&job.state, &attempt.outcome),
+                    (JobState::Succeeded, JobAttemptOutcome::Succeeded)
+                        | (
+                            JobState::Failed | JobState::DeadLetter,
+                            JobAttemptOutcome::FatalFailure | JobAttemptOutcome::RetryableFailure
+                        )
+                )
+        }) {
+            return Some(attempt_result(job_id, attempt));
+        }
+    } else if job.state == JobState::Canceled {
+        return Some(json!({
+            "mode": "runtime", "job_id": job_id, "status": "canceled",
+            "completed": true, "succeeded": false, "attempt_outcome": Value::Null,
+            "execution_id": Value::Null, "diagnostics": {"raw": "Grapheme job was canceled"}
+        }));
+    }
+    None
+}
 fn pending_result(job_id: &str, status: &str, driver_error: Option<&str>) -> Value {
     json!({
         "mode": "runtime", "job_id": job_id, "status": status,
@@ -321,7 +362,7 @@ mod tests {
         InMemoryRuntime, JobExecutionOutcome, JobHandler,
     };
     use stasis::domain::runtime::job::Job;
-    use stasis::ports::outbound::runtime::job_attempt_store::JobAttemptStore;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -561,17 +602,16 @@ mod tests {
 
     #[tokio::test]
     async fn canceled_jobs_without_attempts_are_terminal() {
-        let (runtime, calls, _, _) = setup(false, false, false);
+        let (runtime, _, _, _) = setup(false, false, false);
         enqueue(&runtime, "canceled").await;
         let mut job = runtime.get_job("canceled").await.unwrap().unwrap();
         job.state = JobState::Canceled;
-        runtime.save_job(job).await.unwrap();
-        let result = wait(&runtime, "canceled", Duration::from_secs(1)).await;
+        let result = terminal_result(&job, &[]).unwrap();
         assert_eq!(result["status"], "canceled");
         assert_eq!(result["completed"], true);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result["succeeded"], false);
+        assert!(result["attempt_outcome"].is_null());
     }
-
     fn success_receipt(id: &str) -> JobAttempt {
         JobAttempt {
             attempt_id: format!("attempt-{id}"),
@@ -592,55 +632,31 @@ mod tests {
     }
     #[tokio::test]
     async fn terminal_state_waits_for_the_attempt_persistence_barrier() {
-        let (runtime, calls, _, _) = setup(false, false, false);
+        let (runtime, _, _, _) = setup(false, false, false);
         enqueue(&runtime, "late").await;
         let mut job = runtime.get_job("late").await.unwrap().unwrap();
         job.state = JobState::Succeeded;
-        runtime.save_job(job).await.unwrap();
-        let writing = runtime.clone();
-        let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let RuntimeComposition::InMemory(runtime) = writing.as_ref() else {
-                unreachable!()
-            };
-            runtime
-                .job_attempt_store
-                .insert(success_receipt("late"))
-                .await
-                .unwrap();
-        });
-        let result = wait(&runtime, "late", Duration::from_secs(1)).await;
+        assert!(terminal_result(&job, &[]).is_none());
+        let result = terminal_result(&job, &[success_receipt("late")]).unwrap();
         assert_eq!(result["execution_id"], "late-receipt");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        writer.await.unwrap();
+        assert_eq!(result["succeeded"], true);
     }
-
     #[tokio::test]
     async fn an_earlier_retry_receipt_cannot_satisfy_a_later_terminal_failure() {
-        let (runtime, calls, _, _) = setup(false, false, false);
+        let (runtime, _, _, _) = setup(false, false, false);
         enqueue(&runtime, "retried").await;
         let mut job = runtime.get_job("retried").await.unwrap().unwrap();
         job.state = JobState::DeadLetter;
         job.attempts = 2;
-        runtime.save_job(job).await.unwrap();
-        let RuntimeComposition::InMemory(memory) = runtime.as_ref() else {
-            unreachable!()
-        };
         let mut earlier = success_receipt("retried");
         earlier.outcome = JobAttemptOutcome::RetryableFailure;
-        memory.job_attempt_store.insert(earlier).await.unwrap();
-        let pending = wait(&runtime, "retried", Duration::from_millis(30)).await;
-        assert_eq!(pending["completed"], false);
-
-        let mut latest = success_receipt("retried");
-        latest.attempt_id = "attempt-retried-final".into();
+        assert!(terminal_result(&job, std::slice::from_ref(&earlier)).is_none());
+        let mut latest = earlier.clone();
         latest.attempt_number = 2;
         latest.outcome = JobAttemptOutcome::FatalFailure;
-        memory.job_attempt_store.insert(latest).await.unwrap();
-        let result = wait(&runtime, "retried", Duration::from_secs(1)).await;
-        assert_eq!(result["completed"], true);
-        assert_eq!(result["attempt_outcome"], "FatalFailure");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        latest.diagnostics = Some("terminal failure".into());
+        let result = terminal_result(&job, &[earlier, latest]).unwrap();
+        assert_eq!(result["diagnostics"]["raw"], "terminal failure");
     }
 
     #[tokio::test]

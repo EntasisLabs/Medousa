@@ -454,6 +454,31 @@ impl CognitionGraphemeRunTool {
             &self.session_id,
         )
         .await?;
+        #[cfg(feature = "full-daemon")]
+        let (secret_run, execution_source, _lease) = {
+            let (agent, lease) = crate::grapheme_agent_tools::interactive_scope(source).await?;
+            if agent.is_none() && input.secret_grant_ids.is_empty() {
+                (None, source.to_string(), lease)
+            } else {
+                let materials = if input.secret_grant_ids.is_empty() {
+                    vec![]
+                } else {
+                    crate::agent_secret_request::agent_secret_request_store()
+                        .consume_grapheme_grants(&input.secret_grant_ids, &session_id)
+                        .map_err(StasisError::PortFailure)?
+                };
+                let (guard, prepared_source) =
+                    crate::grapheme_secret_bridge::prepare_agent_run_guard(
+                        session_id.clone(),
+                        source,
+                        materials,
+                        agent,
+                    )
+                    .map_err(StasisError::PortFailure)?;
+                (Some(guard), prepared_source, lease)
+            }
+        };
+        #[cfg(not(feature = "full-daemon"))]
         let (secret_run, execution_source) = if input.secret_grant_ids.is_empty() {
             (None, source.to_string())
         } else {

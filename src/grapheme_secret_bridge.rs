@@ -36,6 +36,8 @@ pub use crate::grapheme_grants::{
 static RUNS: Lazy<Mutex<HashMap<String, PendingRun>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 struct PendingRun {
+    #[cfg(feature = "full-daemon")]
+    agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
     #[allow(dead_code)]
     session_id: String,
     expires_at_utc: chrono::DateTime<Utc>,
@@ -75,7 +77,25 @@ pub fn register_run(
     session_id: String,
     secrets: Vec<GraphemeSecretMaterial>,
 ) -> Result<String, String> {
-    if secrets.is_empty() {
+    #[cfg(feature = "full-daemon")]
+    {
+        register_scoped(session_id, secrets, None)
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        register_scoped(session_id, secrets)
+    }
+}
+fn register_scoped(
+    session_id: String,
+    secrets: Vec<GraphemeSecretMaterial>,
+    #[cfg(feature = "full-daemon")] agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
+) -> Result<String, String> {
+    #[cfg(feature = "full-daemon")]
+    let has_agent = agent.is_some();
+    #[cfg(not(feature = "full-daemon"))]
+    let has_agent = false;
+    if secrets.is_empty() && !has_agent {
         return Err("a Grapheme secret run requires at least one grant".to_string());
     }
     let now = Utc::now();
@@ -88,6 +108,8 @@ pub fn register_run(
     runs.insert(
         token.clone(),
         PendingRun {
+            #[cfg(feature = "full-daemon")]
+            agent,
             session_id,
             expires_at_utc: now + chrono::Duration::seconds(RUN_TTL_SECS),
             secrets,
@@ -125,6 +147,22 @@ pub fn register_run_guard(
 pub fn prepare_run_guard(
     session_id: String,
     source: &str,
+    secrets: Vec<GraphemeSecretMaterial>,
+) -> Result<(GraphemeRunTokenGuard, String), String> {
+    #[cfg(feature = "full-daemon")]
+    {
+        prepare_agent_run_guard(session_id, source, secrets, None)
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        prepare_scoped_run_guard(session_id, source, secrets)
+    }
+}
+
+#[cfg(not(feature = "full-daemon"))]
+fn prepare_scoped_run_guard(
+    session_id: String,
+    source: &str,
     mut secrets: Vec<GraphemeSecretMaterial>,
 ) -> Result<(GraphemeRunTokenGuard, String), String> {
     let mut prepared_source = source.to_string();
@@ -139,8 +177,32 @@ pub fn prepare_run_guard(
     if source_contains_secret_grant(&prepared_source) {
         return Err("Grapheme source contains an unattached secret grant".to_string());
     }
-    let guard = register_run_guard(session_id, secrets)?;
-    Ok((guard, prepared_source))
+    let token = register_scoped(session_id, secrets)?;
+    Ok((GraphemeRunTokenGuard { token }, prepared_source))
+}
+
+#[cfg(feature = "full-daemon")]
+pub(crate) fn prepare_agent_run_guard(
+    session_id: String,
+    source: &str,
+    mut secrets: Vec<GraphemeSecretMaterial>,
+    agent: Option<crate::grapheme_agent_tools::Scope>,
+) -> Result<(GraphemeRunTokenGuard, String), String> {
+    let mut prepared_source = source.to_string();
+    for secret in &mut secrets {
+        if !prepared_source.contains(&secret.grant_id) {
+            return Err("Grapheme source does not reference every attached grant".to_string());
+        }
+        let alias = format!("sref-{}", Uuid::new_v4().simple());
+        prepared_source = prepared_source.replace(&secret.grant_id, &alias);
+        secret.grant_id = alias;
+    }
+    if source_contains_secret_grant(&prepared_source) {
+        return Err("Grapheme source contains an unattached secret grant".to_string());
+    }
+    let agent = agent.map(|scope| (prepared_source.clone(), scope));
+    let token = register_scoped(session_id, secrets, agent)?;
+    Ok((GraphemeRunTokenGuard { token }, prepared_source))
 }
 
 /// Drop an unconsumed run token after enqueue/process failure. Dropping the run
@@ -173,12 +235,27 @@ pub fn split_execution_state(
 /// Install one token's values for the duration of a single blocking Grapheme
 /// execution. Capability interception runs on this same thread.
 pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, String> {
+    with_source_scope(token, "", execute)
+}
+
+pub(crate) fn with_source_scope<T>(
+    token: &str,
+    source: &str,
+    execute: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let _ = source;
     let run = {
         let now = Utc::now();
         let mut runs = RUNS.lock().expect("Grapheme secret run store");
         runs.retain(|_, run| run.expires_at_utc > now);
         runs.remove(token)
             .ok_or_else(|| "Grapheme secret run token is unknown or expired".to_string())?
+    };
+    #[cfg(feature = "full-daemon")]
+    let agent = match run.agent {
+        Some((expected, scope)) if expected == source => Some(scope),
+        Some(_) => return Err("Grapheme run source mismatch".into()),
+        None => None,
     };
     let scope = ActiveScope {
         secrets: run
@@ -202,7 +279,14 @@ pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, 
         Ok(())
     })?;
     let _guard = ActiveScopeGuard;
-    Ok(execute())
+    #[cfg(feature = "full-daemon")]
+    {
+        Ok(crate::grapheme_agent_tools::with_scope(agent, execute))
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        Ok(execute())
+    }
 }
 
 pub fn try_secret_capability_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError>> {

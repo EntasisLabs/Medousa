@@ -23,7 +23,7 @@ use medousa::daemon::ingest::{
     job_succeeded, maybe_resume_agent_turn_from_child_job, resolve_api_model_routing,
 };
 use medousa::daemon::router::{
-    build_daemon_router, build_liveness_router, parse_dashboard_action_auth,
+    build_daemon_router, build_liveness_surface, parse_dashboard_action_auth,
 };
 use medousa::daemon::state::AppState;
 use medousa::daemon::worker_host::{run_materializer_loop, run_worker_host};
@@ -877,7 +877,7 @@ async fn start_daemon() -> Result<()> {
             execution_policies: peer_execution_policies.clone(),
         };
         Some((
-            medousa::pairing_handlers::bootstrap_routes().with_state(pairing_state.clone()),
+            medousa::pairing_handlers::bootstrap_surface().with_state(pairing_state.clone()),
             medousa::pairing_handlers::protected_surface().with_state(pairing_state),
         ))
     } else {
@@ -984,7 +984,7 @@ async fn start_daemon() -> Result<()> {
         &dashboard_action_auth,
         request_boundary.clone(),
     );
-    let mut bootstrap = build_liveness_router();
+    let mut bootstrap = build_liveness_surface();
     let mut declared = medousa::daemon::router::build_identity_surface()
         .merge(medousa::daemon::router::build_runtime_admin_surface())
         .merge(medousa::daemon::runtime_tui_defaults::surface())
@@ -1034,6 +1034,11 @@ async fn start_daemon() -> Result<()> {
         )
         .merge(medousa::grapheme_handlers::grapheme_surface().with_state(
             medousa::grapheme_handlers::GraphemeApiState {
+                automation: medousa::grapheme_handlers::Automation::start(
+                    state.clone(),
+                    local_credentials.clone(),
+                    credential_lifecycle.clone(),
+                ),
                 composition: std::sync::Arc::new(state.composition().clone()),
             },
         ))
@@ -1089,7 +1094,7 @@ async fn start_daemon() -> Result<()> {
         medousa::peer_scope::DaemonAccessState::new(peer_message_state.pairing.clone())
             .with_local_credentials(local_credentials)
             .with_external_agents(state.external_conversations.clone())
-            .with_credential_lifecycle(credential_lifecycle)
+            .with_credential_lifecycle(credential_lifecycle.clone())
             .with_mcp_policy_token(Some(mcp_policy_token));
     let local_delegated_executor: std::sync::Arc<dyn medousa::mesh::DelegatedTaskExecutor> =
         std::sync::Arc::new(medousa::mesh::DaemonDelegatedTaskExecutor::new(
@@ -1174,7 +1179,7 @@ async fn start_daemon() -> Result<()> {
         app,
         declared,
         preview,
-        bootstrap,
+        bootstrap.into_router(),
         daemon_access_state,
     );
     let _mdns_advertiser = mdns_advertiser;

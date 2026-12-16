@@ -536,8 +536,12 @@ pub enum DaemonOperation {
     GraphemeAllowlistGet,
     #[serde(rename = "grapheme.allowlist.put")]
     GraphemeAllowlistPut,
+    #[serde(rename = "grapheme.automation.post")]
+    GraphemeAutomationPost,
     #[serde(rename = "grapheme.compile.post")]
     GraphemeCompilePost,
+    #[serde(rename = "grapheme.hooks.by_work.by_source.post")]
+    GraphemeHooksByWorkBySourcePost,
     #[serde(rename = "grapheme.lifecycle.get")]
     GraphemeLifecycleGet,
     #[serde(rename = "grapheme.lsp.get")]
@@ -704,6 +708,16 @@ pub enum DaemonOperation {
     MeshAgentsMessagesPost,
     #[serde(rename = "mesh.execution_target.post")]
     MeshExecutionTargetPost,
+    #[serde(rename = "mesh.federation.blobs.by_digest.get")]
+    MeshFederationBlobsByDigestGet,
+    #[serde(rename = "mesh.federation.blobs.by_digest.put")]
+    MeshFederationBlobsByDigestPut,
+    #[serde(rename = "mesh.federation.terminal_results.post")]
+    MeshFederationTerminalResultsPost,
+    #[serde(rename = "mesh.federation.work_environment_capabilities.post")]
+    MeshFederationWorkEnvironmentCapabilitiesPost,
+    #[serde(rename = "mesh.federation.work_environments.post")]
+    MeshFederationWorkEnvironmentsPost,
     #[serde(rename = "mesh.inbox.get")]
     MeshInboxGet,
     #[serde(rename = "mesh.intros.by_intro_id.accept.post")]
@@ -1377,7 +1391,9 @@ impl DaemonOperation {
             Self::ForgeStreamGet => "forge.stream.get",
             Self::GraphemeAllowlistGet => "grapheme.allowlist.get",
             Self::GraphemeAllowlistPut => "grapheme.allowlist.put",
+            Self::GraphemeAutomationPost => "grapheme.automation.post",
             Self::GraphemeCompilePost => "grapheme.compile.post",
+            Self::GraphemeHooksByWorkBySourcePost => "grapheme.hooks.by_work.by_source.post",
             Self::GraphemeLifecycleGet => "grapheme.lifecycle.get",
             Self::GraphemeLspGet => "grapheme.lsp.get",
             Self::GraphemeLspWorkspaceGet => "grapheme.lsp.workspace.get",
@@ -1461,6 +1477,11 @@ impl DaemonOperation {
             Self::MeshActiveWorkPost => "mesh.active_work.post",
             Self::MeshAgentsMessagesPost => "mesh.agents.messages.post",
             Self::MeshExecutionTargetPost => "mesh.execution_target.post",
+            Self::MeshFederationBlobsByDigestGet => "mesh.federation.blobs.by_digest.get",
+            Self::MeshFederationBlobsByDigestPut => "mesh.federation.blobs.by_digest.put",
+            Self::MeshFederationTerminalResultsPost => "mesh.federation.terminal_results.post",
+            Self::MeshFederationWorkEnvironmentCapabilitiesPost => "mesh.federation.work_environment_capabilities.post",
+            Self::MeshFederationWorkEnvironmentsPost => "mesh.federation.work_environments.post",
             Self::MeshInboxGet => "mesh.inbox.get",
             Self::MeshIntrosByIntroIdAcceptPost => "mesh.intros.by_intro_id.accept.post",
             Self::MeshIntrosByIntroIdDeclinePost => "mesh.intros.by_intro_id.decline.post",

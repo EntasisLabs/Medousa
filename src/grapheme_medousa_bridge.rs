@@ -89,7 +89,7 @@ pub fn configure_grapheme_engine_builder(builder: GraphemeEngineBuilder) -> Grap
         .with_capability_interceptor(medousa_and_shell_capability_interceptor())
 }
 
-fn medousa_and_shell_capability_interceptor()
+pub(crate) fn medousa_and_shell_capability_interceptor()
 -> impl Fn(&CapabilityCall) -> Option<Result<Value, HostCallError>> + Send + Sync + 'static {
     move |call: &CapabilityCall| {
         if crate::shell_grapheme::workflow_cancellation_requested() {
@@ -108,10 +108,24 @@ fn medousa_and_shell_capability_interceptor()
 }
 
 fn register_medousa_host_module(registry: &mut grapheme_runtime::ModuleRegistry) {
+    registry.register_host_module(crate::grapheme_host_catalog::automation_host_module_manifest());
     registry.register_host_module(crate::grapheme_host_catalog::medousa_host_module_manifest());
     registry.register_host_module(
         crate::grapheme_host_catalog::grapheme_secrets_host_module_manifest(),
     );
+}
+
+#[test]
+fn preview_catalog_matches_runtime_registrations() {
+    let mut registry = grapheme_runtime::ModuleRegistry::from_core_v1();
+    register_medousa_host_module(&mut registry);
+    crate::shell_grapheme::register_shell_host_module(&mut registry);
+    for manifest in crate::grapheme_host_catalog::discover_modules_with_host() {
+        assert_eq!(
+            serde_json::to_value(registry.manifest_for(&manifest.module_id)).unwrap(),
+            serde_json::to_value(manifest).unwrap()
+        );
+    }
 }
 
 pub fn medousa_workflow_engine() -> Arc<dyn WorkflowEngine> {
@@ -147,7 +161,7 @@ impl MedousaWorkflowEngine {
         WORKFLOW_ENGINE.get_or_init(|| Self::build_engine(guardrails))
     }
 
-    fn validate_source(&self, source: &str) -> StasisResult<()> {
+    pub(crate) fn validate_source(&self, source: &str) -> StasisResult<()> {
         if source.len() > self.guardrails.max_source_bytes {
             return Err(StasisError::PortFailure(format!(
                 "grapheme policy violation: source size {} exceeds max {} bytes",
@@ -304,8 +318,12 @@ impl WorkflowEngine for MedousaWorkflowEngine {
                 || engine.execute_source_with_initial_state(&source_owned, state_current_owned);
             crate::shell_grapheme::with_blocking_cancellation_scope(Some(cancellation), || {
                 match secret_run_token {
-                    Some(token) => crate::grapheme_secret_bridge::with_run_scope(&token, execute)
-                        .map_err(GraphemeSdkError::Contract)?,
+                    Some(token) => crate::grapheme_secret_bridge::with_source_scope(
+                        &token,
+                        &source_owned,
+                        execute,
+                    )
+                    .map_err(GraphemeSdkError::Contract)?,
                     None => execute(),
                 }
             })
@@ -343,11 +361,20 @@ fn try_medousa_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError
     }
     let op = resolve_medousa_op(call);
     Some(match op.as_str() {
+        crate::grapheme_agent_tools::DISCOVER | crate::grapheme_agent_tools::INVOKE => {
+            crate::grapheme_agent_tools::dispatch(&op, &call.args)
+        }
+        crate::grapheme_agent_tools::ASK_BOT => Err(HostCallError::Fatal(
+            "medousa.ask_bot requires an enabled event subscription with Bot approval".into(),
+        )),
+        crate::grapheme_agent_tools::CONTEXT => Err(HostCallError::Fatal(
+            "medousa.context requires an active event subscription run".into(),
+        )),
         "digest" => handle_digest(&call.args),
         "synthesize" => handle_synthesize(&call.args),
         "deliver" => handle_deliver(&call.args),
         other => Err(HostCallError::Fatal(format!(
-            "unsupported medousa op '{other}' (expected digest, synthesize, or deliver)"
+            "unsupported medousa op '{other}'"
         ))),
     })
 }

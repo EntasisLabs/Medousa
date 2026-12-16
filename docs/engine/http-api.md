@@ -1076,6 +1076,8 @@ See [extensions.md](extensions.md).
 
 | Method | Path |
 |--------|------|
+| POST | `/v1/grapheme/hooks/{work}/{source}` ([signed delivery](../guides/event-scripts.md); native workshop.interact, approved source, raw body up to 256 KiB) |
+| POST | `/v1/grapheme/automation` ([local owner commands](../guides/event-scripts.md); native loopback, admin.execute, content.read and workspace.write) |
 | GET | `/v1/grapheme/modules` |
 | GET | `/v1/grapheme/modules/{module_id}` |
 | GET | `/v1/grapheme/modules/{module_id}/ops` |
