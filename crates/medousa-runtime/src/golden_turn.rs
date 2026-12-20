@@ -568,6 +568,29 @@ fn golden_window_policy() -> crate::inference_window::InferenceWindowPolicy {
     }
 }
 
+#[async_trait]
+impl medousa_engine::AgentStreamSink for CapturingPorts {
+    async fn content_chunk(&self, _: u64, text: String) {
+        self.push(Ev::Content(text));
+    }
+    async fn reasoning_chunk(&self, _: u64, _: String) {}
+    async fn agent_response(&self, _: u64, _: String, _: Vec<String>) {}
+    async fn agent_error(&self, _: u64, _: String) {}
+    async fn notice(&self, message: String) {
+        self.notices.lock().unwrap().push(message);
+    }
+    async fn tool_invoked(&self, _: String, _: String) {}
+    async fn tool_payload(
+        &self,
+        _: String,
+        _: Value,
+        _: Value,
+        _: Option<medousa_engine::receipt::ArtifactReceiptMeta>,
+        _: Option<medousa_engine::receipt::ArtifactReceiptMeta>,
+    ) {
+    }
+}
+
 async fn run_golden(
     user_prompt: &str,
     steps: Vec<ChatResponse>,
@@ -608,46 +631,46 @@ async fn run_golden(
         tool_call_mode: ToolCallMode::Auto,
     };
 
-    // Bridge StreamDelta through the same host-side presentation boundary as the daemon.
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamDelta>(32);
-    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let bridge = if stream {
-        let bridge_ports = capturing_ports.clone();
-        let collected = streamed.clone();
-        Some(tokio::spawn(async move {
-            while let Some(delta) = chunk_rx.recv().await {
-                match delta {
-                    StreamDelta::Content(text) => {
-                        collected.lock().unwrap().push(text.clone());
-                        bridge_ports.push(Ev::Content(text));
-                    }
-                    StreamDelta::Reasoning(_) | StreamDelta::ThoughtSignature(_) => {}
-                }
-            }
-        }))
+    let response = if stream {
+        let mut turn =
+            crate::turn_orchestration::TurnOrchestration::new(capturing_ports.clone(), 1);
+        let (result, _) = with_turn_execution_boundary(
+            golden_execution_boundary(),
+            turn.tool_attempt(
+                &pipeline,
+                request,
+                Vec::new(),
+                max_rounds,
+                Some(&mut gate),
+                None,
+            ),
+        )
+        .await;
+        turn.drain().await;
+        result
     } else {
-        None
-    };
-
-    let chunk_tx_ref = if stream { Some(&chunk_tx) } else { None };
-    let response = with_turn_execution_boundary(
-        golden_execution_boundary(),
-        pipeline.execute_with_stream_prior_messages_max_rounds(
-            request,
-            Vec::new(),
-            chunk_tx_ref,
-            max_rounds,
-            Some(&mut gate),
-            None,
-        ),
-    )
-    .await
-    .expect("golden tool loop should not error");
-
-    drop(chunk_tx);
-    if let Some(handle) = bridge {
-        let _ = handle.await;
+        with_turn_execution_boundary(
+            golden_execution_boundary(),
+            pipeline.execute_with_stream_prior_messages_max_rounds(
+                request,
+                Vec::new(),
+                None,
+                max_rounds,
+                Some(&mut gate),
+                None,
+            ),
+        )
+        .await
     }
+    .expect("golden tool loop should not error");
+    let streamed: Vec<_> = capturing_ports
+        .snapshot()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            Ev::Content(text) => Some(text),
+            _ => None,
+        })
+        .collect();
 
     let model_requests = client.requests();
     GoldenOutcome {
@@ -664,7 +687,7 @@ async fn run_golden(
             .collect(),
         events: capturing_ports.snapshot(),
         event_kinds: capturing_ports.kinds(),
-        streamed: streamed.lock().unwrap().clone(),
+        streamed,
         request_count: model_requests.len(),
         request_messages: model_requests
             .iter()
@@ -1741,4 +1764,58 @@ async fn terminal_controls_close_without_draining_or_waiting_for_workers() {
         assert_eq!(outcome.termination_reason, expected_reason);
         assert!(format!("{:?}", client.requests()[1].messages).contains("result from C"));
     }
+}
+
+#[tokio::test]
+async fn shared_streaming_turn_denied_tool_then_recovery() {
+    let outcome = run_golden(
+        "probe then finish",
+        vec![
+            prose_and_tool_response("checking", tool_call("not_exposed", json!({}))),
+            tool_response(vec![tool_call("data_probe", json!({"q":"allowed"}))]),
+            tool_response(vec![finish_call("done")]),
+        ],
+        10,
+        true,
+    )
+    .await;
+    assert_eq!(outcome.termination_reason, "cognition_turn_finish");
+    assert_eq!(outcome.text, "done");
+    assert_eq!(outcome.rounds_executed, 3);
+    assert_eq!(outcome.streamed, vec!["checking"]);
+    assert!(outcome.request_messages[1].contains("not_exposed"));
+    assert!(outcome.request_messages[2].contains("allowed"));
+}
+
+#[tokio::test]
+async fn shared_streaming_turn_cancelled_before_provider() {
+    let client = Arc::new(ScriptedClient::new(vec![text_response("not delivered")]));
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(client.clone()),
+        Arc::new(InMemoryToolRegistry::default()),
+    )
+    .with_window_policy(golden_window_policy());
+    let sink = Arc::new(CapturingPorts::default());
+    let mut turn = crate::turn_orchestration::TurnOrchestration::new(sink.clone(), 1);
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let boundary = Arc::new(TurnExecutionBoundary::new(cancellation, None));
+    let request = ToolLoopExecutionRequest {
+        user_prompt: "cancel".into(),
+        system_prompt: None,
+        context: PromptExecutionContext::default(),
+        tool_name: String::new(),
+        tool_input: Value::Null,
+        tool_call_mode: ToolCallMode::Auto,
+    };
+    let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 10);
+    let (result, report) = with_turn_execution_boundary(
+        boundary,
+        turn.tool_attempt(&pipeline, request, Vec::new(), 10, Some(&mut gate), None),
+    )
+    .await;
+    turn.drain().await;
+    assert!(result.unwrap_err().to_string().contains("cancel"));
+    assert!(!report.emitted);
+    assert!(client.requests().is_empty());
 }

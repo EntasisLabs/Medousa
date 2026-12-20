@@ -15,8 +15,6 @@ use stasis::application::orchestration::prompt_pipeline::{
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolInvocation, ToolLoopExecutionRequest,
 };
-#[cfg(test)]
-use stasis::ports::outbound::ai_chat_client::StreamDelta;
 
 use crate::channel_delivery;
 use crate::daemon_api::TurnSurfaceContext;
@@ -86,13 +84,8 @@ async fn emit_turn_reactions(
     }
 }
 
-#[cfg(test)]
-use super::provider_stream::{
-    PROVIDER_STREAM_BYTE_CAPACITY as STREAM_BRIDGE_BYTE_CAPACITY,
-    PROVIDER_STREAM_MESSAGE_CAPACITY as STREAM_BRIDGE_MESSAGE_CAPACITY,
-    ProviderStreamReport as AttemptStreamReport,
-};
-use super::provider_stream::{ProviderStreamBridge as TurnStreamBridge, fail_on_stream_overflow};
+pub use medousa_runtime::turn_orchestration::retryable_runtime_reason;
+use medousa_runtime::turn_orchestration::{TurnOrchestration, legacy_retryable_runtime_reason};
 pub const MAX_PRIOR_TOTAL_CHARS: usize = 24_000;
 pub const MAX_SINGLE_PRIOR_MESSAGE_CHARS: usize = 4_000;
 pub const DEFAULT_HOT_WINDOW_TURNS: usize = 8;
@@ -873,38 +866,6 @@ async fn deliver_turn_failure(
         .await;
 }
 
-pub fn retryable_runtime_reason(err_text: &str) -> Option<&'static str> {
-    let text = err_text.to_ascii_lowercase();
-    if text.contains(super::coder_turn_checkpoint::TOOL_ROUND_BUDGET_EXHAUSTED_REASON)
-        || text.contains("tool loop exceeded max rounds")
-    {
-        return None;
-    }
-    if text.contains("timeout") || text.contains("timed out") {
-        return Some("timeout");
-    }
-    if text.contains("queue") && (text.contains("busy") || text.contains("full")) {
-        return Some("queue_busy");
-    }
-    if text.contains("connection")
-        || text.contains("transport")
-        || text.contains("temporar")
-        || text.contains("unavailable")
-        || text.contains("5xx")
-    {
-        return Some("transient_runtime");
-    }
-    None
-}
-
-fn legacy_retryable_runtime_reason(err_text: &str, is_coder_turn: bool) -> Option<&'static str> {
-    if is_coder_turn {
-        None
-    } else {
-        retryable_runtime_reason(err_text)
-    }
-}
-
 fn mark_active_turn_checkpoint(
     checkpoint: Option<&Arc<dyn super::coder_turn_checkpoint::ActiveTurnCheckpointSink>>,
     status: super::coder_turn_checkpoint::ActiveTurnCheckpointStatus,
@@ -1275,7 +1236,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         }
     }
 
-    let mut stream_bridge = TurnStreamBridge::new(sink.clone(), turn_id);
+    let mut stream_bridge = TurnOrchestration::new(sink.clone(), turn_id);
 
     sink.tool_invoked("llm.chat".to_string(), prompt_preview)
         .await;
@@ -1337,7 +1298,6 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 }
             }
         }
-        let prompt_stream = stream_bridge.attempt();
         let prefix_messages = messages.len().saturating_sub(1);
         let sticky_count = usize::from(messages.last().is_some_and(|message| {
             message.role == genai::chat::ChatRole::System
@@ -1388,22 +1348,9 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         if let Some(observer) = &first_request_context.observer {
             observer(footprint).await;
         }
-        let prompt_only_result = match super::execution_context::await_turn_boundary(
-            no_tools_pipeline.complete_chat_stream(
-                chat_request,
-                prompt_ctx.clone(),
-                Some(prompt_stream.sender()),
-            ),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => Err(stasis::domain::errors::StasisError::PortFailure(format!(
-                "{error} during prompt-only model completion"
-            ))),
-        };
-        let prompt_only_result =
-            fail_on_stream_overflow(prompt_only_result, prompt_stream.finish().await);
+        let prompt_only_result = stream_bridge
+            .prompt_attempt(&no_tools_pipeline, chat_request, prompt_ctx.clone())
+            .await;
         stream_bridge.drain().await;
         match prompt_only_result {
             Ok(completion) => {
@@ -1598,7 +1545,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
     let mut inference_last_err = String::new();
     let mut visible_output_emitted = false;
 
-    'inference_targets: for (attempt_index, target) in inference_targets.iter().enumerate() {
+    for (attempt_index, target) in inference_targets.iter().enumerate() {
         if let Some(reason) =
             crate::inference_router::target_ineligibility_reason(target, capability_required)
         {
@@ -1654,111 +1601,73 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                     .then(|| tool_observation_hydration_port.clone()),
             );
 
-        let mut same_target_retries = 0u8;
-        loop {
-            let initial_worker_scratch =
-                scratch_seed_for_tool_loop(&session_scratch_seed, last_tool_scratch.as_ref());
-            let mut completion_gate = target_completion_gate_config.bind(
-                &mut orchestration_state,
-                &turn_budget,
-                &mut last_tool_scratch,
-                loop_max_rounds,
-                host_tool_round_budget_ceiling(&turn_loop_settings, loop_max_rounds),
-                initial_worker_scratch,
-                active_turn_checkpoint_sink.clone(),
-                pending_active_turn_resume.take(),
-            );
-
-            let attempt_stream = stream_bridge.attempt();
-            let target_prior_messages = crate::media_vision::prior_messages_for_target(
-                prior_messages.clone(),
-                &target.provider,
-                &target.model,
-            );
-            let mut target_request = request.clone();
-            target_request.context.model_hint = Some(target.model.clone());
-            let attempt_result = attempt_pipeline
-                .execute_with_stream_prior_messages_max_rounds(
-                    target_request,
-                    target_prior_messages,
-                    Some(attempt_stream.sender()),
-                    loop_max_rounds,
-                    Some(&mut completion_gate),
-                    Some(current_turn_user_message.clone()),
-                )
-                .await;
-            let attempt_report = attempt_stream.finish().await;
-            let attempt_result = fail_on_stream_overflow(attempt_result, attempt_report);
-            let attempt_emitted = attempt_report.emitted;
-            visible_output_emitted |= attempt_emitted;
-
-            match attempt_result {
-                Ok(response) => {
+        let mut target_request = request.clone();
+        target_request.context.model_hint = Some(target.model.clone());
+        use medousa_runtime::turn_orchestration::{
+            TargetAttempt, TargetAttemptOutcome, TargetFailurePolicy,
+        };
+        let outcome = stream_bridge
+            .run_target(
+                TargetAttempt {
+                    pipeline: &attempt_pipeline,
+                    request: target_request,
+                    prior_messages: crate::media_vision::prior_messages_for_target(
+                        prior_messages.clone(),
+                        &target.provider,
+                        &target.model,
+                    ),
+                    current_user_message: current_turn_user_message.clone(),
+                    gate: &target_completion_gate_config,
+                    orchestration: &mut orchestration_state,
+                    budget: &turn_budget,
+                    session_scratch: &session_scratch_seed,
+                    scratch: &mut last_tool_scratch,
+                    max_rounds: loop_max_rounds,
+                    round_ceiling: host_tool_round_budget_ceiling(
+                        &turn_loop_settings,
+                        loop_max_rounds,
+                    ),
+                    checkpoint: active_turn_checkpoint_sink.clone(),
+                    resume: &mut pending_active_turn_resume,
+                    require_safe_resume: is_coder_turn,
+                    last_error: &mut inference_last_err,
+                    visible_output: &mut visible_output_emitted,
+                },
+                |error| {
+                    let failure = crate::turn_failure::TurnFailure::from_debug(error);
+                    TargetFailurePolicy {
+                        category: failure.category_label().to_string(),
+                        retry_same_target: crate::inference_router::should_retry_same_target(
+                            failure.category,
+                        ),
+                        advance_fallback: crate::inference_router::should_advance_fallback(
+                            failure.category,
+                        ),
+                        debug_message: failure.debug_message,
+                    }
+                },
+                |reason| {
+                    crate::inference_router::telemetry_line(
+                        inference_profile_kind,
+                        attempt_index,
+                        inference_target_total,
+                        target,
+                        reason,
+                    )
+                },
+                &sink,
+            )
+            .await;
+        match outcome {
+            TargetAttemptOutcome::Complete(result) => {
+                if result.is_ok() {
                     sink.model_receipt(turn_id, target.provider.clone(), target.model.clone())
                         .await;
-                    first_attempt = Some(Ok(response));
-                    break 'inference_targets;
                 }
-                Err(err) => {
-                    let failure = crate::turn_failure::TurnFailure::from_debug(&err.to_string());
-                    inference_last_err = failure.debug_message.clone();
-                    if attempt_emitted {
-                        sink.notice(
-                            "◈ retry_policy retry_count=0 retry_reason=visible_output".to_string(),
-                        )
-                        .await;
-                        first_attempt = Some(Err(err));
-                        break 'inference_targets;
-                    }
-                    // Without a safe-boundary checkpoint, a fresh Coder retry
-                    // could replay a tool effect whose result never reached the
-                    // provider transcript. Stop and recover from Forge/activity
-                    // evidence on the next turn instead.
-                    if is_coder_turn && active_turn_checkpoint_sink.is_none() {
-                        first_attempt = Some(Err(err));
-                        break 'inference_targets;
-                    }
-                    if let Some(checkpoint) = active_turn_checkpoint_sink.as_ref() {
-                        match checkpoint.latest_safe_resume() {
-                            Ok(resume) => pending_active_turn_resume = resume,
-                            Err(recovery_err) => {
-                                first_attempt = Some(Err(
-                                    stasis::domain::errors::StasisError::PortFailure(recovery_err),
-                                ));
-                                break 'inference_targets;
-                            }
-                        }
-                    }
-                    if crate::inference_router::should_retry_same_target(failure.category)
-                        && same_target_retries < 1
-                    {
-                        same_target_retries += 1;
-                        sink.notice(crate::inference_router::telemetry_line(
-                            inference_profile_kind,
-                            attempt_index,
-                            inference_target_total,
-                            target,
-                            &format!("retry_{}", failure.category_label()),
-                        ))
-                        .await;
-                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        continue;
-                    }
-                    if crate::inference_router::should_advance_fallback(failure.category) {
-                        sink.notice(crate::inference_router::telemetry_line(
-                            inference_profile_kind,
-                            attempt_index,
-                            inference_target_total,
-                            target,
-                            failure.category_label(),
-                        ))
-                        .await;
-                        break;
-                    }
-                    first_attempt = Some(Err(err));
-                    break 'inference_targets;
-                }
+                first_attempt = Some(result);
+                break;
             }
+            TargetAttemptOutcome::NextTarget => continue,
         }
     }
 
@@ -1918,7 +1827,6 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 {
                     orchestration_state.final_mode = "tool_loop_with_continuation".to_string();
 
-                    let continuation_stream = stream_bridge.attempt();
                     let continuation_result = {
                         let continuation_max_rounds = activation
                             .max_tool_rounds
@@ -1941,21 +1849,18 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                             None,
                             None,
                         );
-                        pipeline
-                            .execute_with_stream_prior_messages_max_rounds(
+                        stream_bridge
+                            .tool_attempt(
+                                &pipeline,
                                 continuation_request,
                                 continuation_prior_messages,
-                                Some(continuation_stream.sender()),
                                 continuation_max_rounds,
                                 Some(&mut continuation_gate),
                                 None,
                             )
                             .await
+                            .0
                     };
-                    let continuation_result = fail_on_stream_overflow(
-                        continuation_result,
-                        continuation_stream.finish().await,
-                    );
 
                     match continuation_result {
                         Ok(continuation_response) => {
@@ -2047,8 +1952,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                     }
                     orchestration_state.final_mode = "tool_loop_retry".to_string();
 
-                    let retry_stream = stream_bridge.attempt();
-                    let retry_result = {
+                    let (retry_result, retry_report) = {
                         let initial_worker_scratch = scratch_seed_for_tool_loop(
                             &session_scratch_seed,
                             last_tool_scratch.as_ref(),
@@ -2063,23 +1967,21 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                             None,
                             None,
                         );
-                        pipeline
-                            .execute_with_stream_prior_messages_max_rounds(
+                        stream_bridge
+                            .tool_attempt(
+                                &pipeline,
                                 request.clone(),
                                 crate::media_vision::prior_messages_for_target(
                                     prior_messages.clone(),
                                     &provider,
                                     &model,
                                 ),
-                                Some(retry_stream.sender()),
                                 retry_rounds,
                                 Some(&mut retry_gate),
                                 None,
                             )
                             .await
                     };
-                    let retry_report = retry_stream.finish().await;
-                    let retry_result = fail_on_stream_overflow(retry_result, retry_report);
                     let retry_emitted = retry_report.emitted;
 
                     match retry_result {
@@ -2246,281 +2148,6 @@ mod system_one_engine_tests {
             classify_turn_intent_with_engine(&engine, "use a tool", "")
                 .await
                 .is_none()
-        );
-    }
-}
-
-#[cfg(test)]
-mod stream_bridge_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use async_trait::async_trait;
-    use medousa_engine::receipt::ArtifactReceiptMeta;
-
-    use super::*;
-    use crate::agent_runtime::stream_sink::AgentStreamSink;
-
-    struct OrderedSink {
-        events: Mutex<Vec<String>>,
-        first_gate: Option<Arc<tokio::sync::Semaphore>>,
-        first_blocked: AtomicBool,
-    }
-
-    impl Default for OrderedSink {
-        fn default() -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-                first_gate: None,
-                first_blocked: AtomicBool::new(false),
-            }
-        }
-    }
-
-    impl OrderedSink {
-        fn push(&self, event: String) {
-            self.events.lock().expect("events lock").push(event);
-        }
-
-        fn blocked_on_first(gate: Arc<tokio::sync::Semaphore>) -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-                first_gate: Some(gate),
-                first_blocked: AtomicBool::new(false),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl AgentStreamSink for OrderedSink {
-        async fn content_chunk(&self, _turn_id: u64, delta: String) {
-            if !self.first_blocked.swap(true, Ordering::Relaxed)
-                && let Some(gate) = &self.first_gate
-            {
-                let _permit = gate.acquire().await.expect("test gate open");
-            }
-            tokio::task::yield_now().await;
-            self.push(delta);
-        }
-
-        async fn reasoning_chunk(&self, _turn_id: u64, _delta: String) {}
-
-        async fn agent_response(&self, _turn_id: u64, text: String, _tool_names: Vec<String>) {
-            self.push(text);
-        }
-
-        async fn agent_error(&self, _turn_id: u64, _message: String) {}
-
-        async fn notice(&self, _message: String) {}
-
-        async fn tool_invoked(&self, _tool_name: String, _input_summary: String) {}
-
-        async fn tool_payload(
-            &self,
-            _tool_name: String,
-            _tool_input: Value,
-            _tool_output: Value,
-            _input_receipt: Option<ArtifactReceiptMeta>,
-            _output_receipt: Option<ArtifactReceiptMeta>,
-        ) {
-        }
-    }
-
-    #[tokio::test]
-    async fn drain_orders_all_streamed_deltas_before_terminal_delivery() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete.clone();
-        let mut bridge = TurnStreamBridge::new(sink, 7);
-        let attempt = bridge.attempt();
-
-        attempt
-            .sender()
-            .send(StreamDelta::Content("first".to_string()))
-            .await
-            .expect("first delta");
-        attempt
-            .sender()
-            .send(StreamDelta::Content("second".to_string()))
-            .await
-            .expect("second delta");
-        let report = attempt.finish().await;
-        assert_eq!(
-            report,
-            AttemptStreamReport {
-                emitted: true,
-                overflowed: false,
-            }
-        );
-        bridge.drain().await;
-        concrete
-            .agent_response(7, "terminal".to_string(), Vec::new())
-            .await;
-
-        assert_eq!(
-            *concrete.events.lock().expect("events lock"),
-            vec!["first", "second", "terminal"]
-        );
-    }
-
-    #[tokio::test]
-    async fn attempt_bridge_reports_visible_output_before_retry_decision() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete.clone();
-        let mut bridge = TurnStreamBridge::new(sink, 8);
-        let attempt = bridge.attempt();
-
-        attempt
-            .sender()
-            .send(StreamDelta::Content("visible".to_string()))
-            .await
-            .expect("attempt delta");
-
-        assert_eq!(
-            attempt.finish().await,
-            AttemptStreamReport {
-                emitted: true,
-                overflowed: false,
-            }
-        );
-        bridge.drain().await;
-        assert_eq!(
-            *concrete.events.lock().expect("events lock"),
-            vec!["visible"]
-        );
-    }
-
-    #[tokio::test]
-    async fn attempt_bridge_allows_pre_output_failure_routing() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete;
-        let mut bridge = TurnStreamBridge::new(sink, 9);
-        let attempt = bridge.attempt();
-
-        assert_eq!(attempt.finish().await, AttemptStreamReport::default());
-        bridge.drain().await;
-    }
-
-    #[tokio::test]
-    async fn oversized_provider_delta_fails_attempt_without_entering_turn_queue() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete.clone();
-        let mut bridge = TurnStreamBridge::new(sink, 10);
-        let attempt = bridge.attempt();
-        attempt
-            .sender()
-            .send(StreamDelta::Content(
-                "x".repeat(STREAM_BRIDGE_BYTE_CAPACITY + 1),
-            ))
-            .await
-            .expect("provider delta");
-
-        let report = attempt.finish().await;
-        assert_eq!(
-            report,
-            AttemptStreamReport {
-                emitted: true,
-                overflowed: true,
-            }
-        );
-        assert!(fail_on_stream_overflow(Ok(()), report).is_err());
-        bridge.drain().await;
-        assert!(concrete.events.lock().expect("events lock").is_empty());
-    }
-
-    #[tokio::test]
-    async fn saturated_provider_queue_backpressures_without_growing_or_dropping() {
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let concrete = Arc::new(OrderedSink::blocked_on_first(Arc::clone(&gate)));
-        let sink: SharedAgentStreamSink = concrete;
-        let mut bridge = TurnStreamBridge::new(sink, 11);
-        let attempt = bridge.attempt();
-        let sender = attempt.sender().clone();
-        let mut producer = tokio::spawn(async move {
-            for _ in 0..(STREAM_BRIDGE_MESSAGE_CAPACITY + 8) {
-                sender
-                    .send(StreamDelta::Content("x".to_string()))
-                    .await
-                    .expect("provider delta");
-            }
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut producer)
-                .await
-                .is_err(),
-            "a stalled sink must propagate backpressure to the provider"
-        );
-        gate.add_permits(1);
-        producer.await.unwrap();
-        let report = attempt.finish().await;
-        assert!(report.emitted);
-        assert!(!report.overflowed);
-        bridge.drain().await;
-    }
-
-    #[tokio::test]
-    async fn dropped_stream_bridge_aborts_pump_with_live_sender_clone() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete;
-        let bridge = TurnStreamBridge::new(sink, 10);
-        let retained_sender = bridge.retained_sender();
-        let pump = bridge.pump_abort_handle();
-
-        drop(bridge);
-        for _ in 0..10 {
-            if pump.is_finished() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        assert!(pump.is_finished());
-        drop(retained_sender);
-    }
-
-    #[tokio::test]
-    async fn dropped_attempt_bridge_aborts_pump_with_live_sender_clone() {
-        let concrete = Arc::new(OrderedSink::default());
-        let sink: SharedAgentStreamSink = concrete;
-        let bridge = TurnStreamBridge::new(sink, 11);
-        let attempt = bridge.attempt();
-        let retained_sender = attempt.sender().clone();
-        let pump = attempt.pump_abort_handle();
-
-        drop(attempt);
-        for _ in 0..10 {
-            if pump.is_finished() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        assert!(pump.is_finished());
-        drop(retained_sender);
-    }
-
-    #[test]
-    fn typed_tool_budget_exhaustion_is_never_a_runtime_retry() {
-        assert_eq!(
-            retryable_runtime_reason(
-                super::super::coder_turn_checkpoint::TOOL_ROUND_BUDGET_EXHAUSTED_REASON,
-            ),
-            None
-        );
-        assert_eq!(
-            retryable_runtime_reason("tool loop exceeded max rounds (30) without final response"),
-            None
-        );
-        assert_eq!(
-            retryable_runtime_reason("transport temporarily unavailable"),
-            Some("transient_runtime")
-        );
-        assert_eq!(
-            legacy_retryable_runtime_reason("transport temporarily unavailable", true),
-            None
-        );
-        assert_eq!(
-            legacy_retryable_runtime_reason("transport temporarily unavailable", false),
-            Some("transient_runtime")
         );
     }
 }

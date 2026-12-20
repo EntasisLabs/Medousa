@@ -12,7 +12,6 @@ use stasis::application::orchestration::prompt_pipeline::PromptExecutionContext;
 use stasis::application::orchestration::tool_loop_pipeline::ToolLoopExecutionRequest;
 use tokio::sync::RwLock;
 
-use crate::agent_runtime::provider_stream::{ProviderStreamBridge, fail_on_stream_overflow};
 use crate::agent_runtime::settings::runtime_settings_for_interactive_turn;
 use crate::agent_runtime::stream_sink::SharedAgentStreamSink;
 use crate::agent_runtime::turn_completion::ToolLoopCompletionGate;
@@ -28,6 +27,7 @@ use crate::runtime::settings::RuntimeSettings;
 use crate::stage_routing::StageRoutingMatrix;
 use crate::tools::TuiRuntime;
 use crate::turn_continuation::TurnContinuationScope;
+use medousa_runtime::turn_orchestration::TurnOrchestration;
 use stasis::application::orchestration::tool_registry::ToolRegistry;
 use stasis::domain::runtime::placement::WorkerCapabilities;
 
@@ -1968,21 +1968,17 @@ async fn run_worker_turn_inner(
         return;
     }
 
-    let mut chunk_bridge = ProviderStreamBridge::new(sink.clone(), stream_turn_id);
-    let chunk_stream = chunk_bridge.attempt();
-
-    let result = worker_pipeline
-        .execute_with_stream_prior_messages_max_rounds(
+    let mut chunk_bridge = TurnOrchestration::new(sink.clone(), stream_turn_id);
+    let (result, _) = chunk_bridge
+        .tool_attempt(
+            &worker_pipeline,
             request,
             Vec::new(),
-            Some(chunk_stream.sender()),
             worker_max_rounds,
             Some(&mut completion_gate),
             None,
         )
         .await;
-
-    let result = fail_on_stream_overflow(result, chunk_stream.finish().await);
     chunk_bridge.drain().await;
 
     release_worker_coder(prepared_coder).await;

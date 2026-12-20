@@ -8,7 +8,7 @@ Baseline `482b359fdf51c19536b31b998baf427b92109491` is the local dependencies-up
 
 | Area | Current implementation | Ownership / extraction boundary |
 |---|---|---|
-| Agent loop/model | `crates/medousa-runtime/src/{tool_loop,ports,credentialed_ai,windowed_client,loop_state,turn_control}.rs` | Portable engine, provider ports; daemon prompt assembly/streaming in `src/agent_runtime/{prompt_prep,turn_orchestrator,provider_stream,turn_services}.rs` remains adapter |
+| Agent loop/model | `crates/medousa-runtime/src/{tool_loop,ports,credentialed_ai,windowed_client,loop_state,turn_control,turn_orchestration,provider_stream}.rs` | Portable prepared-turn execution, bounded streaming and per-target retry; daemon prompt assembly, routing and delivery remain adapters in `src/agent_runtime/{prompt_prep,turn_orchestrator,turn_services,turn_worker}.rs` |
 | Jobs/backend | `src/runtime/{platform,stasis_wire,stasis_surreal_schema}.rs`, `runtime_composition_ext.rs`, `runtime_job_spec.rs` | Stasis execution, storage, scheduling, retries, fencing; host selects backend; this slice delegates eight dispatch methods and worker pass to RuntimeSdk, four handler registrations use SDK |
 | Governed admission | `crates/medousa-admission`, `src/daemon/{jobs,continuations}.rs`, `assistant_assignments.rs`, `runtime_stop.rs`, `workflow.rs` | Stasis atomic submission replaces check/insert race; retain event reservation, trusted provenance comparison, ownership and approvals, workflow semantics, host lifecycle |
 | Tools | `src/typed_tools/{catalog,contract,stasis_adapter}.rs`, `tool_registration_groups.rs`, `crates/medousa-tool-macros` | Stasis registry/execution; retain stable Medousa IDs, normalized model schemas, policy and tool exposure. Dynamic names now checked against explicit governed IDs. No authority inferred from registration |
@@ -131,3 +131,26 @@ Final targeted results (current pin):
 - `cargo test --locked -j 2 -p medousa --lib delegation::async_spawn_tests -- --test-threads=1`: 7 passed. The old fixture attempted to save into an empty store; the corrected fixture admits a job before restoring its checkpoint, preserving a valid local incarnation/version. SQLite delegation remains unsupported by product policy.
 - On that final daemon test binary, with `--test-threads=1`: `artifact_maintenance_job::compatibility_tests` 4; `runtime_tools::tests` 11; `daemon::router::tests` 16; `peer_scope::tests` 20; `daemon::request_boundary::tests` 9; `runtime::stasis_surreal_schema::tests` 1; `recurring_handlers::tests` 3; `workspace::actions::tests` 3. All passed (74 daemon tests including delegation, 251 total including portable tests).
 - macOS linker compact-unwind warning remains. Full workspace CI and live daemon deployment were not run. Historical strict Clippy blocker remains outside this change.
+
+
+### Slice 2 — portable prepared-turn execution (baseline 8c820683)
+
+`TurnOrchestration` owns the existing bounded provider stream bridge, the prompt-only execution boundary, tool attempts and per-target retry/replay fencing. The daemon foreground path calls `run_target`; continuation and recovery attempts and worker execution call `tool_attempt`. All use the existing Stasis pipeline and Medousa tool loop, not a separate headless loop. The bridge retains the ingress/turn/global byte limits and terminal drain fence. Retry classification and route notices are injected; checkpoint reads remain behind `ActiveTurnCheckpointSink`.
+
+Ownership after extraction:
+
+- `prompt_prep`: host prompt assembly, memory/context selection and session transcript preparation.
+- `turn_services`: host activation, model routing, credentials, exposed tool registry and host policy composition.
+- `turn_orchestrator`: host route selection and target construction, continuation/recovery policy and prompt preparation, durable checkpoint/session routing, final delivery. Shared attempt execution and same-target retry are portable.
+- `provider_stream`: portable bounded streaming and attempt report; the sink implementation still belongs to the host.
+- `turn_worker`: host job lifecycle, admission, governance and worker routing; prepared tool execution uses the shared stream/attempt path.
+- Runtime ports, budget, completion FSM, windowing and tool loop remain the portable execution core. No new registry, scheduler, facade or capability source was introduced.
+
+Verification on the shared target, with `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` and `--locked -j 2`:
+
+- `cargo check --locked -j 2 -p medousa-runtime -p medousa --tests`: passed after extraction.
+- `cargo test --locked -j 2 -p medousa-runtime --lib`: 184 passed. Existing streaming golden harness now uses the same `tool_attempt` as production; added scripted multi-round unexposed tool recovery and pre-provider cancellation, and moved bounded-stream regressions and typed retry tests.
+- `cargo test --locked -j 2 -p medousa --lib agent_runtime:: -- --test-threads=1`: 391 passed, 1924 filtered. Includes new production completion/presentation/terminal delivery adapter test with shared streaming attempt. Initial adapter fixture lacked a registered tool; corrected and reran. macOS linker warned about compact unwind table size.
+- `cargo tree --locked -p medousa-runtime --no-default-features -e normal --prefix none` and `cargo tree --locked -p medousa-runtime -i rusqlite`: unchanged dependency manifest and exact Stasis pin `c84276a5e8cec30e632547f1f32a1f31b343c69d`; no new daemon/Forge/transport/storage dependencies. Existing Stasis `locus` feature still pulls `locus-sqlite-adapter -> rusqlite`; removing this baseline dependency requires a separate validated feature audit.
+
+Remaining gates: the offline and adapter tests exercise shared attempts but not the entire routed `run_target` retry/fallback sequence with injected checkpoint failures; full byte-for-byte parity across host continuation/recovery, in-flight cancellation and terminal failures is not established by these tests alone. The daemon still composes the outer route/continuation/recovery sequence; further extraction of policy-independent sequencing is needed before treating the full prepared-turn orchestration as a single headless entry point. No live provider, deployment or Shashi execution was attempted.
