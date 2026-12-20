@@ -151,4 +151,27 @@ Verification on shared target with `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=
 - `cargo test --locked -j 2 -p medousa --lib agent_runtime:: -- --test-threads=1`: **391 passed**, 1924 filtered (29.85s). The production completion adapter fixture runs the routed entry with both actual daemon ports and an in-memory model-completion port and compares the recorded event vector exactly; terminal drain assertions remain. macOS linker warned about compact unwind table size.
 - `cargo tree --locked -p medousa-runtime --no-default-features -e normal --prefix none` and `cargo tree --locked -p medousa-runtime -i rusqlite`: no manifest/lock changes, exact Stasis pin `c84276a5e8cec30e632547f1f32a1f31b343c69d`. Existing Stasis `locus` feature pulls `locus-sqlite-adapter -> rusqlite`; not newly introduced and no unrelated feature refactor attempted.
 
-Remaining evidence limits: the direct daemon/headless comparison covers the recorded successful streaming/terminal fixture, not every wire event or the complete failure/continuation/session matrix against actual durable daemon adapters. The injected checkpoint tests establish in-turn replay fencing, not process-crash durability. Prompt-only activation and delegated-worker scheduling are still host-composed around the shared attempt primitives. Do not interpret these tests as full byte-for-byte production parity across every recovery path. No live service, deployment, upstream changes, facade or Shashi execution attempted.
+### Slice 2 bounded adapter comparison follow-up
+
+`turn_completion::shared_turn_tests` now compares six scenarios through the same routed runtime entry. The daemon branch uses the production `DaemonToolRunEventPort`, `DaemonModelResponseEventPort`, `DaemonTurnPresentationPort`, `TurnExecutionContext::receive` and successful terminal delivery adapter. Its session receipt is opened and settled through `NativeSessionWait` and the production wait-store adapter backed by a disposable Stasis in-memory runtime. The headless branch implements the runtime event ports independently and has a one-use in-memory session receipt, with no daemon context. The scripted provider, registry, route classification/selection, continuation request and publication callback are intentionally fixture inputs to both runs.
+
+| Case | Expected dispatches (primary / fallback / continuation) | Allowed probe invocations | Terminal |
+|---|---:|---:|---|
+| Streaming | 1 / 0 / 0 | 0 | direct prose `answer` |
+| Retry then fallback | 2 / 1 / 0 | 0 | `fallback` |
+| All routes exhausted | 2 / 0 / 0 | 0 | transport error |
+| Continuation | 1 / 0 / 1 | 0 | `synthesis`, two finish receipts |
+| In-flight cancellation | 1 / 0 / 0 | 0 | cancellation error, no fallback |
+| Unregistered tool denial/recovery | 3 / 0 / 0 | 1 | `done`, denied receipt followed by allowed probe and finish |
+
+The comparison records the ordered route notices, session pending/completed transitions and receive results, dispatch/session-result presence, streamed content and reasoning, model fences including text, model receipts, tool start/finish with round/name/status/input/output and correlated run IDs, publication, terminal outcome/reason/invocation count, delivered text/tool names or error, dispatch counts and serialized runtime orchestration state. Generated tool run IDs are mapped to first-start ordinals and checked for uniqueness and finish correlation; no event sorting or timing-based filtering. The event projection is semantic rather than raw wire: daemon-specific input/output summaries, artifact receipt metadata, ledger, scratch persistence and outer failure formatting are not compared. Explicit assertions additionally guard terminal drain, single delivery, single consumption of the session receipt, route order, continuation publication order, denial recovery and no dispatch after cancellation. Retry and fallback use fresh attempts: the consumed session event is not re-injected into the new attempt's prompt, consistent with the pre-extraction attempt inputs; this is not a claim of cross-attempt session transcript replay.
+
+Checkpoint boundary: the production `CoderTurnCheckpointController` requires an admitted Forge lease, entry context, and bound Coder registry; attaching it to this generic foreground adapter fixture would conflate the Coder execution environment with headless execution. The comparison therefore runs without a checkpoint. Existing runtime routed fixtures separately verify safe checkpoint read/write failure, resume and completed-tool replay fencing; the daemon regression suite includes production checkpoint-store persistence/recovery tests. No process-crash durability, live provider, complete session transcript persistence, full authorization matrix, or exhaustive wire parity is claimed. Denial here is the shared registry's unregistered-tool recoverable error, not a synthetic simulation of every daemon governance denial. Prompt-only activation and delegated-worker scheduling remain host-composed; no architectural expansion, SDK facade, Shashi, deployment or upstream changes.
+
+Final follow-up verification (same shared target and build flags above):
+
+- `cargo test --locked -j 2 -p medousa-runtime --lib`: **191 passed**, 0 failed (1.04s).
+- `cargo test --locked -j 2 -p medousa --lib agent_runtime:: -- --test-threads=1`: **396 passed**, 0 failed, 1924 filtered (34.59s), including all six adapter comparisons and existing production checkpoint regression tests. Existing macOS compact-unwind linker warning only.
+- `git diff --check`: clean. No manifests or lockfile changed. Approximately 7.0 GiB free after verification.
+
+No production regression requiring an architectural change was found by these comparisons.
