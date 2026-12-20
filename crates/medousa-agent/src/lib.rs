@@ -35,9 +35,11 @@ pub use genai::{
 };
 #[cfg(feature = "provider")]
 pub use medousa_runtime::credentialed_ai;
+pub use medousa_tools as tool_collections;
+pub use stasis::application::orchestration::tool_context::{ToolCancellation, ToolContext};
 pub use stasis::application::orchestration::{
     tool_loop_pipeline::ToolInvocation,
-    tool_registry::{InMemoryToolRegistry, StasisTool, ToolRegistry, ToolSet},
+    tool_registry::{InMemoryToolRegistry, StasisTool, ToolBundle, ToolRegistry, ToolSet},
     tools,
 };
 pub use stasis::domain::errors::{Result as ModelResult, StasisError};
@@ -187,9 +189,12 @@ struct Config {
     limits: Limits,
     system: Option<String>,
 }
+type BundleRegistration = Box<dyn FnOnce(&InMemoryToolRegistry) -> ModelResult<()> + Send>;
+
 pub struct AgentBuilder {
     model: Option<Arc<dyn Model>>,
     tools: Vec<Arc<dyn StasisTool>>,
+    bundles: Vec<BundleRegistration>,
     storage: Arc<dyn SessionStorage>,
     hooks: Arc<dyn Lifecycle>,
     limits: Limits,
@@ -200,6 +205,7 @@ impl Agent {
         AgentBuilder {
             model: None,
             tools: vec![],
+            bundles: vec![],
             storage: Arc::new(InMemoryStorage::default()),
             hooks: Arc::new(NoHooks),
             limits: Limits::default(),
@@ -237,6 +243,12 @@ impl AgentBuilder {
     }
     pub fn expose_shared_tool(mut self, tool: Arc<dyn StasisTool>) -> Self {
         self.tools.push(tool);
+        self
+    }
+    /// Grant every tool in a trusted native Stasis bundle.
+    pub fn expose_tools(mut self, bundle: impl ToolBundle + Send + 'static) -> Self {
+        self.bundles
+            .push(Box::new(move |registry| bundle.register_into(registry)));
         self
     }
     pub fn storage(mut self, storage: Arc<dyn SessionStorage>) -> Self {
@@ -284,6 +296,26 @@ impl AgentBuilder {
             registry
                 .register_arc(tool)
                 .map_err(|e| Error::Configuration(e.to_string()))?;
+        }
+        for bundle in self.bundles {
+            bundle(&registry).map_err(|e| Error::Configuration(e.to_string()))?;
+        }
+        for metadata in registry
+            .list_metadata()
+            .map_err(|e| Error::Configuration(e.to_string()))?
+        {
+            if metadata.name.is_empty()
+                || metadata.name.starts_with("cognition_")
+                || metadata.advertised_name.starts_with("cognition_")
+                || !metadata
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(Error::Configuration(
+                    "reserved or invalid bundle tool name".into(),
+                ));
+            }
         }
         Ok(Agent(Arc::new(Config {
             model: self

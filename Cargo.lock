@@ -6802,6 +6802,7 @@ dependencies = [
  "medousa-session",
  "medousa-store",
  "medousa-tool-macros",
+ "medousa-tools",
  "medousa-types",
  "medousa-work",
  "medousa-world",
@@ -6905,6 +6906,7 @@ dependencies = [
  "genai",
  "medousa-engine",
  "medousa-runtime",
+ "medousa-tools",
  "serde_json",
  "stasis-rs",
  "thiserror 2.0.21",
@@ -7496,6 +7498,20 @@ dependencies = [
  "serde_json",
  "syn 2.0.117",
  "trybuild",
+]
+
+[[package]]
+name = "medousa-tools"
+version = "0.12.0"
+dependencies = [
+ "medousa-runtime",
+ "medousa-store",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "stasis-rs",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
