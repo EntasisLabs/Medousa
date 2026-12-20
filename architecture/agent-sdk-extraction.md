@@ -270,6 +270,57 @@ Verification (shared `CARGO_TARGET_DIR=/Users/theelevators/medousa/Medousa/targe
 - `cargo tree --manifest-path crates/medousa-agent/tests/external/Cargo.toml --locked --offline -e normal --prefix none` and same command with `--features provider`: evidence above; opt-in execution not tested.
 - `cargo test --locked --offline -j 2 -p medousa --lib agent_runtime:: -- --test-threads=1`: attempted; shared target had to rebuild daemon dependencies, interrupted while compiling medousa at ~2 GiB free to avoid exhausting disk. No daemon regression count for Slice 3; previous Slice 2 counts are not current verification. Final free space ~1.9 GiB. No unrelated cache deletion.
 
-Remaining acceptance gaps: full daemon regression run, HTTP-free chat-contract
-migration, additional adversarial model/tool cancellation and storage failure
-coverage. No publication, deployment, upstream change or daemon convergence.
+### Slice 3 owner-review follow-up (baseline 5b5022d9)
+
+The external fixture now includes five additional adversarial public-API tests.
+Cancellation, deadline and stream drop each wait for actual entry into a pending
+first tool in a two-call batch; the owned drop guard must fire exactly once,
+no second tool or follow-up model may dispatch, and seeded history must remain
+unchanged with no commit attempt. Busy overlap invokes no hooks; the same
+session must subsequently complete and commit successfully. Injected atomic
+store load/commit failures and start/pre-commit hook rejection check exact
+error propagation, call counts, preservation of existing history, finish-hook
+outcomes and reuse. A one-slot stream queue overflows before tool dispatch,
+retains the accepted event, delivers exactly one terminal Overflow and permits
+reuse without committing the failed turn. Existing natural completion after
+tools, ordered deltas, model cancellation and overflow tests remain green.
+No production issue was reproduced; no engine changes were needed.
+
+Final verification using the same shared target, offline/locked flags and
+profiles described above (code/test commit `d7da5ac76`):
+
+- External fixture: **11 passed**, 0 failed (including all five new tests).
+- `medousa-agent --doc`: **1 passed**, 0 failed.
+- `medousa-runtime --lib --test stasis_execution`: **191 + 3 passed**, 0 failed.
+- Daemon `agent_runtime::`: **396 passed**, 0 failed, 0 ignored, 1924 filtered.
+  The exact Cargo command above compiled and linked the test executable;
+  a 512 MiB disk guard interrupted Cargo after the linker warning, before its
+  success receipt. The freshly generated Mach-O arm64 executable
+  `$CARGO_TARGET_DIR/debug/build/medousa/3de089fc142fe99e/out/medousa-3de089fc142fe99e`
+  passed `codesign --verify --verbose=2`, listed 396 tests with `--list
+  agent_runtime::`, then ran `agent_runtime:: --test-threads=1` directly
+  with exit 0. This is a completed test regression, not a successful Cargo
+  wrapper invocation; no stale binary or baseline test count was substituted.
+- `cargo check --manifest-path crates/medousa-agent/tests/external/Cargo.toml
+  --locked --offline -j 2 --features provider --tests`: passed, no credentials
+  or provider calls. This is an opt-in compilation check, not provider execution.
+
+Disk accounting: initial available space was 1.7–1.9 GiB. The shared target
+uses Cargo's per-crate build layout; a separate existing daemon cache was
+inspected read-only. A comparable daemon output occupied 1,493,192 KiB including
+objects; with a 512 MiB guard reserve, the planned minimum was 2,065,899,520
+bytes free. After confirming no relevant build/test process was active, only
+three SDK undertaking test units (external, runtime unit and Stasis integration,
+99,192 KiB total) were removed from the shared target after successful tests.
+The daemon build reached a transient low of 451,313,664 bytes while linking;
+free space recovered to ~996 MiB after the guard stopped Cargo. After the daemon
+regression, 403,412 KiB of this attempt's disposable `.rcgu.o` intermediates
+were removed; the verified test executable was retained. Provider check finished
+with ~1.2 GiB available. No unrelated caches, worktrees, user files or daemon
+runtime outputs were removed. The build guard explains why the Cargo wrapper
+did not finish; it is not a remaining test failure.
+
+The owner-review scope does not require an HTTP-free transitive graph. The exact
+Stasis pin and honest coupling description above remain unchanged; migration
+is future work, not a blocker for this acceptance. No mandatory cloud service,
+publication, deployment, upstream change or daemon convergence.
