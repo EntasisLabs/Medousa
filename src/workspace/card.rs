@@ -389,7 +389,16 @@ pub fn project_job(
     let (column, status_label, wrapping_up_reasons, terminal) =
         column_for_job(job, include_terminal, hide_ttl)?;
 
-    let payload = parse_payload(&job.payload_ref);
+    let payload = if job.job_type == crate::artifact_maintenance_job::ARTIFACT_MAINTENANCE_JOB_TYPE
+    {
+        stasis::prelude::project_job_payload(&job.payload_ref)
+            .ok()
+            .filter(|(version, _)| matches!(version, None | Some(1)))
+            .map(|(_, payload)| payload)
+            .unwrap_or(Value::Null)
+    } else {
+        parse_payload(&job.payload_ref)
+    };
     let title = title_for_job(job, &payload);
     let created = job.scheduled_at;
     let updated = job

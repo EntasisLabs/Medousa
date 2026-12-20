@@ -93,10 +93,10 @@ fn legacy_job(id: &str) -> NewJob {
 }
 
 #[tokio::test]
-async fn raw_and_versioned_consumers_cannot_share_the_persisted_name() {
+async fn raw_and_versioned_consumers_share_the_persisted_name_explicitly() {
     let runtime = StasisRuntime::in_memory().await.unwrap();
-    runtime.register_handler(RawEcho).unwrap();
-    assert!(runtime.register_consumer(Consumer).is_err());
+    runtime.register_legacy_handler(RawEcho).unwrap();
+    runtime.register_consumer(Consumer).unwrap();
     runtime.enqueue(legacy_job("legacy")).await.unwrap();
     runtime.process_once("default", "worker").await.unwrap();
     assert_eq!(
@@ -109,67 +109,86 @@ async fn raw_and_versioned_consumers_cannot_share_the_persisted_name() {
         Some(r#"{"echo":"legacy"}"#)
     );
 
-    let runtime = StasisRuntime::in_memory().await.unwrap();
-    // The exact same persisted raw input, now handled by a typed-only registry.
-    runtime.enqueue(legacy_job("legacy")).await.unwrap();
-    runtime.register_consumer(Consumer).unwrap();
-    assert!(runtime.register_handler(RawEcho).is_err());
+    let typed = runtime
+        .enqueue_job(Echo("typed".into()))
+        .job_id("typed")
+        .submit()
+        .await
+        .unwrap();
     runtime.process_once("default", "worker").await.unwrap();
-    assert_eq!(
-        runtime.get_job("legacy").await.unwrap().unwrap().state,
-        JobState::DeadLetter
+    assert!(
+        matches!(typed.result().await.unwrap(), JobOutcome::Succeeded(value) if value == "typed")
     );
+    assert!(runtime.register_handler(RawEcho).is_err());
 }
 
 #[tokio::test]
-async fn native_cancellation_has_no_pending_state_predicate() {
+async fn conditional_cancellation_respects_pending_state_and_incarnation() {
+    use stasis::domain::runtime::job::CancelOutcome;
     let runtime = StasisRuntime::in_memory().await.unwrap();
-    runtime.enqueue(legacy_job("race")).await.unwrap();
-    #[allow(irrefutable_let_patterns)]
-    let RuntimeComposition::InMemory(inner) = runtime.runtime() else {
-        panic!("expected in-memory backend");
-    };
-    let store = &inner.job_store;
-    let queued = store.get("race").await.unwrap().unwrap();
-    let mut canceled = queued.clone();
-    canceled.state = JobState::Canceled;
-    assert!(store.save(canceled).await.is_err());
-    assert_eq!(
-        store.get("race").await.unwrap().unwrap().state,
-        JobState::Enqueued
-    );
-    // Simulate the worker winning the race after the product authorized a queued job.
-    let leased = store
-        .lease_due(
-            "default",
-            "worker",
-            chrono::Utc::now(),
-            60,
-            &WorkerCapabilities::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let mut running = leased;
-    running.state = JobState::Running;
-    store.save(running).await.unwrap();
-    let mut obsolete = queued.clone();
-    obsolete.state = JobState::Canceled;
-    assert!(store.save(obsolete).await.is_err());
-    assert_eq!(
-        store.get("race").await.unwrap().unwrap().state,
-        JobState::Running
-    );
-    // Even the incarnation-fenced operation permits the now-running job.
-    assert!(
-        store
-            .cancel_execution_fenced("race", &queued.job_type, None, Some(queued.incarnation))
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        store.get("race").await.unwrap().unwrap().state,
-        JobState::Canceled
-    );
+    let states = [JobState::Enqueued, JobState::Leased];
+    for id in ["queued", "race", "leased"] {
+        runtime.enqueue(legacy_job(id)).await.unwrap();
+        let observed = runtime.get_job(id).await.unwrap().unwrap();
+        assert!(matches!(
+            runtime
+                .cancel_if(id, observed.incarnation + 1, &states)
+                .await
+                .unwrap(),
+            CancelOutcome::StaleIncarnation
+        ));
+        #[allow(irrefutable_let_patterns)]
+        let RuntimeComposition::InMemory(inner) = runtime.runtime() else {
+            panic!("expected memory")
+        };
+        if id != "queued" {
+            let mut leased = inner
+                .job_store
+                .lease_due(
+                    "default",
+                    "worker",
+                    chrono::Utc::now(),
+                    60,
+                    &WorkerCapabilities::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(leased.id, id);
+            if id == "race" {
+                leased.state = JobState::Running;
+                inner.job_store.save(leased).await.unwrap();
+                assert!(matches!(
+                    runtime
+                        .cancel_if(id, observed.incarnation, &states)
+                        .await
+                        .unwrap(),
+                    CancelOutcome::DisallowedState(JobState::Running)
+                ));
+                assert_eq!(
+                    runtime.get_job(id).await.unwrap().unwrap().state,
+                    JobState::Running
+                );
+                continue;
+            }
+        }
+        assert!(matches!(
+            runtime
+                .cancel_if(id, observed.incarnation, &states)
+                .await
+                .unwrap(),
+            CancelOutcome::Committed(_)
+        ));
+        assert!(matches!(
+            runtime
+                .cancel_if(id, observed.incarnation, &states)
+                .await
+                .unwrap(),
+            CancelOutcome::AlreadyCanceled
+        ));
+        assert_eq!(
+            runtime.get_job(id).await.unwrap().unwrap().state,
+            JobState::Canceled
+        );
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
 use chrono::Utc;
 use stasis::application::runtime::runtime_factory::RuntimeComposition;
 use stasis::domain::runtime::job::JobState;
@@ -176,7 +177,7 @@ fn cancel_turn_worker(
 }
 
 async fn cancel_runtime_job(runtime: &RuntimeComposition, job_id: &str) -> bool {
-    let Some(mut job) = runtime.get_job(job_id).await.ok().flatten() else {
+    let Some(job) = runtime.get_job(job_id).await.ok().flatten() else {
         return false;
     };
 
@@ -185,9 +186,16 @@ async fn cancel_runtime_job(runtime: &RuntimeComposition, job_id: &str) -> bool 
         return false;
     }
 
-    job.state = JobState::Canceled;
-    job.finished_at = Some(Utc::now());
-    runtime.save_job(job).await.is_ok()
+    matches!(
+        stasis::prelude::RuntimeSdk::new(runtime.clone())
+            .cancel_if(
+                &job.id,
+                job.incarnation,
+                &[JobState::Enqueued, JobState::Leased]
+            )
+            .await,
+        Ok(stasis::domain::runtime::job::CancelOutcome::Committed(_))
+    )
 }
 
 pub async fn archive_card(
