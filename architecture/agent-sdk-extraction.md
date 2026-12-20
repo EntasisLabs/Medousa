@@ -324,3 +324,13 @@ The owner-review scope does not require an HTTP-free transitive graph. The exact
 Stasis pin and honest coupling description above remain unchanged; migration
 is future work, not a blocker for this acceptance. No mandatory cloud service,
 publication, deployment, upstream change or daemon convergence.
+
+Owner-requested final cleanup (after verification): removed the retained daemon
+unit `debug/build/medousa/3de089fc142fe99e` and SDK-only
+`debug/build/medousa-agent` and `debug/build/agent-external-consumer` directories
+under the shared target, after checking for active processes. These were
+710,636 KiB of disposable outputs, in addition to the 502,604 KiB previously
+removed. Available space increased from 1,271,460 to 1,983,108 KiB (~1.89 GiB).
+The source fixture, exact pin, commits, and review evidence are preserved;
+shared dependencies and unrelated caches were intentionally left intact.
+The four `/tmp/medousa-sdk03-*-review.log` files are retained as test evidence.
