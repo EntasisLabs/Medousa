@@ -7,6 +7,8 @@ description = "Embeddable Medousa agent SDK"
 
 [features]
 default = []
+# Port-only integration; host opts into its Locus backend separately.
+locus = []
 filesystem = ["medousa-tools/filesystem"]
 shell = ["medousa-tools/shell"]
 grapheme = ["medousa-tools/grapheme"]

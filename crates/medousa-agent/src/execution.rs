@@ -122,10 +122,16 @@ pub(super) async fn execute(
         used: Mutex::new((0, 0)),
     });
     let model = Arc::new(WindowedChatClient::new(meter.clone(), policy.clone()));
+    let registry: Arc<dyn ToolRegistry> = match &c.harness {
+        Some(h) => Arc::new(
+            harness::SelectedRegistry::prepare(c, h, prompt, &policy, events.clone()).await?,
+        ),
+        None => c.registry.clone(),
+    };
     let pipeline = || {
         MedousaToolLoopPipeline::new(
             PromptExecutionPipeline::new(model.clone()),
-            c.registry.clone(),
+            registry.clone(),
         )
         .with_window_policy(policy.clone())
         .with_parallel_execution_settings(ParallelExecutionSettings {
@@ -134,6 +140,13 @@ pub(super) async fn execute(
         })
     };
     let followup = pipeline();
+    #[cfg(feature = "locus")]
+    let recall_context = match &c.recall {
+        Some(grant) => grant.context(prompt, &policy).await,
+        None => None,
+    };
+    #[cfg(not(feature = "locus"))]
+    let recall_context = None;
     let gate = ToolLoopCompletionGateConfig {
         stream_turn_id: 1,
         runtime_ports: RuntimePorts::new()
@@ -148,12 +161,20 @@ pub(super) async fn execute(
         completion_profile: TurnCompletionProfile::EmbeddedAgent,
         cancel_poll_work_id: None,
         steer_poll_work_id: None,
-        round_context_provider: None,
+        round_context_provider: recall_context,
         wake_hooks: None,
+    };
+    let system_prompt = if c.harness.as_ref().is_some_and(|h| h.concise_prompt) {
+        Some(format!(
+            "{}\nUse listed tools when needed. Correct invalid arguments. Report blockers honestly. Return a concise final answer grounded in results.",
+            c.system.as_deref().unwrap_or_default()
+        ))
+    } else {
+        c.system.clone()
     };
     let request = ToolLoopExecutionRequest {
         user_prompt: prompt.into(),
-        system_prompt: c.system.clone(),
+        system_prompt,
         context: PromptExecutionContext::default(),
         tool_name: String::new(),
         tool_input: Value::Null,
@@ -229,6 +250,9 @@ pub(super) async fn execute(
         RoutedTurnOutcome::Primary(r) | RoutedTurnOutcome::Recovered(r)
             if r.termination_reason == "direct_prose" =>
         {
+            if c.harness.as_ref().is_some_and(|h| h.require_resolved_tools) {
+                harness::verify_receipts(&r.tool_invocations)?;
+            }
             Ok(TurnResult {
                 text: r.text,
                 tools: r.tool_invocations,
