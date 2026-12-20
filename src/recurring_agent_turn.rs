@@ -106,12 +106,7 @@ pub async fn register_recurring_agent_turn_handler(
     backend: String,
 ) -> anyhow::Result<()> {
     let handler = RecurringAgentTurnJobHandler { agent, backend };
-    match composition {
-        #[cfg(feature = "full-daemon")]
-        RuntimeComposition::Sqlite(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::InMemory(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::Surreal(rt) => rt.register_handler(handler)?,
-    }
+    stasis::prelude::RuntimeSdk::new(composition.clone()).register_handler(handler)?;
     Ok(())
 }
 

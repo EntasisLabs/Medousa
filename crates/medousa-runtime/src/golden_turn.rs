@@ -246,7 +246,7 @@ struct GoldenTurnTool;
 
 #[async_trait]
 impl StasisTool for GoldenTurnTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         COGNITION_TURN
     }
 
@@ -257,7 +257,7 @@ impl StasisTool for GoldenTurnTool {
 
 #[async_trait]
 impl StasisTool for DataProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "data_probe"
     }
 
@@ -270,7 +270,7 @@ struct FailedProbeTool;
 
 #[async_trait]
 impl StasisTool for FailedProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "failed_probe"
     }
     async fn invoke(&self, input: Value) -> StasisResult<Value> {
@@ -288,7 +288,7 @@ struct PendingProbeTool;
 
 #[async_trait]
 impl StasisTool for PendingProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "pending_probe"
     }
 
@@ -301,7 +301,7 @@ struct LargeDataProbeTool;
 
 #[async_trait]
 impl StasisTool for LargeDataProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "large_data_probe"
     }
 
@@ -319,7 +319,7 @@ struct ScreenshotProbeTool;
 
 #[async_trait]
 impl StasisTool for ScreenshotProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "screenshot_probe"
     }
 

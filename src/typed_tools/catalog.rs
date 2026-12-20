@@ -410,7 +410,7 @@ impl std::error::Error for ToolCatalogError {}
 /// Registration port used by both the real catalog registrar and legacy tests
 /// that still assemble a bare Stasis registry.
 pub trait ToolRegistration {
-    fn register_tool<T: StasisTool + 'static>(&mut self, tool: T) -> StasisResult<()>;
+    fn register_tool<T: StasisTool + 'static>(&mut self, id: ToolId, tool: T) -> StasisResult<()>;
 
     fn register_typed_tool<T: StasisTool + TypedTool + 'static>(
         &mut self,
@@ -419,7 +419,13 @@ pub trait ToolRegistration {
 }
 
 impl ToolRegistration for InMemoryToolRegistry {
-    fn register_tool<T: StasisTool + 'static>(&mut self, tool: T) -> StasisResult<()> {
+    fn register_tool<T: StasisTool + 'static>(&mut self, id: ToolId, tool: T) -> StasisResult<()> {
+        if id.as_str() != tool.name() {
+            return Err(catalog_stasis_error(ToolCatalogError::ContractDrift {
+                id,
+                field: "id",
+            }));
+        }
         InMemoryToolRegistry::register_tool(self, tool)
     }
 
@@ -493,11 +499,13 @@ impl ToolRegistrar {
 
     fn capture<T: StasisTool>(
         &self,
+        id: ToolId,
         tool: &T,
         kind: RegisteredToolKind,
     ) -> Result<(ToolId, RegisteredToolContract), ToolCatalogError> {
-        let id = ToolId::try_new(tool.name())
-            .map_err(|error| ToolCatalogError::InvalidToolId(error.value().to_string()))?;
+        if id.as_str() != tool.name() {
+            return Err(ToolCatalogError::ContractDrift { id, field: "id" });
+        }
         let mut definition = Tool::new(id.as_str());
         if let Some(description) = tool.description() {
             definition = definition.with_description(description);
@@ -531,9 +539,9 @@ impl ToolRegistrar {
 }
 
 impl ToolRegistration for ToolRegistrar {
-    fn register_tool<T: StasisTool + 'static>(&mut self, tool: T) -> StasisResult<()> {
+    fn register_tool<T: StasisTool + 'static>(&mut self, id: ToolId, tool: T) -> StasisResult<()> {
         let (id, contract) = self
-            .capture(&tool, RegisteredToolKind::Legacy)
+            .capture(id, &tool, RegisteredToolKind::Legacy)
             .map_err(catalog_stasis_error)?;
         self.register_captured(tool, id, contract)
     }
@@ -542,16 +550,10 @@ impl ToolRegistration for ToolRegistrar {
         &mut self,
         tool: T,
     ) -> StasisResult<()> {
-        let (id, mut contract) = self
-            .capture(&tool, RegisteredToolKind::Typed)
-            .map_err(catalog_stasis_error)?;
         let typed = T::contract();
-        if typed.id != id {
-            return Err(catalog_stasis_error(ToolCatalogError::ContractDrift {
-                id,
-                field: "id",
-            }));
-        }
+        let (id, mut contract) = self
+            .capture(typed.id, &tool, RegisteredToolKind::Typed)
+            .map_err(catalog_stasis_error)?;
         if contract.definition.description.as_deref() != Some(typed.description) {
             return Err(catalog_stasis_error(ToolCatalogError::ContractDrift {
                 id,

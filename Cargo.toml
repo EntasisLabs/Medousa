@@ -74,6 +74,9 @@ name = "p06_vault_backend"
 path = "examples/p06_vault_backend.rs"
 required-features = ["full-daemon"]
 
+[workspace.dependencies]
+stasis-rs = { git = "https://github.com/EntasisLabs/stasis.git", rev = "aefc94d61ecdaee548bb8e30e1662f96e91b9007", default-features = false }
+
 [dependencies]
 tempfile = { version = "3", optional = true }
 medousa-create = { path = "crates/medousa-create", optional = true }
@@ -96,7 +99,7 @@ medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"], optional = true }
 detamu = { version = "0.3.0", default-features = false, features = ["code", "surreal"], optional = true }
 detamu-source-git = { version = "0.3.0", optional = true }
 detamu-language-rust = { version = "0.3.0", optional = true }
@@ -126,7 +129,7 @@ uuid = { version = "1", features = ["v4"] }
 dirs = { version = "5", optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
 futures-util = { version = "0.3", optional = true }
-stasis-rs = { version = "0.16.0", default-features = false }
+stasis-rs = { workspace = true }
 grapheme-artifact = { version = "0.6.0", optional = true }
 grapheme-sdk = { version = "0.12.0", default-features = false, features = ["host"], optional = true }
 grapheme-wasm = { version = "0.12.0", optional = true }
@@ -255,6 +258,9 @@ full-daemon = [
     "dep:genai",
     "dep:tempfile",
     "stasis-rs/dashboard",
+    "stasis-rs/sqlite",
+    "stasis-rs/surreal-native",
+    "stasis-rs/env-fs",
     "stasis-rs/locus-persist",
     "stasis-rs/otel",
     "stasis-rs/grapheme-host",
@@ -436,8 +442,3 @@ panic = "abort"
 
 [package.metadata.cargo-machete]
 ignored = []
-
-[patch.crates-io]
-# Remove once stasis-rs and locus-sqlite-adapter support rusqlite 0.41+.
-# Older bundled SQLite is affected by RUSTSEC-2026-0459.
-rusqlite = { path = "vendor/rusqlite-compat" }
