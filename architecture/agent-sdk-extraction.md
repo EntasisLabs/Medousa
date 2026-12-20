@@ -334,3 +334,44 @@ removed. Available space increased from 1,271,460 to 1,983,108 KiB (~1.89 GiB).
 The source fixture, exact pin, commits, and review evidence are preserved;
 shared dependencies and unrelated caches were intentionally left intact.
 The four `/tmp/medousa-sdk03-*-review.log` files are retained as test evidence.
+
+### Slice 5 — opt-in adaptive harness (baseline addf36cfd006eb4ddb4f4cd0e33f72718aaefd20)
+
+`medousa-agent` exposes `Profile::{Minimal, Compact, Full}` and composable
+`Harness`. The portable runtime remains the sole turn loop, window compiler,
+round/cumulative budget meter, error fuse and completion FSM. An SDK-local
+registry view freezes the explicitly granted provider names under a deterministic
+catalog budget, then fences both native invocation methods against that view.
+No daemon runtime changes, dependencies or lockfile changes. See
+[SDK profile documentation](../docs/sdk/README.md#adaptive-harness-profiles)
+for policy defaults, measured scripted comparison and limits.
+
+The opt-in `locus` feature is port-only: an authorized Stasis
+`MemoryContextReader` must be injected with a tenant/session allowlist and
+bounded precision recall. It uses existing runtime round context injection.
+It cannot extract daemon provisioning/authorization, and the Locus port does
+not return tenant IDs; the reader must enforce tenant scope. No second store,
+implicit memory grant, or host service. The fake reader fixture exercises the
+real port contract, not a live Locus backend. Full likewise does not imply
+host-specific tools. Host-specific verification can use the existing lifecycle
+pre-commit hook; structural receipts are not proof of arbitrary task success.
+
+Verification (offline, locked, one job, shared target, incremental/debug off):
+
+- `cargo check --offline --locked -j 1 --manifest-path crates/medousa-agent/tests/external/Cargo.toml --tests --features locus`: passed (`/tmp/slice5-check.log`, initial source).
+- `cargo test --offline --locked -j 1 --manifest-path crates/medousa-agent/tests/external/Cargo.toml --tests --lib`: 20 passed, including 13 previous tests and 7 profile tests (`/tmp/slice5-default-test.log`). Recall fixture compiled out.
+- Same command `--features locus`: 21 passed including scoped recall fixture (`/tmp/slice5-test.log`).
+- `cargo test --offline --locked -j 1 -p medousa-runtime --lib`: 191 passed (`/tmp/slice5-runtime.log`).
+- `cargo test --offline --locked -j 1 -p medousa-agent --lib`: successful, no unit tests (`/tmp/slice5-sdk.log`); external suite is the SDK regression.
+- `cargo tree --offline --locked --manifest-path crates/medousa-agent/tests/external/Cargo.toml -e normal` with and without `--features locus`: identical normal graph (`/tmp/slice5-{default,locus}-tree.txt`). No daemon/Locus backend in graph.
+- `rustfmt --edition 2024 --check` on touched Rust sources and `git diff --check`: passed.
+- Measured fixture output `/tmp/slice5-metrics.log`: same task and model, 3 model calls, 2 tool calls, 42 result, 10 vs 4 schemas, combined catalog/messages 8808 vs 6216 bytes. This is not a Shashi performance benchmark.
+
+Disk safety: shared target reused despite nonstandard Cargo build output layout;
+no competing Cargo/rustc process observed before builds or cleanup. Guard sampled
+free space every 0.5 s with a 1.3 GiB stop threshold. Lowest recorded free bytes
+1,662,783,488. Deleted only explicit test receipt paths and dep-info confirmed
+undertaking paths, 317,870,080 allocated bytes total. Shared dependencies and
+logs preserved. Daemon link/regressions, optional collection matrix, live Locus
+backend, provider integration and broader workspace checks deferred; no daemon,
+collection or provider implementation changed. No network build/push/deploy.

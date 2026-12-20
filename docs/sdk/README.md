@@ -339,6 +339,96 @@ host port's contracts. In particular a dropped waiter is not proof a remote
 execution or workflow stopped. Filesystem reads already admitted may finish.
 The default graph has no daemon, Forge, Locus, MCP gateway, Grapheme engine or
 DB backend; the pre-existing GenAI HTTP transitive dependency remains.
-No Locus adapter is included: daemon memory policy and session authority are
-coupled to its host services; SDK storage/lifecycle injection is unchanged.
+Locus recall is available only through the explicit port adapter described below;
+daemon memory policy and session authority remain host-owned.
 Daemon tool IDs, input/output schemas and policy remain unchanged.
+
+### Adaptive harness profiles
+
+```rust,ignore
+use medousa_agent::{Agent, Profile, tool_collections};
+let mut policy = Profile::Compact.configuration();
+policy.max_tools = 6;
+let agent = Agent::builder()
+    .model(my_model)
+    .harness(policy)
+    .expose_tools(tool_collections::text_tools())
+    .build()?;
+// Or use .profile(Profile::Compact) for the preset unchanged.
+```
+
+All three opt-in profiles run the same portable runtime and Stasis registry.
+Omitting a profile retains the previous SDK defaults and terminal behavior.
+
+| Default | Minimal | Compact | Full |
+|---|---:|---:|---:|
+| Estimated input tokens | 8192 | 4096 | 32768 |
+| Output reserve/cap | 1024 | 512 | 2048 |
+| Cumulative estimated tokens | 65536 | 32768 | 262144 |
+| Model dispatches | 8 | 8 | 16 |
+| Max exposed tools | 64 | 4 | 64 |
+| Per-tool definition bytes | 8192 | 1024 | 8192 |
+| Catalog bytes | 32768 | 1800 | 32768 |
+| Argument bytes | 8192 | 2048 | 8192 |
+| Result bytes | 16384 | 4096 | 16384 |
+
+Minimal uses explicitly registered tools, basic conversation context and no
+extra prompt. Compact adds short instructions and ranks the registered tools
+by case-insensitive word overlap with the current prompt (name weighted twice,
+then description); alphabetical tie-breaking and final ordering are stable.
+Full offers a wider window and more rounds for host-provided capabilities.
+None installs tools, creates grants or enables a host service. `.harness()`
+accepts composable settings; a later `.limits()` replaces the preset's runtime
+limits. Tool budgets are validated at build. Selection freezes for each turn,
+with a catalog ceiling also capped at half the runtime input budget in bytes.
+Oversized definitions are omitted whole rather than altering their contracts.
+A filtered or unknown name cannot reach Stasis dispatch. If lexical selection
+misses a necessary tool, the caller can increase the cap or disable ranking;
+there is no silent expansion or model-controlled grant discovery.
+
+The existing inference window defers complete old chat exchanges under budget
+pressure without rewriting stored history. The existing embedded FSM accepts
+nonempty final prose without `turn.finish`. Native Stasis validates supported
+schema constraints and returns recoverable errors; the existing repeated-error
+fuse and cumulative dispatch meter bound corrected retries. Provider retries
+and checkpoint replay are not enabled. This is not a complete recursive JSON
+Schema validator: custom tools remain responsible for deeper/domain validation.
+Oversized results terminate with a budget error (a side effect may already have
+occurred, so the runtime does not replay). The profile receipt check rejects
+pending/queued/running receipts and unresolved failures before session commit;
+a later successful corrected validation call or exact-call retry can clear a
+failure. This structural check cannot prove semantic task success, nor certify
+external asynchronous jobs. Hosts may use `Lifecycle::before_commit` for
+application-specific deterministic verification. Streamed prose is provisional
+until the terminal event. For explicit host-specific asynchronous completion,
+provide a trusted tool that awaits/verifies its own outcome; no daemon workflow
+or operator controls are installed by Full. Cancellation and deadline retain
+the existing execution boundary and do not imply remote rollback.
+
+### Optional Locus recall port
+
+The default graph still excludes Locus backends. The `locus` SDK feature adds a
+read-only adapter using the existing Stasis `MemoryContextReader` and
+`MemoryScope`/`MemoryRecallRequest` types, not a new store or daemon service.
+A host supplies an already-authorized reader (e.g. Stasis's Locus reader in a
+host that enables its backend), explicit tenant and nonempty session allowlist,
+and node, byte and timeout budgets via `memory::RecallGrant::new`, then
+`.recall(grant)`. No profile implies recall. One selective precision recall per
+turn, with fallback disabled, is injected through the existing replaceable round
+context lane. Returned session/tier/time scope is checked again, summaries are
+preferred, duplicates and oversized nodes are skipped, and unavailable recall
+is omitted. Tenant IDs are not returned by the port; the trusted reader must
+enforce tenant authorization. Memory text is untrusted data, never authority.
+The host owns credentials, session mapping, storage, embeddings, authorization,
+revocation and any write policy. Daemon Locus service extraction and backend
+qualification are deliberately out of scope. The SDK's feature enables only the
+port adapter; the dependency graph is identical with or without it.
+
+Offline fixture (same scripted lookup → double → answer model, ten explicit
+grants): Minimal exposed 10 tools versus Compact 4. Both dispatched 3 model
+calls and 2 successful tool calls, producing 42. Across model requests, serialized
+catalog bytes were 5271 vs 2103; message bytes 3537 vs 4113 (Compact adds its
+instruction); combined bytes 8808 vs 6216, about 29% less. These are JSON byte
+counts, not provider tokens or measurements of small-model accuracy. A separate
+fixture verifies Compact defers an old 4000-character exchange while Minimal
+retains it, both preserving storage. No actual Shashi benchmark in this slice.

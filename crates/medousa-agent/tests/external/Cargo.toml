@@ -4,6 +4,7 @@ name = "agent-external-consumer"
 version = "0.1.0"
 edition = "2024"
 [features]
+locus = ["medousa-agent/locus"]
 filesystem = ["medousa-agent/filesystem"]
 shell = ["medousa-agent/shell"]
 grapheme = ["medousa-agent/grapheme"]

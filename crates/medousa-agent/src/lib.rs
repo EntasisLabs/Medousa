@@ -25,6 +25,9 @@ use std::{
 use tokio::sync::mpsc;
 
 pub use async_trait::async_trait;
+mod harness;
+#[cfg(feature = "locus")]
+pub mod memory;
 pub use genai::{
     ModelIden,
     adapter::AdapterKind,
@@ -33,6 +36,7 @@ pub use genai::{
         ToolCall,
     },
 };
+pub use harness::{Harness, Profile};
 #[cfg(feature = "provider")]
 pub use medousa_runtime::credentialed_ai;
 pub use medousa_tools as tool_collections;
@@ -188,6 +192,9 @@ struct Config {
     hooks: Arc<dyn Lifecycle>,
     limits: Limits,
     system: Option<String>,
+    harness: Option<Harness>,
+    #[cfg(feature = "locus")]
+    recall: Option<memory::RecallGrant>,
 }
 type BundleRegistration = Box<dyn FnOnce(&InMemoryToolRegistry) -> ModelResult<()> + Send>;
 
@@ -199,6 +206,9 @@ pub struct AgentBuilder {
     hooks: Arc<dyn Lifecycle>,
     limits: Limits,
     system: Option<String>,
+    harness: Option<Harness>,
+    #[cfg(feature = "locus")]
+    recall: Option<memory::RecallGrant>,
 }
 impl Agent {
     pub fn builder() -> AgentBuilder {
@@ -210,6 +220,9 @@ impl Agent {
             hooks: Arc::new(NoHooks),
             limits: Limits::default(),
             system: None,
+            harness: None,
+            #[cfg(feature = "locus")]
+            recall: None,
         }
     }
     pub fn session(&self) -> Session {
@@ -259,6 +272,20 @@ impl AgentBuilder {
         self.hooks = hooks;
         self
     }
+    /// Select a preset. Subsequent limits() overrides its dispatch/window limits.
+    pub fn profile(self, profile: Profile) -> Self {
+        self.harness(profile.configuration())
+    }
+    #[cfg(feature = "locus")]
+    pub fn recall(mut self, grant: memory::RecallGrant) -> Self {
+        self.recall = Some(grant);
+        self
+    }
+    pub fn harness(mut self, harness: Harness) -> Self {
+        self.limits = harness.limits.clone();
+        self.harness = Some(harness);
+        self
+    }
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -268,6 +295,17 @@ impl AgentBuilder {
         self
     }
     pub fn build(self) -> Result<Agent> {
+        if let Some(harness) = &self.harness {
+            harness.validate()?;
+            if self.limits.max_rounds > 1024
+                || self.limits.output_tokens >= self.limits.input_tokens
+                || self.limits.total_tokens < u64::from(self.limits.output_tokens)
+            {
+                return Err(Error::Configuration(
+                    "invalid harness runtime limits".into(),
+                ));
+            }
+        }
         let l = &self.limits;
         if l.max_rounds == 0
             || l.input_tokens <= 1024
@@ -326,6 +364,9 @@ impl AgentBuilder {
             hooks: self.hooks,
             limits: self.limits,
             system: self.system,
+            harness: self.harness,
+            #[cfg(feature = "locus")]
+            recall: self.recall,
         })))
     }
 }
