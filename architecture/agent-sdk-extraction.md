@@ -49,3 +49,67 @@ Raw persisted jobs and recurring payload templates are unchanged. Stasis version
 - `cargo fmt --all` applied to affected files only (unrelated formatting reverted); `git diff --check` clean.
 - `cargo tree --locked -p medousa-runtime -e features -i stasis-rs`: single pinned 0.19, llm-genai/genai/http-client/llm-chat/locus; no Stasis persistent backend on isolated runtime. `cargo tree --locked -p medousa -i rusqlite`: direct registry dependency shared with Stasis.
 - Full workspace test/lint, existing persisted SQLite migration fixture and daemon behavioral suite not established here; remaining disk ~19 GiB. Do not treat compile checks as behavioral parity.
+
+### Phase 1 review follow-up (Stasis aefc94d61ecdaee548bb8e30e1662f96e91b9007)
+
+The artifact-maintenance family is a concrete compatibility gate. Its persisted
+schedule and jobs use `workflow.medousa.artifact_maintenance`, a bare JSON
+payload with top-level `display_name` and defaulted retention fields. The
+recurring materializer copies the payload unchanged. The daemon exposes the job
+name and reads the label from that raw payload. A distinct versioned name is
+therefore not a transparent migration; routing only at registration is also
+insufficient. The regression in `artifact_maintenance_job.rs` uses the actual
+schedule producer and payload, with a harmless probe instead of deleting
+artifacts. It demonstrates raw dispatch and duplicate materialization prevention
+in memory, SQLite reopen and SurrealKV process restart, as well as the failure
+of typed-only dispatch. A typed envelope passed to the raw serde decoder even
+silently substitutes default retention values. Keep the raw handler for now.
+
+Bounded upstream proposal (no upstream changes in this undertaking): allow
+explicit registration of a legacy raw decoder alongside versioned consumers
+under the same logical job name, selecting by validated envelope/identity rather
+than name alone (`application/runtime/job_registry.rs`, `store_runtime.rs`,
+`typed_job.rs`). Expose a typed submission/schedule constructor that can preserve
+legacy payload representation during a mixed-version rollout, or specify a
+stable external projection of the envelope. Reject malformed envelopes rather
+than treating them as legacy raw input. First qualify old schedule materialization,
+old jobs, new jobs, retry identity, diagnostics and external label projection;
+then migrate one producer/consumer pair, leaving raw support through the replay
+horizon. Do not create a second scheduler or job registry.
+
+Cancellation is a separate **blocking** gate. The 0.19 `JobStore::save` rejects
+terminal publication; the 0.16 memory implementation already rejected terminal
+saves too. The existing pending-only product paths (`runtime_tools.rs` job and
+workflow cancel, `workspace/actions.rs`) therefore fail closed, not successfully
+cancel. `runtime_tools::tests::jobs_cancel_marks_job_canceled` now has an observed
+failure, not a parity claim. `cancel_execution_fenced` in
+`ports/outbound/runtime/job_store.rs` fences name/version/incarnation but not
+state. `application/runtime/in_memory_runtime.rs::cancel_execution_locked`,
+`infrastructure/runtime/surreal_job_store.rs::cancel_execution_internal` and
+`infrastructure/sqlite/safety_stores.rs::cancel_execution_fenced` implement native
+terminal publication; the in-memory state lock is private. A get/check followed
+by fenced cancel is not atomic: the worker may enter Running between them.
+The portable regression demonstrates exactly this interleaving. No safe
+cross-backend adapter using the public APIs has been established. Do not replace
+this with a process-local mutex, direct SQL terminal update, or an unrestricted
+cancel. Those would bypass distributed execution or native receipt/outbox safety.
+
+Propose adding an allowed-state predicate (or observed revision plus state) to
+native fenced cancellation, checked in the same transaction/lock as terminal
+publication. Return distinct missing, stale incarnation, disallowed state,
+already canceled and committed outcomes. Keep existing unrestricted cancellation
+for callers that actually authorize Running. Test worker-claim races, stale IDs,
+repeat calls and receipt/outbox/cleanup atomicity on all three backends. Then
+replace pending-only terminal saves, separately reconcile delegation's remote
+control and delivery ordering, and verify full lease-expiry recovery before SDK
+extraction. No duplicate execution infrastructure is justified.
+
+Review verification: machine had 16 GiB RAM, 10 CPUs, 16 GiB available disk
+before full codegen, 12 GiB afterward. All fixtures were disposable; no live
+runtime was started. Commands/results:
+
+- `CARGO_INCREMENTAL=0 cargo test --locked -j 3 -p medousa-runtime --test stasis_execution`: 3 passed (typed identity/idempotency, raw collision, cancellation gap).
+- `CARGO_INCREMENTAL=0 cargo test --locked -j 2 -p medousa --lib typed_tools::tests -- --test-threads=1`: 12 passed, including mismatched governed ID rejection.
+- `CARGO_INCREMENTAL=0 cargo test --locked -j 2 -p medousa --lib artifact_maintenance_job::compatibility_tests -- --test-threads=1`: final run 4 passed; initial runs identified missing schema bootstrap and retained embedded Surreal lock (resolved in fixture by using daemon schema initializer and separate test process).
+- Against the compiled daemon lib-test binary, `daemon::router::tests --test-threads=1`: 16 passed; `daemon::request_boundary::tests --test-threads=1`: 9 passed; `runtime::stasis_surreal_schema::tests --test-threads=1`: 1 passed; `runtime_tools::tests::jobs_cancel_marks_job_canceled --test-threads=1`: 1 failed (terminal save requires native commit).
+- Full daemon link succeeded with macOS compact unwind size warning. Full backend cancellation/lease-expiry recovery parity remains unverified. Phase 1 is not closed.

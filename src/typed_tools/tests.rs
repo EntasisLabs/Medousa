@@ -382,3 +382,18 @@ fn mode_schema_composition_rejects_undeclared_reserved_field_collisions() {
         "Short review outcome this call should establish."
     );
 }
+
+#[tokio::test]
+async fn mismatched_governed_id_cannot_register_a_legacy_tool() {
+    let mut registrar = ToolRegistrar::new(ToolPlacementIndex::default());
+    let wrong_id = ToolId::new("ungranted_echo");
+    assert!(registrar.register_tool(wrong_id, LegacyEchoTool).is_err());
+    let (registry, catalog) = registrar.finish();
+    assert!(registry.list_tools().await.unwrap().is_empty());
+    assert!(catalog.entries().next().is_none());
+
+    let mut registry =
+        stasis::application::orchestration::tool_registry::InMemoryToolRegistry::default();
+    assert!(ToolRegistration::register_tool(&mut registry, wrong_id, LegacyEchoTool).is_err());
+    assert!(registry.list_tools().await.unwrap().is_empty());
+}
