@@ -10,7 +10,7 @@ use schemars::schema::{ArrayValidation, InstanceType, Schema, SchemaObject, Sing
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stasis::application::runtime::runtime_factory::RuntimeComposition;
-use stasis::domain::runtime::job::{Job, JobState};
+use stasis::domain::runtime::job::{CancelOutcome, Job, JobState};
 use stasis::domain::runtime::recurring::RecurringDefinition;
 use stasis::prelude::StasisError;
 use stasis::sdk::runtime_sdk::{RuntimeSdk, RuntimeStatsSnapshot};
@@ -200,10 +200,6 @@ async fn get_job(
     job_id: &str,
 ) -> stasis::prelude::Result<Option<Job>> {
     runtime.get_job(job_id).await
-}
-
-async fn save_job(runtime: &RuntimeComposition, job: Job) -> stasis::prelude::Result<()> {
-    runtime.save_job(job).await
 }
 
 async fn list_recurring_definitions(
@@ -448,7 +444,7 @@ impl CognitionRuntimeJobsCancelTool {
             "job_id",
         )?;
 
-        let Some(mut job) = get_job(self.runtime.as_ref(), &job_id).await? else {
+        let Some(job) = get_job(self.runtime.as_ref(), &job_id).await? else {
             return Ok(RuntimeJobsCancelOutput::NotFound {
                 job_id: job_id.to_string(),
                 status: "not_found".to_string(),
@@ -466,9 +462,33 @@ impl CognitionRuntimeJobsCancelTool {
             });
         }
 
-        job.state = JobState::Canceled;
-        job.finished_at = Some(Utc::now());
-        save_job(self.runtime.as_ref(), job).await?;
+        match stasis::prelude::RuntimeSdk::new(self.runtime.as_ref().clone())
+            .cancel_if(
+                &job.id,
+                job.incarnation,
+                &[JobState::Enqueued, JobState::Leased],
+            )
+            .await?
+        {
+            CancelOutcome::Committed(_) => {}
+            CancelOutcome::Missing | CancelOutcome::StaleIncarnation => {
+                return Ok(RuntimeJobsCancelOutput::NotFound {
+                    job_id,
+                    status: "not_found".into(),
+                });
+            }
+            outcome => {
+                return Ok(RuntimeJobsCancelOutput::NotCancelable {
+                    job_id,
+                    status: "not_cancelable".into(),
+                    state: match outcome {
+                        CancelOutcome::DisallowedState(state) => job_state_label(&state).into(),
+                        _ => "canceled".into(),
+                    },
+                    reason: "only enqueued or leased jobs can be canceled".into(),
+                });
+            }
+        }
         #[cfg(feature = "full-daemon")]
         let _ = crate::assistant_assignments::project_runtime_event(
             medousa_types::assistant_assignment::AssistantAssignmentKind::Job,
@@ -2352,25 +2372,32 @@ impl CognitionRuntimeWorkflowCancelTool {
 
         let mut job_status = None;
         if !record.root_job_id.is_empty()
-            && let Some(mut job) = get_job(self.runtime.as_ref(), &record.root_job_id).await?
+            && let Some(job) = get_job(self.runtime.as_ref(), &record.root_job_id).await?
         {
             let previous_state = job_state_label(&job.state).to_string();
-            if matches!(job.state, JobState::Enqueued | JobState::Leased) {
-                job.state = JobState::Canceled;
-                job.finished_at = Some(Utc::now());
-                save_job(self.runtime.as_ref(), job).await?;
-                job_status = Some(RuntimeWorkflowCancelJobOutput::Canceled {
+            let outcome = stasis::prelude::RuntimeSdk::new(self.runtime.as_ref().clone())
+                .cancel_if(
+                    &job.id,
+                    job.incarnation,
+                    &[JobState::Enqueued, JobState::Leased],
+                )
+                .await?;
+            job_status = match outcome {
+                CancelOutcome::Committed(_) => Some(RuntimeWorkflowCancelJobOutput::Canceled {
                     job_id: record.root_job_id.clone(),
-                    status: "canceled".to_string(),
+                    status: "canceled".into(),
                     previous_state,
-                });
-            } else {
-                job_status = Some(RuntimeWorkflowCancelJobOutput::NotCancelable {
+                }),
+                CancelOutcome::Missing | CancelOutcome::StaleIncarnation => None,
+                outcome => Some(RuntimeWorkflowCancelJobOutput::NotCancelable {
                     job_id: record.root_job_id.clone(),
-                    status: "not_cancelable".to_string(),
-                    state: previous_state,
-                });
-            }
+                    status: "not_cancelable".into(),
+                    state: match outcome {
+                        CancelOutcome::DisallowedState(state) => job_state_label(&state).into(),
+                        _ => "canceled".into(),
+                    },
+                }),
+            };
         }
 
         self.registry.mark_canceled(&workflow_id).await;

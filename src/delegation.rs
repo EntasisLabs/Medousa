@@ -2417,6 +2417,27 @@ impl DelegationService {
         .await
     }
 
+    // Unlike pending-only runtime tools, a delegation owner authorizes stopping
+    // active discovery and a remote worker after its control receipt. The dispatch
+    // gate protects the handoff ordering; the native incarnation fence protects
+    // the local execution identity.
+    async fn cancel_delegation_job(&self, job: &Job) -> StasisResult<()> {
+        use stasis::domain::runtime::job::CancelOutcome;
+        match stasis::prelude::RuntimeSdk::new(self.runtime.as_ref().clone())
+            .cancel_if(
+                &job.id,
+                job.incarnation,
+                &[JobState::Enqueued, JobState::Leased, JobState::Running],
+            )
+            .await?
+        {
+            CancelOutcome::Committed(_) | CancelOutcome::AlreadyCanceled => Ok(()),
+            outcome => Err(port_failure(format!(
+                "delegation cancellation rejected: {outcome:?}"
+            ))),
+        }
+    }
+
     async fn cancel_owned(
         &self,
         work_id: &str,
@@ -2439,7 +2460,7 @@ impl DelegationService {
             let _dispatch = self.dispatch_gates.lock(&listed.id).await;
             // Discovery may have finished since the list was loaded. Inspect
             // the checkpoint under the same gate as the first remote dispatch.
-            let Some(mut job) = self.runtime.get_job(&listed.id).await? else {
+            let Some(job) = self.runtime.get_job(&listed.id).await? else {
                 continue;
             };
             let payload = match StoredDelegationPayload::parse(&job)? {
@@ -2477,10 +2498,7 @@ impl DelegationService {
                             Utc::now(),
                         )
                         .await?;
-                    job.state = JobState::Canceled;
-                    job.finished_at = Some(Utc::now());
-                    job.last_error = Some(message);
-                    self.runtime.save_job(job).await?;
+                    self.cancel_delegation_job(&job).await?;
                     return Ok(
                         json!({"ok":true, "work_id":work_id, "status":"cancelled", "execution_placement":null}),
                     );
@@ -2522,10 +2540,7 @@ impl DelegationService {
                     )
                     .await?;
             }
-            job.state = JobState::Canceled;
-            job.finished_at = Some(Utc::now());
-            job.last_error = Some("cancelled by host".to_string());
-            self.runtime.save_job(job).await?;
+            self.cancel_delegation_job(&job).await?;
             return Ok(json!({
                 "ok": true,
                 "work_id": work_id,
