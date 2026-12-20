@@ -634,20 +634,70 @@ async fn run_golden(
     let response = if stream {
         let mut turn =
             crate::turn_orchestration::TurnOrchestration::new(capturing_ports.clone(), 1);
-        let (result, _) = with_turn_execution_boundary(
+        use crate::turn_orchestration::{TargetAttempt, TargetAttemptOutcome, TargetFailurePolicy};
+        let config = crate::ToolLoopCompletionGateConfig {
+            stream_turn_id: 1,
+            runtime_ports: gate.runtime_ports.clone(),
+            max_text_only_stuck_continues: gate.max_text_only_stuck_continues,
+            enforce_tool_round_limit: true,
+            parent_turn_correlation_id: None,
+            skip_avec_ritual_check: false,
+            hard_tool_round_ceiling: None,
+            require_operator_budget_gate: false,
+            completion_profile: gate.completion_profile,
+            cancel_poll_work_id: None,
+            steer_poll_work_id: None,
+            round_context_provider: None,
+            wake_hooks: None,
+        };
+        let mut state = crate::TurnOrchestrationState::default();
+        let budget = crate::TurnBudget {
+            max_llm_calls_total: 1000,
+            max_tool_loop_calls: 1000,
+            max_prompt_only_calls: 1000,
+            max_classifier_calls: 1000,
+            max_gatekeeper_calls: 1000,
+            max_retries: 1000,
+            max_continuations: 1000,
+        };
+        let sink: medousa_engine::SharedAgentStreamSink = capturing_ports.clone();
+        let outcome = with_turn_execution_boundary(
             golden_execution_boundary(),
-            turn.tool_attempt(
-                &pipeline,
-                request,
-                Vec::new(),
-                max_rounds,
-                Some(&mut gate),
-                None,
+            turn.run_target(
+                TargetAttempt {
+                    pipeline: &pipeline,
+                    request,
+                    prior_messages: Vec::new(),
+                    current_user_message: genai::chat::ChatMessage::user(user_prompt),
+                    gate: &config,
+                    orchestration: &mut state,
+                    budget: &budget,
+                    session_scratch: &Default::default(),
+                    scratch: &mut None,
+                    max_rounds,
+                    round_ceiling: max_rounds,
+                    checkpoint: Some(Arc::new(checkpoints.clone())),
+                    resume: &mut None,
+                    require_safe_resume: true,
+                    last_error: &mut String::new(),
+                    visible_output: &mut false,
+                },
+                |error| TargetFailurePolicy {
+                    debug_message: error.into(),
+                    category: "test_failure".into(),
+                    retry_same_target: false,
+                    advance_fallback: false,
+                },
+                |reason| reason.to_string(),
+                &sink,
             ),
         )
         .await;
         turn.drain().await;
-        result
+        match outcome {
+            TargetAttemptOutcome::Complete(result) => result,
+            TargetAttemptOutcome::NextTarget => panic!("unexpected fallback"),
+        }
     } else {
         with_turn_execution_boundary(
             golden_execution_boundary(),
