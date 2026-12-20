@@ -253,3 +253,6 @@ mod live_stream {
         assert!(stream.next().await.is_none());
     }
 }
+
+#[cfg(test)]
+mod adversarial;
