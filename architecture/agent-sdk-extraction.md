@@ -39,11 +39,13 @@ Raw persisted jobs and recurring payload templates are unchanged. Stasis version
 
 - Baseline `cargo check --locked -p medousa-runtime`: passed.
 - `cargo check --locked -p medousa --lib`: passed after migration.
+- `cargo check --locked -p medousa --tests`: passed (typecheck only).
 - `cargo test --locked -p medousa-runtime --lib`: 174 passed.
 - `cargo test --locked -p medousa-admission --lib`: 3 passed (durable lost acknowledgment/reopen, concurrent admission, Forge projection).
 - `cargo test --locked -p medousa-tool-macros`: trybuild passed.
 - `cargo test --locked -p medousa-runtime --test stasis_execution`: 1 passed (stale incarnation reports error, not false).
 - `cargo clippy --locked -p medousa-runtime -p medousa-tool-macros -p medousa-admission --all-targets -- -D warnings`: blocked by existing `medousa-forge/src/automation.rs:171` type_complexity in unchanged code.
+- `cargo clippy --locked -p medousa-runtime -p medousa-tool-macros --all-targets -- -D warnings`: passed.
 - `cargo fmt --all` applied to affected files only (unrelated formatting reverted); `git diff --check` clean.
 - `cargo tree --locked -p medousa-runtime -e features -i stasis-rs`: single pinned 0.19, llm-genai/genai/http-client/llm-chat/locus; no Stasis persistent backend on isolated runtime. `cargo tree --locked -p medousa -i rusqlite`: direct registry dependency shared with Stasis.
 - Full workspace test/lint, existing persisted SQLite migration fixture and daemon behavioral suite not established here; remaining disk ~19 GiB. Do not treat compile checks as behavioral parity.
