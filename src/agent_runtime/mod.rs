@@ -10,7 +10,6 @@ pub mod active_stream_sink;
 pub mod ambient_context;
 pub mod daemon_interactive_turn;
 pub mod execution_context;
-pub(crate) mod provider_stream;
 #[cfg(test)]
 mod spine_byte_parity;
 /// Re-export shim so in-tree `super::stream_sink` paths keep working.
@@ -182,9 +181,8 @@ pub use turn_orchestrator::{
     MAX_HOT_WINDOW_TURNS, MAX_PRIOR_TOTAL_CHARS, MAX_SINGLE_PRIOR_MESSAGE_CHARS,
     MIN_COLD_WINDOW_TURNS, MIN_HOT_WINDOW_TURNS, PrepareTurnPromptParams, PreparedTurnPrompt,
     apply_intent_classifier_override, assemble_local_turn, classify_turn_intent_with_engine,
-    classify_turn_intent_with_model,
-    execute_local_turn, prepare_turn_prompt, retryable_runtime_reason,
-    should_invoke_intent_classifier,
+    classify_turn_intent_with_model, execute_local_turn, prepare_turn_prompt,
+    retryable_runtime_reason, should_invoke_intent_classifier,
 };
 pub use turn_worker::{
     HostTurnProfile, HostTurnRoute, classify_host_turn_route_heuristic, host_bus_env_mode,
