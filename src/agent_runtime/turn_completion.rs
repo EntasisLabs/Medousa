@@ -63,7 +63,11 @@ mod shared_turn_tests {
     };
     use medousa_engine::{AgentStreamSink, receipt::ArtifactReceiptMeta};
     use medousa_runtime::{
-        MedousaToolLoopPipeline, TurnExecutionBoundary, turn_orchestration::TurnOrchestration,
+        MedousaToolLoopPipeline, TurnExecutionBoundary,
+        turn_orchestration::{
+            FollowupRequest, PreparedRoute, RoutedTurn, RoutedTurnOutcome, TargetFailurePolicy,
+            TurnOrchestration,
+        },
         with_turn_execution_boundary,
     };
     use serde_json::Value;
@@ -159,8 +163,24 @@ mod shared_turn_tests {
         }
     }
 
+    impl medousa_runtime::ports::ModelResponseEventPort for Sink {
+        fn completed(
+            &self,
+            event: medousa_runtime::ports::ModelResponseCompleted,
+        ) -> medousa_runtime::ports::RuntimePortFuture<()> {
+            self.push(format!("completed:{}", event.model_round));
+            Box::pin(async {})
+        }
+    }
+
     #[tokio::test]
     async fn daemon_adapter_shared_turn_drains_before_terminal() {
+        let daemon = run_adapter_fixture(true).await;
+        let headless = run_adapter_fixture(false).await;
+        assert_eq!(daemon, headless);
+    }
+
+    async fn run_adapter_fixture(daemon: bool) -> Vec<String> {
         let sink = Arc::new(Sink::default());
         let shared: SharedAgentStreamSink = sink.clone();
         let registry = InMemoryToolRegistry::default();
@@ -169,7 +189,27 @@ mod shared_turn_tests {
             PromptExecutionPipeline::new(Arc::new(Model)),
             Arc::new(registry),
         );
-        let mut gate = tool_loop_completion_gate_for_execution(1, None, Some(shared.clone()), 4);
+        let gate = tool_loop_completion_gate_for_execution(1, None, Some(shared.clone()), 4);
+        let config = ToolLoopCompletionGateConfig {
+            stream_turn_id: 1,
+            runtime_ports: if daemon {
+                gate.runtime_ports
+            } else {
+                medousa_runtime::ports::RuntimePorts::new().with_model_response_events(sink.clone())
+            },
+            max_text_only_stuck_continues: 3,
+            enforce_tool_round_limit: true,
+            parent_turn_correlation_id: None,
+            skip_avec_ritual_check: false,
+            hard_tool_round_ceiling: None,
+            require_operator_budget_gate: false,
+            completion_profile:
+                medousa_runtime::completion_fsm::TurnCompletionProfile::ForegroundPrincipal,
+            cancel_poll_work_id: None,
+            steer_poll_work_id: None,
+            round_context_provider: None,
+            wake_hooks: None,
+        };
         let request = ToolLoopExecutionRequest {
             user_prompt: "answer".into(),
             system_prompt: None,
@@ -183,14 +223,70 @@ mod shared_turn_tests {
             tokio_util::sync::CancellationToken::new(),
             None,
         ));
-        let (response, report) = with_turn_execution_boundary(
+        let mut state = medousa_runtime::TurnOrchestrationState::default();
+        let budget = medousa_runtime::TurnBudget {
+            max_llm_calls_total: 8,
+            max_tool_loop_calls: 8,
+            max_prompt_only_calls: 8,
+            max_classifier_calls: 8,
+            max_gatekeeper_calls: 8,
+            max_retries: 2,
+            max_continuations: 1,
+        };
+        let outcome = with_turn_execution_boundary(
             boundary,
-            turn.tool_attempt(&pipeline, request, Vec::new(), 4, Some(&mut gate), None),
+            turn.run_routed_turn(
+                RoutedTurn {
+                    turn_id: 1,
+                    sink: &shared,
+                    route_count: 1,
+                    current_user_message: genai::chat::ChatMessage::user("answer"),
+                    orchestration: &mut state,
+                    budget: &budget,
+                    session_scratch: &Default::default(),
+                    scratch: &mut None,
+                    max_rounds: 4,
+                    round_ceiling: 4,
+                    checkpoint: None,
+                    resume: &mut None,
+                    require_safe_resume: false,
+                    followup_pipeline: &pipeline,
+                    followup_gate: &config,
+                    continuation_rounds: 4,
+                    continuation_ceiling: 4,
+                    retry_rounds: 4,
+                    retry_ceiling: 4,
+                    retry_count: 0,
+                    retry_request: FollowupRequest {
+                        request: request.clone(),
+                        prior_messages: vec![],
+                    },
+                },
+                |_| {
+                    std::future::ready(Some(PreparedRoute {
+                        provider: "offline".into(),
+                        model: "offline".into(),
+                        pipeline: pipeline.clone(),
+                        request: request.clone(),
+                        prior_messages: vec![],
+                        gate: config.clone(),
+                    }))
+                },
+                |error| TargetFailurePolicy {
+                    debug_message: error.into(),
+                    category: "test".into(),
+                    retry_same_target: false,
+                    advance_fallback: false,
+                },
+                |_, reason| reason.into(),
+                |_| std::future::ready(()),
+                |_, _, _| std::future::ready(None),
+            ),
         )
         .await;
-        let response = response.unwrap();
-        assert!(report.emitted);
-        turn.drain().await;
+        let RoutedTurnOutcome::Primary(response) = outcome else {
+            panic!("expected primary success")
+        };
         super::super::turn_delivery::deliver_agent_turn_outcome(
             &shared,
             1,
@@ -209,5 +305,6 @@ mod shared_turn_tests {
             events.iter().position(|e| e == "reasoning:think").unwrap()
                 < events.iter().position(|e| e == "content:answer").unwrap()
         );
+        events.clone()
     }
 }
