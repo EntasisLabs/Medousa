@@ -584,7 +584,7 @@ impl MedousaToolLoopPipeline {
         let mut repeated_tool_failures = RepeatedToolFailureGuard::default();
         let mut repeated_successes = RepeatedSuccessfulCallGuard::default();
         let mut past_budget_noted = false;
-        if !tools.is_empty() {
+        if !tools.is_empty() || completion_profile == TurnCompletionProfile::EmbeddedAgent {
             while !enforce_tool_round_limit || rounds_executed < effective_max_tool_rounds {
                 receive_session_events(
                     completion_gate.as_deref(),
@@ -660,17 +660,19 @@ impl MedousaToolLoopPipeline {
                     turn_ctx.scratchpad.merge_open_gaps(&(hooks.open_gaps)());
                 }
                 turn_ctx.scratchpad.on_tool_round_start(rounds_executed);
-                if let Some(remaining) = tool_rounds_remaining {
-                    push_turn_control_message(
+                if completion_profile != TurnCompletionProfile::EmbeddedAgent {
+                    if let Some(remaining) = tool_rounds_remaining {
+                        push_turn_control_message(
+                            &mut turn_ctx.tool_lane.messages,
+                            &loop_awareness.loop_budget_message(remaining),
+                        );
+                    }
+                    push_turn_scratch_message_with_optional_budget(
                         &mut turn_ctx.tool_lane.messages,
-                        &loop_awareness.loop_budget_message(remaining),
+                        &turn_ctx.scratchpad,
+                        tool_rounds_remaining,
                     );
                 }
-                push_turn_scratch_message_with_optional_budget(
-                    &mut turn_ctx.tool_lane.messages,
-                    &turn_ctx.scratchpad,
-                    tool_rounds_remaining,
-                );
                 sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
                 // Volatile pointers refresh immediately before inference, including
                 // checkpoint resumes and text-only continuations. Their predecessor

@@ -70,9 +70,10 @@ impl ProviderStreamBridge {
 
     pub async fn drain(&mut self) {
         self.sender.take();
-        if let Some(pump) = self.pump.take() {
+        if let Some(pump) = self.pump.as_mut() {
             let _ = pump.await;
         }
+        self.pump.take();
     }
 
     #[cfg(test)]
@@ -164,7 +165,7 @@ impl ProviderStreamAttempt {
 
     pub async fn finish(mut self) -> ProviderStreamReport {
         self.sender.take();
-        match self.pump.take() {
+        let report = match self.pump.as_mut() {
             Some(pump) => pump.await.unwrap_or(ProviderStreamReport {
                 emitted: true,
                 overflowed: true,
@@ -173,7 +174,9 @@ impl ProviderStreamAttempt {
                 emitted: true,
                 overflowed: true,
             },
-        }
+        };
+        self.pump.take();
+        report
     }
 
     #[cfg(test)]
