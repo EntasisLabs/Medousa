@@ -604,9 +604,10 @@ async fn run_golden(
     register_golden_turn_tool(&registry);
 
     let client = Arc::new(ScriptedClient::new(steps));
+    let registry = Arc::new(registry);
     let pipeline = MedousaToolLoopPipeline::new(
         PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
+        registry.clone(),
     )
     .with_window_policy(golden_window_policy());
 
@@ -634,7 +635,9 @@ async fn run_golden(
     let response = if stream {
         let mut turn =
             crate::turn_orchestration::TurnOrchestration::new(capturing_ports.clone(), 1);
-        use crate::turn_orchestration::{TargetAttempt, TargetAttemptOutcome, TargetFailurePolicy};
+        use crate::turn_orchestration::{
+            FollowupRequest, PreparedRoute, RoutedTurn, RoutedTurnOutcome, TargetFailurePolicy,
+        };
         let config = crate::ToolLoopCompletionGateConfig {
             stream_turn_id: 1,
             runtime_ports: gate.runtime_ports.clone(),
@@ -661,15 +664,26 @@ async fn run_golden(
             max_continuations: 1000,
         };
         let sink: medousa_engine::SharedAgentStreamSink = capturing_ports.clone();
+        let mut route = Some(PreparedRoute {
+            provider: "offline".into(),
+            model: "scripted".into(),
+            pipeline: MedousaToolLoopPipeline::new(
+                PromptExecutionPipeline::new(client.clone()),
+                registry.clone(),
+            )
+            .with_window_policy(golden_window_policy()),
+            request: request.clone(),
+            prior_messages: Vec::new(),
+            gate: config.clone(),
+        });
         let outcome = with_turn_execution_boundary(
             golden_execution_boundary(),
-            turn.run_target(
-                TargetAttempt {
-                    pipeline: &pipeline,
-                    request,
-                    prior_messages: Vec::new(),
+            turn.run_routed_turn(
+                RoutedTurn {
+                    turn_id: 1,
+                    sink: &sink,
+                    route_count: 1,
                     current_user_message: genai::chat::ChatMessage::user(user_prompt),
-                    gate: &config,
                     orchestration: &mut state,
                     budget: &budget,
                     session_scratch: &Default::default(),
@@ -679,24 +693,35 @@ async fn run_golden(
                     checkpoint: Some(Arc::new(checkpoints.clone())),
                     resume: &mut None,
                     require_safe_resume: true,
-                    last_error: &mut String::new(),
-                    visible_output: &mut false,
+                    followup_pipeline: &pipeline,
+                    followup_gate: &config,
+                    continuation_rounds: max_rounds,
+                    continuation_ceiling: max_rounds,
+                    retry_rounds: max_rounds,
+                    retry_ceiling: max_rounds,
+                    retry_count: 0,
+                    retry_request: FollowupRequest {
+                        request,
+                        prior_messages: Vec::new(),
+                    },
                 },
+                |_| std::future::ready(route.take()),
                 |error| TargetFailurePolicy {
                     debug_message: error.into(),
                     category: "test_failure".into(),
                     retry_same_target: false,
                     advance_fallback: false,
                 },
-                |reason| reason.to_string(),
-                &sink,
+                |_, reason| reason.to_string(),
+                |_| std::future::ready(()),
+                |_, _, _| std::future::ready(None),
             ),
         )
         .await;
-        turn.drain().await;
         match outcome {
-            TargetAttemptOutcome::Complete(result) => result,
-            TargetAttemptOutcome::NextTarget => panic!("unexpected fallback"),
+            RoutedTurnOutcome::Primary(response) => Ok(response),
+            RoutedTurnOutcome::Failed(error) => Err(StasisError::PortFailure(error)),
+            _ => panic!("unexpected recovery"),
         }
     } else {
         with_turn_execution_boundary(
@@ -1869,3 +1894,6 @@ async fn shared_streaming_turn_cancelled_before_provider() {
     assert!(!report.emitted);
     assert!(client.requests().is_empty());
 }
+
+#[path = "golden_routed_tests.rs"]
+mod routed_tests;

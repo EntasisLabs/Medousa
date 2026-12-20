@@ -1,0 +1,502 @@
+//! Scripted failure/continuation cases through the same routed entry as daemon.
+use super::*;
+use crate::checkpoint::*;
+use crate::turn_orchestration::*;
+use crate::{TurnBudget, TurnOrchestrationState};
+use std::collections::VecDeque;
+use std::future::ready;
+
+#[derive(Clone)]
+enum Step {
+    Reply(ChatResponse),
+    Error,
+    VisibleError,
+    Cancel(CancellationToken),
+}
+
+struct Model {
+    script: Mutex<VecDeque<Step>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+impl Model {
+    fn new(steps: Vec<Step>) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(steps.into()),
+            requests: Mutex::new(vec![]),
+        })
+    }
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+#[async_trait]
+impl AiChatClient for Model {
+    async fn complete(
+        &self,
+        req: ChatRequest,
+        opts: Option<&ChatOptions>,
+    ) -> StasisResult<ChatResponse> {
+        self.complete_stream(req, opts, None).await
+    }
+    async fn complete_stream(
+        &self,
+        req: ChatRequest,
+        _: Option<&ChatOptions>,
+        tx: Option<&mpsc::Sender<StreamDelta>>,
+    ) -> StasisResult<ChatResponse> {
+        self.requests.lock().unwrap().push(req);
+        let step = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model dispatch");
+        match step {
+            Step::Reply(response) => {
+                if let (Some(tx), Some(text)) = (tx, response.first_text()) {
+                    tx.send(StreamDelta::Content(text.into())).await.unwrap();
+                }
+                Ok(response)
+            }
+            Step::Error => Err(StasisError::PortFailure("transport unavailable".into())),
+            Step::VisibleError => {
+                tx.unwrap()
+                    .send(StreamDelta::Content("partial".into()))
+                    .await
+                    .unwrap();
+                Err(StasisError::PortFailure("transport unavailable".into()))
+            }
+            Step::Cancel(token) => {
+                token.cancel();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Checkpoint {
+    state: Mutex<Option<ToolLoopCheckpointState>>,
+    events: Mutex<Vec<String>>,
+    fail_read: bool,
+    fail_batch_write: bool,
+}
+impl ActiveTurnCheckpointSink for Checkpoint {
+    fn persist_boundary(&self, state: ToolLoopCheckpointState) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("write:{:?}", state.boundary));
+        if self.fail_batch_write && state.boundary == SafeCheckpointBoundary::ToolBatchCompleted {
+            return Err("write unavailable".into());
+        }
+        *self.state.lock().unwrap() = Some(state);
+        Ok(())
+    }
+    fn mark_status(
+        &self,
+        status: ActiveTurnCheckpointStatus,
+        boundary: SafeCheckpointBoundary,
+        _: Option<&str>,
+        _: Option<&TurnOrchestrationState>,
+    ) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("status:{status:?}:{boundary:?}"));
+        Ok(())
+    }
+    fn latest_safe_resume(&self) -> Result<Option<ActiveTurnResumeState>, String> {
+        self.events.lock().unwrap().push("read".into());
+        if self.fail_read {
+            return Err("read unavailable".into());
+        }
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|state| ActiveTurnResumeState {
+                source_daemon_turn_id: "fixture".into(),
+                restore_turn_budget: true,
+                append_current_user_message: false,
+                counters: state.counters,
+                transcript: ActiveTurnTranscript {
+                    user_lane_prefix: state.user_lane_prefix,
+                    tool_lane_messages: state.tool_lane_messages,
+                },
+                invocations: state.invocations,
+                scratch: state.scratch,
+                saved_human_prompt: "probe".into(),
+                resume_round_cap: None,
+            }))
+    }
+    fn set_model_route(&self, _: &str, model: &str) -> Result<(), String> {
+        self.events.lock().unwrap().push(format!("route:{model}"));
+        Ok(())
+    }
+}
+
+struct Inbox(Mutex<Vec<bool>>);
+#[async_trait]
+impl crate::ports::SessionEventsPort for Inbox {
+    async fn receive(&self, yielding: bool) -> StasisResult<Vec<Value>> {
+        let mut calls = self.0.lock().unwrap();
+        calls.push(yielding);
+        Ok(if calls.len() == 1 {
+            vec![json!({"message":"first session event"})]
+        } else {
+            vec![]
+        })
+    }
+}
+
+struct Fixture {
+    outcome: RoutedTurnOutcome,
+    state: TurnOrchestrationState,
+    ports: Arc<CapturingPorts>,
+    prepared: Vec<usize>,
+    published: Vec<bool>,
+    inbox: Arc<Inbox>,
+}
+
+async fn run(
+    models: &[Arc<Model>],
+    followup: Arc<Model>,
+    checkpoint: Option<Arc<Checkpoint>>,
+    retry_same: bool,
+    fallback: bool,
+    continuation: bool,
+    cancellation: CancellationToken,
+) -> Fixture {
+    let registry = InMemoryToolRegistry::default();
+    registry.register_tool(DataProbeTool).unwrap();
+    register_golden_turn_tool(&registry);
+    let registry = Arc::new(registry);
+    let pipeline = |model: Arc<Model>| {
+        MedousaToolLoopPipeline::new(PromptExecutionPipeline::new(model), registry.clone())
+            .with_window_policy(golden_window_policy())
+    };
+    let followup_pipeline = pipeline(followup);
+    let ports = Arc::new(CapturingPorts::default());
+    let inbox = Arc::new(Inbox(Mutex::new(vec![])));
+    let mut runtime_ports = RuntimePorts::new()
+        .with_tool_run_events(ports.clone())
+        .with_turn_presentation(ports.clone())
+        .with_ledger_sink(ports.clone());
+    runtime_ports.session_events = Some(inbox.clone());
+    let config = crate::ToolLoopCompletionGateConfig {
+        stream_turn_id: 1,
+        runtime_ports,
+        max_text_only_stuck_continues: 3,
+        enforce_tool_round_limit: true,
+        parent_turn_correlation_id: None,
+        skip_avec_ritual_check: false,
+        hard_tool_round_ceiling: None,
+        require_operator_budget_gate: false,
+        completion_profile: crate::completion_fsm::TurnCompletionProfile::ForegroundPrincipal,
+        cancel_poll_work_id: None,
+        steer_poll_work_id: None,
+        round_context_provider: None,
+        wake_hooks: None,
+    };
+    let request = ToolLoopExecutionRequest {
+        user_prompt: "probe".into(),
+        system_prompt: None,
+        context: PromptExecutionContext::default(),
+        tool_name: String::new(),
+        tool_input: Value::Null,
+        tool_call_mode: ToolCallMode::Auto,
+    };
+    let mut state = TurnOrchestrationState::default();
+    let budget = TurnBudget {
+        max_llm_calls_total: 20,
+        max_tool_loop_calls: 20,
+        max_prompt_only_calls: 20,
+        max_classifier_calls: 20,
+        max_gatekeeper_calls: 20,
+        max_retries: 2,
+        max_continuations: 1,
+    };
+    let sink: medousa_engine::SharedAgentStreamSink = ports.clone();
+    let mut stream = TurnOrchestration::new(sink.clone(), 1);
+    let mut prepared = vec![];
+    let mut published = vec![];
+    let outcome = with_turn_execution_boundary(
+        Arc::new(TurnExecutionBoundary::new(cancellation, None)),
+        stream.run_routed_turn(
+            RoutedTurn {
+                turn_id: 1,
+                sink: &sink,
+                route_count: models.len(),
+                current_user_message: genai::chat::ChatMessage::user("probe"),
+                orchestration: &mut state,
+                budget: &budget,
+                session_scratch: &Default::default(),
+                scratch: &mut None,
+                max_rounds: 8,
+                round_ceiling: 8,
+                checkpoint: checkpoint
+                    .clone()
+                    .map(|c| c as Arc<dyn ActiveTurnCheckpointSink>),
+                resume: &mut None,
+                require_safe_resume: checkpoint.is_some(),
+                followup_pipeline: &followup_pipeline,
+                followup_gate: &config,
+                continuation_rounds: 8,
+                continuation_ceiling: 8,
+                retry_rounds: 8,
+                retry_ceiling: 8,
+                retry_count: 2,
+                retry_request: FollowupRequest {
+                    request: request.clone(),
+                    prior_messages: vec![],
+                },
+            },
+            |index| {
+                prepared.push(index);
+                ready(Some(PreparedRoute {
+                    provider: "offline".into(),
+                    model: index.to_string(),
+                    pipeline: pipeline(models[index].clone()),
+                    request: request.clone(),
+                    prior_messages: vec![],
+                    gate: config.clone(),
+                }))
+            },
+            |error| TargetFailurePolicy {
+                debug_message: error.into(),
+                category: "transient".into(),
+                retry_same_target: retry_same,
+                advance_fallback: fallback,
+            },
+            |index, reason| format!("route:{index}:{reason}"),
+            |ok| {
+                published.push(ok);
+                ready(())
+            },
+            |_, _, _| {
+                ready(continuation.then(|| FollowupRequest {
+                    request: request.clone(),
+                    prior_messages: vec![],
+                }))
+            },
+        ),
+    )
+    .await;
+    Fixture {
+        outcome,
+        state,
+        ports,
+        prepared,
+        published,
+        inbox,
+    }
+}
+fn end(text: &str) -> Step {
+    Step::Reply(tool_response(vec![finish_call(text)]))
+}
+fn probe() -> Step {
+    Step::Reply(tool_response(vec![tool_call(
+        "data_probe",
+        json!({"q":"once"}),
+    )]))
+}
+fn empty() -> Arc<Model> {
+    Model::new(vec![])
+}
+fn token() -> CancellationToken {
+    CancellationToken::new()
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_after_same_target_exhaustion_and_session_event() {
+    let first = Model::new(vec![Step::Error, Step::Error]);
+    let second = Model::new(vec![end("done")]);
+    let f = run(
+        &[first.clone(), second.clone()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "done"));
+    assert_eq!((first.count(), second.count()), (2, 1));
+    assert_eq!(f.prepared, [0, 1]);
+    assert_eq!(f.published, [true]);
+    assert_eq!(*f.inbox.0.lock().unwrap(), [false, false, false]);
+    assert!(
+        format!("{:?}", first.requests.lock().unwrap()[0].messages).contains("first session event")
+    );
+    let notices = f.ports.notices.lock().unwrap();
+    let routes: Vec<_> = notices
+        .iter()
+        .filter(|s| s.starts_with("route:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "route:0:attempt",
+            "route:0:retry_transient",
+            "route:0:transient",
+            "route:1:attempt"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_routes_exhausted_without_legacy_retry() {
+    let model = Model::new(vec![Step::Error, Step::Error]);
+    let f = run(&[model.clone()], empty(), None, true, true, false, token()).await;
+    assert!(
+        matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("transport unavailable"))
+    );
+    assert_eq!(f.state.final_mode, "inference_targets_exhausted");
+    assert_eq!(model.count(), 2);
+    assert!(f.published.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_and_continuation_use_same_engine() {
+    let primary = Model::new(vec![Step::Error]);
+    let retry = Model::new(vec![Step::Error, end("recovered")]);
+    let f = run(
+        &[primary],
+        retry.clone(),
+        None,
+        false,
+        false,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Recovered(r) if r.text == "recovered"));
+    assert_eq!(retry.count(), 2);
+    assert_eq!(f.state.retries, 2);
+    assert_eq!(f.published, [false]);
+    let primary = Model::new(vec![end("draft")]);
+    let next = Model::new(vec![end("synthesis")]);
+    let f = run(&[primary], next.clone(), None, false, false, true, token()).await;
+    assert!(
+        matches!(f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "synthesis" && r.tool_invocations.len() == 2)
+    );
+    assert_eq!(next.count(), 1);
+    assert_eq!(f.state.continuations, 1);
+    assert_eq!(f.published, [true]);
+}
+
+#[tokio::test]
+async fn recovery_exhaustion_and_visible_failure_are_terminal() {
+    let retry = Model::new(vec![Step::Error, Step::Error]);
+    let f = run(
+        &[Model::new(vec![Step::Error])],
+        retry.clone(),
+        None,
+        false,
+        false,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("retry exhausted")));
+    assert_eq!(retry.count(), 2);
+    let f = run(
+        &[Model::new(vec![Step::VisibleError]), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+    assert_eq!(f.prepared, [0]);
+    assert_eq!(f.ports.snapshot(), [Ev::Content("partial".into())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checkpoint_resume_does_not_repeat_completed_tool() {
+    let checkpoint = Arc::new(Checkpoint::default());
+    let primary = Model::new(vec![probe(), Step::Error, end("done")]);
+    let f = run(
+        &[primary.clone()],
+        empty(),
+        Some(checkpoint.clone()),
+        true,
+        false,
+        false,
+        token(),
+    )
+    .await;
+    assert!(
+        matches!(f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "done" && r.tool_invocations.iter().filter(|i| i.tool_name == "data_probe").count() == 1)
+    );
+    assert_eq!(primary.count(), 3);
+    assert_eq!(
+        f.ports
+            .snapshot()
+            .iter()
+            .filter(|e| matches!(e, Ev::ToolStarted { tool, .. } if tool == "data_probe"))
+            .count(),
+        1
+    );
+    assert!(format!("{:?}", primary.requests.lock().unwrap()[2].messages).contains("once"));
+    assert!(checkpoint.events.lock().unwrap().contains(&"read".into()));
+}
+
+#[tokio::test]
+async fn checkpoint_read_and_write_failure_stop_replay() {
+    for (read, write, expected) in [
+        (true, false, "read unavailable"),
+        (false, true, "boundary write failed"),
+    ] {
+        let checkpoint = Arc::new(Checkpoint {
+            fail_read: read,
+            fail_batch_write: write,
+            ..Default::default()
+        });
+        let primary = Model::new(vec![probe(), Step::Error]);
+        let f = run(
+            &[primary.clone(), empty()],
+            empty(),
+            Some(checkpoint.clone()),
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains(expected)));
+        assert_eq!(primary.count(), 2);
+        assert_eq!(f.prepared, [0]);
+        assert_eq!(
+            checkpoint.events.lock().unwrap().last().unwrap(),
+            "status:RecoverableFailure:RecoverableFailure"
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_flight_cancel_never_falls_back_or_retries() {
+    let cancel = token();
+    let primary = Model::new(vec![Step::Cancel(cancel.clone())]);
+    let f = run(
+        &[primary.clone(), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        true,
+        cancel,
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("cancel")));
+    assert_eq!(primary.count(), 1);
+    assert_eq!(f.prepared, [0]);
+    assert_eq!(f.published, [false]);
+}
