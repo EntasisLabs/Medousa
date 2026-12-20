@@ -38,8 +38,8 @@ pub mod stasis {
 
                 #[async_trait]
                 pub trait StasisTool: Send + Sync {
-                    fn name(&self) -> &'static str;
-                    fn description(&self) -> Option<&'static str>;
+                    fn name(&self) -> &str;
+                    fn description(&self) -> Option<&str>;
                     fn input_schema(&self) -> Option<Value>;
                     fn output_schema(&self) -> Option<Value>;
                     async fn invoke(&self, input: Value) -> Result<Value>;

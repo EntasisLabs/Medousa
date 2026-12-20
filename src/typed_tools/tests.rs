@@ -240,7 +240,7 @@ async fn registrar_catalog_is_the_actual_typed_and_legacy_registration_authority
         .register_typed_tool(StatefulEchoTool::new("catalog:"))
         .expect("register typed tool");
     registrar
-        .register_tool(LegacyEchoTool)
+        .register_tool(ToolId::new(LEGACY_ECHO_ID), LegacyEchoTool)
         .expect("register legacy compatibility tool");
     let (registry, catalog) = registrar.finish();
 

@@ -22,7 +22,7 @@ struct MockWebSearchTool;
 
 #[async_trait::async_trait]
 impl stasis::application::orchestration::tool_registry::StasisTool for MockWebSearchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "stasis.web.search.mock"
     }
 

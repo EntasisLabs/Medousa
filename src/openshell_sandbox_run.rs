@@ -69,12 +69,7 @@ pub async fn register_openshell_sandbox_run_handler(
     composition: &RuntimeComposition,
 ) -> anyhow::Result<()> {
     let handler = OpenshellSandboxRunJobHandler;
-    match composition {
-        #[cfg(feature = "full-daemon")]
-        RuntimeComposition::Sqlite(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::InMemory(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::Surreal(rt) => rt.register_handler(handler)?,
-    }
+    stasis::prelude::RuntimeSdk::new(composition.clone()).register_handler(handler)?;
     Ok(())
 }
 

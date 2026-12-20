@@ -41,12 +41,7 @@ pub async fn register_turn_worker_job_handler(
     agent: Arc<TuiRuntime>,
 ) -> anyhow::Result<()> {
     let handler = TurnWorkerJobHandler { agent };
-    match composition {
-        #[cfg(feature = "full-daemon")]
-        RuntimeComposition::Sqlite(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::InMemory(rt) => rt.register_handler(handler)?,
-        RuntimeComposition::Surreal(rt) => rt.register_handler(handler)?,
-    }
+    stasis::prelude::RuntimeSdk::new(composition.clone()).register_handler(handler)?;
     Ok(())
 }
 

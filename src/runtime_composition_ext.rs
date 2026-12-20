@@ -7,31 +7,19 @@ use stasis::domain::runtime::job::{Job, JobState, NewJob};
 use stasis::domain::runtime::job_attempt::JobAttempt;
 use stasis::domain::runtime::outbox::OutboxEvent;
 use stasis::domain::runtime::recurring::RecurringDefinition;
-use stasis::ports::outbound::runtime::job_attempt_store::JobAttemptStore;
 use stasis::ports::outbound::runtime::job_store::JobStore;
 use stasis::ports::outbound::runtime::outbox_store::OutboxStore;
 use stasis::ports::outbound::runtime::recurring_store::RecurringStore;
-use stasis::prelude::{Result, RuntimeComposition};
+use stasis::prelude::{Result, RuntimeComposition, RuntimeSdk};
 
 /// Process one default-queue job through either supported runtime backend.
 pub async fn process_once(
     runtime: &RuntimeComposition,
     worker_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let now = Utc::now();
-    let result = match runtime {
-        #[cfg(feature = "full-daemon")]
-        RuntimeComposition::Sqlite(runtime) => {
-            runtime.process_once("default", worker_id, now).await?
-        }
-        RuntimeComposition::InMemory(runtime) => {
-            runtime.process_once("default", worker_id, now).await?
-        }
-        RuntimeComposition::Surreal(runtime) => {
-            runtime.process_once("default", worker_id, now).await?
-        }
-    };
-    Ok(result)
+    Ok(RuntimeSdk::new(runtime.clone())
+        .process_once("default", worker_id)
+        .await?)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,12 +84,7 @@ pub trait RuntimeCompositionExt {
 #[async_trait]
 impl RuntimeCompositionExt for RuntimeComposition {
     async fn get_job(&self, job_id: &str) -> Result<Option<Job>> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.job_store.get(job_id).await,
-            Self::InMemory(runtime) => runtime.job_store.get(job_id).await,
-            Self::Surreal(runtime) => runtime.job_store.get(job_id).await,
-        }
+        RuntimeSdk::new(self.clone()).get_job(job_id).await
     }
 
     async fn save_job(&self, job: Job) -> Result<()> {
@@ -123,66 +106,41 @@ impl RuntimeCompositionExt for RuntimeComposition {
     }
 
     async fn list_job_attempts(&self, job_id: &str) -> Result<Vec<JobAttempt>> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
-            Self::InMemory(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
-            Self::Surreal(runtime) => runtime.job_attempt_store.list_by_job_id(job_id).await,
-        }
+        RuntimeSdk::new(self.clone())
+            .list_job_attempts(job_id)
+            .await
     }
 
     async fn replay_dead_letter_now(&self, job_id: &str) -> Result<bool> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.replay_dead_letter_now(job_id).await,
-            Self::InMemory(runtime) => runtime.replay_dead_letter_now(job_id).await,
-            Self::Surreal(runtime) => runtime.replay_dead_letter_now(job_id).await,
-        }
+        RuntimeSdk::new(self.clone())
+            .replay_dead_letter(job_id)
+            .await
     }
 
     async fn materialize_recurring_now(&self, scheduler_id: &str) -> Result<usize> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
-            Self::InMemory(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
-            Self::Surreal(runtime) => runtime.materialize_recurring_now(scheduler_id).await,
-        }
+        RuntimeSdk::new(self.clone())
+            .materialize_recurring_now(scheduler_id)
+            .await
     }
 
     async fn enqueue_job(&self, job: NewJob) -> Result<()> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.enqueue(job).await,
-            Self::InMemory(runtime) => runtime.enqueue(job).await,
-            Self::Surreal(runtime) => runtime.enqueue(job).await,
-        }
+        RuntimeSdk::new(self.clone()).enqueue(job).await
     }
 
     async fn list_recurring(&self) -> Result<Vec<RecurringDefinition>> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.recurring_store.list().await,
-            Self::InMemory(runtime) => runtime.recurring_store.list().await,
-            Self::Surreal(runtime) => runtime.recurring_store.list().await,
-        }
+        RuntimeSdk::new(self.clone()).list_recurring().await
     }
 
     async fn save_recurring(&self, definition: RecurringDefinition) -> Result<()> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.recurring_store.save(definition).await,
-            Self::InMemory(runtime) => runtime.recurring_store.save(definition).await,
-            Self::Surreal(runtime) => runtime.recurring_store.save(definition).await,
-        }
+        RuntimeSdk::new(self.clone())
+            .save_recurring(definition)
+            .await
     }
 
     async fn register_recurring(&self, definition: RecurringDefinition) -> Result<()> {
-        match self {
-            #[cfg(feature = "full-daemon")]
-            Self::Sqlite(runtime) => runtime.register_recurring(definition).await,
-            Self::InMemory(runtime) => runtime.register_recurring(definition).await,
-            Self::Surreal(runtime) => runtime.register_recurring(definition).await,
-        }
+        RuntimeSdk::new(self.clone())
+            .register_recurring(definition)
+            .await
     }
 
     async fn list_pending_outbox_events(&self, limit: usize) -> Result<Vec<OutboxEvent>> {

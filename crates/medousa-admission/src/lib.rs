@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use stasis::{
     domain::{
         errors::StasisError,
-        runtime::job::{Job, NewJob},
+        runtime::job::{Job, JobSubmission, NewJob, check_submission_equivalence},
     },
     infrastructure::runtime::surreal_job_store::SurrealJobStore,
     ports::outbound::runtime::job_store::JobStore,
@@ -127,32 +127,27 @@ impl InertAdmission {
         revision: u64,
     ) -> Result<Job, Error> {
         let expected = self.reserve(event, subscriber, revision).await?;
-        let actual = match self.jobs.get(&expected.id).await? {
-            Some(job) => job,
-            None => {
-                let write = self.jobs.insert(expected.clone()).await;
-                match self.jobs.get(&expected.id).await? {
-                    Some(job) => job,
-                    None => {
-                        write?;
-                        return Err(Error::Unknown);
-                    }
-                }
-            }
+        // Stasis atomically arbitrates both identities and preserves terminal rows.
+        // A lost acknowledgement is still reconciled against durable readback.
+        let submission = JobSubmission::new(expected.clone(), true, true);
+        let write = self.jobs.submit_job(submission).await;
+        if matches!(&write, Err(error) if error.is_conflict()) {
+            return Err(Error::Conflict);
+        }
+        if matches!(&write, Ok(id) if id != &expected.id) {
+            return Err(Error::Conflict);
+        }
+        let Some(actual) = self.jobs.get(&expected.id).await? else {
+            write?;
+            return Err(Error::Unknown);
         };
-        if actual.id != expected.id
-            || actual.idempotency_key != expected.idempotency_key
-            || actual.queue != expected.queue
-            || actual.job_type != expected.job_type
-            || actual.payload_ref != expected.payload_ref
+        // Stasis excludes incidental correlation/causation/trace metadata from
+        // equivalence. Here those values are part of our trusted event binding.
+        if check_submission_equivalence(&actual, &expected, true).is_err()
+            || actual.id != expected.id
             || actual.correlation_id != expected.correlation_id
             || actual.causation_id != expected.causation_id
             || actual.trace_id != expected.trace_id
-            || actual.max_attempts != expected.max_attempts
-            || actual.priority != expected.priority
-            || actual.backoff_policy != expected.backoff_policy
-            || actual.input_provenance.is_some()
-            || !actual.placement.is_unrestricted()
         {
             return Err(Error::Conflict);
         }
