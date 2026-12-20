@@ -175,3 +175,101 @@ Final follow-up verification (same shared target and build flags above):
 - `git diff --check`: clean. No manifests or lockfile changed. Approximately 7.0 GiB free after verification.
 
 No production regression requiring an architectural change was found by these comparisons.
+
+### Slice 3 — embeddable public agent (baseline 6450a429)
+
+`crates/medousa-agent` owns the public builder, session handles, storage and
+lifecycle contracts, typed stream and terminal result. `medousa-sdk` remains the
+HTTP client. The facade composes a single injected route through
+`TurnOrchestration::run_routed_turn` and the existing prepared execution,
+Stasis registry and runtime window/budget/boundary primitives. It does not
+schedule jobs or implement model/tool retries. `EmbeddedAgent` is a completion
+profile in the shared FSM: after tools, a nonempty final answer completes the
+turn without requiring `turn.finish`. Host profiles retain their semantics.
+
+```rust
+use medousa_agent::*;
+// injected_model implements Model (the native Stasis chat port).
+# async fn demo(injected_model: impl Model + 'static) -> Result<()> {
+let agent = Agent::builder().model(injected_model).build()?;
+let answer = agent.prompt("Hello").await?;
+let session = agent.session();
+session.prompt("Remember blue").await?;
+let mut stream = session.stream("What color?");
+while let Some(event) = stream.next().await {
+    if let Event::Terminal(result) = event { let answer = result?; }
+}
+# Ok(()) }
+```
+
+Runnable rustdoc in the crate uses a local model; the independent workspace
+`crates/medousa-agent/tests/external` uses only public APIs. `expose_tool` is an
+explicit static grant for all sessions of that agent (native Stasis typed tool
+contract); unregistered calls return recoverable tool failures. Use separate
+agents for different grants. Registry is private after build. No daemon host
+control tool registration. `Agent::prompt` is stateless; `Session` clones share
+one non-waiting turn lock (overlap returns Busy). Independent sessions may run
+concurrently; injected model and handlers must support that. Session storage
+commits successful user/final assistant pairs atomically; no partial history on
+failure, no rollback of tool side effects, no durable execution replay or
+session reattachment API. History and session count are not globally bounded;
+applications should scope agent lifetimes or implement bounded storage. The
+existing `medousa-session` process/PTY session implementation is not a chat
+transcript store and is not added as a dependency.
+
+Lifecycle start and pre-commit hooks may reject; finish observes the result of
+admitted turns, including errors, not Busy. Explicit cancel and stream drop
+settle through the turn boundary; dropping a direct prompt future abandons the
+turn without guaranteed finish notification. Hooks and synchronous storage must
+be short, atomic and nonpanicking; no asynchronous interruption of a commit
+already underway. Models and handlers must yield and own their work (no detached
+producer or blocking inference on the Tokio worker). Cancellation drops owned
+futures, not arbitrary external effects. The shared stream bridge now retains
+its owned pump handle while draining so aborted drains abort the pump on drop.
+
+The public stream is a bounded event queue (default 32, max 1024); nonterminal
+events exceeding 64 KiB of debug representation or queue capacity fail the
+turn with Overflow rather than blocking or silently losing events. Accepted
+items precede one terminal result via the task join, even on overflow. Terminal
+result itself is not subject to event queue size. Per-model ingress is bounded
+and drained in the model future before model-completed publication. Dropping the
+stream requests cancellation; completion already committed cannot be revoked.
+This bounds queued events, not arbitrary model/tool allocation or the size of
+terminal results. Default limits are 60s, 8 actual model dispatches, 8192 input
+window tokens, 1024 output tokens per dispatch, 65536 cumulative estimated
+input plus reserved output. Shared window policy applies additional safety and
+observation reserves. Actual dispatch counter is a hard ceiling; token counts
+are estimates (UTF-8 bytes/protocol framing on the injected target, reported
+completion usage if available). The output hint is passed to the model and the
+returned response checked; a noncooperative model may spend more before
+returning. Tool effects already dispatched cannot be undone. No global RAM or
+provider billing guarantee.
+
+Feature/dependency evidence: runtime defaults retain `provider` and `locus`
+for existing daemon consumers. Agent disables both; its opt-in `provider`
+exports the credentialed adapter. The opt-in is an adapter gate, **not** a
+network-stack removal flag. External default and `--features provider` trees
+both contain genai 0.6.5, reqwest 0.12.28 and 0.13.5, pinned Stasis 0.19.0 at
+`c84276a5e8cec30e632547f1f32a1f31b343c69d`, and Medousa agent/runtime/engine/types
+only. Neither tree contains Locus, rusqlite, Surreal, daemon, Forge, browser or
+MCP. Stasis at this pin selects mutually different native chat type families
+with and without `llm-genai`; `llm-genai` itself enables `http-client` and GenAI
+TLS. The existing prepared runtime uses GenAI message parts, tool calls,
+options and response usage throughout. Removing both HTTP dependencies safely
+requires migrating that shared chat contract and daemon provider adapters,
+not just disabling a flag; left as a concrete follow-up rather than creating a
+second engine or pretending the default graph is HTTP-free. The fixture
+executes offline without provider credentials or network calls.
+
+Verification (shared `CARGO_TARGET_DIR=/Users/theelevators/medousa/Medousa/target`,
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`):
+
+- `cargo test --manifest-path crates/medousa-agent/tests/external/Cargo.toml --locked --offline -j 2`: 6 passed, covering prompt/session isolation, typed tool and denied recovery, ordered model/tool/terminal events, live deltas, cancellation/busy/deadline/drop, round and cumulative token limits, slow-consumer overflow and pre-commit rejection.
+- `cargo test --locked --offline -j 2 -p medousa-agent --doc`: 1 passed.
+- `cargo test --locked --offline -j 2 -p medousa-runtime --lib --test stasis_execution`: 191 + 3 passed.
+- `cargo tree --manifest-path crates/medousa-agent/tests/external/Cargo.toml --locked --offline -e normal --prefix none` and same command with `--features provider`: evidence above; opt-in execution not tested.
+- `cargo test --locked --offline -j 2 -p medousa --lib agent_runtime:: -- --test-threads=1`: attempted; shared target had to rebuild daemon dependencies, interrupted while compiling medousa at ~2 GiB free to avoid exhausting disk. No daemon regression count for Slice 3; previous Slice 2 counts are not current verification. Final free space ~1.9 GiB. No unrelated cache deletion.
+
+Remaining acceptance gaps: full daemon regression run, HTTP-free chat-contract
+migration, additional adversarial model/tool cancellation and storage failure
+coverage. No publication, deployment, upstream change or daemon convergence.

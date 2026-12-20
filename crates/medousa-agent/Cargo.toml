@@ -1,0 +1,22 @@
+[package]
+name = "medousa-agent"
+version = "0.12.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Embeddable Medousa agent SDK"
+
+[features]
+default = []
+provider = ["medousa-runtime/provider"]
+
+[dependencies]
+async-trait = "0.1"
+genai = "0.6.5"
+medousa-engine = { path = "../medousa-engine" }
+medousa-runtime = { path = "../medousa-runtime", default-features = false }
+serde_json = "1"
+stasis-rs = { workspace = true, features = ["llm-genai"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }

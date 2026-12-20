@@ -17,6 +17,7 @@ members = [
     "crates/medousa-tool-macros",
     "crates/medousa-engine",
     "crates/medousa-runtime",
+    "crates/medousa-agent",
     "crates/medousa-ios-dependency-probe",
     "crates/medousa-sdk",
     "crates/medousa-cli",
