@@ -7,11 +7,16 @@ description = "Embeddable Medousa agent SDK"
 
 [features]
 default = []
+filesystem = ["medousa-tools/filesystem"]
+shell = ["medousa-tools/shell"]
+grapheme = ["medousa-tools/grapheme"]
+mcp = ["medousa-tools/mcp"]
 provider = ["medousa-runtime/provider"]
 
 [dependencies]
 async-trait = "0.1"
 genai = "0.6.5"
+medousa-tools = { path = "../medousa-tools" }
 medousa-engine = { path = "../medousa-engine" }
 medousa-runtime = { path = "../medousa-runtime", default-features = false }
 serde_json = "1"

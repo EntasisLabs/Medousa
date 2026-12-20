@@ -18,6 +18,7 @@ members = [
     "crates/medousa-engine",
     "crates/medousa-runtime",
     "crates/medousa-agent",
+    "crates/medousa-tools",
     "crates/medousa-ios-dependency-probe",
     "crates/medousa-sdk",
     "crates/medousa-cli",
@@ -91,6 +92,7 @@ medousa-local-credential = { path = "crates/medousa-local-credential", optional 
 medousa-secrets = { path = "crates/medousa-secrets", optional = true }
 medousa-engine = { path = "crates/medousa-engine", optional = true }
 medousa-runtime = { path = "crates/medousa-runtime", optional = true }
+medousa-tools = { path = "crates/medousa-tools", optional = true }
 medousa-host = { path = "crates/medousa-host", optional = true }
 medousa-data = { path = "crates/medousa-data", optional = true }
 medousa-store = { path = "crates/medousa-store", optional = true }
@@ -252,6 +254,7 @@ full-daemon = [
     "surrealdb/rustls",
     "dep:medousa-engine",
     "dep:medousa-runtime",
+    "dep:medousa-tools",
     "dep:medousa-store",
     "dep:medousa-data",
     "dep:medousa-create",
@@ -344,6 +347,7 @@ embedded-daemon = [
     "surrealdb/rustls",
     "dep:medousa-engine",
     "dep:medousa-runtime",
+    "dep:medousa-tools",
     "dep:medousa-store",
     "dep:medousa-data",
     "dep:medousa-create",

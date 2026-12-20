@@ -290,3 +290,55 @@ Isolated browser creation accepts `view_attached: false` for offscreen capture
 (default `true`). After a daemon restart, `takeover` explicitly reopens a stopped
 world under user control; `resume` returns it to agent control. See
 [isolated browser lifecycle](../engine/http-api.md#isolated-browser-worlds).
+
+## Embeddable agent tool collections (Rust)
+
+The separate `medousa-agent` crate runs the existing portable turn engine in
+process. Register trusted native Stasis tool bundles explicitly:
+
+```rust,ignore
+use medousa_agent::{Agent, tool_collections};
+let agent = Agent::builder()
+    .model(my_model)
+    .expose_tools(tool_collections::text_tools())
+    .build()?;
+```
+
+`expose_tools` grants the entire bundle; `expose_tool` grants a single tool.
+Unregistered names cannot be invoked. Duplicate and reserved SDK names fail
+construction. A bundle is trusted host code, not an untrusted plugin sandbox.
+The default collection provides bounded literal text search using the same
+implementation as daemon vault and artifact search. No filesystem, shell,
+MCP or workflow tools are registered implicitly.
+
+Opt-in `medousa-agent` features (also available on `medousa-tools`):
+
+- `filesystem`: `filesystem::read_only(&absolute_root)` binds an existing
+  directory using `medousa-store` handle-relative, no-follow operations.
+  Only bounded UTF-8 regular-file reads; no writes, symlinks or hardlinks.
+  The host must select a root it is willing to expose in full (including
+  hidden files). No implicit vault or repository policy.
+- `shell`: `shell::scoped_exec(binding, allowed_programs)` uses an already
+  admitted `WorkEnvironmentBinding` and its native fence, with a fixed
+  timeout and output budget. No local process fallback. The host supplies
+  and controls the isolation backend; an executable allowlist alone is
+  not a sandbox and arguments may exercise all authority of that program
+  inside the environment. The SDK does not provision containers or leases.
+- `mcp`: `mcp::selected(provider, names).await` snapshots the native Stasis
+  MCP bridge and grants only exact names with input schemas. Transport,
+  credentials and remote policy belong to the injected `McpToolProvider`.
+- `grapheme`: `grapheme::workflow(name, engine, source)` grants fixed trusted
+  workflow source through Stasis's existing `WorkflowEngine` contract;
+  only initial state is model-controlled. Caller supplies an engine with
+  appropriate module/import/deployment policy; no new interpreter or
+  ambient module access is installed.
+
+All use native Stasis registration and invocation. Pre-dispatch cancellation
+and validation reject calls; cancellation after admission is subject to the
+host port's contracts. In particular a dropped waiter is not proof a remote
+execution or workflow stopped. Filesystem reads already admitted may finish.
+The default graph has no daemon, Forge, Locus, MCP gateway, Grapheme engine or
+DB backend; the pre-existing GenAI HTTP transitive dependency remains.
+No Locus adapter is included: daemon memory policy and session authority are
+coupled to its host services; SDK storage/lifecycle injection is unchanged.
+Daemon tool IDs, input/output schemas and policy remain unchanged.

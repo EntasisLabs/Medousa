@@ -4,6 +4,10 @@ name = "agent-external-consumer"
 version = "0.1.0"
 edition = "2024"
 [features]
+filesystem = ["medousa-agent/filesystem"]
+shell = ["medousa-agent/shell"]
+grapheme = ["medousa-agent/grapheme"]
+mcp = ["medousa-agent/mcp"]
 provider = ["medousa-agent/provider"]
 [dependencies]
 medousa-agent = { path = "../.." }
