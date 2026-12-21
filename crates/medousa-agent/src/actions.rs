@@ -117,15 +117,14 @@ pub(crate) fn preflight(
     if !matches_schema(schema, input) {
         return Some("arguments do not match advertised schema");
     }
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        if !input.is_object()
+    if let Some(required) = schema.get("required").and_then(Value::as_array)
+        && (!input.is_object()
             || required
                 .iter()
                 .filter_map(Value::as_str)
-                .any(|key| input.get(key).is_none())
-        {
-            return Some("arguments missing required fields");
-        }
+                .any(|key| input.get(key).is_none()))
+    {
+        return Some("arguments missing required fields");
     }
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         let Some(object) = input.as_object() else {
@@ -324,15 +323,15 @@ impl ToolRegistry for ScopedRegistry {
             if projection == evidence::Projection::Dispatch && outcome != ActionOutcome::Rejected {
                 let mut state = self.events.evidence.lock().unwrap();
                 match state.as_mut() {
-                    Some(state) => state.capture(
-                        &self.scope,
-                        &invocation_id,
-                        name,
-                        &evidence_input,
+                    Some(state) => state.capture(evidence::EvidenceCapture {
+                        scope: &self.scope,
+                        call_id: &invocation_id,
+                        tool: name,
+                        input: &evidence_input,
                         output,
                         outcome,
-                        self.result_bytes,
-                    ),
+                        result_bytes: self.result_bytes,
+                    }),
                     None => output,
                 }
             } else {

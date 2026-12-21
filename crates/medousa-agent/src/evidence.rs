@@ -75,6 +75,16 @@ pub(crate) enum Projection {
     AlreadyCaptured,
 }
 
+pub(crate) struct EvidenceCapture<'a> {
+    pub(crate) scope: &'a str,
+    pub(crate) call_id: &'a str,
+    pub(crate) tool: &'a str,
+    pub(crate) input: &'a Value,
+    pub(crate) output: Value,
+    pub(crate) outcome: ActionOutcome,
+    pub(crate) result_bytes: Option<usize>,
+}
+
 pub(crate) struct EvidenceState {
     policy: EvidencePolicy,
     records: Vec<EvidenceRecord>,
@@ -155,16 +165,16 @@ impl EvidenceState {
                 .iter()
                 .any(|r| r.read.tool == tool && r.status != EvidenceStatus::Observed)
     }
-    pub(crate) fn capture(
-        &mut self,
-        scope: &str,
-        call_id: &str,
-        tool: &str,
-        input: &Value,
-        output: Value,
-        outcome: ActionOutcome,
-        result_bytes: Option<usize>,
-    ) -> Value {
+    pub(crate) fn capture(&mut self, capture: EvidenceCapture<'_>) -> Value {
+        let EvidenceCapture {
+            scope,
+            call_id,
+            tool,
+            input,
+            output,
+            outcome,
+            result_bytes,
+        } = capture;
         let Some(i) = self.index(tool, input) else {
             return output;
         };
@@ -290,15 +300,15 @@ mod tests {
             reads: vec![read.clone()],
             project_observed: true,
         });
-        let envelope = state.capture(
-            "scope",
-            "call",
-            &read.tool,
-            &read.arguments,
-            json!({"text":"passage"}),
-            ActionOutcome::Succeeded,
-            None,
-        );
+        let envelope = state.capture(EvidenceCapture {
+            scope: "scope",
+            call_id: "call",
+            tool: &read.tool,
+            input: &read.arguments,
+            output: json!({"text":"passage"}),
+            outcome: ActionOutcome::Succeeded,
+            result_bytes: None,
+        });
         let id = envelope["observation_id"].as_str().unwrap();
         let citation = format!("[evidence:{id}]");
         let mut request = ChatRequest::new(vec![ChatMessage::from(ToolResponse::new(

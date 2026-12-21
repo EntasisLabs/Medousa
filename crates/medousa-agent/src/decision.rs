@@ -428,15 +428,15 @@ mod tests {
             .enumerate()
             .map(|(i, read)| {
                 let call = format!("call-{i}");
-                let envelope = state.capture(
-                    "scope",
-                    &call,
-                    &read.tool,
-                    &read.arguments,
-                    json!("identical text"),
-                    ActionOutcome::Succeeded,
-                    None,
-                );
+                let envelope = state.capture(evidence::EvidenceCapture {
+                    scope: "scope",
+                    call_id: &call,
+                    tool: &read.tool,
+                    input: &read.arguments,
+                    output: json!("identical text"),
+                    outcome: ActionOutcome::Succeeded,
+                    result_bytes: None,
+                });
                 ChatMessage::from(ToolResponse::new(call, envelope.to_string()))
             })
             .collect();

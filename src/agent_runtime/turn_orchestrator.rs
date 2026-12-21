@@ -1704,14 +1704,14 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                                 .unwrap_or(channel_delivery::CHANNEL_INTERACTIVE),
                         )
                         && let Some(continuation_prompt) = build_continuation_prompt(
-                            &original_prompt,
+                            original_prompt,
                             &final_text,
                             &combined_invocations,
                         )
                     {
                         let continuation_compiler_output = compile_interactive_context_prompt(
                             &continuation_prompt,
-                            &continuation_response_depth_mode,
+                            continuation_response_depth_mode,
                             continuation_stage_route.as_ref(),
                             continuation_recall_readiness,
                         );
@@ -1738,14 +1738,14 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
 
                         let continuation_request = ToolLoopExecutionRequest {
                             user_prompt: continuation_compiled_prompt,
-                            system_prompt: Some(super::modes::system_prompt_for_mode(&agent_mode)),
+                            system_prompt: Some(super::modes::system_prompt_for_mode(agent_mode)),
                             context: prompt_ctx.clone(),
                             tool_name: String::new(),
                             tool_input: Value::Null,
                             tool_call_mode: ToolCallMode::Auto,
                         };
                         let continuation_prior_messages =
-                            build_continuation_prior_messages(&original_prompt, &final_text);
+                            build_continuation_prior_messages(original_prompt, &final_text);
 
                         Some(FollowupRequest {
                             request: continuation_request,
