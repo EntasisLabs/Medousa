@@ -347,6 +347,17 @@ pub(crate) async fn decide(
         }
         _ => return Err(Error::Execution("decision not available".into())),
     };
+    let expanded = expand_citations(&text, outcome, &request, records)?;
+    events.decision.lock().unwrap().outcome = Some(outcome);
+    Ok(text_response(format!("{prefix}{expanded}")))
+}
+
+fn expand_citations(
+    text: &str,
+    outcome: DecisionOutcome,
+    request: &DecisionRequest,
+    records: &[EvidenceRecord],
+) -> Result<String> {
     // Only aliases issued for this exact decision are accepted, never raw IDs.
     if text.trim().is_empty() {
         return Err(Error::Execution("empty decision text".into()));
@@ -380,8 +391,7 @@ pub(crate) async fn decide(
             "grounded finish requires a delivered citation".into(),
         ));
     }
-    events.decision.lock().unwrap().outcome = Some(outcome);
-    Ok(text_response(format!("{prefix}{expanded}")))
+    Ok(expanded)
 }
 
 // A decision-only builder never invokes this fallback.
@@ -397,6 +407,74 @@ impl Model for NoChat {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identical_passages_at_distinct_ranges_resolve_exact_observation() {
+        use genai::chat::ToolResponse;
+        let reads: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|offset| EvidenceRead {
+                source_id: "file@1".into(),
+                tool: "read".into(),
+                arguments: json!({"offset":offset}),
+            })
+            .collect();
+        let mut state = evidence::EvidenceState::discovery(EvidencePolicy {
+            reads: reads.clone(),
+            project_observed: true,
+        });
+        let messages = reads
+            .iter()
+            .enumerate()
+            .map(|(i, read)| {
+                let call = format!("call-{i}");
+                let envelope = state.capture(
+                    "scope",
+                    &call,
+                    &read.tool,
+                    &read.arguments,
+                    json!("identical text"),
+                    ActionOutcome::Succeeded,
+                    None,
+                );
+                ChatMessage::from(ToolResponse::new(call, envelope.to_string()))
+            })
+            .collect();
+        state.observe(&mut ChatRequest::new(messages));
+        let records = state.records();
+        let request = prepare(
+            "scope",
+            "task",
+            None,
+            &records,
+            &[],
+            DecisionBudget {
+                rounds_remaining: 1,
+                estimated_tokens_remaining: 8192,
+                input_token_limit: 4096,
+                output_token_limit: 512,
+                argument_bytes: 4096,
+                result_bytes: 4096,
+                milliseconds_remaining: 1000,
+            },
+            vec![],
+        );
+        assert_eq!(
+            request.passages[0].identity.content_digest,
+            request.passages[1].identity.content_digest
+        );
+        let text = format!("[evidence:{}]", request.passages[1].identity.alias);
+        let expanded =
+            expand_citations(&text, DecisionOutcome::Finish, &request, &records).unwrap();
+        assert_eq!(
+            expanded,
+            format!(
+                "[evidence:{}]",
+                records[1].observation_id.as_deref().unwrap()
+            )
+        );
+        assert!(state.verify(&expanded).is_ok());
+    }
 
     #[test]
     fn dispatch_admission_is_exact_and_one_use() {

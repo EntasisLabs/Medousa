@@ -1075,3 +1075,46 @@ async fn unresolved_reference_cannot_enlarge_host_grant() {
     assert!(!result.decision_trace[0].deterministic);
     assert!(result.decision_trace[0].retrieval[0].handles.is_empty());
 }
+
+struct CancelSelection(CancellationToken);
+#[async_trait]
+impl DecisionModel for CancelSelection {
+    async fn decide(&self, request: DecisionRequest) -> Result<DecisionProposal> {
+        let proposal = DecisionProposal {
+            scope: request.scope.clone(),
+            revision: request.revision.clone(),
+            render: RenderReceipt {
+                request_digest: request.digest(),
+                rendered_digest: "a".repeat(64),
+                delivered: vec![],
+            },
+            choice: DecisionChoice::Select(request.candidates[0].handle.clone()),
+        };
+        self.0.cancel();
+        Ok(proposal)
+    }
+}
+#[tokio::test]
+async fn cancellation_between_selection_and_dispatch_has_no_read() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cancellation = CancellationToken::new();
+    let session = Agent::builder()
+        .discovery_model(
+            DiscoveryPolicy {
+                reads: vec![allowed(1)],
+            },
+            CancelSelection(cancellation.clone()),
+        )
+        .expose_tool(PaymentProbe(calls.clone()))
+        .build()
+        .unwrap()
+        .session();
+    assert!(
+        session
+            .prompt_with_cancel("payment", cancellation)
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(SeqCst), 0);
+    assert!(session.action_receipts().is_empty());
+}
