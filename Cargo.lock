@@ -6892,6 +6892,7 @@ dependencies = [
  "medousa-engine",
  "medousa-runtime",
  "medousa-tools",
+ "serde",
  "serde_json",
  "stasis-rs",
  "thiserror 2.0.21",

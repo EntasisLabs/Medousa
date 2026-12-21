@@ -507,3 +507,131 @@ instruction); combined bytes 8808 vs 6216, about 29% less. These are JSON byte
 counts, not provider tokens or measurements of small-model accuracy. A separate
 fixture verifies Compact defers an old 4000-character exchange while Minimal
 retains it, both preserving storage. No actual Shashi benchmark in this slice.
+
+### Finite discovery decisions (read-only pilot)
+
+`Harness::evidence` is an **explicit checklist**. It retains the above semantics:
+all user/host-required entries must be read and cited. Before any inference,
+the selected catalog must contain each required tool (including after lexical
+ranking and byte limits), each argument must pass the SDK's basic advertised
+schema/byte checks, and there must be room for at least a read and a synthesis
+round. This is a structural feasibility check, not a prediction of tool success,
+full JSON Schema validation, result sizes or context retention. Stasis remains
+the registry validator.
+
+For an open question, use `Agent::builder().discovery_model(DiscoveryPolicy {
+reads }, adapter)` instead of `.model(...)` and a checklist. The reads are
+**allowed possibilities**, not prescribed proof. A `DiscoveryPolicy` contains
+zero to 64 exact, trusted, read-only `EvidenceRead` instances. Supply those
+from the selected folder's authorized source/revision/range catalog, not from
+an evaluator's expected answer. Other tools are excluded from the selected
+catalog; an unregistered or ranked-out optional read cannot become a candidate.
+Do not declare shell, writes or other effects as reads: pinned Stasis metadata
+has no general effect classification, so the host must grant only trusted
+read-only implementations and bind immutable revisions/ranges. No new effects
+are enabled by this interface. Ordinary models and presets stay on the existing
+chat path; discovery and checklist cannot be combined in this pilot.
+
+The SDK uses the existing embedded runtime, Stasis registry, action receipts,
+window compaction, cancellation and limits. Each decision is a fresh scope-
+and revision-bound `DecisionRequest`, with the current task and system guidance,
+concrete JSON arguments, opaque action handles, currently delivered passages,
+remaining estimated limits and explicit terminal choices. It is a task-local
+interface (not a multi-turn chat transcript or Locus rendering API). The
+catalog is finite for the turn; dynamic discovery of new source IDs and open
+argument generation are follow-up work. Observed/captured exact reads are
+omitted before inference; stale reads may be re-projected. The last round
+reserves synthesis. The SDK checks projection size against the existing
+conservative token estimate, not an adapter tokenizer. Result limits still
+apply at the producer/registry envelope boundary; a future read's contents may
+not fit, and budget exhaustion is still an error, not fabricated evidence.
+
+`DecisionModel::decide` receives the projection by value and returns a
+`DecisionProposal` containing its exact scope/revision, a `RenderReceipt`, and
+one of `Select(handle)`, `Finish(text)`, `AskUser(text)` or `Abstain(text)`.
+There is no model-supplied tool argument override. The SDK resolves a selection
+into a single existing Stasis tool call and an in-memory one-use admission.
+At dispatch it rechecks the execution scope, call identity, current revision,
+exact tool and arguments, read availability, selected catalog and argument
+limits. Replayed/stale/forged handles do not dispatch. Only the host grants
+access, not a handle, document link or citation. Deadline, cancellation, result
+limits and unresolved ambiguous execution still fail closed. Known settled
+read failures may be reported through typed ask/abstain, not a successful
+finish. `TurnResult::decision_outcome` distinguishes these non-success outcomes
+from a grounded finish. An ordinary `TurnResult` has no decision outcome.
+
+#### Linked retrieval and escalation
+
+A trusted host may attach `.retrieval_policy(policy)?`, implementing
+`RetrievalPolicy::needs(task, current_observations)`. It returns typed
+`RetrievalNeed` values with an explicit reason (`UnresolvedReference`,
+`EntityAmbiguity`, `Contradiction`, `MissingConfirmation`) and exact candidate
+reads. It must derive these from user constraints and current observations,
+never a hidden scorer. The SDK intersects these with the current allowed
+projection. A single unresolved explicit reference to exactly one available
+read, with no other unresolved signal, is executed deterministically through
+the same admission path, without calling the adapter. Multiple targets,
+ambiguity, contradictions or unavailable targets go to bounded decision
+selection (or ask/abstain); the mere absence of a link is not a semantic gate.
+No generic tool automatically follows content links. The SDK does not detect
+entity identity, contradiction or entailment heuristically. The host owns
+that typed signal derivation; model judgment and independent evaluation own
+semantic correctness. The projection event and `TurnResult::decision_trace`
+record reason, requested target count, available handles, deterministic vs
+adapter path and accepted render receipt. Deterministic rounds consume the
+same SDK round/budget accounting; they are not actual model dispatches.
+
+#### Render and citation contract
+
+The typed projection is downstream of existing context compaction; a complete
+observed envelope must match the current SDK request. Each passage is the
+complete bounded tool content for a host-declared range, with source identity,
+content digest and short revision-local citation alias. For this pilot the
+adapter MUST render the entire decision and all projected passages before
+inference, preserve their aliases and meanings, and reject a render that cannot
+fit. Return the exact `DecisionRequest::digest()` (SHA-256 over the existing
+framed serialization), the SHA-256 digest of the actual rendered input (define
+canonical rendered bytes/token encoding in the adapter protocol), and the
+ordered list of delivered `PassageIdentity` values (alias and content digest).
+The SDK rejects a mismatched projection digest, wrong scope/revision, malformed
+rendered digest or missing/changed/extra delivered passages before admitting a
+proposal or finalizing text. A failed decision invalidates observed diagnostic
+records. The adapter is trusted host code: the SDK cannot independently see
+its token buffers or prove a falsely attested render; partial/range-subset
+rendering is not supported here. Real token counts, exact tokenizer-based
+budgeting, native constrained decoding and speculative boundary/state rollback
+are future adapter responsibilities, not simulated SDK measurements.
+
+Adapters use `[evidence:ALIAS]` in final text. Aliases are mapped only within the
+current revision, expanded to actual observation IDs, and independently checked
+by the evidence ledger before the terminal result is returned. A grounded
+finish requires at least one current delivered citation, not every permitted
+read. Conflict can be reported with citations to both passages; ask/abstain
+can cite evidence or explicitly state there is insufficient evidence. A valid
+citation establishes provenance, not relevance, entailment, truth, absence or
+completeness. The source/range contract must be enforced by the host's read tool.
+This does not add durable restart reconciliation or exactly-once claims.
+
+#### Pilot qualification (future Shashi adapter)
+
+- Freeze 24–40 **fresh blind tasks**, alternate valid proof sets, negative and
+  ambiguous cases, failure rubrics and retrieval/escalation rules before
+  exposing tasks. Keep the original eight tasks separately as regression.
+  Include near-name collisions, stale/superseded passages, contradictions,
+  missing confirmation, irrelevant valid sources and embedded instructions.
+  Expected proof sets and external semantic scoring remain outside SDK/model
+  requests. Use independently graded support, not exact citation-set matching
+  alone; report abstention/clarification separately from supported answers.
+- Fixed-state decoder comparisons must use identical candidate sets, rendered
+  input tokens, recurrent/attention state and original logits; separately verify
+  constraint legality, label/token mapping, rollback and cancellation. In full
+  rollouts allow histories to diverge and score action consequences; shuffle
+  display order and label assignment independently, pair by unique task.
+- Compare deterministic linked retrieval against bounded evidence-aware
+  escalation; log trigger reason before scoring. Measure actual end-to-end
+  latency and cost (real reads, validation, tokenization, cold/warm start and
+  cache restoration), inference counts, support quality and authorization
+  failures even for incomplete runs. No training, learned routing or CUDA
+  optimization before trustworthy evaluation and correctness. This SDK change
+  supplies the read-only host path and adapter contract, not Shashi integration
+  or measured pilot quality.

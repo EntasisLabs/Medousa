@@ -114,6 +114,15 @@ impl SelectedRegistry {
             .list_tools()
             .await
             .map_err(|e| Error::Execution(e.to_string()))?;
+        if let Some(decision) = &c.decision {
+            tools.retain(|t| {
+                decision
+                    .discovery
+                    .reads
+                    .iter()
+                    .any(|r| r.tool == t.name.as_str())
+            });
+        }
         let query = words(prompt);
         let score = |t: &Tool| {
             if !policy.rank_tools {
@@ -148,6 +157,25 @@ impl SelectedRegistry {
             }
         }
         selected.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        if let Some(manifest) = &policy.evidence {
+            // A checklist needs at least one read round and a synthesis round.
+            if c.limits.max_rounds < 2
+                || c.limits.total_tokens <= 2 * u64::from(c.limits.output_tokens)
+                || manifest.reads.iter().any(|r| {
+                    actions::preflight(
+                        &selected,
+                        &r.tool,
+                        &r.arguments,
+                        Some(policy.tool_argument_bytes),
+                    )
+                    .is_some()
+                })
+            {
+                return Err(Error::Configuration(
+                    "required evidence cannot fit selected catalog, arguments or rounds".into(),
+                ));
+            }
+        }
         Ok(Self {
             inner: c.registry.clone(),
             selected,

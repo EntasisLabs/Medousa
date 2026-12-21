@@ -78,6 +78,7 @@ pub(crate) enum Projection {
 pub(crate) struct EvidenceState {
     policy: EvidencePolicy,
     records: Vec<EvidenceRecord>,
+    checklist: bool,
 }
 impl EvidenceState {
     pub(crate) fn new(policy: EvidencePolicy) -> Self {
@@ -95,12 +96,24 @@ impl EvidenceState {
                 envelope: None,
             })
             .collect();
-        Self { policy, records }
+        Self {
+            policy,
+            records,
+            checklist: true,
+        }
+    }
+    pub(crate) fn discovery(policy: EvidencePolicy) -> Self {
+        let mut state = Self::new(policy);
+        state.checklist = false;
+        state
     }
     pub(crate) fn records(&self) -> Vec<EvidenceRecord> {
         self.records.clone()
     }
     pub(crate) fn instructions(&self) -> String {
+        if !self.checklist {
+            return "\nUse permitted reads as needed; cite delivered passages, report contradictions or insufficient evidence. Provenance is not entailment.".into();
+        }
         let manifest: Vec<_> = self.records.iter().map(|r| json!({"source_id":r.read.source_id,"tool":r.read.tool,"arguments":r.read.arguments})).collect();
         format!(
             "\nRequired evidence reads: {manifest:?}. Cite each returned observation using [evidence:OBSERVATION_ID]. Only exact delivered observations are valid; report missing evidence rather than inventing citations."
@@ -215,6 +228,15 @@ impl EvidenceState {
             tools.retain(|tool| self.catalog_allowed(tool.name.as_str()));
         }
     }
+    /// A failed constrained render cannot leave apparently delivered passages
+    /// in the session's diagnostic ledger.
+    pub(crate) fn invalidate_observed(&mut self) {
+        for record in &mut self.records {
+            if record.status == EvidenceStatus::Observed {
+                record.status = EvidenceStatus::Stale;
+            }
+        }
+    }
     pub(crate) fn verify(&self, text: &str) -> Result<()> {
         let mut cited = BTreeSet::new();
         for reference in text.split("[evidence:").skip(1) {
@@ -230,17 +252,61 @@ impl EvidenceState {
             }
             cited.insert(id);
         }
-        if self.records.iter().any(|r| {
-            r.status != EvidenceStatus::Observed
-                || !r
-                    .observation_id
-                    .as_deref()
-                    .is_some_and(|id| cited.contains(id))
-        }) {
+        if self.checklist
+            && self.records.iter().any(|r| {
+                r.status != EvidenceStatus::Observed
+                    || !r
+                        .observation_id
+                        .as_deref()
+                        .is_some_and(|id| cited.contains(id))
+            })
+        {
             return Err(Error::Execution(
                 "required evidence missing, stale, truncated or uncited".into(),
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genai::chat::ToolResponse;
+
+    #[test]
+    fn stale_passage_is_no_longer_citable_and_read_becomes_available() {
+        let read = EvidenceRead {
+            source_id: "document@1".into(),
+            tool: "read".into(),
+            arguments: json!({"id":1}),
+        };
+        let mut state = EvidenceState::discovery(EvidencePolicy {
+            reads: vec![read.clone()],
+            project_observed: true,
+        });
+        let envelope = state.capture(
+            "scope",
+            "call",
+            &read.tool,
+            &read.arguments,
+            json!({"text":"passage"}),
+            ActionOutcome::Succeeded,
+            None,
+        );
+        let id = envelope["observation_id"].as_str().unwrap();
+        let citation = format!("[evidence:{id}]");
+        let mut request = ChatRequest::new(vec![ChatMessage::from(ToolResponse::new(
+            "call",
+            envelope.to_string(),
+        ))]);
+        state.observe(&mut request);
+        assert_eq!(state.records()[0].status, EvidenceStatus::Observed);
+        assert!(state.verify(&citation).is_ok());
+        assert!(state.project(&read.tool, &read.arguments) == Projection::AlreadyCaptured);
+        state.observe(&mut ChatRequest::new(vec![ChatMessage::user("title only")]));
+        assert_eq!(state.records()[0].status, EvidenceStatus::Stale);
+        assert!(state.verify(&citation).is_err());
+        assert!(state.project(&read.tool, &read.arguments) == Projection::Dispatch);
     }
 }

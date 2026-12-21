@@ -27,6 +27,12 @@ use tokio::sync::mpsc;
 pub use async_trait::async_trait;
 mod actions;
 pub use actions::{ActionOutcome, ActionReceipt};
+mod decision;
+pub use decision::{
+    DecisionBudget, DecisionChoice, DecisionModel, DecisionOutcome, DecisionProposal,
+    DecisionRequest, DecisionTrace, DiscoveryPolicy, Passage, PassageIdentity, ReadCandidate,
+    RenderReceipt, RetrievalNeed, RetrievalPolicy, RetrievalSignal, RetrievalTrace,
+};
 mod evidence;
 pub use evidence::{EvidencePolicy, EvidenceRead, EvidenceRecord, EvidenceStatus};
 mod harness;
@@ -108,6 +114,9 @@ pub struct TurnResult {
     pub rounds: usize,
     /// Optional provenance records from the actual final model context.
     pub evidence: Vec<EvidenceRecord>,
+    /// Only present for finite discovery mode; abstention is not a supported answer.
+    pub decision_outcome: Option<DecisionOutcome>,
+    pub decision_trace: Vec<DecisionTrace>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -126,6 +135,11 @@ pub enum Event {
         id: String,
         invocation: ToolInvocation,
         round: usize,
+    },
+    DecisionProjected {
+        revision: String,
+        retrieval: Vec<RetrievalTrace>,
+        deterministic: bool,
     },
     Terminal(Result<TurnResult>),
 }
@@ -199,6 +213,7 @@ struct Config {
     limits: Limits,
     system: Option<String>,
     harness: Option<Harness>,
+    decision: Option<Arc<decision::DecisionConfig>>,
     #[cfg(feature = "locus")]
     recall: Option<memory::RecallGrant>,
 }
@@ -213,6 +228,7 @@ pub struct AgentBuilder {
     limits: Limits,
     system: Option<String>,
     harness: Option<Harness>,
+    decision: Option<decision::DecisionConfig>,
     #[cfg(feature = "locus")]
     recall: Option<memory::RecallGrant>,
 }
@@ -227,6 +243,7 @@ impl Agent {
             limits: Limits::default(),
             system: None,
             harness: None,
+            decision: None,
             #[cfg(feature = "locus")]
             recall: None,
         }
@@ -250,6 +267,23 @@ impl Agent {
 impl AgentBuilder {
     pub fn model(mut self, model: impl Model + 'static) -> Self {
         self.model = Some(Arc::new(model));
+        self
+    }
+    /// Opt into finite discovery decisions. Only explicitly declared trusted
+    /// reads can dispatch; ordinary Model chat is not used in this mode.
+    pub fn discovery_model(
+        mut self,
+        policy: DiscoveryPolicy,
+        model: impl DecisionModel + 'static,
+    ) -> Self {
+        self.decision = Some(decision::DecisionConfig {
+            model: Arc::new(model),
+            discovery: policy,
+            retrieval: None,
+        });
+        if self.harness.is_none() {
+            self.harness = Some(Profile::Minimal.configuration());
+        }
         self
     }
     pub fn shared_model(mut self, model: Arc<dyn Model>) -> Self {
@@ -302,7 +336,29 @@ impl AgentBuilder {
         self.system = Some(text.into());
         self
     }
+    pub fn retrieval_policy(mut self, policy: impl RetrievalPolicy + 'static) -> Result<Self> {
+        self.decision
+            .as_mut()
+            .ok_or_else(|| Error::Configuration("retrieval requires discovery model".into()))?
+            .retrieval = Some(Arc::new(policy));
+        Ok(self)
+    }
     pub fn build(self) -> Result<Agent> {
+        if let Some(decision) = &self.decision {
+            if self.harness.as_ref().is_none_or(|h| h.evidence.is_some()) || self.model.is_some() {
+                return Err(Error::Configuration(
+                    "discovery requires a harness, without checklist or ordinary model".into(),
+                ));
+            }
+            if !decision.discovery.reads.is_empty() {
+                EvidencePolicy {
+                    reads: decision.discovery.reads.clone(),
+                    project_observed: true,
+                }
+                .validate()?;
+            }
+        }
+        let decision_enabled = self.decision.is_some();
         if let Some(harness) = &self.harness {
             harness.validate()?;
             if self.limits.max_rounds > 1024
@@ -366,6 +422,7 @@ impl AgentBuilder {
         Ok(Agent(Arc::new(Config {
             model: self
                 .model
+                .or_else(|| decision_enabled.then(|| Arc::new(decision::NoChat) as Arc<dyn Model>))
                 .ok_or_else(|| Error::Configuration("model required".into()))?,
             registry: Arc::new(registry),
             storage: self.storage,
@@ -373,6 +430,7 @@ impl AgentBuilder {
             limits: self.limits,
             system: self.system,
             harness: self.harness,
+            decision: self.decision.map(Arc::new),
             #[cfg(feature = "locus")]
             recall: self.recall,
         })))
@@ -461,13 +519,25 @@ impl Session {
             .harness
             .as_ref()
             .and_then(|h| h.evidence.clone())
-            .map(evidence::EvidenceState::new);
+            .map(evidence::EvidenceState::new)
+            .or_else(|| {
+                c.decision.as_ref().map(|d| {
+                    evidence::EvidenceState::discovery(EvidencePolicy {
+                        reads: d.discovery.reads.clone(),
+                        project_observed: true,
+                    })
+                })
+            });
         let events = Arc::new(Events {
             tx,
             cancel: cancel.clone(),
             failure: Mutex::new(None),
             journal: self.journal.clone(),
             evidence: self.evidence.clone(),
+            decision: Mutex::new(decision::DecisionState {
+                enabled: c.decision.is_some(),
+                ..Default::default()
+            }),
         });
         let result = async {
             check_stop(&cancel, deadline, &events)?;
@@ -534,6 +604,7 @@ struct Events {
     tx: Option<mpsc::Sender<Event>>,
     cancel: CancellationToken,
     failure: Mutex<Option<Error>>,
+    decision: Mutex<decision::DecisionState>,
     journal: actions::Journal,
     evidence: Arc<Mutex<Option<evidence::EvidenceState>>>,
 }

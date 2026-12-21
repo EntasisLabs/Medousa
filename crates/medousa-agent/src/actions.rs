@@ -81,7 +81,7 @@ pub(crate) fn classify(output: &Value) -> ActionOutcome {
 // The Stasis schema validator is private. Enforce the advertised catalog and
 // basic schema constraints ourselves before dispatch; unsupported constraints
 // remain registry-owned, and any error from that boundary fails closed.
-fn preflight(
+pub(crate) fn preflight(
     tools: &[Tool],
     name: &str,
     input: &Value,
@@ -111,6 +111,9 @@ fn preflight(
                 .is_none_or(|choices| choices.contains(value))
     }
     let schema = tool.schema.as_ref()?;
+    if !schema.is_object() {
+        return Some("tool schema must be an object");
+    }
     if !matches_schema(schema, input) {
         return Some("arguments do not match advertised schema");
     }
@@ -159,6 +162,7 @@ impl Drop for InFlight {
 pub(crate) struct ScopedRegistry {
     pub inner: Arc<dyn ToolRegistry>,
     pub scope: String,
+    pub deadline: Instant,
     pub events: Arc<Events>,
     pub argument_bytes: Option<usize>,
     pub result_bytes: Option<usize>,
@@ -190,6 +194,32 @@ impl ToolRegistry for ScopedRegistry {
         }
         if self.events.cancel.is_cancelled() {
             return Err(self.stop("cancelled before action dispatch"));
+        }
+        if Instant::now() >= self.deadline {
+            self.events.stop(Error::Deadline);
+            return Err(StasisError::PortFailure(
+                "deadline before action dispatch".into(),
+            ));
+        }
+        if !self
+            .events
+            .decision
+            .lock()
+            .unwrap()
+            .admit(&context.invocation_id, name, &input)
+        {
+            return Err(self.stop("decision dispatch does not match current one-use admission"));
+        }
+        if self.events.decision.lock().unwrap().enabled
+            && self
+                .events
+                .evidence
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|e| e.project(name, &input) != evidence::Projection::Dispatch)
+        {
+            return Err(self.stop("decision read no longer available"));
         }
         let journal = self.events.journal.clone();
         let index = {
@@ -322,6 +352,20 @@ impl ToolRegistry for ScopedRegistry {
         }
         Ok(output)
     }
+}
+
+/// Non-success discovery outcomes may report settled read failures but cannot
+/// reconcile an uncertain invocation or make it safe to retry.
+pub(crate) fn verify_settled(journal: &Journal) -> Result<()> {
+    if journal.lock().unwrap().iter().any(|r| {
+        matches!(
+            r.outcome,
+            ActionOutcome::Unknown | ActionOutcome::Executing | ActionOutcome::Cancelled
+        )
+    }) {
+        return Err(Error::Execution("unreconciled action outcome".into()));
+    }
+    Ok(())
 }
 
 /// Only distinct logical actions can resolve earlier failure debt; a cached

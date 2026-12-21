@@ -381,6 +381,10 @@ jobs:
           cache-on-failure: true
       - name: Portable runtime and Stasis integration
         run: cargo test --locked -p medousa-runtime --lib --test stasis_execution
+      - name: SDK decision unit tests
+        run: cargo test --locked -p medousa-agent --all-features --lib
+      - name: Tools tests
+        run: cargo test --locked -p medousa-tools --all-features
       - name: Agent SDK public examples
         run: cargo test --locked -p medousa-agent --doc
       - name: Independent consumer (default capabilities)
