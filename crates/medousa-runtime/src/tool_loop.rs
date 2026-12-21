@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use stasis::application::orchestration::prompt_pipeline::{
     PromptExecutionContext, PromptExecutionPipeline, PromptExecutionRequest,
 };
+use stasis::application::orchestration::tool_context::ToolContext;
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolInvocation, ToolLoopExecutionRequest, ToolLoopExecutionResponse,
 };
@@ -108,10 +109,20 @@ async fn invoke_registered_tool(
     registry: Arc<dyn ToolRegistry>,
     name: &str,
     input: Value,
+    context: Option<ToolContext>,
 ) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(registry.invoke_tool(name, input)),
+        await_turn_boundary(async {
+            match context {
+                Some(context) => {
+                    registry
+                        .invoke_tool_with_context(name, input, context)
+                        .await
+                }
+                None => registry.invoke_tool(name, input).await,
+            }
+        }),
     )
     .await
 }
@@ -123,6 +134,7 @@ pub struct MedousaToolLoopPipeline {
     parallel_execution_settings_provider: Arc<dyn ParallelExecutionSettingsProvider>,
     first_request_context: crate::request_context::FirstRequestContextConfig,
     window_policy: crate::inference_window::InferenceWindowPolicy,
+    execution_scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -156,7 +168,21 @@ impl MedousaToolLoopPipeline {
             parallel_execution_settings_provider: Arc::new(ParallelExecutionSettings::default),
             first_request_context: Default::default(),
             window_policy: Default::default(),
+            execution_scope: None,
         }
+    }
+
+    /// Bind a host-owned logical execution scope across pipeline instances.
+    /// The registry must reconcile duplicate invocation IDs within this scope.
+    pub fn with_execution_scope(mut self, scope: String) -> Self {
+        self.execution_scope = Some(scope);
+        self
+    }
+
+    fn action_context(&self, call_id: &str) -> Option<ToolContext> {
+        self.execution_scope
+            .as_ref()
+            .map(|scope| ToolContext::new(call_id).with_execution_scope(scope.clone()))
     }
 
     async fn execute_prompt_in_window(
@@ -1171,6 +1197,18 @@ impl MedousaToolLoopPipeline {
                     }
                 }
 
+                if self.execution_scope.is_some() {
+                    let mut ids = HashSet::new();
+                    if tool_calls
+                        .iter()
+                        .any(|call| call.call_id.is_empty() || !ids.insert(call.call_id.as_str()))
+                    {
+                        return Err(StasisError::PortFailure(
+                            "missing or duplicate action identity in tool batch".into(),
+                        ));
+                    }
+                }
+
                 let terminal_calls_in_batch = tool_calls
                     .iter()
                     .filter(|call| is_terminal_turn_tool_name(&call.fn_name, &call.fn_arguments))
@@ -1217,6 +1255,7 @@ impl MedousaToolLoopPipeline {
                         )
                         .await;
                         let registry = self.tool_registry.clone();
+                        let action_context = self.action_context(&call.call_id);
                         let execution_boundary =
                             active_turn_execution_boundary().ok_or_else(|| {
                                 turn_boundary_failure(
@@ -1235,6 +1274,7 @@ impl MedousaToolLoopPipeline {
                                         registry,
                                         &call.fn_name,
                                         call.fn_arguments.clone(),
+                                        action_context,
                                     )
                                     .await
                                 });
@@ -1323,6 +1363,7 @@ impl MedousaToolLoopPipeline {
                             self.tool_registry.clone(),
                             &call.fn_name,
                             call.fn_arguments.clone(),
+                            self.action_context(&call.call_id),
                         )
                         .await
                         .map_err(|error| turn_boundary_failure("tool invocation", error))?;
@@ -2041,6 +2082,7 @@ impl MedousaToolLoopPipeline {
             self.tool_registry.clone(),
             shared_inputs.selected_tool_name(),
             (*shared_inputs.tool_input).clone(),
+            self.action_context("legacy-fallback"),
         )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;

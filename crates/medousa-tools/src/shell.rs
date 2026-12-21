@@ -57,7 +57,15 @@ pub fn scoped_exec(
                     .exec(&binding.handle, request, &binding.fence)
                     .await
                     .map_err(failure)?;
-                serde_json::to_value(output).map_err(failure)
+                let exit = output.exit_code;
+                let mut receipt = serde_json::to_value(output).map_err(failure)?;
+                receipt["ok"] = serde_json::json!(exit == Some(0));
+                receipt["status"] = serde_json::json!(match exit {
+                    Some(0) => "succeeded",
+                    Some(_) => "failed",
+                    None => "unknown",
+                });
+                Ok(receipt)
             }
         },
     )))

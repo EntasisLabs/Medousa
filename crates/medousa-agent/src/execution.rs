@@ -25,7 +25,7 @@ impl Model for Meter {
     }
     async fn complete_stream(
         &self,
-        req: ChatRequest,
+        mut req: ChatRequest,
         opts: Option<&ChatOptions>,
         tx: Option<&mpsc::Sender<StreamDelta>>,
     ) -> ModelResult<ChatResponse> {
@@ -47,6 +47,9 @@ impl Model for Meter {
             }
             used.0 += 1;
             used.1 += cost;
+        }
+        if let Some(evidence) = self.events.evidence.lock().unwrap().as_mut() {
+            evidence.observe(&mut req);
         }
         let mut options = opts.cloned().unwrap_or_default();
         options.max_tokens = Some(
@@ -128,11 +131,18 @@ pub(super) async fn execute(
         ),
         None => c.registry.clone(),
     };
+    let scope = uuid::Uuid::new_v4().to_string();
+    let registry: Arc<dyn ToolRegistry> = Arc::new(actions::ScopedRegistry {
+        inner: registry,
+        scope: scope.clone(),
+        events: events.clone(),
+    });
     let pipeline = || {
         MedousaToolLoopPipeline::new(
             PromptExecutionPipeline::new(model.clone()),
             registry.clone(),
         )
+        .with_execution_scope(scope.clone())
         .with_window_policy(policy.clone())
         .with_parallel_execution_settings(ParallelExecutionSettings {
             parallel_tool_calls_enabled: false,
@@ -164,7 +174,7 @@ pub(super) async fn execute(
         round_context_provider: recall_context,
         wake_hooks: None,
     };
-    let system_prompt = if c.harness.as_ref().is_some_and(|h| h.concise_prompt) {
+    let mut system_prompt = if c.harness.as_ref().is_some_and(|h| h.concise_prompt) {
         Some(format!(
             "{}\nUse listed tools when needed. Correct invalid arguments. Report blockers honestly. Return a concise final answer grounded in results.",
             c.system.as_deref().unwrap_or_default()
@@ -172,6 +182,11 @@ pub(super) async fn execute(
     } else {
         c.system.clone()
     };
+    if let Some(evidence) = events.evidence.lock().unwrap().as_ref() {
+        system_prompt
+            .get_or_insert_with(String::new)
+            .push_str(&evidence.instructions());
+    }
     let request = ToolLoopExecutionRequest {
         user_prompt: prompt.into(),
         system_prompt,
@@ -250,13 +265,24 @@ pub(super) async fn execute(
         RoutedTurnOutcome::Primary(r) | RoutedTurnOutcome::Recovered(r)
             if r.termination_reason == "direct_prose" =>
         {
-            if c.harness.as_ref().is_some_and(|h| h.require_resolved_tools) {
-                harness::verify_receipts(&r.tool_invocations)?;
-            }
+            actions::verify(
+                &events.journal,
+                c.harness.as_ref().is_some_and(|h| h.require_resolved_tools),
+            )?;
+            let evidence = {
+                let state = events.evidence.lock().unwrap();
+                if let Some(state) = state.as_ref() {
+                    state.verify(&r.text)?;
+                    state.records()
+                } else {
+                    Vec::new()
+                }
+            };
             Ok(TurnResult {
                 text: r.text,
                 tools: r.tool_invocations,
                 rounds: meter.used.lock().unwrap().0,
+                evidence,
             })
         }
         RoutedTurnOutcome::Primary(r) | RoutedTurnOutcome::Recovered(r)

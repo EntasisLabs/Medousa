@@ -319,3 +319,186 @@ async fn full_does_not_install_tools_and_invalid_overrides_are_rejected() {
         Err(Error::Configuration(_))
     ));
 }
+
+#[tokio::test]
+async fn failed_receipts_cannot_be_overridden_by_prose() {
+    for output in [
+        json!({"exit_code":7}),
+        json!({"ok":false}),
+        json!({"isError":true}),
+        json!({"exit_code":null}),
+    ] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder()
+            .model(script(vec![
+                call("lookup", json!({"n":1}), 0),
+                text_response("success"),
+            ]))
+            .expose_tool(probe("lookup", effects.clone(), output))
+            .build()
+            .unwrap();
+        let session = agent.session();
+        assert!(session.prompt("lookup").await.is_err());
+        assert_eq!(effects.load(SeqCst), 1);
+        assert!(matches!(
+            session.action_receipts()[0].outcome,
+            ActionOutcome::Failed | ActionOutcome::Unknown
+        ));
+    }
+}
+
+#[tokio::test]
+async fn duplicate_id_reconciles_and_mismatched_arguments_fail_closed() {
+    for changed in [false, true] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder()
+            .model(script(vec![
+                call("double", json!({"n":1}), 0),
+                call("double", json!({"n":if changed {2} else {1}}), 0),
+                text_response("done"),
+            ]))
+            .expose_tool(probe("double", effects.clone(), Value::Null))
+            .build()
+            .unwrap();
+        let session = agent.session();
+        assert_eq!(session.prompt("double").await.is_ok(), !changed);
+        assert_eq!(effects.load(SeqCst), 1);
+        assert_eq!(session.action_receipts().len(), 1);
+        assert_eq!(session.action_receipts()[0].invocation_id, "call-0");
+    }
+}
+
+#[tokio::test]
+async fn unknown_blocks_next_turn_without_replay() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder()
+        .model(script(vec![call("lookup", json!({"n":1}), 0)]))
+        .expose_tool(probe(
+            "lookup",
+            effects.clone(),
+            json!({"status":"unknown"}),
+        ))
+        .build()
+        .unwrap();
+    let session = agent.session();
+    assert!(session.prompt("lookup").await.is_err());
+    assert!(session.prompt("retry").await.is_err());
+    assert_eq!(effects.load(SeqCst), 1);
+}
+
+fn evidence_harness() -> Harness {
+    let mut h = Profile::Minimal.configuration();
+    h.evidence = Some(EvidencePolicy {
+        reads: vec![EvidenceRead {
+            source_id: "document@revision:1".into(),
+            tool: "lookup".into(),
+            arguments: json!({"n":1}),
+        }],
+        project_observed: true,
+    });
+    h
+}
+
+#[tokio::test]
+async fn discovered_or_truncated_evidence_cannot_complete() {
+    for responses in [
+        vec![text_response("[evidence:document@revision:1]")],
+        vec![
+            call("lookup", json!({"n":1}), 0),
+            text_response("[evidence:document@revision:1]"),
+        ],
+    ] {
+        let agent = Agent::builder()
+            .harness(evidence_harness())
+            .model(script(responses))
+            .expose_tool(probe(
+                "lookup",
+                Arc::new(AtomicUsize::new(0)),
+                json!({"truncated":true,"content":"partial"}),
+            ))
+            .build()
+            .unwrap();
+        assert!(agent.prompt("lookup").await.is_err());
+    }
+}
+
+struct EvidenceModel(AtomicUsize);
+#[async_trait]
+impl Model for EvidenceModel {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+        _: Option<&ChatOptions>,
+    ) -> ModelResult<ChatResponse> {
+        match self.0.fetch_add(1, SeqCst) {
+            0 => Ok(call("lookup", json!({"n":2}), 0)),
+            1 => Ok(call("lookup", json!({"n":1}), 1)),
+            _ => {
+                assert!(
+                    !request
+                        .tools
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|t| t.name.as_str() == "lookup")
+                );
+                let id = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.content.parts())
+                    .filter_map(|p| p.as_tool_response())
+                    .filter_map(|r| serde_json::from_str::<Value>(&r.content).ok())
+                    .find_map(|v| v["observation_id"].as_str().map(str::to_owned))
+                    .unwrap();
+                Ok(text_response(format!("observed [evidence:{id}]")))
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn exact_delivered_observation_and_projection() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder()
+        .harness(evidence_harness())
+        .model(EvidenceModel(AtomicUsize::new(0)))
+        .expose_tool(probe("lookup", effects.clone(), json!("observed text")))
+        .build()
+        .unwrap();
+    let result = agent.prompt("lookup").await.unwrap();
+    assert_eq!(effects.load(SeqCst), 1);
+    assert_eq!(result.evidence[0].status, EvidenceStatus::Observed);
+}
+
+struct Interrupted(Arc<tokio::sync::Notify>);
+#[async_trait]
+impl StasisTool for Interrupted {
+    fn name(&self) -> &str {
+        "interrupt"
+    }
+    async fn invoke(&self, _: Value) -> ModelResult<Value> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn dropped_dispatch_is_unknown_and_blocks_same_session() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let agent = Agent::builder()
+        .model(script(vec![call("interrupt", json!({}), 0)]))
+        .expose_tool(Interrupted(started.clone()))
+        .build()
+        .unwrap();
+    let session = agent.session();
+    let cancellation = CancellationToken::new();
+    let task = tokio::spawn({
+        let session = session.clone();
+        let cancellation = cancellation.clone();
+        async move { session.prompt_with_cancel("interrupt", cancellation).await }
+    });
+    started.notified().await;
+    cancellation.cancel();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(session.action_receipts()[0].outcome, ActionOutcome::Unknown);
+    assert!(session.prompt("retry").await.is_err());
+}

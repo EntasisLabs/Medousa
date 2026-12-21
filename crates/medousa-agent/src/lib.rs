@@ -25,6 +25,10 @@ use std::{
 use tokio::sync::mpsc;
 
 pub use async_trait::async_trait;
+mod actions;
+pub use actions::{ActionOutcome, ActionReceipt};
+mod evidence;
+pub use evidence::{EvidencePolicy, EvidenceRead, EvidenceRecord, EvidenceStatus};
 mod harness;
 #[cfg(feature = "locus")]
 pub mod memory;
@@ -102,6 +106,8 @@ pub struct TurnResult {
     pub text: String,
     pub tools: Vec<ToolInvocation>,
     pub rounds: usize,
+    /// Optional provenance records from the actual final model context.
+    pub evidence: Vec<EvidenceRecord>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -230,6 +236,8 @@ impl Agent {
             agent: self.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             active: Arc::new(tokio::sync::Mutex::new(())),
+            journal: Default::default(),
+            evidence: Default::default(),
         }
     }
     /// Stateless convenience; does not retain history in the configured store.
@@ -376,8 +384,23 @@ pub struct Session {
     agent: Agent,
     id: String,
     active: Arc<tokio::sync::Mutex<()>>,
+    journal: actions::Journal,
+    evidence: Arc<Mutex<Option<evidence::EvidenceState>>>,
 }
 impl Session {
+    /// Most recent turn-local evidence records.
+    pub fn evidence_records(&self) -> Vec<EvidenceRecord> {
+        self.evidence
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(Vec::new, |state| state.records())
+    }
+    /// Most recent turn-local action receipts, including interrupted dispatches.
+    /// Not persisted by session storage; inspect before explicitly starting new work.
+    pub fn action_receipts(&self) -> Vec<ActionReceipt> {
+        self.journal.lock().unwrap().clone()
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -418,13 +441,33 @@ impl Session {
         persist: bool,
     ) -> Result<TurnResult> {
         let _guard = self.active.try_lock().map_err(|_| Error::Busy)?;
+        // Do not silently discard ambiguous effects on a subsequent prompt.
+        {
+            let mut journal = self.journal.lock().unwrap();
+            if journal.iter().any(|r| {
+                matches!(
+                    r.outcome,
+                    ActionOutcome::Unknown | ActionOutcome::Cancelled | ActionOutcome::Executing
+                )
+            }) {
+                return Err(Error::Execution("previous action outcome unresolved; inspect receipts and reconcile externally before starting a new session".into()));
+            }
+            journal.clear();
+        }
         let _cancel_on_drop = cancel.clone().drop_guard();
         let c = &self.agent.0;
         let deadline = Instant::now() + c.limits.deadline;
+        *self.evidence.lock().unwrap() = c
+            .harness
+            .as_ref()
+            .and_then(|h| h.evidence.clone())
+            .map(evidence::EvidenceState::new);
         let events = Arc::new(Events {
             tx,
             cancel: cancel.clone(),
             failure: Mutex::new(None),
+            journal: self.journal.clone(),
+            evidence: self.evidence.clone(),
         });
         let result = async {
             check_stop(&cancel, deadline, &events)?;
@@ -491,6 +534,8 @@ struct Events {
     tx: Option<mpsc::Sender<Event>>,
     cancel: CancellationToken,
     failure: Mutex<Option<Error>>,
+    journal: actions::Journal,
+    evidence: Arc<Mutex<Option<evidence::EvidenceState>>>,
 }
 impl Events {
     fn stop(&self, error: Error) {

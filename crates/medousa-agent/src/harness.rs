@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// Presets do not grant any capabilities. Omitting a preset retains the
-/// original SDK configuration and completion semantics.
+/// original SDK budget and catalog configuration. Outcome checks apply to all profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Minimal,
@@ -24,8 +24,11 @@ pub struct Harness {
     pub tool_catalog_bytes: usize,
     pub tool_argument_bytes: usize,
     pub tool_result_bytes: usize,
-    /// Refuse final prose while a tool failure or pending result is unresolved.
+    /// Also refuse final prose for unresolved rejected proposals. Failed or
+    /// uncertain executions always block completion.
     pub require_resolved_tools: bool,
+    /// Optional task-specific evidence manifest and action projection.
+    pub evidence: Option<EvidencePolicy>,
 }
 impl Profile {
     pub fn configuration(self) -> Harness {
@@ -39,6 +42,7 @@ impl Profile {
             tool_argument_bytes: 8192,
             tool_result_bytes: 16384,
             require_resolved_tools: true,
+            evidence: None,
         };
         if self == Self::Compact {
             config.limits.input_tokens = 4096;
@@ -62,6 +66,9 @@ impl Profile {
 }
 impl Harness {
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(evidence) = &self.evidence {
+            evidence.validate()?;
+        }
         if !(1..=1024).contains(&self.max_tools)
             || [
                 self.tool_schema_bytes,
@@ -204,46 +211,4 @@ impl ToolRegistry for SelectedRegistry {
                 .await,
         )
     }
-}
-
-pub(crate) fn verify_receipts(tools: &[ToolInvocation]) -> Result<()> {
-    let mut unresolved = Vec::<&ToolInvocation>::new();
-    for call in tools {
-        let output = &call.tool_output;
-        let status = output.get("status").and_then(Value::as_str);
-        if matches!(status, Some("pending" | "queued" | "running")) {
-            return Err(Error::Execution(format!(
-                "pending tool receipt: {}",
-                call.tool_name
-            )));
-        }
-        if !medousa_runtime::turn_context::tool_output_ok(output)
-            || matches!(status, Some("failed" | "error" | "cancelled" | "canceled"))
-        {
-            unresolved.push(call);
-        } else {
-            // A corrected native validation error can change arguments. Other
-            // failures need an exact-call success; unrelated successes are not proof.
-            unresolved.retain(|prior| {
-                let invalid = prior.tool_output.get("error").is_some_and(|error| {
-                    error.as_str().is_some_and(|e| {
-                        e.contains("policy violation: tool")
-                            || e.contains("arguments exceed byte budget")
-                    }) || error.get("code").and_then(Value::as_str) == Some("invalid_arguments")
-                });
-                prior.tool_name != call.tool_name
-                    || (!invalid && prior.tool_input != call.tool_input)
-            });
-        }
-    }
-    if !unresolved.is_empty() {
-        let names: BTreeSet<_> = unresolved
-            .iter()
-            .map(|call| call.tool_name.as_str())
-            .collect();
-        return Err(Error::Execution(format!(
-            "unresolved tool receipts: {names:?}"
-        )));
-    }
-    Ok(())
 }

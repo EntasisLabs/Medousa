@@ -358,7 +358,8 @@ let agent = Agent::builder()
 ```
 
 All three opt-in profiles run the same portable runtime and Stasis registry.
-Omitting a profile retains the previous SDK defaults and terminal behavior.
+Omitting a profile retains the previous SDK budget and catalog defaults.
+Authoritative execution outcome checks now apply to every profile.
 
 | Default | Minimal | Compact | Full |
 |---|---:|---:|---:|
@@ -394,16 +395,72 @@ fuse and cumulative dispatch meter bound corrected retries. Provider retries
 and checkpoint replay are not enabled. This is not a complete recursive JSON
 Schema validator: custom tools remain responsible for deeper/domain validation.
 Oversized results terminate with a budget error (a side effect may already have
-occurred, so the runtime does not replay). The profile receipt check rejects
-pending/queued/running receipts and unresolved failures before session commit;
-a later successful corrected validation call or exact-call retry can clear a
-failure. This structural check cannot prove semantic task success, nor certify
-external asynchronous jobs. Hosts may use `Lifecycle::before_commit` for
-application-specific deterministic verification. Streamed prose is provisional
-until the terminal event. For explicit host-specific asynchronous completion,
-provide a trusted tool that awaits/verifies its own outcome; no daemon workflow
-or operator controls are installed by Full. Cancellation and deadline retain
-the existing execution boundary and do not imply remote rollback.
+occurred, so the runtime does not replay). ### Action outcomes and evidence grounding
+
+The embedded SDK passes a fresh host-owned turn scope and provider call ID to
+Stasis `ToolContext`. A repeated ID within that scope with identical name and
+arguments returns the recorded settled receipt; a mismatched identity aborts.
+New IDs designate new actions, not retries of an old logical action. The
+registry validates arguments and grants before invoking implementation code.
+`ActionReceipt` records registry dispatch (`Executing`), rejection before
+execution, or the observed terminal outcome. Model proposals are not admission;
+`ToolStarted`/`ToolFinished` are presentation events, not authoritative receipts.
+The pinned registry does not expose separate validation/admission callbacks.
+
+Nonzero shell exit, structured `ok:false`, `success:false`, MCP `isError:true`,
+and explicit failure status cannot be overridden by final prose. Missing shell
+exit is unknown; a search with zero matches is not itself a failure. Trusted
+custom tools must follow the reserved outcome envelope conventions (including
+`invalid_arguments` only for pre-effect rejection). Unexpected registry errors
+are conservatively unknown. A subsequent distinct successful exact call can
+resolve known failure, and corrected arguments can resolve a rejected proposal.
+`require_resolved_tools` additionally blocks unresolved rejected proposals; it
+cannot waive failed or uncertain execution. This is not semantic task verification.
+
+`Session::action_receipts()` exposes the most recent turn's in-memory records,
+including abandoned dispatches. Cancellation before dispatch prevents execution;
+cancellation after dispatch without a receipt is unknown, not rollback. A
+session with unknown/cancelled execution refuses further turns. Reconcile with
+the host/backend before creating a new session. There is no automatic replay,
+no durable restart recovery, and no exactly-once guarantee. The host must retain
+its own durable operation identity and reconcile lost acknowledgements across
+process restart. The SDK has no generic backend receipt lookup contract and does
+not resume interrupted turns. Shell passes Stasis's scoped idempotency key to
+its existing environment port; durable deduplication remains backend-owned.
+Streamed prose is provisional until successful terminal completion.
+
+For task-specific provenance, set `Harness::evidence` to an `EvidencePolicy`
+containing host-selected `EvidenceRead { source_id, tool, arguments }` entries.
+Each entry declares a trusted read of a specific source/revision/range; bind
+revision/range in arguments where supported. Only those exact arguments are
+allowed for the declared tools. Other granted tools are unchanged. Setting
+`project_observed` removes fully observed read tools from the next model catalog
+and rejects repeated exact reads at dispatch; use only for immutable or
+revision-bound reads. Distinct declared ranges/revisions remain eligible;
+otherwise disable projection for refresh. This is a bounded manifest, not a
+model-driven discovery or general state-machine framework.
+
+An observation is captured from a successful trusted read and marked observed
+only when the full matching envelope reaches the injected model request. The
+ledger retains source/arguments, turn-scoped observation ID, SHA-256 digest of
+the serialized content framed as a text message, and the content. Explicit
+truncation flags and runtime compaction invalidate complete evidence; an
+observation omitted from current model context is stale. The host must declare
+actual read tools (not listings) and ensure their truncation/version contract.
+Final prose must cite every required observation using `[evidence:OBSERVATION_ID]`;
+unknown IDs or missing observations fail terminal completion, including direct
+prose with zero receipts. No automatic missing-evidence recovery is attempted.
+Inspect `TurnResult::evidence` or `Session::evidence_records()`. Provenance does
+not establish relevance, entailment, truth, absence, or freshness of a mutable
+external source. No evidence policy is enabled by default or by a preset.
+
+CI verification (not run locally under the Slice 6 disk restriction):
+
+```sh
+cargo test --locked --manifest-path crates/medousa-agent/tests/external/Cargo.toml --all-features
+cargo test --locked -p medousa-runtime --lib
+cargo test --locked -p medousa-tools --all-features
+```
 
 ### Optional Locus recall port
 
