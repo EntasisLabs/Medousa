@@ -772,14 +772,18 @@ mod tests {
         WorkEnvironmentNetworkPolicy, WorkEnvironmentRepository, WorkEnvironmentRequirements,
         WorkEnvironmentRetention, WorkEnvironmentSpec, WorkspaceId,
     };
+    use stasis::application::runtime::execution_commit::outcome_digest;
     use stasis::application::runtime::in_memory_runtime::InMemoryRuntime;
+    use stasis::domain::runtime::execution::JobLifecycleEvent;
     use stasis::domain::runtime::federation::sign_federated_terminal_result;
+    use stasis::domain::runtime::job_attempt::JobAttemptOutcome;
     use stasis::domain::runtime::placement::WorkerCapabilities;
     use stasis::domain::runtime::provenance::ContentDigest;
     use stasis::domain::runtime::remote_job_envelope::sign_remote_job_envelope;
     use stasis::infrastructure::runtime::in_memory_blob_transfer::InMemoryBlobTransfer;
     use stasis::infrastructure::runtime::in_memory_federated_bus::InMemoryFederatedBus;
     use stasis::ports::outbound::runtime::federated_delivery::FederatedDeliveryPort;
+    use stasis::ports::outbound::runtime::job_attempt_store::JobAttemptStore;
     use stasis::ports::outbound::runtime::job_store::JobStore;
 
     use crate::work_environment_job::{
@@ -954,43 +958,96 @@ mod tests {
             .await
             .unwrap();
 
-        let first = record_remote_terminal_result(&runtime, &result, &stored)
-            .await
-            .unwrap();
-        let replay = record_remote_terminal_result(&runtime, &result, &stored)
-            .await
-            .unwrap();
-        assert_eq!(first, replay);
         let RuntimeComposition::InMemory(local) = &runtime else {
             unreachable!();
         };
+        let record_id = terminal_result_record_id(&body.envelope_id);
+        assert!(local.job_store.get(&record_id).await.unwrap().is_none());
+        let first = record_remote_terminal_result(&runtime, &result, &stored)
+            .await
+            .unwrap();
+        assert_eq!(first, record_id);
         let record = local.job_store.get(&first).await.unwrap().unwrap();
         assert_eq!(record.state, JobState::Succeeded);
-        assert_eq!(record.execution_epoch, 1);
+        // Admission reserves incarnation 1 with execution_epoch 0. The first
+        // lease advances the shared native generation once; commit keeps it.
+        assert_eq!(record.incarnation, 1);
+        assert_eq!(record.execution_epoch, record.incarnation + 1);
+        assert_eq!(record.version, 2); // One lease and one commit.
+        assert_eq!(record.terminal_cycle, 1);
         assert!(record.lease_owner.is_none());
+        assert!(record.lease_expires_at.is_none());
+        assert!(record.heartbeat_at.is_none());
+        let mut provenance = ProvenanceRef::cas(stored.digest.clone());
+        provenance.media_type = stored.media_type.clone();
+        assert_eq!(record.output_provenance.as_ref(), Some(&provenance));
         let receipt = local
             .job_store
             .execution_receipt(&first, record.execution_epoch)
             .await
             .unwrap()
             .expect("native completion receipt");
+        assert_eq!(receipt.grant.job_id, first);
+        assert_eq!(receipt.grant.owner, "federation-ingress");
         assert_eq!(receipt.grant.epoch, record.execution_epoch);
-        let conflicting = BlobDescriptor::from_bytes(b"different terminal receipt");
-        assert!(
-            record_remote_terminal_result(&runtime, &result, &conflicting)
-                .await
-                .is_err()
-        );
+        assert_eq!(receipt.grant.version + 1, record.version);
+        assert_eq!(receipt.lifecycle, JobLifecycleEvent::Succeeded);
         assert_eq!(
-            local.job_store.get(&first).await.unwrap().unwrap().version,
-            record.version
+            receipt.digest,
+            outcome_digest(&JobExecutionOutcome::Success {
+                output_provenance: Some(provenance),
+                execution_id: None,
+                diagnostics: None,
+            })
         );
+        let record_snapshot = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt.job_json).unwrap(),
+            record_snapshot
+        );
+        let receipt_snapshot = serde_json::to_value(&receipt).unwrap();
+        let attempt_store = local.job_store.native_attempt_store();
+        let attempts = attempt_store.list_by_job_id(&first).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, JobAttemptOutcome::Succeeded);
+
+        let conflicting = BlobDescriptor::from_bytes(b"different terminal receipt");
+        for (descriptor, exact) in [(&stored, true), (&conflicting, false)] {
+            let replay = record_remote_terminal_result(&runtime, &result, descriptor).await;
+            if exact {
+                assert_eq!(replay.unwrap(), first);
+            } else {
+                assert!(matches!(replay, Err(StasisError::PortFailure(message))
+                    if message == "remote terminal result identity collided with different content"));
+            }
+            // Neither replay may acquire another grant or replace publication.
+            assert_eq!(
+                serde_json::to_value(local.job_store.get(&first).await.unwrap().unwrap()).unwrap(),
+                record_snapshot
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    local
+                        .job_store
+                        .execution_receipt(&first, record.execution_epoch)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
+                receipt_snapshot
+            );
+            assert_eq!(
+                attempt_store.list_by_job_id(&first).await.unwrap(),
+                attempts
+            );
+        }
 
         let loaded = load_recorded_terminal_result(&runtime, &blobs, &body.envelope_id)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(loaded.result_id, result.result_id);
+        assert_eq!(loaded, result);
         assert_eq!(
             decode_remote_terminal_result(&blobs, &loaded)
                 .await
