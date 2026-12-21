@@ -124,6 +124,11 @@ impl EvidenceState {
             .iter()
             .position(|r| r.read.tool == tool && r.read.arguments == *input)
     }
+    /// Only the host-declared exact read is safe to abandon. A matching tool
+    /// name, model claim or output envelope alone is not a read declaration.
+    pub(crate) fn declares_read(&self, tool: &str, input: &Value) -> bool {
+        self.index(tool, input).is_some()
+    }
     pub(crate) fn project(&self, tool: &str, input: &Value) -> Projection {
         if !self.records.iter().any(|r| r.read.tool == tool) {
             return Projection::Dispatch;

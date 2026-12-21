@@ -500,13 +500,17 @@ impl Session {
     ) -> Result<TurnResult> {
         let _guard = self.active.try_lock().map_err(|_| Error::Busy)?;
         // Do not silently discard ambiguous effects on a subsequent prompt.
+        // The previous turn's host manifest can establish that an exact read
+        // had no effects to reconcile; it cannot establish a successful read.
         {
             let mut journal = self.journal.lock().unwrap();
-            if journal.iter().any(|r| {
-                matches!(
-                    r.outcome,
-                    ActionOutcome::Unknown | ActionOutcome::Cancelled | ActionOutcome::Executing
-                )
+            let evidence = self.evidence.lock().unwrap();
+            if journal.iter().any(|r| match r.outcome {
+                ActionOutcome::Executing => true,
+                ActionOutcome::Unknown | ActionOutcome::Cancelled => !evidence
+                    .as_ref()
+                    .is_some_and(|state| state.declares_read(&r.name, &r.input)),
+                _ => false,
             }) {
                 return Err(Error::Execution("previous action outcome unresolved; inspect receipts and reconcile externally before starting a new session".into()));
             }

@@ -428,9 +428,14 @@ cannot waive failed or uncertain execution. This is not semantic task verificati
 `Session::action_receipts()` exposes the most recent turn's in-memory records,
 including abandoned dispatches. Cancellation before dispatch prevents execution;
 cancellation after dispatch without a receipt is unknown, not rollback. A
-session with unknown/cancelled execution refuses further turns. Reconcile with
-the host/backend before creating a new session. There is no automatic replay,
-no durable restart recovery, and no exactly-once guarantee. The host must retain
+session with unknown/cancelled effectful or unclassified execution refuses
+further turns. Reconcile with the host/backend before creating a new session.
+An interrupted exact host-declared evidence/discovery read is still an unknown
+or cancelled receipt, not successful evidence. It aborts the current turn, but
+allows a new explicit prompt on the same session because the host has declared
+that operation read-only. Other tools remain fail-closed, even in evidence mode.
+There is no automatic replay, no durable restart recovery, and no exactly-once
+guarantee. The host must retain
 its own durable operation identity and reconcile lost acknowledgements across
 process restart. The SDK has no generic backend receipt lookup contract and does
 not resume interrupted turns. Shell passes Stasis's scoped idempotency key to

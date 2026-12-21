@@ -369,21 +369,30 @@ async fn duplicate_id_reconciles_and_mismatched_arguments_fail_closed() {
 }
 
 #[tokio::test]
-async fn unknown_blocks_next_turn_without_replay() {
-    let effects = Arc::new(AtomicUsize::new(0));
-    let agent = Agent::builder()
-        .model(script(vec![call("lookup", json!({"n":1}), 0)]))
-        .expose_tool(probe(
-            "lookup",
-            effects.clone(),
-            json!({"status":"unknown"}),
-        ))
-        .build()
-        .unwrap();
-    let session = agent.session();
-    assert!(session.prompt("lookup").await.is_err());
-    assert!(session.prompt("retry").await.is_err());
-    assert_eq!(effects.load(SeqCst), 1);
+async fn unknown_or_cancelled_effect_blocks_next_turn_without_replay() {
+    for (status, outcome) in [
+        ("unknown", ActionOutcome::Unknown),
+        ("cancelled", ActionOutcome::Cancelled),
+    ] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        // An evidence policy does not make unrelated exposed tools read-only.
+        let agent = Agent::builder()
+            .harness(evidence_harness())
+            .model(script(vec![call("effect", json!({"n":1}), 0)]))
+            .expose_tool(probe("lookup", Arc::new(AtomicUsize::new(0)), json!(1)))
+            .expose_tool(probe("effect", effects.clone(), json!({"status":status})))
+            .build()
+            .unwrap();
+        let session = agent.session();
+        assert!(session.prompt("effect").await.is_err());
+        assert_eq!(session.action_receipts()[0].outcome, outcome);
+        assert!(matches!(
+            session.prompt("retry").await,
+            Err(Error::Execution(_))
+        ));
+        assert_eq!(session.action_receipts()[0].outcome, outcome);
+        assert_eq!(effects.load(SeqCst), 1);
+    }
 }
 
 fn evidence_harness() -> Harness {
@@ -562,6 +571,115 @@ async fn dropped_dispatch_is_unknown_and_blocks_same_session() {
     assert!(task.await.unwrap().is_err());
     assert_eq!(session.action_receipts()[0].outcome, ActionOutcome::Unknown);
     assert!(session.prompt("retry").await.is_err());
+}
+
+// The first read has no acknowledgement (or a cancellation acknowledgement),
+// the next explicit turn obtains fresh evidence. Neither is an effectful tool.
+struct RetryRead {
+    calls: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    cancelled_receipt: bool,
+}
+#[async_trait]
+impl StasisTool for RetryRead {
+    fn name(&self) -> &str {
+        "lookup"
+    }
+    fn input_schema(&self) -> Option<Value> {
+        Some(json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}))
+    }
+    async fn invoke(&self, _: Value) -> ModelResult<Value> {
+        if self.calls.fetch_add(1, SeqCst) == 0 {
+            self.started.notify_one();
+            if self.cancelled_receipt {
+                return Ok(json!({"status":"cancelled"}));
+            }
+            return std::future::pending().await;
+        }
+        Ok(json!("fresh read"))
+    }
+}
+struct RetryReadModel(Arc<AtomicUsize>);
+#[async_trait]
+impl Model for RetryReadModel {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+        _: Option<&ChatOptions>,
+    ) -> ModelResult<ChatResponse> {
+        match self.0.fetch_add(1, SeqCst) {
+            0 | 1 => Ok(call("lookup", json!({"n":1}), 0)),
+            2 => {
+                let id = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.content.parts())
+                    .filter_map(|p| p.as_tool_response())
+                    .filter_map(|r| serde_json::from_str::<Value>(&r.content).ok())
+                    .find_map(|v| v["observation_id"].as_str().map(str::to_owned))
+                    .unwrap();
+                Ok(text_response(format!("fresh [evidence:{id}]")))
+            }
+            _ => panic!("unexpected model replay"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn abandoned_declared_read_releases_session_without_replay() {
+    for cancelled_receipt in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder()
+            .harness(evidence_harness())
+            .model(RetryReadModel(rounds.clone()))
+            .expose_tool(RetryRead {
+                calls: calls.clone(),
+                started: started.clone(),
+                cancelled_receipt,
+            })
+            .build()
+            .unwrap();
+        let session = agent.session();
+        let token = CancellationToken::new();
+        let task = tokio::spawn({
+            let session = session.clone();
+            let token = token.clone();
+            async move { session.prompt_with_cancel("read", token).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        if !cancelled_receipt {
+            token.cancel();
+        }
+        assert!(task.await.unwrap().is_err());
+        let prior = session.action_receipts();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(
+            prior[0].outcome,
+            if cancelled_receipt {
+                ActionOutcome::Cancelled
+            } else {
+                ActionOutcome::Unknown
+            }
+        );
+        assert_ne!(
+            session.evidence_records()[0].status,
+            EvidenceStatus::Observed
+        );
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(rounds.load(SeqCst), 1);
+        let result = session.prompt("read again explicitly").await.unwrap();
+        assert_eq!(result.evidence[0].status, EvidenceStatus::Observed);
+        let receipts = session.action_receipts();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].outcome, ActionOutcome::Succeeded);
+        assert_ne!(receipts[0].scope, prior[0].scope);
+        assert_eq!(calls.load(SeqCst), 2);
+        assert_eq!(rounds.load(SeqCst), 3);
+    }
 }
 
 struct SpoofedRejection(Arc<AtomicUsize>);
