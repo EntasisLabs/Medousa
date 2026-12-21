@@ -32,7 +32,14 @@ impl TurnOwner {
     }
     /// Irreversible: no subsequent shell may be created for this turn.
     pub fn release(&self) {
-        self.file.lock().unwrap().take();
+        if let Some(file) = self.file.lock().unwrap().take() {
+            // A concurrent fork can retain this open file description until
+            // exec, even with CLOEXEC. Closing our descriptor alone would
+            // leave the turn locked until the child closes its copy.
+            if let Err(error) = FileExt::unlock(&file) {
+                tracing::warn!(%error, "failed to explicitly unlock turn owner; closing descriptor");
+            }
+        }
     }
 }
 impl Drop for TurnOwner {
@@ -91,5 +98,47 @@ impl OwnerWatch {
     }
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_unlocks_even_with_an_inherited_file_description() {
+        let owner = TurnOwner::new().unwrap();
+        let watch = OwnerWatch::open(owner.path().to_owned()).unwrap();
+        // dup shares the open file description, just like a child between fork
+        // and exec. Keep it alive across release without forking the test runner.
+        let inherited = owner
+            .file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        assert!(!watch.gone().unwrap());
+
+        owner.release();
+        assert!(
+            watch.gone().unwrap(),
+            "release must not wait for inherited descriptors to close"
+        );
+        assert!(OwnerWatch::open(owner.path().to_owned()).is_err());
+
+        // A second release must not unlock an independent observer's lock.
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(owner.path())
+            .unwrap();
+        FileExt::try_lock_exclusive(&probe).unwrap();
+        owner.release();
+        assert!(!watch.gone().unwrap());
+        FileExt::unlock(&probe).unwrap();
+        drop(inherited);
+        assert!(watch.gone().unwrap());
     }
 }
