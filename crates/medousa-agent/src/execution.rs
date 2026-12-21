@@ -135,6 +135,8 @@ pub(super) async fn execute(
     let registry: Arc<dyn ToolRegistry> = Arc::new(actions::ScopedRegistry {
         inner: registry,
         scope: scope.clone(),
+        argument_bytes: c.harness.as_ref().map(|h| h.tool_argument_bytes),
+        result_bytes: c.harness.as_ref().map(|h| h.tool_result_bytes),
         events: events.clone(),
     });
     let pipeline = || {

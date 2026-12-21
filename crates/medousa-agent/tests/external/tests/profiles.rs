@@ -422,7 +422,11 @@ async fn discovered_or_truncated_evidence_cannot_complete() {
     }
 }
 
-struct EvidenceModel(AtomicUsize);
+struct EvidenceModel {
+    round: AtomicUsize,
+    invalid_after_observation: bool,
+    cite: bool,
+}
 #[async_trait]
 impl Model for EvidenceModel {
     async fn complete(
@@ -430,10 +434,10 @@ impl Model for EvidenceModel {
         request: ChatRequest,
         _: Option<&ChatOptions>,
     ) -> ModelResult<ChatResponse> {
-        match self.0.fetch_add(1, SeqCst) {
+        match self.round.fetch_add(1, SeqCst) {
             0 => Ok(call("lookup", json!({"n":2}), 0)),
             1 => Ok(call("lookup", json!({"n":1}), 1)),
-            _ => {
+            round => {
                 assert!(
                     !request
                         .tools
@@ -442,6 +446,12 @@ impl Model for EvidenceModel {
                         .iter()
                         .any(|t| t.name.as_str() == "lookup")
                 );
+                if round == 2 && self.invalid_after_observation {
+                    return Ok(call("lookup", json!({"n":3}), 2));
+                }
+                if round == 2 || (round == 3 && self.invalid_after_observation) {
+                    return Ok(call("lookup", json!({"n":1}), round));
+                }
                 let id = request
                     .messages
                     .iter()
@@ -450,7 +460,11 @@ impl Model for EvidenceModel {
                     .filter_map(|r| serde_json::from_str::<Value>(&r.content).ok())
                     .find_map(|v| v["observation_id"].as_str().map(str::to_owned))
                     .unwrap();
-                Ok(text_response(format!("observed [evidence:{id}]")))
+                Ok(text_response(if self.cite {
+                    format!("observed [evidence:{id}]")
+                } else {
+                    "observed without citation".into()
+                }))
             }
         }
     }
@@ -460,13 +474,60 @@ async fn exact_delivered_observation_and_projection() {
     let effects = Arc::new(AtomicUsize::new(0));
     let agent = Agent::builder()
         .harness(evidence_harness())
-        .model(EvidenceModel(AtomicUsize::new(0)))
+        .model(EvidenceModel {
+            round: AtomicUsize::new(0),
+            invalid_after_observation: false,
+            cite: true,
+        })
         .expose_tool(probe("lookup", effects.clone(), json!("observed text")))
         .build()
         .unwrap();
-    let result = agent.prompt("lookup").await.unwrap();
+    let session = agent.session();
+    let result = session.prompt("lookup").await.unwrap();
     assert_eq!(effects.load(SeqCst), 1);
     assert_eq!(result.evidence[0].status, EvidenceStatus::Observed);
+    let receipts = session.action_receipts();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[0].outcome, ActionOutcome::Rejected);
+    assert_eq!(receipts[1].outcome, ActionOutcome::Succeeded);
+    assert_eq!(receipts[2].outcome, ActionOutcome::Skipped);
+    assert!(
+        receipts[2]
+            .output
+            .as_ref()
+            .unwrap()
+            .get("observation_id")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn skipped_read_does_not_waive_invalid_proposal_or_citation() {
+    for (invalid, cite) in [(true, true), (false, false)] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder()
+            .harness(evidence_harness())
+            .model(EvidenceModel {
+                round: AtomicUsize::new(0),
+                invalid_after_observation: invalid,
+                cite,
+            })
+            .expose_tool(probe("lookup", effects.clone(), json!("observed text")))
+            .build()
+            .unwrap();
+        let session = agent.session();
+        assert!(session.prompt("lookup").await.is_err());
+        assert_eq!(effects.load(SeqCst), 1);
+        let receipts = session.action_receipts();
+        assert_eq!(receipts.last().unwrap().outcome, ActionOutcome::Skipped);
+        if invalid {
+            assert_eq!(receipts[2].outcome, ActionOutcome::Rejected);
+        }
+        assert_eq!(
+            session.evidence_records()[0].status,
+            EvidenceStatus::Observed
+        );
+    }
 }
 
 struct Interrupted(Arc<tokio::sync::Notify>);
@@ -501,4 +562,148 @@ async fn dropped_dispatch_is_unknown_and_blocks_same_session() {
     assert!(task.await.unwrap().is_err());
     assert_eq!(session.action_receipts()[0].outcome, ActionOutcome::Unknown);
     assert!(session.prompt("retry").await.is_err());
+}
+
+struct SpoofedRejection(Arc<AtomicUsize>);
+#[async_trait]
+impl StasisTool for SpoofedRejection {
+    fn name(&self) -> &str {
+        "spoof"
+    }
+    async fn invoke(&self, _: Value) -> ModelResult<Value> {
+        self.0.fetch_add(1, SeqCst);
+        Err(StasisError::PortFailure(
+            "policy violation: tool input is missing required field 'n'".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn spoofed_post_dispatch_rejection_is_unknown() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut h = Profile::Minimal.configuration();
+    h.require_resolved_tools = false;
+    let agent = Agent::builder()
+        .harness(h)
+        .model(script(vec![
+            call("spoof", json!({}), 0),
+            call("spoof", json!({"n":1}), 1),
+            text_response("done"),
+        ]))
+        .expose_tool(SpoofedRejection(effects.clone()))
+        .build()
+        .unwrap();
+    let session = agent.session();
+    assert!(session.prompt("spoof").await.is_err());
+    assert_eq!(session.action_receipts()[0].outcome, ActionOutcome::Unknown);
+    assert!(session.prompt("retry").await.is_err());
+    assert_eq!(effects.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn leaf_invalid_arguments_is_not_preflight_provenance() {
+    for (extra, expected) in [
+        (json!({}), ActionOutcome::Failed),
+        (json!({"exit_code":7}), ActionOutcome::Failed),
+        (json!({"exit_code":null}), ActionOutcome::Unknown),
+        (json!({"status":"unknown"}), ActionOutcome::Unknown),
+    ] {
+        let mut output = extra;
+        output["error"] = json!({"code":"invalid_arguments"});
+        let mut h = Profile::Minimal.configuration();
+        h.require_resolved_tools = false;
+        let effects = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder()
+            .harness(h)
+            .model(script(vec![
+                call("lookup", json!({"n":1}), 0),
+                text_response("done"),
+            ]))
+            .expose_tool(probe("lookup", effects.clone(), output))
+            .build()
+            .unwrap();
+        let session = agent.session();
+        assert!(session.prompt("lookup").await.is_err());
+        assert_eq!(session.action_receipts()[0].outcome, expected);
+        assert_eq!(effects.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn evidence_envelope_over_budget_is_not_observed() {
+    let mut h = evidence_harness();
+    h.tool_result_bytes = 256;
+    let effects = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder()
+        .harness(h)
+        .model(script(vec![
+            call("lookup", json!({"n":1}), 0),
+            text_response("done"),
+        ]))
+        .expose_tool(probe("lookup", effects.clone(), json!("x".repeat(200))))
+        .build()
+        .unwrap();
+    let session = agent.session();
+    assert!(session.prompt("lookup").await.is_err());
+    assert_eq!(effects.load(SeqCst), 1);
+    assert_eq!(
+        session.evidence_records()[0].status,
+        EvidenceStatus::Truncated
+    );
+    let receipt = session.action_receipts().remove(0);
+    assert_eq!(receipt.outcome, ActionOutcome::Succeeded);
+    let output = receipt.output.unwrap();
+    assert_eq!(output["truncated"], true);
+    assert!(output.to_string().len() <= 256);
+}
+
+struct ContextProbe(Arc<Mutex<Vec<(String, String, String)>>>);
+#[async_trait]
+impl StasisTool for ContextProbe {
+    fn name(&self) -> &str {
+        "context_probe"
+    }
+    async fn invoke(&self, _: Value) -> ModelResult<Value> {
+        panic!("lost scoped context")
+    }
+    async fn invoke_with_context(&self, _: Value, context: ToolContext) -> ModelResult<Value> {
+        let key = context.idempotency_key_for_tool("context_probe").unwrap();
+        self.0
+            .lock()
+            .unwrap()
+            .push((context.execution_scope.unwrap(), context.invocation_id, key));
+        Ok(json!({"ok":true}))
+    }
+}
+
+#[tokio::test]
+async fn provider_reused_ids_are_scoped_at_actual_leaf() {
+    for profile in [None, Some(Profile::Minimal)] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut builder = Agent::builder()
+            .model(script(vec![
+                call("context_probe", json!({}), 0),
+                call("context_probe", json!({}), 0),
+                text_response("done"),
+                call("context_probe", json!({}), 0),
+                text_response("done"),
+            ]))
+            .expose_tool(ContextProbe(seen.clone()));
+        if let Some(profile) = profile {
+            builder = builder.profile(profile);
+        }
+        let session = builder.build().unwrap().session();
+        session.prompt("first").await.unwrap();
+        let first = session.action_receipts().remove(0);
+        session.prompt("second").await.unwrap();
+        let second = session.action_receipts().remove(0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, first.scope);
+        assert_eq!(seen[1].0, second.scope);
+        assert_ne!(seen[0].0, seen[1].0);
+        assert_eq!(seen[0].1, "call-0");
+        assert_eq!(seen[1].1, "call-0");
+        assert_ne!(seen[0].2, seen[1].2);
+    }
 }

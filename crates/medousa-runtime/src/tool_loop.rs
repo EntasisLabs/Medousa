@@ -105,6 +105,9 @@ pub async fn with_tool_registry<F: Future>(
     ACTIVE_TOOL_REGISTRY.scope(registry, future).await
 }
 
+// Reserved for the host-selected fallback, never a provider action ID.
+const LEGACY_FALLBACK_ACTION_ID: &str = "legacy-fallback";
+
 async fn invoke_registered_tool(
     registry: Arc<dyn ToolRegistry>,
     name: &str,
@@ -1199,12 +1202,13 @@ impl MedousaToolLoopPipeline {
 
                 if self.execution_scope.is_some() {
                     let mut ids = HashSet::new();
-                    if tool_calls
-                        .iter()
-                        .any(|call| call.call_id.is_empty() || !ids.insert(call.call_id.as_str()))
-                    {
+                    if tool_calls.iter().any(|call| {
+                        call.call_id.is_empty()
+                            || call.call_id == LEGACY_FALLBACK_ACTION_ID
+                            || !ids.insert(call.call_id.as_str())
+                    }) {
                         return Err(StasisError::PortFailure(
-                            "missing or duplicate action identity in tool batch".into(),
+                            "missing, reserved or duplicate action identity in tool batch".into(),
                         ));
                     }
                 }
@@ -2082,7 +2086,7 @@ impl MedousaToolLoopPipeline {
             self.tool_registry.clone(),
             shared_inputs.selected_tool_name(),
             (*shared_inputs.tool_input).clone(),
-            self.action_context("legacy-fallback"),
+            self.action_context(LEGACY_FALLBACK_ACTION_ID),
         )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;

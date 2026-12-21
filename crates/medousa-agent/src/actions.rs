@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 pub enum ActionOutcome {
     Executing,
     Rejected,
+    /// A projected read already captured or observed; no execution took place.
+    Skipped,
     Succeeded,
     Failed,
     Cancelled,
@@ -50,14 +52,15 @@ pub(crate) fn classify(output: &Value) -> ActionOutcome {
     if matches!(status, Some("cancelled" | "canceled")) {
         return Cancelled;
     }
+    // A missing exit receipt is uncertain even if a leaf also reports an error.
     if output
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        == Some("invalid_arguments")
+        .get("exit_code")
+        .is_some_and(|code| code.as_i64().is_none())
     {
-        return Rejected;
+        return Unknown;
     }
+    // Leaf output is not evidence of pre-dispatch rejection, even when its
+    // error code is invalid_arguments. Only our own preflight can establish it.
     if output.get("ok") == Some(&Value::Bool(false))
         || output.get("success") == Some(&Value::Bool(false))
         || output.get("isError") == Some(&Value::Bool(true))
@@ -72,13 +75,70 @@ pub(crate) fn classify(output: &Value) -> ActionOutcome {
     {
         return Failed;
     }
-    if output
-        .get("exit_code")
-        .is_some_and(|code| code.as_i64().is_none())
-    {
-        return Unknown;
-    }
     Succeeded
+}
+
+// The Stasis schema validator is private. Enforce the advertised catalog and
+// basic schema constraints ourselves before dispatch; unsupported constraints
+// remain registry-owned, and any error from that boundary fails closed.
+fn preflight(
+    tools: &[Tool],
+    name: &str,
+    input: &Value,
+    budget: Option<usize>,
+) -> Option<&'static str> {
+    let Some(tool) = tools.iter().find(|t| t.name.as_str() == name) else {
+        return Some("tool not exposed for this turn");
+    };
+    if budget.is_some_and(|max| input.to_string().len() > max) {
+        return Some("arguments exceed byte budget");
+    }
+    fn matches_schema(schema: &Value, value: &Value) -> bool {
+        let type_matches = match schema.get("type").and_then(Value::as_str) {
+            Some("object") => value.is_object(),
+            Some("array") => value.is_array(),
+            Some("string") => value.is_string(),
+            Some("number") => value.is_number(),
+            Some("integer") => value.as_i64().is_some() || value.as_u64().is_some(),
+            Some("boolean") => value.is_boolean(),
+            Some("null") => value.is_null(),
+            _ => true,
+        };
+        type_matches
+            && schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_none_or(|choices| choices.contains(value))
+    }
+    let schema = tool.schema.as_ref()?;
+    if !matches_schema(schema, input) {
+        return Some("arguments do not match advertised schema");
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        if !input.is_object()
+            || required
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|key| input.get(key).is_none())
+        {
+            return Some("arguments missing required fields");
+        }
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        let Some(object) = input.as_object() else {
+            return Some("arguments must be an object");
+        };
+        for (key, value) in object {
+            if let Some(property) = properties.get(key) {
+                if !matches_schema(property, value) {
+                    return Some("argument field does not match advertised schema");
+                }
+            } else if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                return Some("argument field not allowed by advertised schema");
+            }
+        }
+    }
+    None
 }
 
 // If the awaiting future is dropped (deadline, cancellation, panic), do not
@@ -100,6 +160,8 @@ pub(crate) struct ScopedRegistry {
     pub inner: Arc<dyn ToolRegistry>,
     pub scope: String,
     pub events: Arc<Events>,
+    pub argument_bytes: Option<usize>,
+    pub result_bytes: Option<usize>,
 }
 impl ScopedRegistry {
     fn stop(&self, message: &str) -> StasisError {
@@ -175,13 +237,13 @@ impl ToolRegistry for ScopedRegistry {
             journal: journal.clone(),
             index,
         };
-        let allowed = self
+        let projection = self
             .events
             .evidence
             .lock()
             .unwrap()
             .as_ref()
-            .is_none_or(|e| e.allowed(name, &input));
+            .map_or(evidence::Projection::Dispatch, |e| e.project(name, &input));
         let invocation_id = context.invocation_id.clone();
         let evidence_input = input.clone();
         let (cancellation, receiver) = ToolCancellation::new();
@@ -196,52 +258,56 @@ impl ToolRegistry for ScopedRegistry {
             }
         }
         let _cancel_on_drop = CancelOnDrop(cancellation);
-        let output = if !allowed {
-            json!({"ok":false,"error":{"code":"invalid_arguments","message":"action outside current evidence projection"}})
+        let rejection = if projection == evidence::Projection::Invalid {
+            Some("action outside current evidence projection")
+        } else if projection == evidence::Projection::Dispatch {
+            let tools = self.inner.list_tools().await?;
+            preflight(&tools, name, &input, self.argument_bytes)
         } else {
-            match self
+            None
+        };
+        let (outcome, output) = if let Some(message) = rejection {
+            (
+                ActionOutcome::Rejected,
+                json!({"ok":false,"error":{"code":"invalid_arguments","message":message}}),
+            )
+        } else if projection == evidence::Projection::AlreadyCaptured {
+            (
+                ActionOutcome::Skipped,
+                json!({"ok":true,"status":"already_captured","message":"Read already captured; cite the original delivered observation."}),
+            )
+        } else {
+            let output = match self
                 .inner
                 .invoke_tool_with_context(name, input, context)
                 .await
             {
                 Ok(value) => value,
-                Err(error) => {
-                    // The pinned Stasis registry uses this reserved prefix for
-                    // input schema validation, before calling the implementation.
-                    // SDK host tools must not use it for post-dispatch errors.
-                    let message = error.to_string();
-                    if message.starts_with("port failure: policy violation: tool ")
-                        || message.starts_with("port failure: invalid input for tool ")
-                        || message.starts_with("port failure: arguments exceed byte budget")
-                        || message.starts_with("port failure: tool not exposed for this turn")
-                        || message.starts_with("port failure: tool not registered:")
-                    {
-                        json!({"ok":false,"error":{"code":"invalid_arguments","message":message}})
-                    } else {
-                        // A transport error can be a lost acknowledgement. No
-                        // generic registry-level retry or durable reconciliation.
-                        json!({"ok":false,"status":"unknown","error":message})
-                    }
+                // The pinned registry has no public validation-only API or
+                // typed rejection provenance. Any dispatch error can be a lost
+                // acknowledgement, regardless of its text.
+                Err(error) => json!({"ok":false,"status":"unknown","error":error.to_string()}),
+            };
+            (classify(&output), output)
+        };
+        let mut output =
+            if projection == evidence::Projection::Dispatch && outcome != ActionOutcome::Rejected {
+                let mut state = self.events.evidence.lock().unwrap();
+                match state.as_mut() {
+                    Some(state) => state.capture(
+                        &self.scope,
+                        &invocation_id,
+                        name,
+                        &evidence_input,
+                        output,
+                        outcome,
+                        self.result_bytes,
+                    ),
+                    None => output,
                 }
-            }
-        };
-        let outcome = classify(&output);
-        let mut output = if allowed {
-            let mut state = self.events.evidence.lock().unwrap();
-            match state.as_mut() {
-                Some(state) => state.capture(
-                    &self.scope,
-                    &invocation_id,
-                    name,
-                    &evidence_input,
-                    output,
-                    outcome,
-                ),
-                None => output,
-            }
-        } else {
-            output
-        };
+            } else {
+                output
+            };
         if matches!(outcome, ActionOutcome::Failed | ActionOutcome::Rejected) && output.is_object()
         {
             output["ok"] = Value::Bool(false);
@@ -274,6 +340,7 @@ pub(crate) fn verify(journal: &Journal, require_resolved: bool) -> Result<()> {
                     || (prior.outcome != ActionOutcome::Rejected && prior.input != record.input)
             }),
             ActionOutcome::Rejected | ActionOutcome::Failed => unresolved.push(record),
+            ActionOutcome::Skipped => {}
         }
     }
     // Execution failure cannot be disabled by a profile. The legacy toggle

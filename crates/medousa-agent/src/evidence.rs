@@ -68,6 +68,13 @@ impl EvidencePolicy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Dispatch,
+    Invalid,
+    AlreadyCaptured,
+}
+
 pub(crate) struct EvidenceState {
     policy: EvidencePolicy,
     records: Vec<EvidenceRecord>,
@@ -104,17 +111,23 @@ impl EvidenceState {
             .iter()
             .position(|r| r.read.tool == tool && r.read.arguments == *input)
     }
-    pub(crate) fn allowed(&self, tool: &str, input: &Value) -> bool {
+    pub(crate) fn project(&self, tool: &str, input: &Value) -> Projection {
         if !self.records.iter().any(|r| r.read.tool == tool) {
-            return true;
+            return Projection::Dispatch;
         }
-        self.index(tool, input).is_some_and(|i| {
-            !self.policy.project_observed
-                || !matches!(
-                    self.records[i].status,
-                    EvidenceStatus::Observed | EvidenceStatus::Captured
-                )
-        })
+        match self.index(tool, input) {
+            None => Projection::Invalid,
+            Some(i)
+                if self.policy.project_observed
+                    && matches!(
+                        self.records[i].status,
+                        EvidenceStatus::Observed | EvidenceStatus::Captured
+                    ) =>
+            {
+                Projection::AlreadyCaptured
+            }
+            Some(_) => Projection::Dispatch,
+        }
     }
     pub(crate) fn catalog_allowed(&self, tool: &str) -> bool {
         !self.policy.project_observed
@@ -132,6 +145,7 @@ impl EvidenceState {
         input: &Value,
         output: Value,
         outcome: ActionOutcome,
+        result_bytes: Option<usize>,
     ) -> Value {
         let Some(i) = self.index(tool, input) else {
             return output;
@@ -160,6 +174,10 @@ impl EvidenceState {
         )]);
         let id = format!("{scope}:{}", uuid::Uuid::new_v4());
         let envelope = json!({"ok":true,"observation_id":id,"source_id":r.read.source_id,"content_digest":digest,"content":output});
+        if result_bytes.is_some_and(|max| envelope.to_string().len() > max) {
+            r.status = EvidenceStatus::Truncated;
+            return json!({"ok":false,"truncated":true,"error":"evidence envelope exceeds byte budget"});
+        }
         r.status = EvidenceStatus::Captured;
         r.observation_id = Some(id);
         r.content_digest = Some(digest);

@@ -1897,3 +1897,95 @@ async fn shared_streaming_turn_cancelled_before_provider() {
 
 #[path = "golden_routed_tests.rs"]
 mod routed_tests;
+
+#[tokio::test]
+async fn scoped_legacy_fallback_reaches_context_aware_leaf() {
+    use stasis::application::orchestration::tool_context::ToolContext;
+    struct ContextLeaf(Arc<Mutex<Vec<ToolContext>>>);
+    #[async_trait]
+    impl StasisTool for ContextLeaf {
+        fn name(&self) -> &str {
+            "context_leaf"
+        }
+        async fn invoke(&self, _: Value) -> StasisResult<Value> {
+            panic!("fallback lost context")
+        }
+        async fn invoke_with_context(
+            &self,
+            input: Value,
+            context: ToolContext,
+        ) -> StasisResult<Value> {
+            assert_eq!(input, json!({"n":1}));
+            self.0.lock().unwrap().push(context);
+            Ok(json!({"ok":true}))
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registry = InMemoryToolRegistry::default();
+    registry.register_tool(ContextLeaf(seen.clone())).unwrap();
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![
+            text_response("draft"),
+            text_response("done"),
+        ]))),
+        Arc::new(registry),
+    )
+    .with_execution_scope("fallback-scope".into())
+    .with_window_policy(golden_window_policy());
+    let response = with_turn_execution_boundary(
+        golden_execution_boundary(),
+        pipeline.execute(ToolLoopExecutionRequest {
+            user_prompt: "lookup".into(),
+            system_prompt: None,
+            context: Default::default(),
+            tool_name: "context_leaf".into(),
+            tool_input: json!({"n":1}),
+            tool_call_mode: ToolCallMode::Auto,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.termination_reason,
+        "legacy_fallback_no_model_tool_call"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].execution_scope.as_deref(), Some("fallback-scope"));
+    assert_eq!(seen[0].invocation_id, "legacy-fallback");
+    assert!(seen[0].idempotency_key_for_tool("context_leaf").is_some());
+}
+
+#[tokio::test]
+async fn scoped_provider_cannot_claim_host_fallback_identity() {
+    let registry = InMemoryToolRegistry::default();
+    registry.register_tool(DataProbeTool).unwrap();
+    let mut call = tool_call("data_probe", json!({"round":1}));
+    call.call_id = "legacy-fallback".into();
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![tool_response(vec![
+            call,
+        ])]))),
+        Arc::new(registry),
+    )
+    .with_execution_scope("test-scope".into())
+    .with_window_policy(golden_window_policy());
+    let result = with_turn_execution_boundary(
+        golden_execution_boundary(),
+        pipeline.execute(ToolLoopExecutionRequest {
+            user_prompt: "lookup".into(),
+            system_prompt: None,
+            context: Default::default(),
+            tool_name: "data_probe".into(),
+            tool_input: json!({"round":1}),
+            tool_call_mode: ToolCallMode::Auto,
+        }),
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("reserved or duplicate action identity")
+    );
+}

@@ -395,24 +395,32 @@ fuse and cumulative dispatch meter bound corrected retries. Provider retries
 and checkpoint replay are not enabled. This is not a complete recursive JSON
 Schema validator: custom tools remain responsible for deeper/domain validation.
 Oversized results terminate with a budget error (a side effect may already have
-occurred, so the runtime does not replay). ### Action outcomes and evidence grounding
+occurred, so the runtime does not replay).
+
+### Action outcomes and evidence grounding
 
 The embedded SDK passes a fresh host-owned turn scope and provider call ID to
 Stasis `ToolContext`. A repeated ID within that scope with identical name and
 arguments returns the recorded settled receipt; a mismatched identity aborts.
 New IDs designate new actions, not retries of an old logical action. The
-registry validates arguments and grants before invoking implementation code.
+SDK checks the advertised catalog, argument budget and basic schema constraints
+before dispatch; the registry also validates before invoking implementation code.
+The pinned registry validator is private, so constraints not proven by SDK
+preflight cannot be treated as safe rejection based on a returned error.
 `ActionReceipt` records registry dispatch (`Executing`), rejection before
-execution, or the observed terminal outcome. Model proposals are not admission;
+execution, a projected read skipped without execution, or the observed terminal
+outcome. Model proposals are not admission;
 `ToolStarted`/`ToolFinished` are presentation events, not authoritative receipts.
 The pinned registry does not expose separate validation/admission callbacks.
 
 Nonzero shell exit, structured `ok:false`, `success:false`, MCP `isError:true`,
 and explicit failure status cannot be overridden by final prose. Missing shell
 exit is unknown; a search with zero matches is not itself a failure. Trusted
-custom tools must follow the reserved outcome envelope conventions (including
-`invalid_arguments` only for pre-effect rejection). Unexpected registry errors
-are conservatively unknown. A subsequent distinct successful exact call can
+custom tools must follow the reserved outcome envelope conventions. A leaf
+`invalid_arguments` result is a failure, not trusted pre-dispatch provenance;
+unknown status or missing exit receipt remains uncertain. All registry errors
+after dispatch begins are conservatively unknown, regardless of message text. A
+subsequent distinct successful exact call can
 resolve known failure, and corrected arguments can resolve a rejected proposal.
 `require_resolved_tools` additionally blocks unresolved rejected proposals; it
 cannot waive failed or uncertain execution. This is not semantic task verification.
@@ -427,6 +435,13 @@ its own durable operation identity and reconcile lost acknowledgements across
 process restart. The SDK has no generic backend receipt lookup contract and does
 not resume interrupted turns. Shell passes Stasis's scoped idempotency key to
 its existing environment port; durable deduplication remains backend-owned.
+Restart recovery requires a backend contract that durably binds an operation
+identity to its request and effect/receipt, atomically deduplicates retries, and
+allows authoritative lookup/reconciliation of in-flight or lost acknowledgements.
+A context-aware leaf receives the scope and ID; legacy context-unaware leaves
+may ignore them. The selected-tool runtime fallback uses a reserved host ID
+(`legacy-fallback`), not a provider ID; the embedded SDK does not select a
+fallback tool.
 Streamed prose is provisional until successful terminal completion.
 
 For task-specific provenance, set `Harness::evidence` to an `EvidencePolicy`
@@ -435,7 +450,9 @@ Each entry declares a trusted read of a specific source/revision/range; bind
 revision/range in arguments where supported. Only those exact arguments are
 allowed for the declared tools. Other granted tools are unchanged. Setting
 `project_observed` removes fully observed read tools from the next model catalog
-and rejects repeated exact reads at dispatch; use only for immutable or
+and skips repeated captured/observed exact reads at dispatch without new
+execution, receipt debt or citation identity. Invalid arguments remain rejected;
+only actual delivered observations count for completion. Use only for immutable or
 revision-bound reads. Distinct declared ranges/revisions remain eligible;
 otherwise disable projection for refresh. This is a bounded manifest, not a
 model-driven discovery or general state-machine framework.
@@ -444,7 +461,8 @@ An observation is captured from a successful trusted read and marked observed
 only when the full matching envelope reaches the injected model request. The
 ledger retains source/arguments, turn-scoped observation ID, SHA-256 digest of
 the serialized content framed as a text message, and the content. Explicit
-truncation flags and runtime compaction invalidate complete evidence; an
+truncation flags, an evidence envelope exceeding the profile result-byte limit
+(including provenance metadata), and runtime compaction invalidate complete evidence; an
 observation omitted from current model context is stale. The host must declare
 actual read tools (not listings) and ensure their truncation/version contract.
 Final prose must cite every required observation using `[evidence:OBSERVATION_ID]`;
