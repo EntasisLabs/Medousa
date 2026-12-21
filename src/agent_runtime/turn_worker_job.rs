@@ -789,16 +789,34 @@ mod tests {
             "updated_at":"2026-01-01T00:00:00Z"
         }))
         .unwrap();
-        // This isolated record models bound synthesis, not an unregistered
-        // parallel cohort (whose retry decision belongs to the store).
+        // Terminal delivery is independent of the old cohort intake path.
         record.disposition = TurnWorkDisposition::Bound;
         assert!(matches!(
             pending_continuation_outcome(Some(&record)),
             Some(JobExecutionOutcome::Deferred { .. })
         ));
+        record.disposition = TurnWorkDisposition::Parallel;
+        record.stop_request_id = Some("stop-test".into());
+        for status in [
+            TurnWorkStatus::Completed,
+            TurnWorkStatus::Failed,
+            TurnWorkStatus::Cancelled,
+        ] {
+            record.status = status;
+            assert!(matches!(
+                pending_continuation_outcome(Some(&record)),
+                Some(JobExecutionOutcome::Deferred { .. })
+            ));
+        }
         record.synthesis_delivered = true;
         assert!(pending_continuation_outcome(Some(&record)).is_none());
         record.synthesis_delivered = false;
+        for status in [TurnWorkStatus::Pending, TurnWorkStatus::Running] {
+            record.status = status;
+            assert!(pending_continuation_outcome(Some(&record)).is_none());
+        }
+        record.status = TurnWorkStatus::Completed;
+        record.stop_request_id = None;
         record.disposition = TurnWorkDisposition::Delegated;
         assert!(pending_continuation_outcome(Some(&record)).is_none());
     }

@@ -227,7 +227,8 @@ async fn closed_with_live_agent(registered: &Registered) {
 async fn startup_queues_worker_continuations_without_executing_them() {
     use std::collections::HashMap;
 
-    use crate::agent_runtime::turn_worker::{TurnWorkRecord, turn_worker_store};
+    use crate::agent_runtime::turn_worker::{TurnWorkRecord, TurnWorkStatus, turn_worker_store};
+    use crate::agent_runtime::turn_worker_job::TURN_WORKER_JOB_TYPE;
     use crate::runtime_composition_ext::RuntimeCompositionExt;
     use stasis::domain::runtime::job::JobState;
 
@@ -241,8 +242,14 @@ async fn startup_queues_worker_continuations_without_executing_them() {
         ("pending", "parallel", false, false, true),
         ("running", "parallel", false, false, true),
         ("completed", "parallel", true, false, false),
-        ("completed", "parallel", false, true, false),
+        // A stop fences execution, not delivery of an existing terminal result.
+        ("completed", "parallel", false, true, true),
         ("completed", "delegated", false, false, false),
+        ("cancelled", "parallel", false, true, true),
+        ("completed", "parallel", true, true, false),
+        // Defensive recovery of active records carrying a persisted stop fence.
+        ("pending", "parallel", false, true, false),
+        ("running", "parallel", false, true, false),
     ]
     .into_iter()
     .enumerate()
@@ -286,30 +293,59 @@ async fn startup_queues_worker_continuations_without_executing_them() {
         assert_eq!(restored.status, original.status);
         assert_eq!(restored.result_text, original.result_text);
         assert_eq!(restored.synthesis_delivered, original.synthesis_delivered);
+        assert_eq!(restored.stop_request_id, original.stop_request_id);
         assert_eq!(restored.stasis_job_id.is_some(), *queued, "{id}");
-        if let Some(job_id) = restored.stasis_job_id {
+        if restored.stop_request_id.is_some() {
+            assert!(store.register_execution(id).is_err(), "{id}");
+            assert!(
+                store
+                    .register_continuation(std::slice::from_ref(id))
+                    .is_none(),
+                "{id}"
+            );
+        }
+        if let Some(job_id) = &restored.stasis_job_id {
+            if matches!(
+                restored.status,
+                TurnWorkStatus::Pending | TurnWorkStatus::Running
+            ) {
+                assert_eq!(job_id, id);
+            } else {
+                assert!(job_id.starts_with(&format!("{id}:continuation:")), "{id}");
+            }
             let job = platform
                 .composition()
-                .get_job(&job_id)
+                .get_job(job_id)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(job.state, JobState::Enqueued);
-            assert_eq!(
-                job.job_type,
-                crate::agent_runtime::turn_worker_job::TURN_WORKER_JOB_TYPE
-            );
-            job_ids.insert(id.clone(), job_id);
+            assert_eq!(job.job_type, TURN_WORKER_JOB_TYPE);
         }
+        job_ids.insert(id.clone(), restored.stasis_job_id);
     }
     crate::agent_runtime::turn_worker_job::reconcile_durable_turn_workers(platform.composition())
         .await;
+    let mut enqueued_worker_ids = platform
+        .composition()
+        .list_jobs_by_state(JobState::Enqueued)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.job_type == TURN_WORKER_JOB_TYPE)
+        .map(|job| job.id)
+        .collect::<Vec<_>>();
+    let mut expected_job_ids = job_ids.values().flatten().cloned().collect::<Vec<_>>();
+    enqueued_worker_ids.sort();
+    expected_job_ids.sort();
+    assert_eq!(
+        enqueued_worker_ids, expected_job_ids,
+        "no duplicate recovery jobs"
+    );
     for (id, job_id) in job_ids {
-        assert_eq!(
-            store.get(&id).unwrap().stasis_job_id.as_deref(),
-            Some(job_id.as_str())
-        );
+        assert_eq!(store.get(&id).unwrap().stasis_job_id, job_id, "{id}");
     }
+    assert_eq!(store.live_execution_count(), 0);
     crate::workspace::flush_persist_writer().await.unwrap();
 }
 
