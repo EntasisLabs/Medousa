@@ -1040,7 +1040,8 @@ async fn finite_discovery_rejects_stale_and_lossy_proposals_and_allows_alternati
             .expose_tool(probe("unrelated", effects.clone(), json!("never")))
             .build()
             .unwrap();
-        let result = agent.prompt("which payment?").await;
+        let session = agent.session();
+        let result = session.prompt("which payment?").await;
         match case {
             Alternative | OtherProof => {
                 let r = result.unwrap();
@@ -1066,8 +1067,24 @@ async fn finite_discovery_rejects_stale_and_lossy_proposals_and_allows_alternati
                 let r = result.unwrap();
                 assert_eq!(r.decision_outcome, Some(DecisionOutcome::Abstain));
                 assert!(r.text.contains("conflicting records"));
-                assert_eq!(r.evidence[0].content.as_ref().unwrap()["status"], "pending");
-                assert_eq!(r.evidence[1].content.as_ref().unwrap()["status"], "paid");
+                for (record, payment_status) in r.evidence.iter().zip(["pending", "paid"]) {
+                    assert_eq!(record.status, EvidenceStatus::Observed);
+                    assert_eq!(
+                        record.content.as_ref().unwrap(),
+                        &json!({"ok":true,"payment_status":payment_status})
+                    );
+                    assert!(r.text.contains(&format!(
+                        "[evidence:{}]",
+                        record.observation_id.as_deref().unwrap()
+                    )));
+                }
+                let receipts = session.action_receipts();
+                assert_eq!(receipts.len(), 2);
+                for (receipt, n) in receipts.iter().zip([2, 1]) {
+                    assert_eq!(receipt.name, "lookup");
+                    assert_eq!(receipt.input, json!({"n":n}));
+                    assert_eq!(receipt.outcome, ActionOutcome::Succeeded);
+                }
                 assert_eq!(effects.load(SeqCst), 2);
                 assert!(
                     r.decision_trace
@@ -1103,6 +1120,44 @@ async fn finite_discovery_rejects_stale_and_lossy_proposals_and_allows_alternati
         }
     }
 }
+#[tokio::test]
+async fn pending_discovery_action_is_not_observed_or_replayed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session = Agent::builder()
+        .discovery_model(
+            DiscoveryPolicy {
+                reads: vec![allowed(1), allowed(2)],
+            },
+            DiscoveryFixture {
+                case: DiscoveryCase::Conflict,
+                previous: Mutex::new(None),
+            },
+        )
+        .retrieval_policy(ConflictPolicy)
+        .unwrap()
+        .expose_tool(probe(
+            "lookup",
+            calls.clone(),
+            json!({"ok":true,"status":"pending"}),
+        ))
+        .build()
+        .unwrap()
+        .session();
+    assert!(matches!(
+        session.prompt("which payment?").await,
+        Err(Error::Execution(_))
+    ));
+    assert_eq!(calls.load(SeqCst), 1);
+    let receipts = session.action_receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].input, json!({"n":2}));
+    assert_eq!(receipts[0].outcome, ActionOutcome::Unknown);
+    let evidence = session.evidence_records();
+    assert_eq!(evidence[1].status, EvidenceStatus::Failed);
+    assert!(evidence[1].observation_id.is_none());
+    assert!(evidence[1].content.is_none());
+}
+
 struct LinkPolicy;
 impl RetrievalPolicy for LinkPolicy {
     fn needs(&self, _: &str, observed: &[EvidenceRecord]) -> Vec<RetrievalNeed> {
@@ -1154,7 +1209,9 @@ impl StasisTool for PaymentProbe {
     }
     async fn invoke(&self, input: Value) -> ModelResult<Value> {
         self.0.fetch_add(1, SeqCst);
-        Ok(json!({"status": if input["n"] == 1 { "pending" } else { "paid" }}))
+        // The lookup completed successfully even if the payment has not.
+        // Top-level `status` is reserved for the action receipt, not domain state.
+        Ok(json!({"ok":true,"payment_status": if input["n"] == 1 { "pending" } else { "paid" }}))
     }
 }
 
