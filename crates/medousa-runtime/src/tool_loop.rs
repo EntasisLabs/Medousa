@@ -366,14 +366,17 @@ impl MedousaToolLoopPipeline {
         completion_gate: Option<&mut ToolLoopCompletionGate<'_>>,
         current_turn_user_message: Option<ChatMessage>,
     ) -> Result<ToolLoopExecutionResponse> {
-        crate::inference_window::with_turn_window(self.execute_internal(
+        // Keep the large loop state machine out of the enclosing host and
+        // task-local scope futures. Poll it in place, preserving the active
+        // turn's context and cancellation (do not spawn a separate task).
+        crate::inference_window::with_turn_window(Box::pin(self.execute_internal(
             request,
             prior_messages,
             chunk_tx,
             max_tool_rounds,
             completion_gate,
             current_turn_user_message,
-        ))
+        )))
         .await
     }
 

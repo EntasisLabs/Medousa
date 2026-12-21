@@ -554,6 +554,34 @@ fn golden_execution_boundary() -> Arc<TurnExecutionBoundary> {
     ))
 }
 
+#[test]
+fn tool_loop_future_stays_small_for_scoped_callers() {
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![text_response("done")]))),
+        Arc::new(InMemoryToolRegistry::default()),
+    );
+    let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 3);
+    let future = pipeline.execute_with_stream_prior_messages_max_rounds(
+        ToolLoopExecutionRequest {
+            user_prompt: "check".into(),
+            system_prompt: None,
+            context: PromptExecutionContext::default(),
+            tool_name: String::new(),
+            tool_input: Value::Null,
+            tool_call_mode: ToolCallMode::Auto,
+        },
+        Vec::new(),
+        None,
+        3,
+        Some(&mut gate),
+        None,
+    );
+    // Leave headroom for request and scope bookkeeping, but do not let the
+    // full loop state machine become inline storage in every caller again.
+    let bytes = std::mem::size_of_val(&future);
+    assert!(bytes <= 4096, "tool loop future occupies {bytes} bytes");
+}
+
 /// Run the real tool loop against a scripted model and capture the observable
 /// port events + outcome. `stream` toggles the streaming code path and the
 /// host-side delta bridge used by the full daemon.
