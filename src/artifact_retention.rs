@@ -100,7 +100,8 @@ pub async fn sync_recurring_schedule(
 ) -> StasisResult<RecurringDefinition> {
     let payload =
         ArtifactMaintenanceJobPayload::new(settings.max_age_days, settings.max_per_session);
-    let payload_template_ref = payload.to_payload_ref()?;
+    let payload_template_ref =
+        stasis::application::runtime::typed_job::encode_typed_payload(&payload)?;
 
     let now = Utc::now();
     let existing =

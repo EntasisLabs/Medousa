@@ -17,6 +17,8 @@ members = [
     "crates/medousa-tool-macros",
     "crates/medousa-engine",
     "crates/medousa-runtime",
+    "crates/medousa-agent",
+    "crates/medousa-tools",
     "crates/medousa-ios-dependency-probe",
     "crates/medousa-sdk",
     "crates/medousa-cli",
@@ -74,6 +76,9 @@ name = "p06_vault_backend"
 path = "examples/p06_vault_backend.rs"
 required-features = ["full-daemon"]
 
+[workspace.dependencies]
+stasis-rs = { git = "https://github.com/EntasisLabs/stasis.git", rev = "c84276a5e8cec30e632547f1f32a1f31b343c69d", default-features = false }
+
 [dependencies]
 tempfile = { version = "3", optional = true }
 medousa-create = { path = "crates/medousa-create", optional = true }
@@ -87,6 +92,7 @@ medousa-local-credential = { path = "crates/medousa-local-credential", optional 
 medousa-secrets = { path = "crates/medousa-secrets", optional = true }
 medousa-engine = { path = "crates/medousa-engine", optional = true }
 medousa-runtime = { path = "crates/medousa-runtime", optional = true }
+medousa-tools = { path = "crates/medousa-tools", optional = true }
 medousa-host = { path = "crates/medousa-host", optional = true }
 medousa-data = { path = "crates/medousa-data", optional = true }
 medousa-store = { path = "crates/medousa-store", optional = true }
@@ -96,7 +102,7 @@ medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"], optional = true }
 detamu = { version = "0.3.0", default-features = false, features = ["code", "surreal"], optional = true }
 detamu-source-git = { version = "0.3.0", optional = true }
 detamu-language-rust = { version = "0.3.0", optional = true }
@@ -126,7 +132,7 @@ uuid = { version = "1", features = ["v4"] }
 dirs = { version = "5", optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
 futures-util = { version = "0.3", optional = true }
-stasis-rs = { version = "0.16.0", default-features = false }
+stasis-rs = { workspace = true }
 grapheme-artifact = { version = "0.6.0", optional = true }
 grapheme-sdk = { version = "0.12.0", default-features = false, features = ["host"], optional = true }
 grapheme-wasm = { version = "0.12.0", optional = true }
@@ -248,6 +254,7 @@ full-daemon = [
     "surrealdb/rustls",
     "dep:medousa-engine",
     "dep:medousa-runtime",
+    "dep:medousa-tools",
     "dep:medousa-store",
     "dep:medousa-data",
     "dep:medousa-create",
@@ -255,6 +262,9 @@ full-daemon = [
     "dep:genai",
     "dep:tempfile",
     "stasis-rs/dashboard",
+    "stasis-rs/sqlite",
+    "stasis-rs/surreal-native",
+    "stasis-rs/env-fs",
     "stasis-rs/locus-persist",
     "stasis-rs/otel",
     "stasis-rs/grapheme-host",
@@ -337,6 +347,7 @@ embedded-daemon = [
     "surrealdb/rustls",
     "dep:medousa-engine",
     "dep:medousa-runtime",
+    "dep:medousa-tools",
     "dep:medousa-store",
     "dep:medousa-data",
     "dep:medousa-create",
@@ -436,8 +447,3 @@ panic = "abort"
 
 [package.metadata.cargo-machete]
 ignored = []
-
-[patch.crates-io]
-# Remove once stasis-rs and locus-sqlite-adapter support rusqlite 0.41+.
-# Older bundled SQLite is affected by RUSTSEC-2026-0459.
-rusqlite = { path = "vendor/rusqlite-compat" }

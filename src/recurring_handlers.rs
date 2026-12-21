@@ -67,8 +67,32 @@ fn prompt_excerpt_from_recurring(definition: &RecurringDefinition) -> Option<Str
     Some(truncate_line(prompt, 120))
 }
 
+// Only v1 is supported by the migrated Medousa contracts. Never interpret
+// unknown versions or malformed envelopes as raw JSON.
+fn supported_payload(payload_ref: &str) -> Option<serde_json::Value> {
+    let (version, payload) = stasis::prelude::project_job_payload(payload_ref).ok()?;
+    matches!(version, None | Some(1)).then_some(payload)
+}
+
+fn inject_payload_field(payload_ref: &str, field: &str, value: serde_json::Value) -> String {
+    let Ok((version, mut payload)) = stasis::prelude::project_job_payload(payload_ref) else {
+        return payload_ref.to_string();
+    };
+    if !matches!(version, None | Some(1)) {
+        return payload_ref.to_string();
+    }
+    let Some(object) = payload.as_object_mut() else {
+        return payload_ref.to_string();
+    };
+    object.insert(field.to_string(), value);
+    match version {
+        None => payload.to_string(),
+        Some(version) => serde_json::json!({"version": version, "payload": payload}).to_string(),
+    }
+}
+
 pub fn display_name_from_payload(payload_ref: &str) -> Option<String> {
-    let payload = serde_json::from_str::<serde_json::Value>(payload_ref).ok()?;
+    let payload = supported_payload(payload_ref)?;
     payload
         .get("display_name")
         .and_then(|value| value.as_str())
@@ -84,21 +108,15 @@ pub fn inject_display_name_into_payload(payload_ref: &str, display_name: Option<
     else {
         return payload_ref.to_string();
     };
-    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(payload_ref) else {
-        return payload_ref.to_string();
-    };
-    if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "display_name".to_string(),
-            serde_json::Value::String(display_name.to_string()),
-        );
-    }
-    payload.to_string()
+    inject_payload_field(
+        payload_ref,
+        "display_name",
+        serde_json::Value::String(display_name.to_string()),
+    )
 }
 
 pub fn notify_on_delivery_from_payload(payload_ref: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(payload_ref)
-        .ok()
+    supported_payload(payload_ref)
         .and_then(|payload| {
             payload
                 .get("notify_on_delivery")
@@ -114,16 +132,11 @@ pub fn inject_notify_on_delivery_into_payload(
     let Some(notify_on_delivery) = notify_on_delivery else {
         return payload_ref.to_string();
     };
-    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(payload_ref) else {
-        return payload_ref.to_string();
-    };
-    if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "notify_on_delivery".to_string(),
-            serde_json::Value::Bool(notify_on_delivery),
-        );
-    }
-    payload.to_string()
+    inject_payload_field(
+        payload_ref,
+        "notify_on_delivery",
+        serde_json::Value::Bool(notify_on_delivery),
+    )
 }
 
 pub fn execution_mode_from_definition(definition: &RecurringDefinition) -> String {

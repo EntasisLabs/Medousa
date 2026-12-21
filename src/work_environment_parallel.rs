@@ -1334,6 +1334,29 @@ mod tests {
         }
     }
 
+    // Fixtures publish through the same fenced store boundary as a real worker.
+    async fn commit_fixture(runtime: &InMemoryRuntime, mut job: Job, outcome: JobExecutionOutcome) {
+        use stasis::domain::runtime::execution::CommitResult;
+        let queue = format!("fixture:{}", job.id);
+        job.queue = queue.clone();
+        job.scheduled_at = Utc::now();
+        runtime.job_store.save(job).await.unwrap();
+        let leased = runtime
+            .job_store
+            .lease_due(&queue, "fixture-worker", Utc::now(), 30, &capabilities())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runtime
+                .job_store
+                .commit_execution(&leased, outcome)
+                .await
+                .unwrap(),
+            CommitResult::Committed
+        );
+    }
+
     async fn mark_child_terminal(
         runtime: &InMemoryRuntime,
         parent_job_id: &str,
@@ -1344,10 +1367,7 @@ mod tests {
         let job_id = parallel_child_job_id(parent_job_id, &child.child_id).unwrap();
         let mut job = runtime.job_store.get(&job_id).await.unwrap().unwrap();
         let checkpoint = result.map(|result| result.checkpoint.clone());
-        job.state = state;
-        job.finished_at = Some(Utc::now());
-        job.last_error = (state != JobState::Succeeded).then(|| "child failed".to_string());
-        job.output_provenance = checkpoint
+        let output_provenance = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.provenance.clone());
         job.progress_json = Some(
@@ -1366,7 +1386,20 @@ mod tests {
             })
             .unwrap(),
         );
-        runtime.job_store.save(job).await.unwrap();
+        let outcome = if state == JobState::Succeeded {
+            JobExecutionOutcome::Success {
+                output_provenance,
+                execution_id: None,
+                diagnostics: None,
+            }
+        } else {
+            JobExecutionOutcome::FatalFailure {
+                message: "child failed".into(),
+                execution_id: None,
+                diagnostics: None,
+            }
+        };
+        commit_fixture(runtime, job, outcome).await;
     }
 
     async fn process_once(runtime: &InMemoryRuntime) -> Option<String> {
@@ -1758,9 +1791,7 @@ mod tests {
             serde_json::from_str(&work.payload_ref).unwrap();
         let checkpoint = work_payload.spec.checkpoint_ref.unwrap();
         let value = checkpoint.provenance.compact();
-        work.state = JobState::Succeeded;
-        work.finished_at = Some(Utc::now());
-        work.output_provenance = Some(checkpoint.provenance.clone());
+        let output_provenance = Some(checkpoint.provenance.clone());
         work.progress_json = Some(
             serde_json::to_string(&WorkEnvironmentJobProgress {
                 schema_version: 1,
@@ -1783,7 +1814,16 @@ mod tests {
             })
             .unwrap(),
         );
-        runtime.job_store.save(work).await.unwrap();
+        commit_fixture(
+            &runtime,
+            work,
+            JobExecutionOutcome::Success {
+                output_provenance,
+                execution_id: None,
+                diagnostics: None,
+            },
+        )
+        .await;
 
         for _ in 0..8 {
             tokio::time::sleep(StdDuration::from_millis(12)).await;
@@ -1841,7 +1881,7 @@ mod tests {
         for (index, child) in plan.children.iter().enumerate() {
             let result = child_result(&blobs, child, (index + 1) as u8).await;
             let state = if index == 1 {
-                JobState::Failed
+                JobState::DeadLetter
             } else {
                 JobState::Succeeded
             };
@@ -1859,7 +1899,7 @@ mod tests {
         let progress: ParallelCoordinatorProgress =
             serde_json::from_str(parent.progress_json.as_deref().unwrap()).unwrap();
         assert_eq!(progress.children.len(), 3);
-        assert_eq!(progress.children[1].state, "failed");
+        assert_eq!(progress.children[1].state, "deadletter");
         assert!(progress.children[1].error_message.is_some());
         assert!(
             runtime

@@ -246,7 +246,7 @@ struct GoldenTurnTool;
 
 #[async_trait]
 impl StasisTool for GoldenTurnTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         COGNITION_TURN
     }
 
@@ -257,7 +257,7 @@ impl StasisTool for GoldenTurnTool {
 
 #[async_trait]
 impl StasisTool for DataProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "data_probe"
     }
 
@@ -270,7 +270,7 @@ struct FailedProbeTool;
 
 #[async_trait]
 impl StasisTool for FailedProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "failed_probe"
     }
     async fn invoke(&self, input: Value) -> StasisResult<Value> {
@@ -288,7 +288,7 @@ struct PendingProbeTool;
 
 #[async_trait]
 impl StasisTool for PendingProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "pending_probe"
     }
 
@@ -301,7 +301,7 @@ struct LargeDataProbeTool;
 
 #[async_trait]
 impl StasisTool for LargeDataProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "large_data_probe"
     }
 
@@ -319,7 +319,7 @@ struct ScreenshotProbeTool;
 
 #[async_trait]
 impl StasisTool for ScreenshotProbeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "screenshot_probe"
     }
 
@@ -554,6 +554,34 @@ fn golden_execution_boundary() -> Arc<TurnExecutionBoundary> {
     ))
 }
 
+#[test]
+fn tool_loop_future_stays_small_for_scoped_callers() {
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![text_response("done")]))),
+        Arc::new(InMemoryToolRegistry::default()),
+    );
+    let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 3);
+    let future = pipeline.execute_with_stream_prior_messages_max_rounds(
+        ToolLoopExecutionRequest {
+            user_prompt: "check".into(),
+            system_prompt: None,
+            context: PromptExecutionContext::default(),
+            tool_name: String::new(),
+            tool_input: Value::Null,
+            tool_call_mode: ToolCallMode::Auto,
+        },
+        Vec::new(),
+        None,
+        3,
+        Some(&mut gate),
+        None,
+    );
+    // Leave headroom for request and scope bookkeeping, but do not let the
+    // full loop state machine become inline storage in every caller again.
+    let bytes = std::mem::size_of_val(&future);
+    assert!(bytes <= 4096, "tool loop future occupies {bytes} bytes");
+}
+
 /// Run the real tool loop against a scripted model and capture the observable
 /// port events + outcome. `stream` toggles the streaming code path and the
 /// host-side delta bridge used by the full daemon.
@@ -565,6 +593,29 @@ fn golden_window_policy() -> crate::inference_window::InferenceWindowPolicy {
         target: "scripted:large-test-window".into(),
         input_tokens: Some(1_000_000),
         ..Default::default()
+    }
+}
+
+#[async_trait]
+impl medousa_engine::AgentStreamSink for CapturingPorts {
+    async fn content_chunk(&self, _: u64, text: String) {
+        self.push(Ev::Content(text));
+    }
+    async fn reasoning_chunk(&self, _: u64, _: String) {}
+    async fn agent_response(&self, _: u64, _: String, _: Vec<String>) {}
+    async fn agent_error(&self, _: u64, _: String) {}
+    async fn notice(&self, message: String) {
+        self.notices.lock().unwrap().push(message);
+    }
+    async fn tool_invoked(&self, _: String, _: String) {}
+    async fn tool_payload(
+        &self,
+        _: String,
+        _: Value,
+        _: Value,
+        _: Option<medousa_engine::receipt::ArtifactReceiptMeta>,
+        _: Option<medousa_engine::receipt::ArtifactReceiptMeta>,
+    ) {
     }
 }
 
@@ -581,9 +632,10 @@ async fn run_golden(
     register_golden_turn_tool(&registry);
 
     let client = Arc::new(ScriptedClient::new(steps));
+    let registry = Arc::new(registry);
     let pipeline = MedousaToolLoopPipeline::new(
         PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
+        registry.clone(),
     )
     .with_window_policy(golden_window_policy());
 
@@ -608,46 +660,120 @@ async fn run_golden(
         tool_call_mode: ToolCallMode::Auto,
     };
 
-    // Bridge StreamDelta through the same host-side presentation boundary as the daemon.
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamDelta>(32);
-    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let bridge = if stream {
-        let bridge_ports = capturing_ports.clone();
-        let collected = streamed.clone();
-        Some(tokio::spawn(async move {
-            while let Some(delta) = chunk_rx.recv().await {
-                match delta {
-                    StreamDelta::Content(text) => {
-                        collected.lock().unwrap().push(text.clone());
-                        bridge_ports.push(Ev::Content(text));
-                    }
-                    StreamDelta::Reasoning(_) | StreamDelta::ThoughtSignature(_) => {}
-                }
-            }
-        }))
+    let response = if stream {
+        let mut turn =
+            crate::turn_orchestration::TurnOrchestration::new(capturing_ports.clone(), 1);
+        use crate::turn_orchestration::{
+            FollowupRequest, PreparedRoute, RoutedTurn, RoutedTurnOutcome, TargetFailurePolicy,
+        };
+        let config = crate::ToolLoopCompletionGateConfig {
+            stream_turn_id: 1,
+            runtime_ports: gate.runtime_ports.clone(),
+            max_text_only_stuck_continues: gate.max_text_only_stuck_continues,
+            enforce_tool_round_limit: true,
+            parent_turn_correlation_id: None,
+            skip_avec_ritual_check: false,
+            hard_tool_round_ceiling: None,
+            require_operator_budget_gate: false,
+            completion_profile: gate.completion_profile,
+            cancel_poll_work_id: None,
+            steer_poll_work_id: None,
+            round_context_provider: None,
+            wake_hooks: None,
+        };
+        let mut state = crate::TurnOrchestrationState::default();
+        let budget = crate::TurnBudget {
+            max_llm_calls_total: 1000,
+            max_tool_loop_calls: 1000,
+            max_prompt_only_calls: 1000,
+            max_classifier_calls: 1000,
+            max_gatekeeper_calls: 1000,
+            max_retries: 1000,
+            max_continuations: 1000,
+        };
+        let sink: medousa_engine::SharedAgentStreamSink = capturing_ports.clone();
+        let mut route = Some(PreparedRoute {
+            provider: "offline".into(),
+            model: "scripted".into(),
+            pipeline: MedousaToolLoopPipeline::new(
+                PromptExecutionPipeline::new(client.clone()),
+                registry.clone(),
+            )
+            .with_window_policy(golden_window_policy()),
+            request: request.clone(),
+            prior_messages: Vec::new(),
+            gate: config.clone(),
+        });
+        let outcome = with_turn_execution_boundary(
+            golden_execution_boundary(),
+            turn.run_routed_turn(
+                RoutedTurn {
+                    turn_id: 1,
+                    sink: &sink,
+                    route_count: 1,
+                    current_user_message: genai::chat::ChatMessage::user(user_prompt),
+                    orchestration: &mut state,
+                    budget: &budget,
+                    session_scratch: &Default::default(),
+                    scratch: &mut None,
+                    max_rounds,
+                    round_ceiling: max_rounds,
+                    checkpoint: Some(Arc::new(checkpoints.clone())),
+                    resume: &mut None,
+                    require_safe_resume: true,
+                    followup_pipeline: &pipeline,
+                    followup_gate: &config,
+                    continuation_rounds: max_rounds,
+                    continuation_ceiling: max_rounds,
+                    retry_rounds: max_rounds,
+                    retry_ceiling: max_rounds,
+                    retry_count: 0,
+                    retry_request: FollowupRequest {
+                        request,
+                        prior_messages: Vec::new(),
+                    },
+                },
+                |_| std::future::ready(route.take()),
+                |error| TargetFailurePolicy {
+                    debug_message: error.into(),
+                    category: "test_failure".into(),
+                    retry_same_target: false,
+                    advance_fallback: false,
+                },
+                |_, reason| reason.to_string(),
+                |_| std::future::ready(()),
+                |_, _, _| std::future::ready(None),
+            ),
+        )
+        .await;
+        match outcome {
+            RoutedTurnOutcome::Primary(response) => Ok(response),
+            RoutedTurnOutcome::Failed(error) => Err(StasisError::PortFailure(error)),
+            _ => panic!("unexpected recovery"),
+        }
     } else {
-        None
-    };
-
-    let chunk_tx_ref = if stream { Some(&chunk_tx) } else { None };
-    let response = with_turn_execution_boundary(
-        golden_execution_boundary(),
-        pipeline.execute_with_stream_prior_messages_max_rounds(
-            request,
-            Vec::new(),
-            chunk_tx_ref,
-            max_rounds,
-            Some(&mut gate),
-            None,
-        ),
-    )
-    .await
-    .expect("golden tool loop should not error");
-
-    drop(chunk_tx);
-    if let Some(handle) = bridge {
-        let _ = handle.await;
+        with_turn_execution_boundary(
+            golden_execution_boundary(),
+            pipeline.execute_with_stream_prior_messages_max_rounds(
+                request,
+                Vec::new(),
+                None,
+                max_rounds,
+                Some(&mut gate),
+                None,
+            ),
+        )
+        .await
     }
+    .expect("golden tool loop should not error");
+    let streamed: Vec<_> = capturing_ports
+        .snapshot()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            Ev::Content(text) => Some(text),
+            _ => None,
+        })
+        .collect();
 
     let model_requests = client.requests();
     GoldenOutcome {
@@ -664,7 +790,7 @@ async fn run_golden(
             .collect(),
         events: capturing_ports.snapshot(),
         event_kinds: capturing_ports.kinds(),
-        streamed: streamed.lock().unwrap().clone(),
+        streamed,
         request_count: model_requests.len(),
         request_messages: model_requests
             .iter()
@@ -1741,4 +1867,153 @@ async fn terminal_controls_close_without_draining_or_waiting_for_workers() {
         assert_eq!(outcome.termination_reason, expected_reason);
         assert!(format!("{:?}", client.requests()[1].messages).contains("result from C"));
     }
+}
+
+#[tokio::test]
+async fn shared_streaming_turn_denied_tool_then_recovery() {
+    let outcome = run_golden(
+        "probe then finish",
+        vec![
+            prose_and_tool_response("checking", tool_call("not_exposed", json!({}))),
+            tool_response(vec![tool_call("data_probe", json!({"q":"allowed"}))]),
+            tool_response(vec![finish_call("done")]),
+        ],
+        10,
+        true,
+    )
+    .await;
+    assert_eq!(outcome.termination_reason, "cognition_turn_finish");
+    assert_eq!(outcome.text, "done");
+    assert_eq!(outcome.rounds_executed, 3);
+    assert_eq!(outcome.streamed, vec!["checking"]);
+    assert!(outcome.request_messages[1].contains("not_exposed"));
+    assert!(outcome.request_messages[2].contains("allowed"));
+}
+
+#[tokio::test]
+async fn shared_streaming_turn_cancelled_before_provider() {
+    let client = Arc::new(ScriptedClient::new(vec![text_response("not delivered")]));
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(client.clone()),
+        Arc::new(InMemoryToolRegistry::default()),
+    )
+    .with_window_policy(golden_window_policy());
+    let sink = Arc::new(CapturingPorts::default());
+    let mut turn = crate::turn_orchestration::TurnOrchestration::new(sink.clone(), 1);
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let boundary = Arc::new(TurnExecutionBoundary::new(cancellation, None));
+    let request = ToolLoopExecutionRequest {
+        user_prompt: "cancel".into(),
+        system_prompt: None,
+        context: PromptExecutionContext::default(),
+        tool_name: String::new(),
+        tool_input: Value::Null,
+        tool_call_mode: ToolCallMode::Auto,
+    };
+    let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 10);
+    let (result, report) = with_turn_execution_boundary(
+        boundary,
+        turn.tool_attempt(&pipeline, request, Vec::new(), 10, Some(&mut gate), None),
+    )
+    .await;
+    turn.drain().await;
+    assert!(result.unwrap_err().to_string().contains("cancel"));
+    assert!(!report.emitted);
+    assert!(client.requests().is_empty());
+}
+
+#[path = "golden_routed_tests.rs"]
+mod routed_tests;
+
+#[tokio::test]
+async fn scoped_legacy_fallback_reaches_context_aware_leaf() {
+    use stasis::application::orchestration::tool_context::ToolContext;
+    struct ContextLeaf(Arc<Mutex<Vec<ToolContext>>>);
+    #[async_trait]
+    impl StasisTool for ContextLeaf {
+        fn name(&self) -> &str {
+            "context_leaf"
+        }
+        async fn invoke(&self, _: Value) -> StasisResult<Value> {
+            panic!("fallback lost context")
+        }
+        async fn invoke_with_context(
+            &self,
+            input: Value,
+            context: ToolContext,
+        ) -> StasisResult<Value> {
+            assert_eq!(input, json!({"n":1}));
+            self.0.lock().unwrap().push(context);
+            Ok(json!({"ok":true}))
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registry = InMemoryToolRegistry::default();
+    registry.register_tool(ContextLeaf(seen.clone())).unwrap();
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![
+            text_response("draft"),
+            text_response("done"),
+        ]))),
+        Arc::new(registry),
+    )
+    .with_execution_scope("fallback-scope".into())
+    .with_window_policy(golden_window_policy());
+    let response = with_turn_execution_boundary(
+        golden_execution_boundary(),
+        pipeline.execute(ToolLoopExecutionRequest {
+            user_prompt: "lookup".into(),
+            system_prompt: None,
+            context: Default::default(),
+            tool_name: "context_leaf".into(),
+            tool_input: json!({"n":1}),
+            tool_call_mode: ToolCallMode::Auto,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.termination_reason,
+        "legacy_fallback_no_model_tool_call"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].execution_scope.as_deref(), Some("fallback-scope"));
+    assert_eq!(seen[0].invocation_id, "legacy-fallback");
+    assert!(seen[0].idempotency_key_for_tool("context_leaf").is_some());
+}
+
+#[tokio::test]
+async fn scoped_provider_cannot_claim_host_fallback_identity() {
+    let registry = InMemoryToolRegistry::default();
+    registry.register_tool(DataProbeTool).unwrap();
+    let mut call = tool_call("data_probe", json!({"round":1}));
+    call.call_id = "legacy-fallback".into();
+    let pipeline = MedousaToolLoopPipeline::new(
+        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![tool_response(vec![
+            call,
+        ])]))),
+        Arc::new(registry),
+    )
+    .with_execution_scope("test-scope".into())
+    .with_window_policy(golden_window_policy());
+    let result = with_turn_execution_boundary(
+        golden_execution_boundary(),
+        pipeline.execute(ToolLoopExecutionRequest {
+            user_prompt: "lookup".into(),
+            system_prompt: None,
+            context: Default::default(),
+            tool_name: "data_probe".into(),
+            tool_input: json!({"round":1}),
+            tool_call_mode: ToolCallMode::Auto,
+        }),
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("reserved or duplicate action identity")
+    );
 }

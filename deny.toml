@@ -80,3 +80,6 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+# SDK consolidation pins the reviewed upstream Stasis revision until release.
+allow-git = ["https://github.com/EntasisLabs/stasis.git"]

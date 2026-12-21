@@ -6,7 +6,7 @@
 //! hard error. Vault bytes live in origin-private OPFS. Inference is `fetch`.
 //! Grapheme scripts run on grapheme-wasm. Pairing dials the Iroh relay client.
 
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
 use grapheme_wasm::{ExecuteRequest, execute};
 use serde::Serialize;
@@ -45,7 +45,11 @@ struct Workshop {
     _locus: std::sync::Arc<LocusMemoryStore>,
 }
 
-static WORKSHOP: Mutex<Option<Workshop>> = Mutex::new(None);
+// Stasis has worker-local trait objects on wasm. Keep the composition on
+// its owning thread; never borrow this slot across an await or JS callback.
+thread_local! {
+    static WORKSHOP: RefCell<Option<Workshop>> = const { RefCell::new(None) };
+}
 static INFERENCE: Mutex<InferenceConfig> = Mutex::new(InferenceConfig {
     base_url: String::new(),
     api_key: String::new(),
@@ -75,12 +79,6 @@ pub fn accept_workshop_endpoint(endpoint: &str) -> Result<(), &'static str> {
     } else {
         Err("browser workshop only opens indxdb://medousa")
     }
-}
-
-fn lock_workshop() -> Result<std::sync::MutexGuard<'static, Option<Workshop>>, String> {
-    WORKSHOP
-        .lock()
-        .map_err(|_| "browser workshop lock was poisoned".to_string())
 }
 
 fn browser_window() -> Result<web_sys::Window, String> {
@@ -204,7 +202,11 @@ pub fn install_browser_runtime() {
 /// Open `indxdb://medousa`, apply the shared Stasis schema, then workshop tables.
 pub async fn boot(installation: &str) -> Result<(), String> {
     install_browser_runtime();
-    if lock_workshop()?.is_some() {
+    if WORKSHOP.with(|slot| {
+        slot.try_borrow()
+            .map(|workshop| workshop.is_some())
+            .map_err(|_| "browser workshop is busy".to_string())
+    })? {
         return Ok(());
     }
     accept_workshop_endpoint(WORKSHOP_ENDPOINT)?;
@@ -236,24 +238,34 @@ pub async fn boot(installation: &str) -> Result<(), String> {
         .map_err(|err| format!("locus memory: {err}"))?;
     // Yield once so the page can paint after the first schema commits.
     browser_sleep_ms(0).await;
-    *lock_workshop()? = Some(Workshop {
-        runtime,
-        _locus: locus,
-    });
+    let previous = WORKSHOP.with(|slot| {
+        let mut workshop = slot
+            .try_borrow_mut()
+            .map_err(|_| "browser workshop is busy".to_string())?;
+        Ok::<_, String>(workshop.replace(Workshop {
+            runtime,
+            _locus: locus,
+        }))
+    })?;
+    // Release the borrow before dropping the previous runtime (if boot raced).
+    drop(previous);
     Ok(())
 }
 
-fn with_db<T>(body: impl FnOnce(&Surreal<Any>) -> Result<T, String>) -> Result<T, String> {
-    let guard = lock_workshop()?;
-    let workshop = guard
-        .as_ref()
-        .ok_or_else(|| "browser workshop is not booted".to_string())?;
-    let db = surreal_db(&workshop.runtime)?;
-    body(&db)
+fn workshop_db() -> Result<Surreal<Any>, String> {
+    WORKSHOP.with(|slot| {
+        let guard = slot
+            .try_borrow()
+            .map_err(|_| "browser workshop is busy".to_string())?;
+        let workshop = guard
+            .as_ref()
+            .ok_or_else(|| "browser workshop is not booted".to_string())?;
+        surreal_db(&workshop.runtime)
+    })
 }
 
 pub async fn list_sessions() -> Result<Vec<Value>, String> {
-    let db = with_db(|db| Ok(db.clone()))?;
+    let db = workshop_db()?;
     let mut response = query_rows(
         &db,
         "SELECT session_id, title, updated_ms, preview FROM workshop_session ORDER BY updated_ms DESC",
@@ -275,7 +287,7 @@ pub async fn list_sessions() -> Result<Vec<Value>, String> {
 }
 
 pub async fn create_session(title: &str) -> Result<Value, String> {
-    let db = with_db(|db| Ok(db.clone()))?;
+    let db = workshop_db()?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let title = if title.trim().is_empty() {
         "New chat"
@@ -302,7 +314,7 @@ pub async fn create_session(title: &str) -> Result<Value, String> {
 }
 
 pub async fn list_notes() -> Result<Vec<Value>, String> {
-    let db = with_db(|db| Ok(db.clone()))?;
+    let db = workshop_db()?;
     let mut response = query_rows(
         &db,
         "SELECT note_id, title, body, updated_ms FROM workshop_note ORDER BY updated_ms DESC",
@@ -324,7 +336,7 @@ pub async fn list_notes() -> Result<Vec<Value>, String> {
 }
 
 pub async fn save_note(note_id: &str, title: &str, body: &str) -> Result<Value, String> {
-    let db = with_db(|db| Ok(db.clone()))?;
+    let db = workshop_db()?;
     let note_id = if note_id.trim().is_empty() {
         uuid::Uuid::new_v4().to_string()
     } else {
@@ -484,7 +496,7 @@ pub async fn start_turn(
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
     let now = browser_now_ms();
-    let db = with_db(|db| Ok(db.clone()))?;
+    let db = workshop_db()?;
     let user_statement = format!(
         "CREATE workshop_turn SET turn_id = {turn}, session_id = {session}, role = 'user', body = {body}, created_ms = {now}",
         turn = sql_quote(&turn_id),
@@ -660,6 +672,23 @@ pub async fn write_vault(path: &str, body: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{WORKSHOP_ENDPOINT, accept_workshop_endpoint, reject_memory_boot};
+
+    #[test]
+    fn workshop_db_reentrant_access_returns_error_and_releases_borrow() {
+        // An overlapping mutable borrow must return an error, not panic or
+        // block the worker. A subsequent call can access the slot again.
+        super::WORKSHOP.with(|slot| {
+            let _guard = slot.borrow_mut();
+            assert_eq!(
+                super::workshop_db().err().as_deref(),
+                Some("browser workshop is busy")
+            );
+        });
+        assert_eq!(
+            super::workshop_db().err().as_deref(),
+            Some("browser workshop is not booted")
+        );
+    }
 
     #[test]
     fn in_memory_boot_is_a_hard_error() {

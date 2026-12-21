@@ -5,13 +5,15 @@
 //! on prose is a chronological response segment, not an implicit terminal.
 //! ActiveWork ends only through a typed terminal outcome or a runtime fuse.
 
-/// Delivery profiles remain part of the public runtime contract, but they no
-/// longer change the Direct/ActiveWork completion physics.
+/// Host profiles share Direct/ActiveWork semantics; embedded callers use
+/// conventional model/tool completion without host terminal controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnCompletionProfile {
     HostScheduler,
     ForegroundPrincipal,
     WorkerSynthesis,
+    /// Embedded agents complete on a final nonempty answer after tools.
+    EmbeddedAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +67,13 @@ pub fn decide_no_tool_debt_text_round(ctx: &NoToolDebtRoundContext) -> TurnRound
 /// Once any nonterminal action has occurred, prose is committed but cannot
 /// implicitly close the turn.
 pub fn decide_after_tools_text_round(ctx: &AfterToolsRoundContext) -> TurnRoundAction {
-    let _profile = ctx.completion_profile;
+    if ctx.completion_profile == TurnCompletionProfile::EmbeddedAgent
+        && !ctx.draft_text.trim().is_empty()
+    {
+        return TurnRoundAction::EndTurn {
+            termination_reason: "direct_prose",
+        };
+    }
     if ctx.enforce_tool_round_limit && ctx.rounds_executed >= ctx.max_tool_rounds.max(1) {
         return TurnRoundAction::EndTurn {
             termination_reason: "max_rounds_fuse",
@@ -78,7 +86,11 @@ pub fn decide_after_tools_text_round(ctx: &AfterToolsRoundContext) -> TurnRoundA
     };
     TurnRoundAction::ContinueLoop {
         reason,
-        control_message: continue_control_message(reason, &[]),
+        control_message: if ctx.completion_profile == TurnCompletionProfile::EmbeddedAgent {
+            "Return a final answer or call an exposed tool.".into()
+        } else {
+            continue_control_message(reason, &[])
+        },
         missing_tools: vec![],
     }
 }

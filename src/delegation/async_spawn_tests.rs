@@ -297,7 +297,10 @@ async fn process_once_checkpoint_pins_target_across_fresh_handler_resume() {
         second_host.clone(),
     )
     .expect("install fresh delegation handler");
-    let mut reopened_job = checkpointed_job;
+    second_runtime.enqueue_job(job.clone()).await.unwrap();
+    let mut reopened_job = second_runtime.get_job(&job.id).await.unwrap().unwrap();
+    reopened_job.progress_json = checkpointed_job.progress_json;
+    reopened_job.attempts = checkpointed_job.attempts;
     reopened_job.state = JobState::Enqueued;
     reopened_job.scheduled_at = Utc::now();
     reopened_job.lease_owner = None;

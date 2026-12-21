@@ -416,7 +416,6 @@ pub(crate) mod tests {
         let runtime = Arc::new(RuntimeComposition::InMemory(runtime));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::write(root.join("Fixture.md"), "Grapheme fixture contents").unwrap();
         std::fs::write(root.join("fixture.rs"), "// before").unwrap();
         let mut registry = InMemoryToolRegistry::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -459,32 +458,32 @@ pub(crate) mod tests {
                 )
                 .unwrap()
         };
-        // Test vault overrides are thread-local, just like production run tokens.
-        let mut scope = tokio
-            .block_on(
-                crate::agent_runtime::execution_context::with_turn_execution_context(
-                    owner.clone(),
-                    medousa_runtime::tool_loop::with_tool_registry(
-                        registry.clone(),
-                        Scope::interactive(""),
+        // The unqualified vault read uses a process-wide projection, not just
+        // the thread-local root. Use the shared vault fixture to isolate and
+        // reconcile that projection, with dispatch on the fixture's thread.
+        crate::vault::service::with_temp_vault(|| {
+            let vault_root = crate::vault::roots::active_vault_root();
+            std::fs::write(vault_root.join("Fixture.md"), "Grapheme fixture contents").unwrap();
+            crate::vault::store::vault_store()
+                .refresh_from_disk()
+                .unwrap();
+            let (scope, _lease) = tokio
+                .block_on(
+                    crate::agent_runtime::execution_context::with_turn_execution_context(
+                        owner.clone(),
+                        medousa_runtime::tool_loop::with_tool_registry(
+                            registry.clone(),
+                            Scope::interactive(
+                                r#"query Read { medousa.invoke(tool: "cognition_store_read", input: {action: "vault.read", path: "Fixture.md", intent: "Read fixture"}) }"#,
+                            ),
+                        ),
                     ),
-                ),
-            )
-            .unwrap();
-        let read = json!({"tool":"cognition_store_read","input":{"action":"vault.read","path":"Fixture.md","intent":"Read fixture"}});
-        scope.0.check = Arc::new({
-            let root = root.clone();
-            move || {
-                crate::vault::roots::set_test_vault_root_override(Some(root.clone()));
-                Ok(())
-            }
+                )
+                .unwrap();
+            let read = json!({"tool":"cognition_store_read","input":{"action":"vault.read","path":"Fixture.md","intent":"Read fixture"}});
+            let result = scope.dispatch(INVOKE, &read).unwrap();
+            assert_eq!(result["content"], "Grapheme fixture contents", "{result}");
         });
-        let result = scope.0.dispatch(INVOKE, &read).unwrap();
-        crate::vault::roots::set_test_vault_root_override(None);
-        assert!(
-            result.to_string().contains("Grapheme fixture contents"),
-            "{result}"
-        );
         let root_json = serde_json::to_string(&root).unwrap();
         let digest = format!("sha256:{:x}", Sha256::digest(b"// before"));
         let source = format!(
@@ -496,9 +495,14 @@ pub(crate) mod tests {
             "// after",
             "{result}"
         );
-        let stale = run(&source);
+        let stale = run(&source.replace("// after", "// stale write"));
         assert!(
-            stale.to_string().to_lowercase().contains("sha256"),
+            stale.to_string().contains("changed since it was read"),
+            "{stale}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("fixture.rs")).unwrap(),
+            "// after",
             "{stale}"
         );
     }

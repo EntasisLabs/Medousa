@@ -368,6 +368,30 @@ jobs:
       - name: cargo test medousa-sdk
         run: cargo test -p medousa-sdk --features async,sse,blocking
 
+  agent-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> .cache/cargo-target
+          cache-workspace-crates: true
+          cache-on-failure: true
+      - name: Portable runtime and Stasis integration
+        run: cargo test --locked -p medousa-runtime --lib --test stasis_execution
+      - name: SDK decision unit tests
+        run: cargo test --locked -p medousa-agent --all-features --lib
+      - name: Tools tests
+        run: cargo test --locked -p medousa-tools --all-features
+      - name: Agent SDK public examples
+        run: cargo test --locked -p medousa-agent --doc
+      - name: Independent consumer (default capabilities)
+        run: cargo test --locked --manifest-path crates/medousa-agent/tests/external/Cargo.toml
+      - name: Independent consumer (opt-in capabilities)
+        run: cargo test --locked --manifest-path crates/medousa-agent/tests/external/Cargo.toml --all-features
+
   python-sdk:
     runs-on: ubuntu-latest
     defaults:

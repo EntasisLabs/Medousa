@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use stasis::application::orchestration::prompt_pipeline::{
     PromptExecutionContext, PromptExecutionPipeline, PromptExecutionRequest,
 };
+use stasis::application::orchestration::tool_context::ToolContext;
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolInvocation, ToolLoopExecutionRequest, ToolLoopExecutionResponse,
 };
@@ -104,14 +105,27 @@ pub async fn with_tool_registry<F: Future>(
     ACTIVE_TOOL_REGISTRY.scope(registry, future).await
 }
 
+// Reserved for the host-selected fallback, never a provider action ID.
+const LEGACY_FALLBACK_ACTION_ID: &str = "legacy-fallback";
+
 async fn invoke_registered_tool(
     registry: Arc<dyn ToolRegistry>,
     name: &str,
     input: Value,
+    context: Option<ToolContext>,
 ) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(registry.invoke_tool(name, input)),
+        await_turn_boundary(async {
+            match context {
+                Some(context) => {
+                    registry
+                        .invoke_tool_with_context(name, input, context)
+                        .await
+                }
+                None => registry.invoke_tool(name, input).await,
+            }
+        }),
     )
     .await
 }
@@ -123,6 +137,7 @@ pub struct MedousaToolLoopPipeline {
     parallel_execution_settings_provider: Arc<dyn ParallelExecutionSettingsProvider>,
     first_request_context: crate::request_context::FirstRequestContextConfig,
     window_policy: crate::inference_window::InferenceWindowPolicy,
+    execution_scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -156,7 +171,21 @@ impl MedousaToolLoopPipeline {
             parallel_execution_settings_provider: Arc::new(ParallelExecutionSettings::default),
             first_request_context: Default::default(),
             window_policy: Default::default(),
+            execution_scope: None,
         }
+    }
+
+    /// Bind a host-owned logical execution scope across pipeline instances.
+    /// The registry must reconcile duplicate invocation IDs within this scope.
+    pub fn with_execution_scope(mut self, scope: String) -> Self {
+        self.execution_scope = Some(scope);
+        self
+    }
+
+    fn action_context(&self, call_id: &str) -> Option<ToolContext> {
+        self.execution_scope
+            .as_ref()
+            .map(|scope| ToolContext::new(call_id).with_execution_scope(scope.clone()))
     }
 
     async fn execute_prompt_in_window(
@@ -337,14 +366,17 @@ impl MedousaToolLoopPipeline {
         completion_gate: Option<&mut ToolLoopCompletionGate<'_>>,
         current_turn_user_message: Option<ChatMessage>,
     ) -> Result<ToolLoopExecutionResponse> {
-        crate::inference_window::with_turn_window(self.execute_internal(
+        // Keep the large loop state machine out of the enclosing host and
+        // task-local scope futures. Poll it in place, preserving the active
+        // turn's context and cancellation (do not spawn a separate task).
+        crate::inference_window::with_turn_window(Box::pin(self.execute_internal(
             request,
             prior_messages,
             chunk_tx,
             max_tool_rounds,
             completion_gate,
             current_turn_user_message,
-        ))
+        )))
         .await
     }
 
@@ -584,7 +616,7 @@ impl MedousaToolLoopPipeline {
         let mut repeated_tool_failures = RepeatedToolFailureGuard::default();
         let mut repeated_successes = RepeatedSuccessfulCallGuard::default();
         let mut past_budget_noted = false;
-        if !tools.is_empty() {
+        if !tools.is_empty() || completion_profile == TurnCompletionProfile::EmbeddedAgent {
             while !enforce_tool_round_limit || rounds_executed < effective_max_tool_rounds {
                 receive_session_events(
                     completion_gate.as_deref(),
@@ -660,17 +692,19 @@ impl MedousaToolLoopPipeline {
                     turn_ctx.scratchpad.merge_open_gaps(&(hooks.open_gaps)());
                 }
                 turn_ctx.scratchpad.on_tool_round_start(rounds_executed);
-                if let Some(remaining) = tool_rounds_remaining {
-                    push_turn_control_message(
+                if completion_profile != TurnCompletionProfile::EmbeddedAgent {
+                    if let Some(remaining) = tool_rounds_remaining {
+                        push_turn_control_message(
+                            &mut turn_ctx.tool_lane.messages,
+                            &loop_awareness.loop_budget_message(remaining),
+                        );
+                    }
+                    push_turn_scratch_message_with_optional_budget(
                         &mut turn_ctx.tool_lane.messages,
-                        &loop_awareness.loop_budget_message(remaining),
+                        &turn_ctx.scratchpad,
+                        tool_rounds_remaining,
                     );
                 }
-                push_turn_scratch_message_with_optional_budget(
-                    &mut turn_ctx.tool_lane.messages,
-                    &turn_ctx.scratchpad,
-                    tool_rounds_remaining,
-                );
                 sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
                 // Volatile pointers refresh immediately before inference, including
                 // checkpoint resumes and text-only continuations. Their predecessor
@@ -1169,6 +1203,19 @@ impl MedousaToolLoopPipeline {
                     }
                 }
 
+                if self.execution_scope.is_some() {
+                    let mut ids = HashSet::new();
+                    if tool_calls.iter().any(|call| {
+                        call.call_id.is_empty()
+                            || call.call_id == LEGACY_FALLBACK_ACTION_ID
+                            || !ids.insert(call.call_id.as_str())
+                    }) {
+                        return Err(StasisError::PortFailure(
+                            "missing, reserved or duplicate action identity in tool batch".into(),
+                        ));
+                    }
+                }
+
                 let terminal_calls_in_batch = tool_calls
                     .iter()
                     .filter(|call| is_terminal_turn_tool_name(&call.fn_name, &call.fn_arguments))
@@ -1215,6 +1262,7 @@ impl MedousaToolLoopPipeline {
                         )
                         .await;
                         let registry = self.tool_registry.clone();
+                        let action_context = self.action_context(&call.call_id);
                         let execution_boundary =
                             active_turn_execution_boundary().ok_or_else(|| {
                                 turn_boundary_failure(
@@ -1233,6 +1281,7 @@ impl MedousaToolLoopPipeline {
                                         registry,
                                         &call.fn_name,
                                         call.fn_arguments.clone(),
+                                        action_context,
                                     )
                                     .await
                                 });
@@ -1321,6 +1370,7 @@ impl MedousaToolLoopPipeline {
                             self.tool_registry.clone(),
                             &call.fn_name,
                             call.fn_arguments.clone(),
+                            self.action_context(&call.call_id),
                         )
                         .await
                         .map_err(|error| turn_boundary_failure("tool invocation", error))?;
@@ -2039,6 +2089,7 @@ impl MedousaToolLoopPipeline {
             self.tool_registry.clone(),
             shared_inputs.selected_tool_name(),
             (*shared_inputs.tool_input).clone(),
+            self.action_context(LEGACY_FALLBACK_ACTION_ID),
         )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;

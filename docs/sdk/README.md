@@ -290,3 +290,353 @@ Isolated browser creation accepts `view_attached: false` for offscreen capture
 (default `true`). After a daemon restart, `takeover` explicitly reopens a stopped
 world under user control; `resume` returns it to agent control. See
 [isolated browser lifecycle](../engine/http-api.md#isolated-browser-worlds).
+
+## Embeddable agent tool collections (Rust)
+
+The separate `medousa-agent` crate runs the existing portable turn engine in
+process. Register trusted native Stasis tool bundles explicitly:
+
+```rust,ignore
+use medousa_agent::{Agent, tool_collections};
+let agent = Agent::builder()
+    .model(my_model)
+    .expose_tools(tool_collections::text_tools())
+    .build()?;
+```
+
+`expose_tools` grants the entire bundle; `expose_tool` grants a single tool.
+Unregistered names cannot be invoked. Duplicate and reserved SDK names fail
+construction. A bundle is trusted host code, not an untrusted plugin sandbox.
+The default collection provides bounded literal text search using the same
+implementation as daemon vault and artifact search. No filesystem, shell,
+MCP or workflow tools are registered implicitly.
+
+Opt-in `medousa-agent` features (also available on `medousa-tools`):
+
+- `filesystem`: `filesystem::read_only(&absolute_root)` binds an existing
+  directory using `medousa-store` handle-relative, no-follow operations.
+  Only bounded UTF-8 regular-file reads; no writes, symlinks or hardlinks.
+  The host must select a root it is willing to expose in full (including
+  hidden files). No implicit vault or repository policy.
+- `shell`: `shell::scoped_exec(binding, allowed_programs)` uses an already
+  admitted `WorkEnvironmentBinding` and its native fence, with a fixed
+  timeout and output budget. No local process fallback. The host supplies
+  and controls the isolation backend; an executable allowlist alone is
+  not a sandbox and arguments may exercise all authority of that program
+  inside the environment. The SDK does not provision containers or leases.
+- `mcp`: `mcp::selected(provider, names).await` snapshots the native Stasis
+  MCP bridge and grants only exact names with input schemas. Transport,
+  credentials and remote policy belong to the injected `McpToolProvider`.
+- `grapheme`: `grapheme::workflow(name, engine, source)` grants fixed trusted
+  workflow source through Stasis's existing `WorkflowEngine` contract;
+  only initial state is model-controlled. Caller supplies an engine with
+  appropriate module/import/deployment policy; no new interpreter or
+  ambient module access is installed.
+
+All use native Stasis registration and invocation. Pre-dispatch cancellation
+and validation reject calls; cancellation after admission is subject to the
+host port's contracts. In particular a dropped waiter is not proof a remote
+execution or workflow stopped. Filesystem reads already admitted may finish.
+The default graph has no daemon, Forge, Locus, MCP gateway, Grapheme engine or
+DB backend; the pre-existing GenAI HTTP transitive dependency remains.
+Locus recall is available only through the explicit port adapter described below;
+daemon memory policy and session authority remain host-owned.
+Daemon tool IDs, input/output schemas and policy remain unchanged.
+
+### Adaptive harness profiles
+
+```rust,ignore
+use medousa_agent::{Agent, Profile, tool_collections};
+let mut policy = Profile::Compact.configuration();
+policy.max_tools = 6;
+let agent = Agent::builder()
+    .model(my_model)
+    .harness(policy)
+    .expose_tools(tool_collections::text_tools())
+    .build()?;
+// Or use .profile(Profile::Compact) for the preset unchanged.
+```
+
+All three opt-in profiles run the same portable runtime and Stasis registry.
+Omitting a profile retains the previous SDK budget and catalog defaults.
+Authoritative execution outcome checks now apply to every profile.
+
+| Default | Minimal | Compact | Full |
+|---|---:|---:|---:|
+| Estimated input tokens | 8192 | 4096 | 32768 |
+| Output reserve/cap | 1024 | 512 | 2048 |
+| Cumulative estimated tokens | 65536 | 32768 | 262144 |
+| Model dispatches | 8 | 8 | 16 |
+| Max exposed tools | 64 | 4 | 64 |
+| Per-tool definition bytes | 8192 | 1024 | 8192 |
+| Catalog bytes | 32768 | 1800 | 32768 |
+| Argument bytes | 8192 | 2048 | 8192 |
+| Result bytes | 16384 | 4096 | 16384 |
+
+Minimal uses explicitly registered tools, basic conversation context and no
+extra prompt. Compact adds short instructions and ranks the registered tools
+by case-insensitive word overlap with the current prompt (name weighted twice,
+then description); alphabetical tie-breaking and final ordering are stable.
+Full offers a wider window and more rounds for host-provided capabilities.
+None installs tools, creates grants or enables a host service. `.harness()`
+accepts composable settings; a later `.limits()` replaces the preset's runtime
+limits. Tool budgets are validated at build. Selection freezes for each turn,
+with a catalog ceiling also capped at half the runtime input budget in bytes.
+Oversized definitions are omitted whole rather than altering their contracts.
+A filtered or unknown name cannot reach Stasis dispatch. If lexical selection
+misses a necessary tool, the caller can increase the cap or disable ranking;
+there is no silent expansion or model-controlled grant discovery.
+
+The existing inference window defers complete old chat exchanges under budget
+pressure without rewriting stored history. The existing embedded FSM accepts
+nonempty final prose without `turn.finish`. Native Stasis validates supported
+schema constraints and returns recoverable errors; the existing repeated-error
+fuse and cumulative dispatch meter bound corrected retries. Provider retries
+and checkpoint replay are not enabled. This is not a complete recursive JSON
+Schema validator: custom tools remain responsible for deeper/domain validation.
+Oversized results terminate with a budget error (a side effect may already have
+occurred, so the runtime does not replay).
+
+### Action outcomes and evidence grounding
+
+The embedded SDK passes a fresh host-owned turn scope and provider call ID to
+Stasis `ToolContext`. A repeated ID within that scope with identical name and
+arguments returns the recorded settled receipt; a mismatched identity aborts.
+New IDs designate new actions, not retries of an old logical action. The
+SDK checks the advertised catalog, argument budget and basic schema constraints
+before dispatch; the registry also validates before invoking implementation code.
+The pinned registry validator is private, so constraints not proven by SDK
+preflight cannot be treated as safe rejection based on a returned error.
+`ActionReceipt` records registry dispatch (`Executing`), rejection before
+execution, a projected read skipped without execution, or the observed terminal
+outcome. Model proposals are not admission;
+`ToolStarted`/`ToolFinished` are presentation events, not authoritative receipts.
+The pinned registry does not expose separate validation/admission callbacks.
+
+Nonzero shell exit, structured `ok:false`, `success:false`, MCP `isError:true`,
+and explicit failure status cannot be overridden by final prose. Missing shell
+exit is unknown; a search with zero matches is not itself a failure. Trusted
+custom tools must follow the reserved outcome envelope conventions. A leaf
+`invalid_arguments` result is a failure, not trusted pre-dispatch provenance;
+unknown status or missing exit receipt remains uncertain. All registry errors
+after dispatch begins are conservatively unknown, regardless of message text. A
+subsequent distinct successful exact call can
+resolve known failure, and corrected arguments can resolve a rejected proposal.
+`require_resolved_tools` additionally blocks unresolved rejected proposals; it
+cannot waive failed or uncertain execution. This is not semantic task verification.
+
+`Session::action_receipts()` exposes the most recent turn's in-memory records,
+including abandoned dispatches. Cancellation before dispatch prevents execution;
+cancellation after dispatch without a receipt is unknown, not rollback. A
+session with unknown/cancelled effectful or unclassified execution refuses
+further turns. Reconcile with the host/backend before creating a new session.
+An interrupted exact host-declared evidence/discovery read is still an unknown
+or cancelled receipt, not successful evidence. It aborts the current turn, but
+allows a new explicit prompt on the same session because the host has declared
+that operation read-only. Other tools remain fail-closed, even in evidence mode.
+There is no automatic replay, no durable restart recovery, and no exactly-once
+guarantee. The host must retain
+its own durable operation identity and reconcile lost acknowledgements across
+process restart. The SDK has no generic backend receipt lookup contract and does
+not resume interrupted turns. Shell passes Stasis's scoped idempotency key to
+its existing environment port; durable deduplication remains backend-owned.
+Restart recovery requires a backend contract that durably binds an operation
+identity to its request and effect/receipt, atomically deduplicates retries, and
+allows authoritative lookup/reconciliation of in-flight or lost acknowledgements.
+A context-aware leaf receives the scope and ID; legacy context-unaware leaves
+may ignore them. The selected-tool runtime fallback uses a reserved host ID
+(`legacy-fallback`), not a provider ID; the embedded SDK does not select a
+fallback tool.
+Streamed prose is provisional until successful terminal completion.
+
+For task-specific provenance, set `Harness::evidence` to an `EvidencePolicy`
+containing host-selected `EvidenceRead { source_id, tool, arguments }` entries.
+Each entry declares a trusted read of a specific source/revision/range; bind
+revision/range in arguments where supported. Only those exact arguments are
+allowed for the declared tools. Other granted tools are unchanged. Setting
+`project_observed` removes fully observed read tools from the next model catalog
+and skips repeated captured/observed exact reads at dispatch without new
+execution, receipt debt or citation identity. Invalid arguments remain rejected;
+only actual delivered observations count for completion. Use only for immutable or
+revision-bound reads. Distinct declared ranges/revisions remain eligible;
+otherwise disable projection for refresh. This is a bounded manifest, not a
+model-driven discovery or general state-machine framework.
+
+An observation is captured from a successful trusted read and marked observed
+only when the full matching envelope reaches the injected model request. The
+ledger retains source/arguments, turn-scoped observation ID, SHA-256 digest of
+the serialized content framed as a text message, and the content. Explicit
+truncation flags, an evidence envelope exceeding the profile result-byte limit
+(including provenance metadata), and runtime compaction invalidate complete evidence; an
+observation omitted from current model context is stale. The host must declare
+actual read tools (not listings) and ensure their truncation/version contract.
+Final prose must cite every required observation using `[evidence:OBSERVATION_ID]`;
+unknown IDs or missing observations fail terminal completion, including direct
+prose with zero receipts. No automatic missing-evidence recovery is attempted.
+Inspect `TurnResult::evidence` or `Session::evidence_records()`. Provenance does
+not establish relevance, entailment, truth, absence, or freshness of a mutable
+external source. No evidence policy is enabled by default or by a preset.
+
+CI verification (not run locally under the Slice 6 disk restriction):
+
+```sh
+cargo test --locked --manifest-path crates/medousa-agent/tests/external/Cargo.toml --all-features
+cargo test --locked -p medousa-runtime --lib
+cargo test --locked -p medousa-tools --all-features
+```
+
+### Optional Locus recall port
+
+The default graph still excludes Locus backends. The `locus` SDK feature adds a
+read-only adapter using the existing Stasis `MemoryContextReader` and
+`MemoryScope`/`MemoryRecallRequest` types, not a new store or daemon service.
+A host supplies an already-authorized reader (e.g. Stasis's Locus reader in a
+host that enables its backend), explicit tenant and nonempty session allowlist,
+and node, byte and timeout budgets via `memory::RecallGrant::new`, then
+`.recall(grant)`. No profile implies recall. One selective precision recall per
+turn, with fallback disabled, is injected through the existing replaceable round
+context lane. Returned session/tier/time scope is checked again, summaries are
+preferred, duplicates and oversized nodes are skipped, and unavailable recall
+is omitted. Tenant IDs are not returned by the port; the trusted reader must
+enforce tenant authorization. Memory text is untrusted data, never authority.
+The host owns credentials, session mapping, storage, embeddings, authorization,
+revocation and any write policy. Daemon Locus service extraction and backend
+qualification are deliberately out of scope. The SDK's feature enables only the
+port adapter; the dependency graph is identical with or without it.
+
+Offline fixture (same scripted lookup → double → answer model, ten explicit
+grants): Minimal exposed 10 tools versus Compact 4. Both dispatched 3 model
+calls and 2 successful tool calls, producing 42. Across model requests, serialized
+catalog bytes were 5271 vs 2103; message bytes 3537 vs 4113 (Compact adds its
+instruction); combined bytes 8808 vs 6216, about 29% less. These are JSON byte
+counts, not provider tokens or measurements of small-model accuracy. A separate
+fixture verifies Compact defers an old 4000-character exchange while Minimal
+retains it, both preserving storage. No actual Shashi benchmark in this slice.
+
+### Finite discovery decisions (read-only pilot)
+
+`Harness::evidence` is an **explicit checklist**. It retains the above semantics:
+all user/host-required entries must be read and cited. Before any inference,
+the selected catalog must contain each required tool (including after lexical
+ranking and byte limits), each argument must pass the SDK's basic advertised
+schema/byte checks, and there must be room for at least a read and a synthesis
+round. This is a structural feasibility check, not a prediction of tool success,
+full JSON Schema validation, result sizes or context retention. Stasis remains
+the registry validator.
+
+For an open question, use `Agent::builder().discovery_model(DiscoveryPolicy {
+reads }, adapter)` instead of `.model(...)` and a checklist. The reads are
+**allowed possibilities**, not prescribed proof. A `DiscoveryPolicy` contains
+zero to 64 exact, trusted, read-only `EvidenceRead` instances. Supply those
+from the selected folder's authorized source/revision/range catalog, not from
+an evaluator's expected answer. Other tools are excluded from the selected
+catalog; an unregistered or ranked-out optional read cannot become a candidate.
+Do not declare shell, writes or other effects as reads: pinned Stasis metadata
+has no general effect classification, so the host must grant only trusted
+read-only implementations and bind immutable revisions/ranges. No new effects
+are enabled by this interface. Ordinary models and presets stay on the existing
+chat path; discovery and checklist cannot be combined in this pilot.
+
+The SDK uses the existing embedded runtime, Stasis registry, action receipts,
+window compaction, cancellation and limits. Each decision is a fresh scope-
+and revision-bound `DecisionRequest`, with the current task and system guidance,
+concrete JSON arguments, opaque action handles, currently delivered passages,
+remaining estimated limits and explicit terminal choices. It is a task-local
+interface (not a multi-turn chat transcript or Locus rendering API). The
+catalog is finite for the turn; dynamic discovery of new source IDs and open
+argument generation are follow-up work. Observed/captured exact reads are
+omitted before inference; stale reads may be re-projected. The last round
+reserves synthesis. The SDK checks projection size against the existing
+conservative token estimate, not an adapter tokenizer. Result limits still
+apply at the producer/registry envelope boundary; a future read's contents may
+not fit, and budget exhaustion is still an error, not fabricated evidence.
+
+`DecisionModel::decide` receives the projection by value and returns a
+`DecisionProposal` containing its exact scope/revision, a `RenderReceipt`, and
+one of `Select(handle)`, `Finish(text)`, `AskUser(text)` or `Abstain(text)`.
+There is no model-supplied tool argument override. The SDK resolves a selection
+into a single existing Stasis tool call and an in-memory one-use admission.
+At dispatch it rechecks the execution scope, call identity, current revision,
+exact tool and arguments, read availability, selected catalog and argument
+limits. Replayed/stale/forged handles do not dispatch. Only the host grants
+access, not a handle, document link or citation. Deadline, cancellation, result
+limits and unresolved ambiguous execution still fail closed. Known settled
+read failures may be reported through typed ask/abstain, not a successful
+finish. `TurnResult::decision_outcome` distinguishes these non-success outcomes
+from a grounded finish. An ordinary `TurnResult` has no decision outcome.
+
+#### Linked retrieval and escalation
+
+A trusted host may attach `.retrieval_policy(policy)?`, implementing
+`RetrievalPolicy::needs(task, current_observations)`. It returns typed
+`RetrievalNeed` values with an explicit reason (`UnresolvedReference`,
+`EntityAmbiguity`, `Contradiction`, `MissingConfirmation`) and exact candidate
+reads. It must derive these from user constraints and current observations,
+never a hidden scorer. The SDK intersects these with the current allowed
+projection. A single unresolved explicit reference to exactly one available
+read, with no other unresolved signal, is executed deterministically through
+the same admission path, without calling the adapter. Multiple targets,
+ambiguity, contradictions or unavailable targets go to bounded decision
+selection (or ask/abstain); the mere absence of a link is not a semantic gate.
+No generic tool automatically follows content links. The SDK does not detect
+entity identity, contradiction or entailment heuristically. The host owns
+that typed signal derivation; model judgment and independent evaluation own
+semantic correctness. The projection event and `TurnResult::decision_trace`
+record reason, requested target count, available handles, deterministic vs
+adapter path and accepted render receipt. Deterministic rounds consume the
+same SDK round/budget accounting; they are not actual model dispatches.
+
+#### Render and citation contract
+
+The typed projection is downstream of existing context compaction; a complete
+observed envelope must match the current SDK request. Each passage is the
+complete bounded tool content for a host-declared range, with source identity,
+content digest and short revision-local citation alias. For this pilot the
+adapter MUST render the entire decision and all projected passages before
+inference, preserve their aliases and meanings, and reject a render that cannot
+fit. Return the exact `DecisionRequest::digest()` (SHA-256 over the existing
+framed serialization), the SHA-256 digest of the actual rendered input (define
+canonical rendered bytes/token encoding in the adapter protocol), and the
+ordered list of delivered `PassageIdentity` values (alias and content digest).
+The SDK rejects a mismatched projection digest, wrong scope/revision, malformed
+rendered digest or missing/changed/extra delivered passages before admitting a
+proposal or finalizing text. A failed decision invalidates observed diagnostic
+records. The adapter is trusted host code: the SDK cannot independently see
+its token buffers or prove a falsely attested render; partial/range-subset
+rendering is not supported here. Real token counts, exact tokenizer-based
+budgeting, native constrained decoding and speculative boundary/state rollback
+are future adapter responsibilities, not simulated SDK measurements.
+
+Adapters use `[evidence:ALIAS]` in final text. Aliases are mapped only within the
+current revision, expanded to actual observation IDs, and independently checked
+by the evidence ledger before the terminal result is returned. A grounded
+finish requires at least one current delivered citation, not every permitted
+read. Conflict can be reported with citations to both passages; ask/abstain
+can cite evidence or explicitly state there is insufficient evidence. A valid
+citation establishes provenance, not relevance, entailment, truth, absence or
+completeness. The source/range contract must be enforced by the host's read tool.
+This does not add durable restart reconciliation or exactly-once claims.
+
+#### Pilot qualification (future Shashi adapter)
+
+- Freeze 24–40 **fresh blind tasks**, alternate valid proof sets, negative and
+  ambiguous cases, failure rubrics and retrieval/escalation rules before
+  exposing tasks. Keep the original eight tasks separately as regression.
+  Include near-name collisions, stale/superseded passages, contradictions,
+  missing confirmation, irrelevant valid sources and embedded instructions.
+  Expected proof sets and external semantic scoring remain outside SDK/model
+  requests. Use independently graded support, not exact citation-set matching
+  alone; report abstention/clarification separately from supported answers.
+- Fixed-state decoder comparisons must use identical candidate sets, rendered
+  input tokens, recurrent/attention state and original logits; separately verify
+  constraint legality, label/token mapping, rollback and cancellation. In full
+  rollouts allow histories to diverge and score action consequences; shuffle
+  display order and label assignment independently, pair by unique task.
+- Compare deterministic linked retrieval against bounded evidence-aware
+  escalation; log trigger reason before scoring. Measure actual end-to-end
+  latency and cost (real reads, validation, tokenization, cold/warm start and
+  cache restoration), inference counts, support quality and authorization
+  failures even for incomplete runs. No training, learned routing or CUDA
+  optimization before trustworthy evaluation and correctness. This SDK change
+  supplies the read-only host path and adapter contract, not Shashi integration
+  or measured pilot quality.

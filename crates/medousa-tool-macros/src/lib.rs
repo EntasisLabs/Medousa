@@ -62,11 +62,11 @@ fn expand_medousa_tool(attr: TokenStream, item: TokenStream) -> syn::Result<Toke
 
         #[#support_path::__private::async_trait::async_trait]
         impl #support_path::__private::StasisTool for #self_type {
-            fn name(&self) -> &'static str {
+            fn name(&self) -> &str {
                 <Self as #support_path::TypedTool>::tool_id().as_str()
             }
 
-            fn description(&self) -> ::core::option::Option<&'static str> {
+            fn description(&self) -> ::core::option::Option<&str> {
                 ::core::option::Option::Some(
                     <Self as #support_path::TypedTool>::description()
                 )

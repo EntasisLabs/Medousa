@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod completion_fsm;
 pub mod context;
 pub mod context_hud;
+#[cfg(feature = "provider")]
 pub mod credentialed_ai;
 pub mod execution_boundary;
 pub mod execution_policy;
@@ -19,11 +20,13 @@ pub mod loop_gate;
 pub mod loop_state;
 pub mod perception;
 pub mod ports;
+pub mod provider_stream;
 pub mod request_context;
 pub mod system_one;
 pub mod tool_loop;
 pub mod turn_context;
 pub mod turn_control;
+pub mod turn_orchestration;
 pub mod turn_presentation;
 pub mod windowed_client;
 pub mod work_environment;
@@ -47,6 +50,7 @@ pub use completion_fsm::{
     TurnRoundAction, continue_control_message, decide_after_tools_text_round,
     decide_no_tool_debt_text_round,
 };
+#[cfg(feature = "provider")]
 pub use credentialed_ai::{
     CredentialProvider, CredentialedAiChatBuildError, CredentialedAiChatClient,
     CredentialedAiChatConfig, CredentialedAiChatConfigError, ProviderCredential,
