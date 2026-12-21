@@ -1,5 +1,7 @@
 # Agent SDK extraction — slice 1
 
+> Reconciliation onto main `25a154f5`: the receipts and baseline below are historical SDK-branch evidence, not verification of the reconciled head. Main #199 replaced the inert `medousa-admission` and script-preview crates with direct governed Bot dispatch and event-script execution; those retired crates are deliberately not restored. The current qualification includes the existing Grapheme automation and runtime suites plus the independent agent consumer CI job.
+
 ## Baseline and dependency decision
 
 Baseline `482b359fdf51c19536b31b998baf427b92109491` is the local dependencies-update tip (11 commits ahead of origin). Stasis main at `aefc94d61ecdaee548bb8e30e1662f96e91b9007` declares 0.19.0 and the official repository `https://github.com/EntasisLabs/stasis`. Pin that exact commit in workspace.dependencies; when released replace the git/rev with `version = "=0.19.0"` and regenerate the lock. No upstream patch. Reviewed upstream SDK runtime, typed identity example, typed contracts/handles, job stores, registry and scheduling source. Stasis now gates SQLite, filesystem environment and native Surreal connections explicitly; preserve full daemon capabilities. Runtime separately selects llm-genai and locus. SQLite 0.43 now resolves directly, removing the old rusqlite forwarding patch; verify existing SQLite files before deployment.
