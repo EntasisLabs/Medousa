@@ -8,7 +8,7 @@ use std::future::ready;
 
 #[derive(Clone)]
 enum Step {
-    Reply(ChatResponse),
+    Reply(Box<ChatResponse>),
     Error,
     VisibleError,
     Cancel(CancellationToken),
@@ -56,7 +56,7 @@ impl AiChatClient for Model {
                 if let (Some(tx), Some(text)) = (tx, response.first_text()) {
                     tx.send(StreamDelta::Content(text.into())).await.unwrap();
                 }
-                Ok(response)
+                Ok(*response)
             }
             Step::Error => Err(StasisError::PortFailure("transport unavailable".into())),
             Step::VisibleError => {
@@ -294,13 +294,13 @@ async fn run(
     }
 }
 fn end(text: &str) -> Step {
-    Step::Reply(tool_response(vec![finish_call(text)]))
+    Step::Reply(Box::new(tool_response(vec![finish_call(text)])))
 }
 fn probe() -> Step {
-    Step::Reply(tool_response(vec![tool_call(
+    Step::Reply(Box::new(tool_response(vec![tool_call(
         "data_probe",
         json!({"q":"once"}),
-    )]))
+    )])))
 }
 fn empty() -> Arc<Model> {
     Model::new(vec![])
@@ -351,7 +351,16 @@ async fn fallback_after_same_target_exhaustion_and_session_event() {
 #[tokio::test(start_paused = true)]
 async fn all_routes_exhausted_without_legacy_retry() {
     let model = Model::new(vec![Step::Error, Step::Error]);
-    let f = run(&[model.clone()], empty(), None, true, true, false, token()).await;
+    let f = run(
+        std::slice::from_ref(&model),
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
     assert!(
         matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("transport unavailable"))
     );
@@ -424,7 +433,7 @@ async fn checkpoint_resume_does_not_repeat_completed_tool() {
     let checkpoint = Arc::new(Checkpoint::default());
     let primary = Model::new(vec![probe(), Step::Error, end("done")]);
     let f = run(
-        &[primary.clone()],
+        std::slice::from_ref(&primary),
         empty(),
         Some(checkpoint.clone()),
         true,

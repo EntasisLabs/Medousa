@@ -87,7 +87,7 @@ pub struct TargetFailurePolicy {
 }
 
 pub enum TargetAttemptOutcome {
-    Complete(Result<ToolLoopExecutionResponse>),
+    Complete(Box<Result<ToolLoopExecutionResponse>>),
     NextTarget,
 }
 
@@ -211,7 +211,7 @@ impl TurnOrchestration {
                 .await;
             *target.visible_output |= report.emitted;
             let err = match result {
-                Ok(response) => return TargetAttemptOutcome::Complete(Ok(response)),
+                Ok(response) => return TargetAttemptOutcome::Complete(Box::new(Ok(response))),
                 Err(err) => err,
             };
             let failure = classify(&err.to_string());
@@ -219,21 +219,25 @@ impl TurnOrchestration {
             if report.emitted {
                 sink.notice("◈ retry_policy retry_count=0 retry_reason=visible_output".to_string())
                     .await;
-                return TargetAttemptOutcome::Complete(Err(err));
+                return TargetAttemptOutcome::Complete(Box::new(Err(err)));
             }
             if cancelled() || (target.require_safe_resume && checkpoint.is_none()) {
-                return TargetAttemptOutcome::Complete(Err(err));
+                return TargetAttemptOutcome::Complete(Box::new(Err(err)));
             }
             if let Some(checkpoint) = &checkpoint {
                 match checkpoint.latest_safe_resume() {
                     Ok(None) if target.require_safe_resume => {
-                        return TargetAttemptOutcome::Complete(Err(StasisError::PortFailure(
-                            "unsafe checkpoint replay: no safe resume".into(),
+                        return TargetAttemptOutcome::Complete(Box::new(Err(
+                            StasisError::PortFailure(
+                                "unsafe checkpoint replay: no safe resume".into(),
+                            ),
                         )));
                     }
                     Ok(resume) => *target.resume = resume,
                     Err(err) => {
-                        return TargetAttemptOutcome::Complete(Err(StasisError::PortFailure(err)));
+                        return TargetAttemptOutcome::Complete(Box::new(Err(
+                            StasisError::PortFailure(err),
+                        )));
                     }
                 }
             }
@@ -246,8 +250,8 @@ impl TurnOrchestration {
                 ))
                 .await
                 {
-                    return TargetAttemptOutcome::Complete(Err(StasisError::PortFailure(
-                        error.to_string(),
+                    return TargetAttemptOutcome::Complete(Box::new(Err(
+                        StasisError::PortFailure(error.to_string()),
                     )));
                 }
                 continue;
@@ -256,7 +260,7 @@ impl TurnOrchestration {
                 sink.notice(route_notice(&failure.category)).await;
                 return TargetAttemptOutcome::NextTarget;
             }
-            return TargetAttemptOutcome::Complete(Err(err));
+            return TargetAttemptOutcome::Complete(Box::new(Err(err)));
         }
     }
 }
@@ -293,34 +297,6 @@ pub fn legacy_retryable_runtime_reason(
         None
     } else {
         retryable_runtime_reason(err_text)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn typed_tool_budget_exhaustion_is_never_a_runtime_retry() {
-        assert_eq!(
-            retryable_runtime_reason(crate::checkpoint::TOOL_ROUND_BUDGET_EXHAUSTED_REASON,),
-            None
-        );
-        assert_eq!(
-            retryable_runtime_reason("tool loop exceeded max rounds (30) without final response"),
-            None
-        );
-        assert_eq!(
-            retryable_runtime_reason("transport temporarily unavailable"),
-            Some("transient_runtime")
-        );
-        assert_eq!(
-            legacy_retryable_runtime_reason("transport temporarily unavailable", true),
-            None
-        );
-        assert_eq!(
-            legacy_retryable_runtime_reason("transport temporarily unavailable", false),
-            Some("transient_runtime")
-        );
     }
 }
 
@@ -486,10 +462,10 @@ impl TurnOrchestration {
             let Some(route) = prepare(index).await else {
                 continue;
             };
-            if let Some(checkpoint) = &turn.checkpoint {
-                if let Err(error) = checkpoint.set_model_route(&route.provider, &route.model) {
-                    tracing::warn!(%error, "failed to update turn checkpoint model route");
-                }
+            if let Some(checkpoint) = &turn.checkpoint
+                && let Err(error) = checkpoint.set_model_route(&route.provider, &route.model)
+            {
+                tracing::warn!(%error, "failed to update turn checkpoint model route");
             }
             turn.sink.notice(route_notice(index, "attempt")).await;
             match self
@@ -524,7 +500,7 @@ impl TurnOrchestration {
                             .model_receipt(turn.turn_id, route.provider, route.model)
                             .await;
                     }
-                    first = Some(result);
+                    first = Some(*result);
                     break;
                 }
                 TargetAttemptOutcome::NextTarget => continue,
@@ -670,5 +646,33 @@ impl TurnOrchestration {
         };
         turn.mark_failure(&error, false);
         RoutedTurnOutcome::Failed(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_tool_budget_exhaustion_is_never_a_runtime_retry() {
+        assert_eq!(
+            retryable_runtime_reason(crate::checkpoint::TOOL_ROUND_BUDGET_EXHAUSTED_REASON,),
+            None
+        );
+        assert_eq!(
+            retryable_runtime_reason("tool loop exceeded max rounds (30) without final response"),
+            None
+        );
+        assert_eq!(
+            retryable_runtime_reason("transport temporarily unavailable"),
+            Some("transient_runtime")
+        );
+        assert_eq!(
+            legacy_retryable_runtime_reason("transport temporarily unavailable", true),
+            None
+        );
+        assert_eq!(
+            legacy_retryable_runtime_reason("transport temporarily unavailable", false),
+            Some("transient_runtime")
+        );
     }
 }
