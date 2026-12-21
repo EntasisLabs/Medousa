@@ -1330,6 +1330,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.id, job_id);
+        assert_eq!(lease.state, JobState::Leased);
+        assert!(
+            lease
+                .lease_expires_at
+                .is_some_and(|expiry| expiry <= Utc::now())
+        );
     }
 
     #[tokio::test]

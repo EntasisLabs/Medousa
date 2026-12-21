@@ -961,6 +961,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first, replay);
+        let RuntimeComposition::InMemory(local) = &runtime else {
+            unreachable!();
+        };
+        let record = local.job_store.get(&first).await.unwrap().unwrap();
+        assert_eq!(record.state, JobState::Succeeded);
+        assert_eq!(record.execution_epoch, 1);
+        assert!(record.lease_owner.is_none());
+        let receipt = local
+            .job_store
+            .execution_receipt(&first, record.execution_epoch)
+            .await
+            .unwrap()
+            .expect("native completion receipt");
+        assert_eq!(receipt.grant.epoch, record.execution_epoch);
+        let conflicting = BlobDescriptor::from_bytes(b"different terminal receipt");
+        assert!(
+            record_remote_terminal_result(&runtime, &result, &conflicting)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            local.job_store.get(&first).await.unwrap().unwrap().version,
+            record.version
+        );
+
         let loaded = load_recorded_terminal_result(&runtime, &blobs, &body.envelope_id)
             .await
             .unwrap()

@@ -4692,6 +4692,180 @@
     },
     {
       "registry": "general_runtime",
+      "name": "cognition_data",
+      "description": "List the workshop data connection this Bot was granted, run a bounded read-only query on it (SQLite, SQL Server or PostgreSQL), or cancel that run. Requires an explicit workshop Bot grant. Only completion status is returned, never rows; the owner inspects results in Native.",
+      "input_schema": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "connections"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "run"
+                ],
+                "type": "string"
+              },
+              "request": {
+                "additionalProperties": false,
+                "properties": {
+                  "connection_id": {
+                    "type": "string"
+                  },
+                  "operation": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "objects"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "columns"
+                            ],
+                            "type": "string"
+                          },
+                          "object": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "object"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "preview"
+                            ],
+                            "type": "string"
+                          },
+                          "object": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "object"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "query"
+                            ],
+                            "type": "string"
+                          },
+                          "sql": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "sql"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "run_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "connection_id",
+                  "operation",
+                  "run_id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "action",
+              "request"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "cancel"
+                ],
+                "type": "string"
+              },
+              "request": {
+                "additionalProperties": false,
+                "properties": {
+                  "connection_id": {
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "connection_id",
+                  "run_id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "action",
+              "request"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {},
+        "type": "object"
+      },
+      "output_schema_present": true,
+      "placements": [
+        "assistant:authorized",
+        "assistant:domain:data",
+        "general:authorized",
+        "general:domain:data"
+      ]
+    },
+    {
+      "registry": "general_runtime",
       "name": "cognition_detamu_code_avec",
       "description": "Summarize which Detamu code entities lack AVEC measurements or scores. Returns `code_avec`.",
       "input_schema": {

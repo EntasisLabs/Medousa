@@ -1065,6 +1065,25 @@ mod tests {
     }
 
     #[test]
+    fn data_workbench_is_discoverable_and_authorized() {
+        let _guard = surface_test_lock();
+        let session_id = format!("sess-data-{}", uuid::Uuid::new_v4().simple());
+        let (_, tools) = discover_session_domain(&session_id, ToolSurfaceLane::Host, "data")
+            .expect("discover Data Workbench");
+        assert_eq!(tools, vec!["cognition_data".to_string()]);
+        assert!(!HOST_BOOTSTRAP_TOOLS.contains(&"cognition_data"));
+        let allow = host_bus_tool_names();
+        assert!(
+            effective_tool_names(&session_id, ToolSurfaceLane::Host, &allow)
+                .contains("cognition_data")
+        );
+        assert!(
+            rank_hint_domains("query my PostgreSQL database", &[]).contains(&"data".to_string())
+        );
+        let _ = delete_session_tool_surface(&session_id);
+    }
+
+    #[test]
     fn disk_diagnostics_rank_host_execution() {
         let ranked = rank_hint_domains("check what is taking so much disk space", &[]);
         assert_eq!(ranked.first().map(String::as_str), Some("execute"));
