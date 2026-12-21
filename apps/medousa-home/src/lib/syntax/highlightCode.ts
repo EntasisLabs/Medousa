@@ -1,3 +1,4 @@
+import { escapeHtml } from "../markdown/escape";
 type HljsCore = typeof import("highlight.js/lib/core").default;
 type LanguageModule = { default: Parameters<HljsCore["registerLanguage"]>[1] };
 
@@ -171,14 +172,6 @@ export async function highlightToHtml(source: string, lang: string): Promise<str
   } catch {
     return escapeHtml(source);
   }
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 /** Apply syntax highlighting to Preview markdown fenced blocks (client only). */

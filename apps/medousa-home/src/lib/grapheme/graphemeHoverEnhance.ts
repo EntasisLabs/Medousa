@@ -1,11 +1,4 @@
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
+import { escapeHtml } from "../markdown/escape";
 function plainTextFromHover(el: HTMLElement): string {
   return (el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim();
 }

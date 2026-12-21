@@ -17,15 +17,17 @@ use medousa_runtime::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stasis::domain::runtime::blob_descriptor::BlobDescriptor;
+use stasis::domain::runtime::execution::{CommitResult, JobExecutionOutcome};
 use stasis::domain::runtime::federation::FederatedTerminalResult;
 use stasis::domain::runtime::job::{BackoffPolicy, Job, JobState, NewJob};
-use stasis::domain::runtime::placement::PlacementConstraints;
+use stasis::domain::runtime::placement::{PlacementConstraints, WorkerCapabilities};
 use stasis::domain::runtime::provenance::ProvenanceRef;
 use stasis::domain::runtime::remote_job_envelope::{
     EnvelopeSignature, OriginAuthority, REMOTE_JOB_ENVELOPE_SCHEMA_VERSION_V1, RemoteJobEnvelope,
     TerminalDeliveryEndpoint,
 };
 use stasis::ports::outbound::runtime::blob_transfer::BlobTransferPort;
+use stasis::ports::outbound::runtime::job_store::JobStore;
 use stasis::prelude::{Result as StasisResult, RuntimeComposition, StasisError};
 
 use crate::peer_execution_policy::TaskExecutionGrant;
@@ -594,40 +596,107 @@ pub async fn record_remote_terminal_result(
     let payload_ref = serde_json::to_string(stored).map_err(|error| {
         StasisError::PortFailure(format!("encode terminal result descriptor: {error}"))
     })?;
-    if let Some(existing) = runtime.get_job(&record_id).await? {
-        if existing.job_type != WORK_ENVIRONMENT_TERMINAL_RECORD_JOB_TYPE
-            || existing.payload_ref != payload_ref
-        {
-            return Err(StasisError::PortFailure(
-                "remote terminal result identity collided with different content".to_string(),
-            ));
-        }
-        return Ok(record_id);
-    }
+    let jobs: &dyn JobStore = match runtime {
+        #[cfg(feature = "full-daemon")]
+        RuntimeComposition::Sqlite(runtime) => &runtime.job_store,
+        RuntimeComposition::InMemory(runtime) => &runtime.job_store,
+        RuntimeComposition::Surreal(runtime) => &runtime.job_store,
+    };
+    // Each receipt has its own admission queue: ingress must never lease another
+    // envelope's record, even when multiple deliveries arrive concurrently.
+    let queue = format!("federation-results:{record_id}");
     let mut provenance = ProvenanceRef::cas(stored.digest.clone());
     provenance.media_type = stored.media_type.clone();
-    let mut record = NewJob {
+    let record = NewJob {
         id: record_id.clone(),
-        queue: "federation-results".to_string(),
+        queue: queue.clone(),
         job_type: WORK_ENVIRONMENT_TERMINAL_RECORD_JOB_TYPE.to_string(),
-        payload_ref,
+        payload_ref: payload_ref.clone(),
         priority: 0,
-        max_attempts: 1,
+        max_attempts: 8,
         idempotency_key: format!("idem-{record_id}"),
         correlation_id: result.correlation_id.clone(),
         causation_id: result.causation_id.clone(),
         trace_id: result.correlation_id.clone(),
         input_provenance: result.output_provenance.clone(),
         placement: PlacementConstraints::unrestricted(),
-        scheduled_at: result.occurred_at,
-        backoff_policy: BackoffPolicy::default(),
+        scheduled_at: Utc::now(),
+        backoff_policy: BackoffPolicy {
+            base_delay_seconds: 0,
+            max_delay_seconds: 0,
+        },
     }
     .into_job();
-    record.state = JobState::Succeeded;
-    record.output_provenance = Some(provenance);
-    record.started_at = Some(result.occurred_at);
-    record.finished_at = Some(result.occurred_at);
-    runtime.save_job(record).await?;
+    // Native insert is admission only; a lease and native completion publish
+    // the terminal receipt. A concurrent insert is checked against exact content.
+    if jobs.get(&record_id).await?.is_none() {
+        match jobs.insert(record).await {
+            Ok(()) | Err(StasisError::JobConflict(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let existing = jobs.get(&record_id).await?.ok_or_else(|| {
+        StasisError::PortFailure("terminal record missing after admission".into())
+    })?;
+    if existing.job_type != WORK_ENVIRONMENT_TERMINAL_RECORD_JOB_TYPE
+        || existing.payload_ref != payload_ref
+    {
+        return Err(StasisError::PortFailure(
+            "remote terminal result identity collided with different content".into(),
+        ));
+    }
+    if existing.state == JobState::Succeeded {
+        return Ok(record_id);
+    }
+    let now = Utc::now();
+    if existing
+        .lease_expires_at
+        .is_some_and(|expiry| expiry <= now)
+    {
+        jobs.recover_execution(&existing).await?;
+    }
+    let leased = jobs
+        .lease_due(
+            &queue,
+            "federation-ingress",
+            Utc::now(),
+            30,
+            &WorkerCapabilities::any(),
+        )
+        .await?;
+    if let Some(leased) = leased {
+        if leased.id != record_id {
+            return Err(StasisError::PortFailure(
+                "unexpected terminal record lease".into(),
+            ));
+        }
+        match jobs
+            .commit_execution(
+                &leased,
+                JobExecutionOutcome::Success {
+                    output_provenance: Some(provenance),
+                    execution_id: None,
+                    diagnostics: None,
+                },
+            )
+            .await?
+        {
+            CommitResult::Committed | CommitResult::AlreadyCommittedSameDigest => {
+                return Ok(record_id);
+            }
+            CommitResult::Stale | CommitResult::Conflict => {}
+        }
+    }
+    // An in-flight duplicate must not acknowledge an uncommitted receipt.
+    if !jobs
+        .get(&record_id)
+        .await?
+        .is_some_and(|job| job.state == JobState::Succeeded)
+    {
+        return Err(StasisError::PortFailure(
+            "remote terminal record publication is not complete".into(),
+        ));
+    }
     Ok(record_id)
 }
 
@@ -642,11 +711,20 @@ pub async fn load_recorded_terminal_result(
     else {
         return Ok(None);
     };
-    if record.job_type != WORK_ENVIRONMENT_TERMINAL_RECORD_JOB_TYPE
-        || record.state != JobState::Succeeded
-    {
+    if record.job_type != WORK_ENVIRONMENT_TERMINAL_RECORD_JOB_TYPE {
         return Err(StasisError::PortFailure(
             "remote terminal result record has invalid type or state".to_string(),
+        ));
+    }
+    if matches!(
+        record.state,
+        JobState::Enqueued | JobState::Leased | JobState::Running
+    ) {
+        return Ok(None);
+    }
+    if record.state != JobState::Succeeded {
+        return Err(StasisError::PortFailure(
+            "remote terminal record publication failed".into(),
         ));
     }
     let descriptor: BlobDescriptor =

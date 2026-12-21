@@ -64,8 +64,6 @@ pub const ENVIRONMENT_DOMAIN_TOOLS: &[&str] = &[
 
 /// Always-visible host console tools (~12+).
 pub const HOST_BOOTSTRAP_TOOLS: &[&str] = &[
-    #[cfg(feature = "full-daemon")]
-    "cognition_data",
     COGNITION_TOOLS_DISCOVER,
     "cognition_capability",
     "cognition_schema",
@@ -164,6 +162,12 @@ pub fn host_tool_domain_catalog() -> &'static [ToolDomainCatalogEntry] {
                     "cognition_memory_query",
                     "cognition_memory_mutate",
                 ],
+            },
+            #[cfg(feature = "full-daemon")]
+            ToolDomainCatalogEntry {
+                domain: "data",
+                summary: "Query a workshop database with an explicit Bot grant",
+                tools: &["cognition_data"],
             },
             ToolDomainCatalogEntry {
                 domain: "catalog",
@@ -706,6 +710,19 @@ fn rank_hint_domains(prompt: &str, turns: &[ConversationTurn]) -> Vec<String> {
         *scores.entry(domain).or_default() += amount;
     };
 
+    #[cfg(feature = "full-daemon")]
+    if contains_any(
+        &prompt_lower,
+        &[
+            "database",
+            "sql query",
+            "data workbench",
+            "postgresql",
+            "sqlite",
+        ],
+    ) {
+        bump(&mut scores, "data", 3);
+    }
     if contains_any(
         &prompt_lower,
         &["memory", "calibrate", "avec", "mood", "locus"],

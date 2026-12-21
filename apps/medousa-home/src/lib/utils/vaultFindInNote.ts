@@ -1,3 +1,4 @@
+import { escapeHtml } from "../markdown/escape";
 /** Find-in-note helpers for textarea selection and preview scroll. */
 
 export interface FindMatch {
@@ -83,14 +84,6 @@ export function replaceAllFindMatches(
 export function findInputHasFocus(): boolean {
   if (typeof document === "undefined") return false;
   return document.activeElement?.id === VAULT_FIND_INPUT_ID;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 export function buildTextareaFindBackdropHtml(
