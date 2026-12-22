@@ -682,6 +682,36 @@ impl StoreRoot {
         self.atomic_publish(path, bytes, true, "atomic_create")
     }
 
+    /// Stream a new private file into a held parent; never replace an existing leaf.
+    /// The caller must validate the stream before returning success from `write`.
+    pub fn atomic_create_private_with(
+        &self,
+        path: &impl StoreRootPath,
+        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<(), StoreRootError> {
+        self.atomic_publish_with_stages(
+            path,
+            |file| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(cap_std::fs::Permissions::from_std(
+                        std::fs::Permissions::from_mode(0o600),
+                    ))?;
+                }
+                write(file)
+            },
+            true,
+            "atomic_create_private",
+            |_| Ok::<_, std::convert::Infallible>(()),
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            AtomicWriteError::Store(error) => error,
+            AtomicWriteError::Stage(never) => match never {},
+        })
+    }
+
     /// Return evidence from the staged file handle, never from a possibly
     /// replaced destination path after publication.
     pub fn atomic_publish_witness(
@@ -770,6 +800,11 @@ impl StoreRoot {
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        if operation == "atomic_create_private" {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
         let mut file = parent.open_with(&temporary, &options).map_err(|error| {
             AtomicWriteError::Store(StoreRootError::io("create_temporary", error))
         })?;

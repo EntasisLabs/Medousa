@@ -18,6 +18,16 @@ pub struct RuntimeApi<'a> {
 
 #[cfg(feature = "async")]
 impl RuntimeApi<'_> {
+    /// Operator-only: replace exact file grants on an owned SSH target.
+    pub async fn set_ssh_access(
+        &self,
+        target_id: &str,
+        request: &medousa_types::ssh_transfer::AccessInput,
+    ) -> Result<serde_json::Value, crate::SdkError> {
+        let path = crate::op::op_path(&ops::SSH_TARGETS_BY_ID_ACCESS_POST, &[("id", target_id)])?;
+        self.client.http().post(&path, request).await
+    }
+
     pub async fn agent_modes(&self) -> Result<AgentModeListResponse, crate::SdkError> {
         self.client.http().get(ops::AGENT_MODES_GET.path).await
     }

@@ -43,6 +43,7 @@ pub mod profile;
 pub mod review_provider;
 pub mod secrets;
 pub mod session;
+pub mod ssh_transfer;
 pub mod stage_routing;
 pub mod tool_history;
 pub mod turn;

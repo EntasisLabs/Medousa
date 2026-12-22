@@ -4,8 +4,8 @@
     {
       "id": "general",
       "tool_count": 93,
-      "total_chars": 75873,
-      "tokens_estimate": 18969,
+      "total_chars": 76099,
+      "tokens_estimate": 19025,
       "tools_over_1000_chars": 22,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -31,8 +31,8 @@
         },
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_peer_delegate",
@@ -40,22 +40,22 @@
           "tokens_estimate": 601
         },
         {
+          "name": "cognition_runtime_mutate",
+          "chars": 2340,
+          "tokens_estimate": 585
+        },
+        {
           "name": "cognition_peer_propose",
           "chars": 2283,
           "tokens_estimate": 571
-        },
-        {
-          "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
         }
       ]
     },
     {
       "id": "host_bus_home",
       "tool_count": 52,
-      "total_chars": 48741,
-      "tokens_estimate": 12186,
+      "total_chars": 48967,
+      "tokens_estimate": 12242,
       "tools_over_1000_chars": 15,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -76,8 +76,8 @@
         },
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_peer_delegate",
@@ -85,14 +85,14 @@
           "tokens_estimate": 601
         },
         {
+          "name": "cognition_runtime_mutate",
+          "chars": 2340,
+          "tokens_estimate": 585
+        },
+        {
           "name": "cognition_peer_propose",
           "chars": 2283,
           "tokens_estimate": 571
-        },
-        {
-          "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
         },
         {
           "name": "cognition_computer_act",
@@ -104,8 +104,8 @@
     {
       "id": "host_bus_thin",
       "tool_count": 49,
-      "total_chars": 44812,
-      "tokens_estimate": 11203,
+      "total_chars": 45038,
+      "tokens_estimate": 11260,
       "tools_over_1000_chars": 14,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -121,8 +121,8 @@
         },
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_peer_delegate",
@@ -130,14 +130,14 @@
           "tokens_estimate": 601
         },
         {
+          "name": "cognition_runtime_mutate",
+          "chars": 2340,
+          "tokens_estimate": 585
+        },
+        {
           "name": "cognition_peer_propose",
           "chars": 2283,
           "tokens_estimate": 571
-        },
-        {
-          "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
         },
         {
           "name": "cognition_computer_act",
@@ -154,8 +154,8 @@
     {
       "id": "workshop_general_bound",
       "tool_count": 60,
-      "total_chars": 46034,
-      "tokens_estimate": 11509,
+      "total_chars": 46260,
+      "tokens_estimate": 11565,
       "tools_over_1000_chars": 13,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -171,13 +171,13 @@
         },
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
+          "chars": 2340,
+          "tokens_estimate": 585
         },
         {
           "name": "cognition_environment_propose",
@@ -204,20 +204,20 @@
     {
       "id": "worker_general",
       "tool_count": 54,
-      "total_chars": 35392,
-      "tokens_estimate": 8848,
+      "total_chars": 35618,
+      "tokens_estimate": 8905,
       "tools_over_1000_chars": 10,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
+          "chars": 2340,
+          "tokens_estimate": 585
         },
         {
           "name": "cognition_environment_propose",
@@ -254,20 +254,20 @@
     {
       "id": "worker_research",
       "tool_count": 59,
-      "total_chars": 38417,
-      "tokens_estimate": 9605,
+      "total_chars": 38643,
+      "tokens_estimate": 9661,
       "tools_over_1000_chars": 11,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
+          "chars": 2340,
+          "tokens_estimate": 585
         },
         {
           "name": "cognition_environment_propose",
@@ -304,20 +304,20 @@
     {
       "id": "worker_memory",
       "tool_count": 22,
-      "total_chars": 15341,
-      "tokens_estimate": 3836,
+      "total_chars": 15567,
+      "tokens_estimate": 3892,
       "tools_over_1000_chars": 4,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_schema",
-          "chars": 2482,
-          "tokens_estimate": 621
+          "chars": 2541,
+          "tokens_estimate": 636
         },
         {
           "name": "cognition_runtime_mutate",
-          "chars": 2195,
-          "tokens_estimate": 549
+          "chars": 2340,
+          "tokens_estimate": 585
         },
         {
           "name": "cognition_agent_message",
@@ -331,8 +331,8 @@
         },
         {
           "name": "cognition_runtime_query",
-          "chars": 748,
-          "tokens_estimate": 187
+          "chars": 770,
+          "tokens_estimate": 193
         },
         {
           "name": "cognition_memory_query",
@@ -384,8 +384,8 @@
     {
       "id": "coder_work",
       "tool_count": 58,
-      "total_chars": 50541,
-      "tokens_estimate": 12636,
+      "total_chars": 50767,
+      "tokens_estimate": 12692,
       "tools_over_1000_chars": 14,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -401,18 +401,18 @@
         },
         {
           "name": "cognition_schema",
-          "chars": 2591,
-          "tokens_estimate": 648
+          "chars": 2650,
+          "tokens_estimate": 663
+        },
+        {
+          "name": "cognition_runtime_mutate",
+          "chars": 2436,
+          "tokens_estimate": 609
         },
         {
           "name": "cognition_peer_propose",
           "chars": 2379,
           "tokens_estimate": 595
-        },
-        {
-          "name": "cognition_runtime_mutate",
-          "chars": 2291,
-          "tokens_estimate": 573
         },
         {
           "name": "cognition_chat_history_read",

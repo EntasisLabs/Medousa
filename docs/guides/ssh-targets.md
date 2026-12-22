@@ -70,3 +70,12 @@ usable. Removing the target prevents further connections; it does not undo
 remote work or revoke the server account's SSH key. Setup requires workshop
 operator access. A paired phone can manage targets through its connected
 workshop with that access; opening a terminal view is desktop-only in this version.
+## Managed file transfers
+
+After enabling agent access, an operator must separately approve the exact file
+transfer (direction, absolute paths on the workshop and SSH server, byte count,
+and SHA-256). This is currently an operator API/SDK operation, not a Settings
+control. See [managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers).
+Once approved, ask Medousa to transfer the file. The binary contents never enter
+chat, and existing destination files are never overwritten. The initial adapter
+requires Python 3 on the POSIX SSH server and existing destination directories.

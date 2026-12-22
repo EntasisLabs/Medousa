@@ -83,11 +83,7 @@ async fn save(
             .map_err(error)?,
     ))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccessInput {
-    enabled: bool,
-}
+use medousa_types::ssh_transfer::AccessInput;
 async fn access(
     Extension(p): Extension<RequestPrincipal>,
     Path(id): Path<String>,
@@ -95,7 +91,12 @@ async fn access(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     local_host()
         .map_err(error)?
-        .set_access(&request_owner(&p)?, &id, input.enabled)
+        .set_transfer_grants(
+            &request_owner(&p)?,
+            &id,
+            input.enabled,
+            input.transfer_grants,
+        )
         .await
         .map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))

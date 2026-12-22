@@ -3,6 +3,8 @@
 mod http;
 mod model;
 mod process;
+mod transfer;
+pub use transfer::{FileGrant, TransferInput, TransferQuery};
 #[cfg(test)]
 mod tests;
 pub use http::surface;
@@ -39,6 +41,8 @@ pub async fn compose(
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Store {
     targets: BTreeMap<String, Target>,
+    #[serde(default)]
+    transfer_grants: BTreeMap<String, Vec<FileGrant>>,
 }
 
 pub struct SshHost {
@@ -48,6 +52,7 @@ pub struct SshHost {
     store: Mutex<Store>,
     slots: Arc<tokio::sync::Semaphore>,
     ssh_program: PathBuf,
+    transfers: Mutex<BTreeMap<String, tokio_util::sync::CancellationToken>>,
 }
 
 impl SshHost {
@@ -69,6 +74,7 @@ impl SshHost {
             store: Mutex::new(store),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ssh_program: "ssh".into(),
+            transfers: Mutex::new(BTreeMap::new()),
         });
         host.persist(&*host.store.lock().await).await?;
         host.recover().await?;
@@ -105,6 +111,8 @@ impl SshHost {
                     file.write_all(&bytes)?;
                     file.sync_all()?;
                     std::fs::rename(&temporary, root.join(name))?;
+                    #[cfg(unix)]
+                    std::fs::File::open(&root)?.sync_all()?;
                     Ok(())
                 })())
             })
@@ -145,6 +153,12 @@ impl SshHost {
             let name = file.file_name().to_string_lossy().to_string();
             if let Some(id) = name
                 .strip_suffix(".json")
+                .filter(|n| n.starts_with("ssh-transfer-"))
+            {
+                self.recover_transfer(id).await?;
+            }
+            if let Some(id) = name
+                .strip_suffix(".json")
                 .filter(|n| n.starts_with("ssh-exec-"))
             {
                 self.update_execution(id, |record| {
@@ -178,7 +192,17 @@ impl SshHost {
             .targets
             .values()
             .filter(|t| t.owner == owner && (!agents_only || t.config.agent_access))
-            .map(Target::summary)
+            .map(|target| {
+                let mut summary = target.summary();
+                summary["transfer_grants"] = serde_json::json!(
+                    store
+                        .transfer_grants
+                        .get(&target.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                );
+                summary
+            })
             .collect();
         serde_json::json!({"targets": targets})
     }
@@ -216,23 +240,16 @@ impl SshHost {
         Ok(target)
     }
 
+    #[cfg(test)]
     async fn set_access(&self, owner: &str, id: &str, enabled: bool) -> Result<()> {
-        self.change(|store| {
-            let target = store
-                .targets
-                .get_mut(id)
-                .filter(|t| t.owner == owner)
-                .ok_or_else(|| anyhow::anyhow!("SSH target not found for this owner"))?;
-            target.config.agent_access = enabled;
-            Ok(())
-        })
-        .await
+        self.set_transfer_grants(owner, id, enabled, None).await
     }
 
     async fn remove(&self, owner: &str, id: &str) -> Result<()> {
         self.access(owner, id, false).await?;
         self.change(|store| {
             store.targets.remove(id);
+            store.transfer_grants.remove(id);
             Ok(())
         })
         .await

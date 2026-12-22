@@ -461,3 +461,148 @@ fn setup_routes_require_native_operator_access() {
         assert!(!entry.bootstrap_public);
     }
 }
+
+#[cfg(unix)]
+async fn await_transfer(host: &SshHost, id: &str) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let receipt = host.transfer_status("user:alice", id, false).await.unwrap();
+            if !matches!(receipt["status"].as_str(), Some("starting" | "running")) {
+                return receipt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_transfer_binary_roundtrip_and_grant_fences() {
+    use medousa_types::ssh_transfer::Direction;
+    use sha2::{Digest, Sha256};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // The fake SSH only executes the daemon's fixed command, locally; no network.
+    let host = fake_host(&temp, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    let bytes: Vec<u8> = (0..200_000).map(|i| (i % 256) as u8).collect();
+    let local = root.join("source");
+    let remote = root.join("remote 'file");
+    std::fs::write(&local, &bytes).unwrap();
+    let file = FileGrant {
+        direction: Direction::Upload,
+        local_path: local.to_str().unwrap().into(),
+        remote_path: remote.to_str().unwrap().into(),
+        size_bytes: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let mut input = TransferInput {
+        target_id: id.clone(),
+        request_key: "upload".into(),
+        file: file.clone(),
+    };
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    let download = FileGrant {
+        direction: Direction::Download,
+        local_path: root.join("download").to_str().unwrap().into(),
+        ..file.clone()
+    };
+    host.set_transfer_grants(
+        "user:alice",
+        &id,
+        true,
+        Some(vec![file.clone(), download.clone()]),
+    )
+    .await
+    .unwrap();
+    assert!(host.transfer("user:bob", input.clone()).await.is_err());
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let tid = start["transfer_id"].as_str().unwrap();
+    assert_eq!(await_transfer(&host, tid).await["status"], "succeeded");
+    assert_eq!(std::fs::read(&remote).unwrap(), bytes);
+    assert_eq!(
+        host.transfer("user:alice", input.clone()).await.unwrap()["status"],
+        "succeeded"
+    );
+    assert!(host.transfer_status("user:bob", tid, true).await.is_err());
+    input.file = download;
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    input.request_key = "download".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    assert_eq!(std::fs::read(&input.file.local_path).unwrap(), bytes);
+    input.file = file;
+    input.request_key = "no-clobber".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    std::fs::write(&local, b"wrong").unwrap();
+    input.request_key = "checksum".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    std::fs::remove_file(&local).unwrap();
+    std::os::unix::fs::symlink(&remote, &local).unwrap();
+    input.request_key = "symlink".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    host.set_transfer_grants("user:alice", &id, false, None)
+        .await
+        .unwrap();
+    input.request_key = "revoked".into();
+    assert!(host.transfer("user:alice", input).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_transfer_cancel_and_restart_never_replay() {
+    use medousa_types::ssh_transfer::Direction;
+    use sha2::{Digest, Sha256};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host = fake_host(&temp, "exec sleep 30").await;
+    let id = save(&host).await;
+    let path = root.join("source");
+    std::fs::write(&path, b"binary\0").unwrap();
+    let file = FileGrant {
+        direction: Direction::Upload,
+        local_path: path.to_str().unwrap().into(),
+        remote_path: root.join("destination").to_str().unwrap().into(),
+        size_bytes: 7,
+        sha256: format!("{:x}", Sha256::digest(b"binary\0")),
+    };
+    host.set_transfer_grants("user:alice", &id, true, Some(vec![file.clone()]))
+        .await
+        .unwrap();
+    let input = TransferInput {
+        target_id: id,
+        request_key: "cancel".into(),
+        file,
+    };
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let tid = start["transfer_id"].as_str().unwrap();
+    host.transfer_status("user:alice", tid, true).await.unwrap();
+    let terminal = await_transfer(&host, tid).await;
+    assert!(matches!(
+        terminal["status"].as_str(),
+        Some("cancelled" | "unknown")
+    ));
+    let reopened = super::tests::host(&temp).await;
+    assert_eq!(
+        reopened.transfer("user:alice", input).await.unwrap(),
+        terminal
+    );
+    assert!(!root.join("destination").exists());
+}

@@ -182,6 +182,54 @@ paths and host-key material are not exposed by `ssh.targets`; authentication
 stays on the workshop. Native setup routes under `/v1/ssh/` require
 `admin.runtime` and cannot be invoked from remote browser content.
 
+### Managed file transfers
+
+An execution grant alone does not authorize file transfers. An authenticated
+native operator with `admin.runtime` must update the owned target via
+`POST /v1/ssh/targets/{id}/access` (or Rust SDK `runtime().set_ssh_access`).
+Example request (replace all example metadata with independently verified values):
+
+```json
+{
+  "enabled": true,
+  "transfer_grants": [{
+    "direction": "upload",
+    "local_path": "/Users/operator/.cargo/registry/cache/index/archive.crate",
+    "remote_path": "/home/operator/.cargo/registry/cache/index/archive.crate",
+    "size_bytes": 123,
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }]
+}
+```
+
+The array replaces the previous grants; omit it to preserve them, or send an
+empty array to revoke them. Disabling agent access clears the grants. Use `download`
+for the reverse direction. Grants are owner/target scoped, not per-session, and
+apply to new operations; already dispatched transfers may finish. Only grant
+specific files whose digest and length you trust. The API is native-only, not an
+agent tool. `ssh.targets` includes the exact granted metadata, not credentials.
+
+Call `cognition_runtime_mutate` with `action: "ssh.transfer"`, `target_id`, a
+unique `request_key`, and `file` equal to one granted object above. Poll
+`cognition_runtime_query` with `action: "ssh.transfer_status"` and `transfer_id`.
+`ssh.transfer_cancel` takes the same ID. Reuse the same request key and arguments
+only to retrieve the existing receipt; conflicting requests fail. `unknown`
+means publication may have happened; inspect before issuing a new request.
+Cancellation is best-effort. Successful receipts include a Stasis-compatible
+content descriptor; bytes transferred are progress, not proof of publication.
+
+This initial SSH transport uses the existing pinned-host-key and credential
+configuration with a fixed Python 3 helper sent over SSH (no model-authored
+command or path interpolation). It requires POSIX regular files, canonical ASCII
+absolute paths without symlinks, existing directories and a filesystem supporting
+atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
+64 KiB chunks, and has a 30-minute network timeout. Source snapshots ensure only
+approved content leaves the source. Destination publication is atomic and private;
+there is no overwrite or resume mode. Temporary files are cleaned on normal
+failure and handled interruption; hard process/host death may leave private
+staging files for operator inspection. This is not SCP, an OCI transport, or
+remote file browsing. Paired blob exchange is not yet connected to this service.
+
 ### Repeated failed tool calls
 
 The tool loop detects only consecutive, identical batches where every tool
