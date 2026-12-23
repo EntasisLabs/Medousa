@@ -79,11 +79,12 @@ async fn save(
     Extension(p): Extension<RequestPrincipal>,
     Json(input): Json<SaveTarget>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
+    let host = local_host().map_err(error)?;
+    let owner = request_owner(&p)?;
     Ok(Json(
-        local_host()
-            .map_err(error)?
-            .save(request_owner(&p)?, input)
+        tokio::spawn(async move { host.save(owner, input).await })
             .await
+            .map_err(error)?
             .map_err(error)?,
     ))
 }
@@ -93,26 +94,26 @@ async fn access(
     Path(id): Path<String>,
     Json(input): Json<AccessInput>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    local_host()
-        .map_err(error)?
-        .set_transfer_grants(
-            &request_owner(&p)?,
-            &id,
-            input.enabled,
-            input.transfer_grants,
-        )
-        .await
-        .map_err(error)?;
+    let host = local_host().map_err(error)?;
+    let owner = request_owner(&p)?;
+    tokio::spawn(async move {
+        host.set_transfer_grants(&owner, &id, input.enabled, input.transfer_grants)
+            .await
+    })
+    .await
+    .map_err(error)?
+    .map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 async fn remove(
     Extension(p): Extension<RequestPrincipal>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    local_host()
-        .map_err(error)?
-        .remove(&request_owner(&p)?, &id)
+    let host = local_host().map_err(error)?;
+    let owner = request_owner(&p)?;
+    tokio::spawn(async move { host.remove(&owner, &id).await })
         .await
+        .map_err(error)?
         .map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
@@ -178,12 +179,23 @@ async fn test_connection(
 async fn transfer_policy(
     Extension(p): Extension<RequestPrincipal>,
     Path(id): Path<String>,
-    Json(input): Json<TransferPolicy>,
+    Json(input): Json<medousa_types::ssh_transfer::TransferPolicyUpdate>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    local_host()
-        .map_err(error)?
-        .set_transfer_policy(&request_owner(&p)?, &id, input)
-        .await
-        .map_err(error)?;
+    let host = local_host().map_err(error)?;
+    let owner = request_owner(&p)?;
+    // Keep the durable transaction alive even if the HTTP caller disconnects.
+    tokio::spawn(async move {
+        host.set_transfer_policy(&owner, &id, &input.expected_revision, input.policy)
+            .await
+    })
+    .await
+    .map_err(error)?
+    .map_err(|e| {
+        if e.is::<transfer::StaleTransferPolicy>() {
+            (StatusCode::CONFLICT, e.to_string())
+        } else {
+            error(e)
+        }
+    })?;
     Ok(Json(serde_json::json!({"ok": true})))
 }

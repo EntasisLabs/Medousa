@@ -110,3 +110,52 @@ pub enum RuleDirection {
     Download,
     Both,
 }
+
+/// Compare-and-replace request. The opaque revision comes from the target listing.
+#[derive(Clone, Debug, Serialize)]
+pub struct TransferPolicyUpdate {
+    pub expected_revision: String,
+    #[serde(flatten)]
+    pub policy: TransferPolicy,
+}
+
+impl<'de> Deserialize<'de> for TransferPolicyUpdate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        enum Wire {
+            Off {
+                expected_revision: String,
+            },
+            Full {
+                expected_revision: String,
+            },
+            Restricted {
+                expected_revision: String,
+                #[serde(default)]
+                rules: Vec<TransferRule>,
+                #[serde(default)]
+                legacy_grants: Vec<FileGrant>,
+            },
+        }
+        let (expected_revision, policy) = match Wire::deserialize(deserializer)? {
+            Wire::Off { expected_revision } => (expected_revision, TransferPolicy::Off),
+            Wire::Full { expected_revision } => (expected_revision, TransferPolicy::Full),
+            Wire::Restricted {
+                expected_revision,
+                rules,
+                legacy_grants,
+            } => (
+                expected_revision,
+                TransferPolicy::Restricted {
+                    rules,
+                    legacy_grants,
+                },
+            ),
+        };
+        Ok(Self {
+            expected_revision,
+            policy,
+        })
+    }
+}

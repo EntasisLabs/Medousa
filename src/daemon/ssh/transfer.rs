@@ -143,6 +143,15 @@ impl Receipt {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct StaleTransferPolicy;
+impl std::fmt::Display for StaleTransferPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transfer policy revision conflict; refresh target listing")
+    }
+}
+impl std::error::Error for StaleTransferPolicy {}
+
 impl SshHost {
     async fn read_transfer(&self, id: &str) -> Result<Option<Receipt>> {
         if !id
@@ -193,22 +202,38 @@ impl SshHost {
         &self,
         owner: &str,
         id: &str,
+        expected_revision: &str,
         policy: TransferPolicy,
     ) -> Result<()> {
-        validate_policy(&policy)?;
         let active = self.transfers.lock().await;
-        if !active.is_empty() {
-            bail!("wait for active transfers before modifying policy");
-        }
+        let revoking = policy == TransferPolicy::Off;
         self.change(|store| {
             if !store.targets.get(id).is_some_and(|t| t.owner == owner) {
                 bail!("SSH target not found for this owner");
             }
+            if store.transfer_policy_revisions.get(id).map(String::as_str)
+                != Some(expected_revision)
+            {
+                return Err(StaleTransferPolicy.into());
+            }
+            if !revoking && active.values().any(|(target_id, _)| target_id == id) {
+                bail!("wait for active transfers before modifying policy");
+            }
+            validate_policy(&policy)?;
             store.transfer_grants.remove(id);
             store.transfer_policies.insert(id.into(), policy);
+            store.bump_transfer_revision(id);
             Ok(())
         })
-        .await
+        .await?;
+        if revoking {
+            for (target_id, token) in active.values() {
+                if target_id == id {
+                    token.cancel();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn set_transfer_grants(
@@ -245,7 +270,7 @@ impl SshHost {
             .await?
             .filter(|r| r.owner == owner)
             .ok_or_else(|| anyhow::anyhow!("transfer not found for owner"))?;
-        if cancel && let Some(token) = self.transfers.lock().await.get(id) {
+        if cancel && let Some((_, token)) = self.transfers.lock().await.get(id) {
             token.cancel();
         }
         Ok(receipt.summary())
@@ -290,7 +315,7 @@ impl SshHost {
         let token = CancellationToken::new();
         let host = self.clone();
         // The reservation and live token registration share one lock.
-        guard.insert(id.clone(), token.clone());
+        guard.insert(id.clone(), (receipt.input.target_id.clone(), token.clone()));
         drop(guard);
         tokio::spawn(async move {
             let _permit = permit;
@@ -345,7 +370,7 @@ impl SshHost {
             .run(ExecutionClass::StoreIo, CHUNK, move || {
                 Ok((|| -> Result<_> {
                     let root = if restricted {
-                        StoreRoot::open_stable_transfer_parent(&parent_path)?
+                        StoreRoot::open_transfer_parent(&parent_path)?
                     } else {
                         StoreRoot::open_nofollow(&parent_path)?
                     };

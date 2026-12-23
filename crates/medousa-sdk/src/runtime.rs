@@ -34,7 +34,7 @@ impl RuntimeApi<'_> {
     pub async fn set_ssh_transfer_policy(
         &self,
         target_id: &str,
-        request: &medousa_types::ssh_transfer::TransferPolicy,
+        request: &medousa_types::ssh_transfer::TransferPolicyUpdate,
     ) -> Result<serde_json::Value, crate::SdkError> {
         let path = crate::op::op_path(
             &ops::SSH_TARGETS_BY_ID_TRANSFER_POLICY_POST,

@@ -32,14 +32,14 @@ try:
     for part in parts[1:-1]:
         if request['restricted']:
             info = os.fstat(parent)
-            if sys.platform != 'linux' or info.st_uid != 0 or info.st_mode & 0o022:
+            if sys.platform not in ('linux', 'darwin') or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
                 raise ValueError('unstable restricted ancestor')
         next_parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         os.close(parent)
         parent = next_parent
     if request['restricted']:
         info = os.fstat(parent)
-        if sys.platform != 'linux' or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        if sys.platform not in ('linux', 'darwin') or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
             raise ValueError('untrusted restricted parent')
     leaf = parts[-1]
 

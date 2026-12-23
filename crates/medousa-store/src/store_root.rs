@@ -289,45 +289,44 @@ impl StoreRoot {
             .map(|metadata| store_metadata(&metadata))
             .map_err(|error| StoreRootError::io("root_metadata", error))
     }
-    /// Open a transfer parent only when every ancestor that could rename it
-    /// is controlled by root and not writable by non-root users. This is a
-    /// conservative Linux-only containment guarantee (POSIX ACL write masks
-    /// are included in the group mode bits). The final parent may be writable.
-    pub fn open_stable_transfer_parent(path: &Path) -> Result<Self, StoreRootError> {
-        #[cfg(target_os = "linux")]
+    /// Traverse a restricted transfer path without following any symlink.
+    /// Trust root and the executing account, not arbitrary writable trees.
+    /// Held descriptors prevent pathname redirection, not independent renames
+    /// by an account with equivalent filesystem authority.
+    pub fn open_transfer_parent(path: &Path) -> Result<Self, StoreRootError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use cap_std::fs::MetadataExt as UnixMetadataExt;
             let (anchor, segments) = absolute_path_parts(path)?;
             let mut current = Dir::open_ambient_dir(anchor, ambient_authority())
                 .map_err(|e| StoreRootError::io("transfer_anchor", e))?;
-            for segment in segments {
-                let info = current
+            // SAFETY: geteuid takes no arguments and has no memory effects.
+            let uid = unsafe { libc::geteuid() };
+            let check = |dir: &Dir| -> Result<(), StoreRootError> {
+                let info = dir
                     .dir_metadata()
-                    .map_err(|e| StoreRootError::io("transfer_ancestor", e))?;
-                if UnixMetadataExt::uid(&info) != 0 || UnixMetadataExt::mode(&info) & 0o022 != 0 {
-                    return Err(StoreRootError::InvalidPath("mutable_transfer_ancestor"));
+                    .map_err(|e| StoreRootError::io("transfer_parent", e))?;
+                if !matches!(UnixMetadataExt::uid(&info), owner if owner == 0 || owner == uid)
+                    || UnixMetadataExt::mode(&info) & 0o022 != 0
+                {
+                    return Err(StoreRootError::InvalidPath("untrusted_transfer_parent"));
                 }
+                Ok(())
+            };
+            for segment in segments {
+                check(&current)?;
                 current = current
                     .open_dir_nofollow(&segment)
                     .map_err(|e| StoreRootError::io("transfer_ancestor", e))?;
             }
-            let info = current
-                .dir_metadata()
-                .map_err(|e| StoreRootError::io("transfer_parent", e))?;
-            // SAFETY: geteuid takes no arguments and has no memory effects.
-            let uid = unsafe { libc::geteuid() };
-            if !matches!(UnixMetadataExt::uid(&info), owner if owner == 0 || owner == uid)
-                || UnixMetadataExt::mode(&info) & 0o022 != 0
-            {
-                return Err(StoreRootError::InvalidPath("untrusted_transfer_parent"));
-            }
+            check(&current)?;
             Ok(Self { dir: current })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = path;
             Err(StoreRootError::InvalidPath(
-                "stable_transfer_parent_unsupported",
+                "restricted_transfer_parent_unsupported",
             ))
         }
     }

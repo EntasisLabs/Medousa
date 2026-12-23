@@ -712,7 +712,9 @@ results expose distinct round pins/results and the active/final result. See
 ### Managed SSH file transfer policy
 
 The Rust SDK exposes `client.runtime().set_ssh_transfer_policy(target_id, &request)`
-for operator-only updates using `medousa_types::ssh_transfer::TransferPolicy`.
+for operator-only updates using `medousa_types::ssh_transfer::TransferPolicyUpdate` (required `expected_revision`
+from `transfer_policy_revision` in the target listing, plus the flattened policy).
+HTTP 409 means refresh and reconfirm the edit, not an automatic retry.
 `set_ssh_access` is independent terminal access on policy-aware daemons.
 Transfer actions use the shared `TransferInput` and `TransferQuery`
 wire types through the native runtime tool surface. See

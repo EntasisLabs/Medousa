@@ -199,6 +199,7 @@ For example, a directional whitelist rule is:
 
 ```json
 {
+  "expected_revision": "opaque-token-from-listing",
   "mode": "restricted",
   "rules": [{
     "local": {"kind": "directory", "path": "/srv/local"},
@@ -211,23 +212,55 @@ For example, a directional whitelist rule is:
 `kind` is `directory` (recursive descendants, not string prefixes) or `exact`;
 `direction` is `upload`, `download`, or `both`. Both paths must match the same
 rule. Policy replaces the entire previous policy, with at most 64 combined
-rules and legacy grants. The endpoint returns `{"ok":true}`. An unsupported
-older daemon has no endpoint or `transfer_policy` member: do not fall back or
-assume full. The old `/access` endpoint only toggles terminal access; any supplied
-legacy `transfer_grants` array is rejected. Existing effective exact grants are
-migrated as `legacy_grants` (original direction, paths, size, SHA-256); previously
-inactive grants remain off. No policy edits or target removal while transfers
-are active; cancel and wait first. The old listing field `transfer_grants` is
-empty to avoid advertising stale authority to older clients.
+rules and legacy grants. Every target listing (and target creation result) exposes
+`transfer_policy_revision`, an opaque string. Every policy POST, including off,
+must include that exact string as `expected_revision` alongside `mode` and rules.
+Success returns `{"ok":true}`; refresh the listing for the new revision. A stale
+revision on an owned target returns HTTP 409 with no mutation or cancellation.
+Missing or non-string revisions are rejected (HTTP 422). Do not automatically
+retry a conflict with a fresh revision: refresh and reconfirm the operator's edit.
+Revisions are persisted with policy, rotated on every accepted replacement
+(including no-op and off), initialized at migration/creation, and removed with
+the target. Terminal-only toggles do not rotate them. An older server without
+`transfer_policy_revision` is unsupported for policy editing; never fall back.
 
-**Restricted containment limitation:** new whitelist rules currently require Linux
-on both ends, with root-owned, non-group/world-writable ancestors of the final
-parent; the final parent must be owned by root or the executing account and not group/world-writable. Mutable intermediate directories and unsupported platforms fail closed.
-This protects against an unprivileged directory rename moving a held parent
-outside the approved path; it does not defend against a privileged OS administrator
-or an already-compromised SSH account. Typical deeply nested user-owned trees
-may therefore be unavailable under restricted mode. Migrated exact grants retain
-the previous no-symlink, exact-content semantics.
+The old `/access` endpoint only toggles terminal access; any supplied legacy
+`transfer_grants` array is rejected. Existing effective exact grants are migrated
+as `legacy_grants` (original direction, paths, size, SHA-256); previously inactive
+grants remain off. The old listing field `transfer_grants` is empty to avoid
+advertising stale authority to older clients.
+
+**Revocation:** a current-revision `off` request persists denial immediately,
+blocks new admissions, and requests cancellation of active transfers for that
+target only. Previously admitted operations may still have published a file or
+finish an already-started publication; inspect terminal receipts and destination
+before retrying. Revocation does not delete transferred files or revoke terminal
+access. Non-off edits and removal require the target's active transfers to settle;
+other targets do not block these operations. A transport or persistence error
+requires refreshing the listing before deciding whether to retry.
+
+**Restricted containment and threat model:** new whitelist rules support Linux
+and macOS on either end. Ordinary private home-directory trees are supported:
+every directory from `/` to the final parent must be owned by root or the executing
+account and must not be group/world writable. Use absolute, symlink-free paths
+(e.g. `/private/var/...` rather than `/var/...` on macOS). The local store and
+remote helper walk one component at a time with no-follow directory descriptors;
+actual source opens, staging and no-clobber publication use the held parent, not
+an ambient pathname. Dot traversal, directory/leaf symlinks, nonregular sources,
+and multiply linked sources are denied. These checks defend against an agent
+supplying a malicious pathname or symlink; they do not sandbox a process already
+able to manipulate the same account's filesystem independently. Trust the OS's
+mounts, ACLs and root/account ownership; directories writable via extended ACLs
+by untrusted users are not supported (mode checks alone cannot establish this on
+macOS). A concurrent same-account directory rename or staging-file substitution
+can change the pathname of a held object; strict namespace containment against
+such an actor requires an OS isolation boundary (e.g. separate account and
+protected tree or sandbox). Linux `openat2` could strengthen lookup but cannot
+prevent a later rename of a held directory before publication. There is no
+portable descriptor-only guarantee against that actor. Unsupported platforms,
+foreign-owned or group/world-writable ancestors, symlinked roots and missing
+parents fail closed. Migrated exact grants retain their no-symlink, exact-content
+semantics.
 
 Call `cognition_runtime_mutate` with `action: "ssh.transfer"`, `target_id`, a
 unique `request_key`, and `file` containing `direction`, `local_path`, and

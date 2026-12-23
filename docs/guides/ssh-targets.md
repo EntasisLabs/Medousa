@@ -83,7 +83,10 @@ Ask Medousa to upload or download a file by giving its source and destination.
 There is no need to supply the size or SHA-256 in full access or whitelist mode.
 The daemon verifies content automatically. Existing destination files are never
 overwritten. The adapter requires Python 3 on the POSIX SSH server and existing
-destination directories. New whitelist rules fail closed on unsupported platforms
-or mutable intermediate directories; see the
+destination directories. New whitelist rules support ordinary private macOS and Linux home-directory
+trees with symlink-free paths. They are not an OS sandbox against another process
+with the same account access; see the
 [managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers)
-for current limitations. Cancel and wait for active transfers before editing policy.
+for current limitations. Turning transfers off blocks new transfers and requests
+cancellation of in-flight transfers; a file already published is not undone. Wait
+for active transfers on that target before enabling or changing a whitelist.

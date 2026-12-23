@@ -46,9 +46,18 @@ struct Store {
     transfer_grants: BTreeMap<String, Vec<FileGrant>>,
     #[serde(default)]
     transfer_policies: BTreeMap<String, TransferPolicy>,
+    #[serde(default)]
+    transfer_policy_revisions: BTreeMap<String, String>,
 }
 
 impl Store {
+    fn bump_transfer_revision(&mut self, id: &str) -> String {
+        let revision = uuid::Uuid::new_v4().to_string();
+        self.transfer_policy_revisions
+            .insert(id.into(), revision.clone());
+        revision
+    }
+
     fn transfer_policy(&self, target: &Target) -> TransferPolicy {
         self.transfer_policies
             .get(&target.id)
@@ -70,7 +79,7 @@ pub struct SshHost {
     store: Mutex<Store>,
     slots: Arc<tokio::sync::Semaphore>,
     ssh_program: PathBuf,
-    transfers: Mutex<BTreeMap<String, tokio_util::sync::CancellationToken>>,
+    transfers: Mutex<BTreeMap<String, (String, tokio_util::sync::CancellationToken)>>,
 }
 
 impl SshHost {
@@ -87,9 +96,13 @@ impl SshHost {
         };
         // Freeze the old coupled grants at upgrade: a later terminal toggle
         // cannot resurrect disabled grants or erase migrated exact grants.
-        for target in store.targets.values() {
-            let policy = store.transfer_policy(target);
-            store.transfer_policies.insert(target.id.clone(), policy);
+        let ids: Vec<_> = store.targets.keys().cloned().collect();
+        for id in ids {
+            let policy = store.transfer_policy(&store.targets[&id]);
+            let migrated = store.transfer_policies.insert(id.clone(), policy).is_none();
+            if migrated || !store.transfer_policy_revisions.contains_key(&id) {
+                store.bump_transfer_revision(&id);
+            }
         }
         store.transfer_grants.clear();
         let host = Arc::new(Self {
@@ -206,7 +219,15 @@ impl SshHost {
         let mut store = self.store.lock().await;
         let mut next = store.clone();
         let result = mutate(&mut next)?;
-        self.persist(&next).await?;
+        if let Err(error) = self.persist(&next).await {
+            // A directory sync can fail after rename. Never continue authorizing
+            // against an older in-memory revision in that case.
+            *store = match tokio::fs::read(self.root.join("connections.json")).await {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                Err(_) => Store::default(),
+            };
+            return Err(error);
+        }
         *store = next;
         Ok(result)
     }
@@ -226,6 +247,8 @@ impl SshHost {
                 let mut summary = target.summary();
                 summary["transfer_grants"] = serde_json::json!(Vec::<FileGrant>::new());
                 summary["transfer_policy"] = serde_json::json!(store.transfer_policy(target));
+                summary["transfer_policy_revision"] =
+                    serde_json::json!(store.transfer_policy_revisions[&target.id]);
                 summary
             })
             .collect();
@@ -251,6 +274,8 @@ impl SshHost {
                 .insert(target.id.clone(), TransferPolicy::Off);
             let mut summary = target.summary();
             summary["transfer_policy"] = serde_json::json!(TransferPolicy::Off);
+            summary["transfer_policy_revision"] =
+                serde_json::json!(store.bump_transfer_revision(&target.id));
             Ok(summary)
         })
         .await
@@ -277,7 +302,7 @@ impl SshHost {
 
     async fn remove(&self, owner: &str, id: &str) -> Result<()> {
         let active = self.transfers.lock().await;
-        if !active.is_empty() {
+        if active.values().any(|(target_id, _)| target_id == id) {
             bail!("wait for active transfers before removing a target");
         }
         self.access(owner, id, false).await?;
@@ -285,6 +310,7 @@ impl SshHost {
             store.targets.remove(id);
             store.transfer_grants.remove(id);
             store.transfer_policies.remove(id);
+            store.transfer_policy_revisions.remove(id);
             Ok(())
         })
         .await
