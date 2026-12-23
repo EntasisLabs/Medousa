@@ -26,13 +26,21 @@ try:
     if parts[0] != '' or any(p in ('', '.', '..') for p in parts[1:]):
         raise ValueError('path')
     size = request['size_bytes']
-    if not isinstance(size, int) or not 0 <= size <= 512 * 1024 * 1024:
+    if size is not None and (not isinstance(size, int) or not 0 <= size <= 512 * 1024 * 1024):
         raise ValueError('size')
     parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     for part in parts[1:-1]:
+        if request['restricted']:
+            info = os.fstat(parent)
+            if sys.platform != 'linux' or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError('unstable restricted ancestor')
         next_parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         os.close(parent)
         parent = next_parent
+    if request['restricted']:
+        info = os.fstat(parent)
+        if sys.platform != 'linux' or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+            raise ValueError('untrusted restricted parent')
     leaf = parts[-1]
 
     def copy_verified(src, dst):
@@ -71,11 +79,26 @@ try:
         fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, 'rb') as input_file, tempfile.TemporaryFile() as snapshot:
             info = os.fstat(input_file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError('source')
-            copy_verified(input_file, snapshot)
+            digest = hashlib.sha256()
+            actual_size = 0
+            while True:
+                data = input_file.read(65536)
+                if not data:
+                    break
+                actual_size += len(data)
+                if actual_size > 512 * 1024 * 1024:
+                    raise ValueError('size')
+                digest.update(data)
+                snapshot.write(data)
+            actual_hash = digest.hexdigest()
+            if size is not None and (size != actual_size or request['sha256'] != actual_hash):
+                raise ValueError('content mismatch')
             snapshot.seek(0)
             sink.write(b'OK\n')
+            sink.write(actual_size.to_bytes(8, 'big'))
+            sink.write(actual_hash.encode('ascii'))
             while True:
                 data = snapshot.read(65536)
                 if not data:

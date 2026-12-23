@@ -64,7 +64,7 @@ paths in a hosted SSH terminal do not open workshop-local files. SSH sessions do
 not provide the Code view, remote file browsing, or remote job recovery across
 an SSH disconnect.
 
-Turn off **Agent access** to block new agent operations and terminal input.
+Turn off **Agent access** to block new agent commands and terminal input. Managed file transfers have a separate permission.
 Commands already dispatched may finish, and an operator's open terminal remains
 usable. Removing the target prevents further connections; it does not undo
 remote work or revoke the server account's SSH key. Setup requires workshop
@@ -72,10 +72,18 @@ operator access. A paired phone can manage targets through its connected
 workshop with that access; opening a terminal view is desktop-only in this version.
 ## Managed file transfers
 
-After enabling agent access, an operator must separately approve the exact file
-transfer (direction, absolute paths on the workshop and SSH server, byte count,
-and SHA-256). This is currently an operator API/SDK operation, not a Settings
-control. See [managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers).
-Once approved, ask Medousa to transfer the file. The binary contents never enter
-chat, and existing destination files are never overwritten. The initial adapter
-requires Python 3 on the POSIX SSH server and existing destination directories.
+Managed file transfers are off by default, independently of terminal access.
+The per-server transfer policy can allow both upload and download, or restrict
+them to a whitelist of local and remote paths. An empty whitelist denies all
+transfers. Full access uses the existing workshop and SSH account permissions;
+it does not elevate privileges. Configure the policy with a compatible native
+client or the owner-only API/SDK. Older clients must not be used to edit it.
+
+Ask Medousa to upload or download a file by giving its source and destination.
+There is no need to supply the size or SHA-256 in full access or whitelist mode.
+The daemon verifies content automatically. Existing destination files are never
+overwritten. The adapter requires Python 3 on the POSIX SSH server and existing
+destination directories. New whitelist rules fail closed on unsupported platforms
+or mutable intermediate directories; see the
+[managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers)
+for current limitations. Cancel and wait for active transfers before editing policy.

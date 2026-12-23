@@ -709,11 +709,12 @@ fix/review data contracts; no execution grant is issued by registration. Query
 results expose distinct round pins/results and the active/final result. See
 [whole plans and fix/review](../engine/work-units.md#whole-provider-plans-and-bounded-native-fixreview).
 
-### Managed SSH file grants
+### Managed SSH file transfer policy
 
-The Rust SDK exposes `client.runtime().set_ssh_access(target_id, &request)`
-for operator-only target policy updates. Use `medousa_types::ssh_transfer::AccessInput`
-and `FileGrant`; transfer actions use the shared `TransferInput` and `TransferQuery`
+The Rust SDK exposes `client.runtime().set_ssh_transfer_policy(target_id, &request)`
+for operator-only updates using `medousa_types::ssh_transfer::TransferPolicy`.
+`set_ssh_access` is independent terminal access on policy-aware daemons.
+Transfer actions use the shared `TransferInput` and `TransferQuery`
 wire types through the native runtime tool surface. See
 [managed file transfers](../engine/agent-tools.md#managed-file-transfers) for the
 full authorization and receipt semantics.

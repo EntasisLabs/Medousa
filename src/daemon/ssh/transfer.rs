@@ -1,4 +1,4 @@
-//! Exact owner-approved file exchange. No byte payloads enter tool receipts.
+//! Owner-approved file exchange. No byte payloads enter tool receipts.
 use super::*;
 use crate::store_root::{StorePath, StoreRoot};
 
@@ -14,19 +14,28 @@ const CHUNK: usize = 64 * 1024;
 const HELPER: &str = include_str!("transfer_remote.py");
 
 pub use medousa_types::ssh_transfer::{Direction, FileGrant, TransferInput, TransferQuery};
+use medousa_types::ssh_transfer::{PathKind, PathRule, RuleDirection, TransferFile};
 
-fn validate_file(file: &FileGrant) -> Result<()> {
-    for path in [&file.local_path, &file.remote_path] {
-        // This initial adapter deliberately supports canonical POSIX paths only.
-        StorePath::parse(
-            path.strip_prefix('/')
-                .ok_or_else(|| anyhow::anyhow!("absolute path required"))?,
-        )?;
+fn validate_path(path: &str) -> Result<()> {
+    StorePath::parse(
+        path.strip_prefix('/')
+            .ok_or_else(|| anyhow::anyhow!("absolute path required"))?,
+    )?;
+    Ok(())
+}
+fn validate_request(file: &TransferFile) -> Result<()> {
+    validate_path(&file.local_path)?;
+    validate_path(&file.remote_path)?;
+    match (file.size_bytes, &file.sha256) {
+        (None, None) => Ok(()),
+        (Some(size), Some(hash)) => validate_metadata(size, hash),
+        _ => bail!("size_bytes and sha256 must be supplied together"),
     }
-    if file.size_bytes > LIMIT
-        || file.sha256.len() != 64
-        || !file
-            .sha256
+}
+fn validate_metadata(size: u64, hash: &str) -> Result<()> {
+    if size > LIMIT
+        || hash.len() != 64
+        || !hash
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
@@ -34,6 +43,71 @@ fn validate_file(file: &FileGrant) -> Result<()> {
     }
     Ok(())
 }
+fn matches_path(rule: &PathRule, path: &str) -> bool {
+    match rule.kind {
+        PathKind::Exact => rule.path == path,
+        PathKind::Directory => {
+            rule.path == "/"
+                || path
+                    .strip_prefix(&rule.path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+fn allowed(policy: &TransferPolicy, file: &TransferFile) -> bool {
+    match policy {
+        TransferPolicy::Off => false,
+        TransferPolicy::Full => true,
+        TransferPolicy::Restricted {
+            rules,
+            legacy_grants,
+        } => {
+            legacy_grants
+                .iter()
+                .any(|g| TransferFile::from(g.clone()) == *file)
+                || rules.iter().any(|rule| {
+                    ({
+                        matches!(rule.direction, RuleDirection::Both)
+                            || matches!(
+                                (rule.direction, file.direction),
+                                (RuleDirection::Upload, Direction::Upload)
+                                    | (RuleDirection::Download, Direction::Download)
+                            )
+                    }) && matches_path(&rule.local, &file.local_path)
+                        && matches_path(&rule.remote, &file.remote_path)
+                })
+        }
+    }
+}
+fn validate_policy(policy: &TransferPolicy) -> Result<()> {
+    if let TransferPolicy::Restricted {
+        rules,
+        legacy_grants,
+    } = policy
+    {
+        if rules.len() + legacy_grants.len() > 64 {
+            bail!("too many transfer rules");
+        }
+        for grant in legacy_grants {
+            validate_file(grant)?;
+        }
+        for rule in rules {
+            for path in [&rule.local, &rule.remote] {
+                if path.kind != PathKind::Directory || path.path != "/" {
+                    validate_path(&path.path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_file(file: &FileGrant) -> Result<()> {
+    validate_path(&file.local_path)?;
+    validate_path(&file.remote_path)?;
+    validate_metadata(file.size_bytes, &file.sha256)
+}
+
 fn descriptor(file: &FileGrant) -> BlobDescriptor {
     BlobDescriptor {
         digest: ContentDigest {
@@ -51,6 +125,8 @@ pub(super) struct Receipt {
     transfer_id: String,
     owner: String,
     input: TransferInput,
+    #[serde(default)]
+    verified: Option<FileGrant>,
     status: String,
     bytes_transferred: u64,
     error: Option<String>,
@@ -59,7 +135,7 @@ impl Receipt {
     fn summary(&self) -> serde_json::Value {
         serde_json::json!({"transfer_id": self.transfer_id, "target_id": self.input.target_id,
             "file": self.input.file, "status": self.status, "bytes_transferred": self.bytes_transferred,
-            "verified_content": (self.status == "succeeded").then(|| descriptor(&self.input.file)),
+            "verified_content": (self.status == "succeeded").then(|| self.verified.clone().or_else(|| expected(&self.input.file)).map(|f| descriptor(&f))).flatten(),
             "error": self.error})
     }
     fn active(&self) -> bool {
@@ -96,22 +172,45 @@ impl SshHost {
         }
         Ok(())
     }
-    async fn authorize_transfer(&self, owner: &str, input: &TransferInput) -> Result<Target> {
+    pub(super) async fn authorize_transfer(
+        &self,
+        owner: &str,
+        input: &TransferInput,
+    ) -> Result<(Target, TransferPolicy)> {
         let store = self.store.lock().await;
         let target = store
             .targets
             .get(&input.target_id)
-            .filter(|t| t.owner == owner && t.config.agent_access)
+            .filter(|t| t.owner == owner)
             .ok_or_else(|| anyhow::anyhow!("SSH target not granted"))?;
-        if !store
-            .transfer_grants
-            .get(&target.id)
-            .is_some_and(|grants| grants.contains(&input.file))
-        {
-            bail!("exact file transfer grant required from operator");
+        let policy = store.transfer_policy(target);
+        if !allowed(&policy, &input.file) {
+            bail!("SSH transfer policy denies this file");
         }
-        Ok(target.clone())
+        Ok((target.clone(), policy))
     }
+    pub(super) async fn set_transfer_policy(
+        &self,
+        owner: &str,
+        id: &str,
+        policy: TransferPolicy,
+    ) -> Result<()> {
+        validate_policy(&policy)?;
+        let active = self.transfers.lock().await;
+        if !active.is_empty() {
+            bail!("wait for active transfers before modifying policy");
+        }
+        self.change(|store| {
+            if !store.targets.get(id).is_some_and(|t| t.owner == owner) {
+                bail!("SSH target not found for this owner");
+            }
+            store.transfer_grants.remove(id);
+            store.transfer_policies.insert(id.into(), policy);
+            Ok(())
+        })
+        .await
+    }
+
     pub(super) async fn set_transfer_grants(
         &self,
         owner: &str,
@@ -119,13 +218,10 @@ impl SshHost {
         enabled: bool,
         grants: Option<Vec<FileGrant>>,
     ) -> Result<()> {
-        if let Some(grants) = &grants {
-            if grants.len() > 64 {
-                bail!("too many file grants");
-            }
-            for grant in grants {
-                validate_file(grant)?;
-            }
+        // Old clients cannot change or reset transfer policy, even with an
+        // empty grant array. A plain terminal toggle remains independent.
+        if grants.is_some() {
+            bail!("use transfer-policy endpoint to change file transfer policy");
         }
         self.change(|store| {
             let target = store
@@ -134,12 +230,6 @@ impl SshHost {
                 .filter(|t| t.owner == owner)
                 .ok_or_else(|| anyhow::anyhow!("SSH target not found for this owner"))?;
             target.config.agent_access = enabled;
-            if let Some(grants) = grants {
-                store.transfer_grants.insert(id.into(), grants);
-            }
-            if !enabled {
-                store.transfer_grants.remove(id);
-            }
             Ok(())
         })
         .await
@@ -165,7 +255,7 @@ impl SshHost {
         owner: &str,
         input: TransferInput,
     ) -> Result<serde_json::Value> {
-        validate_file(&input.file)?;
+        validate_request(&input.file)?;
         if input.request_key.trim().is_empty() || input.request_key.len() > 128 {
             bail!("invalid request_key");
         }
@@ -190,6 +280,7 @@ impl SshHost {
             transfer_id: id.clone(),
             owner: owner.into(),
             input,
+            verified: None,
             status: "starting".into(),
             bytes_transferred: 0,
             error: None,
@@ -232,8 +323,13 @@ impl SshHost {
         receipt: &mut Receipt,
         token: &CancellationToken,
     ) -> Result<()> {
-        let file = receipt.input.file.clone();
-        let path = Path::new(&file.local_path);
+        let request = receipt.input.file.clone();
+        let (_, policy) = self
+            .authorize_transfer(&receipt.owner, &receipt.input)
+            .await?;
+        let restricted = matches!(&policy, TransferPolicy::Restricted { legacy_grants, .. } if !legacy_grants.iter().any(|g| TransferFile::from(g.clone()) == request));
+        let mut file = expected(&request);
+        let path = Path::new(&request.local_path);
         let parent_path = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("missing local parent"))?
@@ -243,12 +339,16 @@ impl SshHost {
                 .and_then(|v| v.to_str())
                 .ok_or_else(|| anyhow::anyhow!("missing local leaf"))?,
         )?;
-        let upload = file.direction == Direction::Upload;
+        let upload = request.direction == Direction::Upload;
         let local = self
             .execution
             .run(ExecutionClass::StoreIo, CHUNK, move || {
                 Ok((|| -> Result<_> {
-                    let root = StoreRoot::open_nofollow(&parent_path)?;
+                    let root = if restricted {
+                        StoreRoot::open_stable_transfer_parent(&parent_path)?
+                    } else {
+                        StoreRoot::open_nofollow(&parent_path)?
+                    };
                     let source = if upload {
                         let source = root.open_regular_read_file(&leaf)?;
                         #[cfg(unix)]
@@ -278,23 +378,31 @@ impl SshHost {
         let mut snapshot = tokio::fs::File::from_std(snapshot);
         if let Some(source) = source {
             let mut source = tokio::fs::File::from_std(source);
-            let result = tokio::select! { _ = token.cancelled() => Err(anyhow::anyhow!("cancelled")), r = copy_verified(&mut source, &mut snapshot, &file, |_| async { Ok(()) }) => r };
-            if result.is_err() {
-                receipt.status = if token.is_cancelled() {
-                    "cancelled"
-                } else {
-                    "failed"
+            let result = tokio::select! { _ = token.cancelled() => Err(anyhow::anyhow!("cancelled")), r = snapshot_content(&mut source, &mut snapshot, &request) => r };
+            match result {
+                Ok(actual) => file = Some(actual),
+                Err(_) => {
+                    receipt.status = if token.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    }
+                    .into();
+                    receipt.error = Some(
+                        "local snapshot did not match expected content or exceeded limit".into(),
+                    );
+                    return Ok(());
                 }
-                .into();
-                receipt.error = Some("local snapshot did not match granted content".into());
-                return Ok(());
             }
             snapshot.rewind().await?;
         }
-        // Recheck the exact grant immediately before starting network effects.
-        let target = self
+        // Recheck policy immediately before starting network effects.
+        let (target, current_policy) = self
             .authorize_transfer(&receipt.owner, &receipt.input)
             .await?;
+        if current_policy != policy {
+            bail!("transfer policy changed");
+        }
         if token.is_cancelled() {
             receipt.status = "cancelled".into();
             return Ok(());
@@ -311,7 +419,7 @@ impl SshHost {
         receipt.status = "running".into();
         self.write_transfer(receipt).await?;
         let header = serde_json::to_vec(
-            &serde_json::json!({"direction": file.direction, "path": file.remote_path, "size_bytes": file.size_bytes, "sha256": file.sha256}),
+            &serde_json::json!({"direction": request.direction, "path": request.remote_path, "size_bytes": file.as_ref().map(|f| f.size_bytes), "sha256": file.as_ref().map(|f| &f.sha256), "restricted": restricted}),
         )?;
         let result = tokio::select! {
             _ = token.cancelled() => Err(anyhow::anyhow!("cancel requested; remote publication may have occurred")),
@@ -319,7 +427,7 @@ impl SshHost {
                 input.write_all(&header).await?;
                 input.write_all(b"\n").await?;
                 if upload {
-                    stream_progress(self, receipt, &mut snapshot, &mut input, &file).await?;
+                    stream_progress(self, receipt, &mut snapshot, &mut input, file.as_ref().expect("upload metadata")).await?;
                 }
                 input.shutdown().await?;
                 drop(input);
@@ -335,7 +443,15 @@ impl SshHost {
                     bail!("invalid rejection acknowledgement");
                 }
                 if &ack != b"OK\n" { bail!("invalid acknowledgement"); }
-                if !upload { stream_progress(self, receipt, &mut output, &mut snapshot, &file).await?; }
+                if !upload {
+                    let mut size = [0; 8];
+                    let mut hash = [0; 64];
+                    output.read_exact(&mut size).await?;
+                    output.read_exact(&mut hash).await?;
+                    let actual = content(&request, u64::from_be_bytes(size), String::from_utf8(hash.to_vec())?)?;
+                    stream_progress(self, receipt, &mut output, &mut snapshot, &actual).await?;
+                    file = Some(actual);
+                }
                 let mut trailing = [0];
                 if output.read(&mut trailing).await? != 0 || !child.wait().await?.success() { bail!("remote transfer did not finish cleanly"); }
                 Ok::<_, anyhow::Error>(())
@@ -353,8 +469,12 @@ impl SshHost {
                 receipt.status = "cancelled".into();
                 return Ok(());
             }
-            self.authorize_transfer(&receipt.owner, &receipt.input)
+            let (_, current_policy) = self
+                .authorize_transfer(&receipt.owner, &receipt.input)
                 .await?;
+            if current_policy != policy {
+                bail!("transfer policy changed");
+            }
             snapshot.rewind().await?;
             let mut snapshot = snapshot.into_std().await;
             // Once publication starts, cancellation is best-effort; await the exact result.
@@ -367,6 +487,7 @@ impl SshHost {
                 })
                 .await??;
         }
+        receipt.verified = file;
         receipt.status = "succeeded".into();
         Ok(())
     }
@@ -441,4 +562,51 @@ async fn stream_progress(
     .await?;
     receipt.bytes_transferred = progress;
     Ok(())
+}
+
+fn expected(request: &TransferFile) -> Option<FileGrant> {
+    Some(FileGrant {
+        direction: request.direction,
+        local_path: request.local_path.clone(),
+        remote_path: request.remote_path.clone(),
+        size_bytes: request.size_bytes?,
+        sha256: request.sha256.clone()?,
+    })
+}
+fn content(request: &TransferFile, size_bytes: u64, sha256: String) -> Result<FileGrant> {
+    validate_metadata(size_bytes, &sha256)?;
+    let actual = FileGrant {
+        direction: request.direction,
+        local_path: request.local_path.clone(),
+        remote_path: request.remote_path.clone(),
+        size_bytes,
+        sha256,
+    };
+    if expected(request).is_some_and(|expected| expected != actual) {
+        bail!("content does not match expected metadata");
+    }
+    Ok(actual)
+}
+async fn snapshot_content(
+    source: &mut (impl AsyncRead + Unpin),
+    destination: &mut (impl AsyncWrite + Unpin),
+    request: &TransferFile,
+) -> Result<FileGrant> {
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        let count = source.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        if size > LIMIT {
+            bail!("transfer exceeds limit");
+        }
+        hash.update(&buffer[..count]);
+        destination.write_all(&buffer[..count]).await?;
+    }
+    destination.flush().await?;
+    content(request, size, format!("{:x}", hash.finalize()))
 }

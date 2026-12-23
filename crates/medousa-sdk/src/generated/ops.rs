@@ -3390,6 +3390,13 @@ pub const SSH_TARGETS_BY_ID_DELETE: Operation = Operation {
     streaming: false,
 };
 
+pub const SSH_TARGETS_BY_ID_TRANSFER_POLICY_POST: Operation = Operation {
+    id: "ssh.targets.by_id.transfer_policy.post",
+    method: "POST",
+    path: "/v1/ssh/targets/{id}/transfer-policy",
+    streaming: false,
+};
+
 pub const SSH_TARGETS_GET: Operation = Operation {
     id: "ssh.targets.get",
     method: "GET",
@@ -4420,6 +4427,7 @@ pub static ALL: &[Operation] = &[
     SSH_INSPECT_POST,
     SSH_TARGETS_BY_ID_ACCESS_POST,
     SSH_TARGETS_BY_ID_DELETE,
+    SSH_TARGETS_BY_ID_TRANSFER_POLICY_POST,
     SSH_TARGETS_GET,
     SSH_TARGETS_POST,
     SSH_TERMINAL_POST,

@@ -46942,6 +46942,66 @@
         }
       }
     },
+    "/v1/ssh/targets/{id}/transfer-policy": {
+      "post": {
+        "operationId": "ssh.targets.by_id.transfer_policy.post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "SSH_TARGETS_BY_ID_TRANSFER_POLICY_POSTResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "ssh.targets.by_id.transfer_policy.post"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "ssh.targets.by_id.transfer_policy.post"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "ssh.targets.by_id.transfer_policy.post"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 65536,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "admin.runtime"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "administration",
+          "trust_group": "administration"
+        }
+      }
+    },
     "/v1/ssh/terminal": {
       "post": {
         "operationId": "ssh.terminal.post",

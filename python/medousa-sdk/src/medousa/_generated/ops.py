@@ -495,6 +495,7 @@ OPERATIONS: dict[str, Operation] = {
     "ssh.inspect.post": Operation("ssh.inspect.post", "POST", "/v1/ssh/inspect", False),
     "ssh.targets.by_id.access.post": Operation("ssh.targets.by_id.access.post", "POST", "/v1/ssh/targets/{id}/access", False),
     "ssh.targets.by_id.delete": Operation("ssh.targets.by_id.delete", "DELETE", "/v1/ssh/targets/{id}", False),
+    "ssh.targets.by_id.transfer_policy.post": Operation("ssh.targets.by_id.transfer_policy.post", "POST", "/v1/ssh/targets/{id}/transfer-policy", False),
     "ssh.targets.get": Operation("ssh.targets.get", "GET", "/v1/ssh/targets", False),
     "ssh.targets.post": Operation("ssh.targets.post", "POST", "/v1/ssh/targets", False),
     "ssh.terminal.post": Operation("ssh.terminal.post", "POST", "/v1/ssh/terminal", False),

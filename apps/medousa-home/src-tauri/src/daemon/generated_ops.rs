@@ -970,6 +970,8 @@ pub enum DaemonOperation {
     SshTargetsByIdAccessPost,
     #[serde(rename = "ssh.targets.by_id.delete")]
     SshTargetsByIdDelete,
+    #[serde(rename = "ssh.targets.by_id.transfer_policy.post")]
+    SshTargetsByIdTransferPolicyPost,
     #[serde(rename = "ssh.targets.get")]
     SshTargetsGet,
     #[serde(rename = "ssh.targets.post")]
@@ -1614,6 +1616,7 @@ impl DaemonOperation {
             Self::SshInspectPost => "ssh.inspect.post",
             Self::SshTargetsByIdAccessPost => "ssh.targets.by_id.access.post",
             Self::SshTargetsByIdDelete => "ssh.targets.by_id.delete",
+            Self::SshTargetsByIdTransferPolicyPost => "ssh.targets.by_id.transfer_policy.post",
             Self::SshTargetsGet => "ssh.targets.get",
             Self::SshTargetsPost => "ssh.targets.post",
             Self::SshTerminalPost => "ssh.terminal.post",

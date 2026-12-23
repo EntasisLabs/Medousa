@@ -8,6 +8,7 @@ pub use transfer::{FileGrant, TransferInput, TransferQuery};
 #[cfg(test)]
 mod tests;
 pub use http::surface;
+pub use medousa_types::ssh_transfer::TransferPolicy;
 pub use model::{ExecutionQuery, RunInput, TargetsQuery, TerminalInput, TerminalWriteInput};
 
 use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal};
@@ -43,6 +44,23 @@ struct Store {
     targets: BTreeMap<String, Target>,
     #[serde(default)]
     transfer_grants: BTreeMap<String, Vec<FileGrant>>,
+    #[serde(default)]
+    transfer_policies: BTreeMap<String, TransferPolicy>,
+}
+
+impl Store {
+    fn transfer_policy(&self, target: &Target) -> TransferPolicy {
+        self.transfer_policies
+            .get(&target.id)
+            .cloned()
+            .unwrap_or_else(|| match self.transfer_grants.get(&target.id) {
+                Some(grants) if target.config.agent_access => TransferPolicy::Restricted {
+                    rules: vec![],
+                    legacy_grants: grants.clone(),
+                },
+                _ => TransferPolicy::Off,
+            })
+    }
 }
 
 pub struct SshHost {
@@ -62,11 +80,18 @@ impl SshHost {
         shell: Arc<super::shell_session_host::ShellSessionHost>,
     ) -> Result<Arc<Self>> {
         let path = root.join("connections.json");
-        let store: Store = match tokio::fs::read(&path).await {
+        let mut store: Store = match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
             Err(e) => return Err(e.into()),
         };
+        // Freeze the old coupled grants at upgrade: a later terminal toggle
+        // cannot resurrect disabled grants or erase migrated exact grants.
+        for target in store.targets.values() {
+            let policy = store.transfer_policy(target);
+            store.transfer_policies.insert(target.id.clone(), policy);
+        }
+        store.transfer_grants.clear();
         let host = Arc::new(Self {
             root,
             shell,
@@ -191,16 +216,16 @@ impl SshHost {
         let targets: Vec<_> = store
             .targets
             .values()
-            .filter(|t| t.owner == owner && (!agents_only || t.config.agent_access))
+            .filter(|t| {
+                t.owner == owner
+                    && (!agents_only
+                        || t.config.agent_access
+                        || store.transfer_policy(t) != TransferPolicy::Off)
+            })
             .map(|target| {
                 let mut summary = target.summary();
-                summary["transfer_grants"] = serde_json::json!(
-                    store
-                        .transfer_grants
-                        .get(&target.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                );
+                summary["transfer_grants"] = serde_json::json!(Vec::<FileGrant>::new());
+                summary["transfer_policy"] = serde_json::json!(store.transfer_policy(target));
                 summary
             })
             .collect();
@@ -221,7 +246,12 @@ impl SshHost {
                 bail!("SSH target capacity reached; remove an unused connection");
             }
             store.targets.insert(target.id.clone(), target.clone());
-            Ok(target.summary())
+            store
+                .transfer_policies
+                .insert(target.id.clone(), TransferPolicy::Off);
+            let mut summary = target.summary();
+            summary["transfer_policy"] = serde_json::json!(TransferPolicy::Off);
+            Ok(summary)
         })
         .await
     }
@@ -246,10 +276,15 @@ impl SshHost {
     }
 
     async fn remove(&self, owner: &str, id: &str) -> Result<()> {
+        let active = self.transfers.lock().await;
+        if !active.is_empty() {
+            bail!("wait for active transfers before removing a target");
+        }
         self.access(owner, id, false).await?;
         self.change(|store| {
             store.targets.remove(id);
             store.transfer_grants.remove(id);
+            store.transfer_policies.remove(id);
             Ok(())
         })
         .await

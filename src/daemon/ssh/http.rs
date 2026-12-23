@@ -23,6 +23,10 @@ pub fn surface() -> DeclaredRouter {
             post(access),
         )
         .route(
+            policy(Method::POST, "/v1/ssh/targets/{id}/transfer-policy"),
+            post(transfer_policy),
+        )
+        .route(
             policy(Method::DELETE, "/v1/ssh/targets/{id}"),
             delete(remove),
         )
@@ -169,4 +173,17 @@ async fn test_connection(
         .map_err(error)?
         .map_err(error)?;
     Ok(Json(result))
+}
+
+async fn transfer_policy(
+    Extension(p): Extension<RequestPrincipal>,
+    Path(id): Path<String>,
+    Json(input): Json<TransferPolicy>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    local_host()
+        .map_err(error)?
+        .set_transfer_policy(&request_owner(&p)?, &id, input)
+        .await
+        .map_err(error)?;
+    Ok(Json(serde_json::json!({"ok": true})))
 }

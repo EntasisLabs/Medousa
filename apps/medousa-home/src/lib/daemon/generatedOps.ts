@@ -492,6 +492,7 @@ export const OPERATIONS = {
   "ssh.inspect.post": { id: "ssh.inspect.post", method: "POST", path: "/v1/ssh/inspect", streaming: false },
   "ssh.targets.by_id.access.post": { id: "ssh.targets.by_id.access.post", method: "POST", path: "/v1/ssh/targets/{id}/access", streaming: false },
   "ssh.targets.by_id.delete": { id: "ssh.targets.by_id.delete", method: "DELETE", path: "/v1/ssh/targets/{id}", streaming: false },
+  "ssh.targets.by_id.transfer_policy.post": { id: "ssh.targets.by_id.transfer_policy.post", method: "POST", path: "/v1/ssh/targets/{id}/transfer-policy", streaming: false },
   "ssh.targets.get": { id: "ssh.targets.get", method: "GET", path: "/v1/ssh/targets", streaming: false },
   "ssh.targets.post": { id: "ssh.targets.post", method: "POST", path: "/v1/ssh/targets", streaming: false },
   "ssh.terminal.post": { id: "ssh.terminal.post", method: "POST", path: "/v1/ssh/terminal", streaming: false },

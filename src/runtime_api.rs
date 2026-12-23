@@ -601,7 +601,7 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::TargetsQuery>(
                 QUERY_ID,
                 "ssh.targets",
-                "Discover saved SSH targets explicitly enabled for your owner. Setup and grants live in Connection settings; models cannot add hosts or widen access",
+                "Discover saved SSH targets with terminal agent_access or independent transfer_policy enabled for your owner. Setup and grants live in Connection settings; models cannot add hosts or widen access",
             ),
             typed_action_schema::<crate::daemon::ssh::ExecutionQuery>(
                 QUERY_ID,
@@ -616,7 +616,7 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::TransferInput>(
                 MUTATE_ID,
                 "ssh.transfer",
-                "Start a binary upload or download using an exact operator-approved file grant from ssh.targets; reuse request_key and poll ssh.transfer_status. No file contents are returned",
+                "Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferQuery>(
                 MUTATE_ID,
@@ -807,7 +807,7 @@ impl CognitionRuntimeQueryTool {
 
 #[medousa_tool(id = MUTATE_ID)]
 impl CognitionRuntimeMutateTool {
-    /// Mutate durable runtime work. SSH: discover granted targets with runtime query ssh.targets; use ssh.run then poll ssh.execution, reusing request_key on retries. ssh.transfer streams exact operator-granted files; poll ssh.transfer_status or request ssh.transfer_cancel. ssh.open_terminal/ssh.terminal_input provide interactive access. Do not replay changes with an unknown remote outcome. Native undertaking lifecycle: work.prepare_merge, work.repair_git_target (legacy full-OID recovery only; invalidates approvals without merging), work.approve_project, work.apply_project, work.request_project_changes, work.discard_project. First inspect exact sealed evidence with runtime query work.project_review and work.project_review_file. Use existing user intent; do not repeatedly ask for approval already given. Callbacks can continue the owner lifecycle, but delegated executors cannot approve or integrate work. work.create_project creates a user-authorized undertaking on this workshop and returns forge_work_id for peer_handoff or peer_propose without changing this chat or launching a coder. work.coordinate registers a bounded native executor/reviewer handoff without issuing grants. work.record saves session-independent intent; work.resolve refreshes exact native vault metadata; work.reconcile repairs vault identity metadata; work.resolve_project observes owned Forge projects, work, and pinned overlays; work.resolve_content observes artifacts, components, and feeds without executing work. job.enqueue and workflow.run execute through their native admission. Fetch fields with cognition_schema types=[...].
+    /// Mutate durable runtime work. SSH: discover granted targets with runtime query ssh.targets; use ssh.run then poll ssh.execution, reusing request_key on retries. ssh.transfer streams files within operator-granted transfer policy; poll ssh.transfer_status or request ssh.transfer_cancel. ssh.open_terminal/ssh.terminal_input provide interactive access. Do not replay changes with an unknown remote outcome. Native undertaking lifecycle: work.prepare_merge, work.repair_git_target (legacy full-OID recovery only; invalidates approvals without merging), work.approve_project, work.apply_project, work.request_project_changes, work.discard_project. First inspect exact sealed evidence with runtime query work.project_review and work.project_review_file. Use existing user intent; do not repeatedly ask for approval already given. Callbacks can continue the owner lifecycle, but delegated executors cannot approve or integrate work. work.create_project creates a user-authorized undertaking on this workshop and returns forge_work_id for peer_handoff or peer_propose without changing this chat or launching a coder. work.coordinate registers a bounded native executor/reviewer handoff without issuing grants. work.record saves session-independent intent; work.resolve refreshes exact native vault metadata; work.reconcile repairs vault identity metadata; work.resolve_project observes owned Forge projects, work, and pinned overlays; work.resolve_content observes artifacts, components, and feeds without executing work. job.enqueue and workflow.run execute through their native admission. Fetch fields with cognition_schema types=[...].
     async fn invoke_typed(
         &self,
         action: RuntimeMutateAction,

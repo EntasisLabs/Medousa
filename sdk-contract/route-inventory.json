@@ -7731,6 +7731,22 @@
       ],
       "feature_profile": "core",
       "method": "POST",
+      "operation_id": "ssh.targets.by_id.transfer_policy.post",
+      "path": "/v1/ssh/targets/{id}/transfer-policy",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 65536,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
       "operation_id": "ssh.terminal.post",
       "path": "/v1/ssh/terminal",
       "rate_limit_class": "administration",

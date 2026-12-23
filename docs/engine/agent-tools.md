@@ -184,33 +184,58 @@ stays on the workshop. Native setup routes under `/v1/ssh/` require
 
 ### Managed file transfers
 
-An execution grant alone does not authorize file transfers. An authenticated
-native operator with `admin.runtime` must update the owned target via
-`POST /v1/ssh/targets/{id}/access` (or Rust SDK `runtime().set_ssh_access`).
-Example request (replace all example metadata with independently verified values):
+Terminal access and managed file transfer are independent. An authenticated
+native operator with `admin.runtime` changes a single owned SSH target through
+`POST /v1/ssh/targets/{id}/transfer-policy`. The target's `transfer_policy` in
+`GET /v1/ssh/targets` and `ssh.targets` uses the same tagged object:
+
+- `{"mode":"off"}`: deny all managed transfers (default).
+- `{"mode":"full"}`: permit uploads and downloads within the daemon and remote
+  OS accounts' existing permissions, with the transport safety limits below.
+- `{"mode":"restricted","rules":[],"legacy_grants":[]}`: deny unless a complete
+  rule or exact legacy grant matches. Empty lists never mean full access.
+
+For example, a directional whitelist rule is:
 
 ```json
 {
-  "enabled": true,
-  "transfer_grants": [{
-    "direction": "upload",
-    "local_path": "/Users/operator/.cargo/registry/cache/index/archive.crate",
-    "remote_path": "/home/operator/.cargo/registry/cache/index/archive.crate",
-    "size_bytes": 123,
-    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  "mode": "restricted",
+  "rules": [{
+    "local": {"kind": "directory", "path": "/srv/local"},
+    "remote": {"kind": "exact", "path": "/srv/remote/archive.crate"},
+    "direction": "upload"
   }]
 }
 ```
 
-The array replaces the previous grants; omit it to preserve them, or send an
-empty array to revoke them. Disabling agent access clears the grants. Use `download`
-for the reverse direction. Grants are owner/target scoped, not per-session, and
-apply to new operations; already dispatched transfers may finish. Only grant
-specific files whose digest and length you trust. The API is native-only, not an
-agent tool. `ssh.targets` includes the exact granted metadata, not credentials.
+`kind` is `directory` (recursive descendants, not string prefixes) or `exact`;
+`direction` is `upload`, `download`, or `both`. Both paths must match the same
+rule. Policy replaces the entire previous policy, with at most 64 combined
+rules and legacy grants. The endpoint returns `{"ok":true}`. An unsupported
+older daemon has no endpoint or `transfer_policy` member: do not fall back or
+assume full. The old `/access` endpoint only toggles terminal access; any supplied
+legacy `transfer_grants` array is rejected. Existing effective exact grants are
+migrated as `legacy_grants` (original direction, paths, size, SHA-256); previously
+inactive grants remain off. No policy edits or target removal while transfers
+are active; cancel and wait first. The old listing field `transfer_grants` is
+empty to avoid advertising stale authority to older clients.
+
+**Restricted containment limitation:** new whitelist rules currently require Linux
+on both ends, with root-owned, non-group/world-writable ancestors of the final
+parent; the final parent must be owned by root or the executing account and not group/world-writable. Mutable intermediate directories and unsupported platforms fail closed.
+This protects against an unprivileged directory rename moving a held parent
+outside the approved path; it does not defend against a privileged OS administrator
+or an already-compromised SSH account. Typical deeply nested user-owned trees
+may therefore be unavailable under restricted mode. Migrated exact grants retain
+the previous no-symlink, exact-content semantics.
 
 Call `cognition_runtime_mutate` with `action: "ssh.transfer"`, `target_id`, a
-unique `request_key`, and `file` equal to one granted object above. Poll
+unique `request_key`, and `file` containing `direction`, `local_path`, and
+`remote_path`. In full or whitelist modes omit `size_bytes` and `sha256`, or
+supply both as optional integrity expectations. Legacy exact grants require both.
+An upload snapshots and hashes locally before transmission; a download snapshots
+and hashes remotely, sends bounded size/digest metadata, and the daemon independently
+checks the received bytes before publishing. Poll
 `cognition_runtime_query` with `action: "ssh.transfer_status"` and `transfer_id`.
 `ssh.transfer_cancel` takes the same ID. Reuse the same request key and arguments
 only to retrieve the existing receipt; conflicting requests fail. `unknown`
@@ -223,8 +248,8 @@ configuration with a fixed Python 3 helper sent over SSH (no model-authored
 command or path interpolation). It requires POSIX regular files, canonical ASCII
 absolute paths without symlinks, existing directories and a filesystem supporting
 atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
-64 KiB chunks, and has a 30-minute network timeout. Source snapshots ensure only
-approved content leaves the source. Destination publication is atomic and private;
+64 KiB chunks, and has a 30-minute network timeout. Source snapshots ensure the content checked by the source is the content
+verified at the destination. Destination publication is atomic and private;
 there is no overwrite or resume mode. Temporary files are cleaned on normal
 failure and handled interruption; hard process/host death may leave private
 staging files for operator inspection. This is not SCP, an OCI transport, or
