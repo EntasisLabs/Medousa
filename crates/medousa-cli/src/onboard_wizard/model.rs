@@ -49,6 +49,9 @@ impl BackendChoice {
         if trimmed.eq_ignore_ascii_case("surreal-mem") {
             return Self::SurrealMem;
         }
+        if trimmed.eq_ignore_ascii_case("surreal-kv") || trimmed.eq_ignore_ascii_case("surrealkv") {
+            return Self::SurrealKv { path: String::new() };
+        }
         if let Some(path) = trimmed.strip_prefix("surreal-kv:") {
             let p = path.trim().to_string();
             if !p.is_empty() {
@@ -68,6 +71,7 @@ impl BackendChoice {
         match self {
             Self::InMemory => "in-memory".to_string(),
             Self::SurrealMem => "surreal-mem".to_string(),
+            Self::SurrealKv { path } if path.is_empty() => "surreal-kv".to_string(),
             Self::SurrealKv { path } => format!("surreal-kv:{}", path),
             Self::SurrealWs { endpoint } => format!("surreal-ws:{}", endpoint),
         }

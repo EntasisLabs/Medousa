@@ -625,12 +625,11 @@ pub async fn build_daemon_runtime(
 }
 
 pub fn parse_backend(value: Option<&str>) -> RuntimeBackend {
-    let raw = value.unwrap_or("in-memory").trim();
-    if !raw.eq_ignore_ascii_case("surreal-mem")
-        && !raw.starts_with("surreal-kv")
-        && !raw.starts_with("surreal-ws:")
-    {
-        return RuntimeBackend::InMemory;
+    let raw = value.unwrap_or("surreal-kv").trim();
+    // The embedded database is opened locally. A saved remote connection's
+    // root credentials belong only to the remote server.
+    if !raw.starts_with("surreal-ws:") {
+        return parse_backend_for_diagnostics(value);
     }
     let surreal = surreal_config::resolve_surreal_connection_settings(
         &load_product_config(),
@@ -641,7 +640,12 @@ pub fn parse_backend(value: Option<&str>) -> RuntimeBackend {
 
 /// Parse backend shape for status/doctor without unlocking a stored password.
 pub fn parse_backend_for_diagnostics(value: Option<&str>) -> RuntimeBackend {
-    let raw = value.unwrap_or("in-memory").trim();
+    let raw = value.unwrap_or("surreal-kv").trim();
+    let raw = if raw.eq_ignore_ascii_case("surrealkv") {
+        "surreal-kv"
+    } else {
+        raw
+    };
     if !raw.eq_ignore_ascii_case("surreal-mem")
         && !raw.starts_with("surreal-kv")
         && !raw.starts_with("surreal-ws:")
@@ -671,10 +675,7 @@ fn parse_backend_with_settings(
 
     if raw.eq_ignore_ascii_case("surreal-kv") || raw.starts_with("surreal-kv:") {
         let path = parse_surreal_kv_path(raw);
-        return surreal_config::apply_surreal_auth_to_backend(
-            RuntimeBackend::surreal_kv(path, namespace, database),
-            surreal,
-        );
+        return RuntimeBackend::surreal_kv(path, namespace, database);
     }
 
     if raw.starts_with("surreal-ws:") {
@@ -760,6 +761,18 @@ mod genai_target_tests {
 mod surreal_kv_path_tests {
     use super::*;
     use stasis::prelude::RuntimeBackend;
+
+    #[test]
+    fn disk_default_and_legacy_spelling_use_local_storage() {
+        let _lock = crate::test_env::lock();
+        for choice in [None, Some("surrealkv"), Some("surreal-kv")] {
+            assert!(matches!(
+                parse_backend(choice),
+                RuntimeBackend::SurrealKv { auth: None, .. }
+            ));
+        }
+        assert!(matches!(parse_backend(Some("in-memory")), RuntimeBackend::InMemory));
+    }
 
     #[test]
     fn parse_surreal_kv_backend_gets_desktop_caps() {

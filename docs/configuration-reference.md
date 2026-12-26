@@ -131,7 +131,8 @@ external service credentials retain the existing private-file fallback.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `MEDOUSA_SURREALKV_PATH` | KV database file | under data dir |
+| `MEDOUSA_SURREALKV_PATH` | Local SurrealKV database directory | `runtime.surrealkv` under the workshop data directory |
+| `MEDOUSA_KEEP_FILE_STORES` | Set to `1` to keep existing file-backed chats, catalog, artifacts and integrations when switching the scheduler to local SurrealKV | unset |
 | `STASIS_SURREALKV_PATH` | Legacy alias | |
 | `MEDOUSA_SURREAL_ENDPOINT` | Remote Surreal endpoint | file backend default |
 | `STASIS_SURREAL_ENDPOINT` | Legacy alias | |

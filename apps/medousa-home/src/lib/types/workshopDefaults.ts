@@ -139,7 +139,7 @@ export function defaultWorkshopDefaults(): Required<
   >
 > {
   return {
-    backend: "surreal-mem",
+    backend: "surreal-kv",
     provider: "ollama",
     model: "qwen2.5:7b",
     toolCallMode: "auto",

@@ -32,6 +32,18 @@ of each run unless the schedule specifies its own model. Changing the main
 profile applies to the next unpinned run. A model selected for one chat only
 applies to that chat. Changing the model leaves scheduled tool permissions intact.
 
+### Keeping schedules across restarts
+
+New local workshops save schedules, delivery targets, and run history to disk
+by default. The workshop daemon runs schedules even when you close the app.
+The daemon must be running at the scheduled time.
+
+If your workshop uses `in-memory` or `surreal-mem`, keep the daemon running
+while you copy each full prompt, tool list, model override, timing, and delivery
+target. The list preview can truncate prompts. Verify the saved definitions
+before stopping the old daemon. Changing the storage setting alone cannot
+recover schedules from a stopped memory-only daemon.
+
 The **Scripts** and **Flows** links below the list keep the existing workbenches
 available. On mobile, Automations retains its Scripts, Flows, and Schedules
 sections; Agents is a separate destination.

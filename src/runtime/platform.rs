@@ -10,7 +10,6 @@ use crate::artifact_store;
 use crate::channel_session_store;
 use crate::client_tools::ClientRegistry;
 use crate::events::RuntimeEvent;
-use crate::openshell_sandbox_run;
 use crate::recurring_agent_turn;
 use crate::recurring_delivery;
 use crate::recurring_feed;
@@ -157,17 +156,29 @@ async fn build_platform_inner(
         .context("failed to ensure vault SurrealDB tables")?;
 
     eprintln!("medousa-daemon: initializing session and delivery stores…");
-    session_store::init_session_store_with_runtime(&composition)
+    // Existing file-backed workshops can move the scheduler to disk without
+    // hiding their transcripts, catalog, integrations or artifacts. These
+    // stores use their file adapters when initialized without a Surreal DB.
+    let file_stores;
+    let stores = if matches!(backend, RuntimeBackend::SurrealKv { .. })
+        && std::env::var("MEDOUSA_KEEP_FILE_STORES").as_deref() == Ok("1")
+    {
+        file_stores = stasis::prelude::RuntimeFactory::build(RuntimeBackend::InMemory).await?;
+        &file_stores
+    } else {
+        &composition
+    };
+    session_store::init_session_store_with_runtime(stores)
         .await
         .context("failed to initialize session store")?;
-    session_meta_store::init_session_meta_store_with_runtime(&composition).await;
-    verification_store::init_verification_store_with_runtime(&composition).await;
-    crate::session_catalog::init_session_catalog_with_runtime(&composition).await;
-    channel_session_store::init_channel_session_store_with_runtime(&composition).await;
-    artifact_store::init_artifact_store_with_runtime(&composition).await;
-    crate::component_store::init_component_store_with_runtime(&composition).await;
-    crate::integration_connection::init_integration_connection_from_runtime(&composition).await;
-    crate::component_runtime_store::init_component_runtime_with_runtime(&composition).await;
+    session_meta_store::init_session_meta_store_with_runtime(stores).await;
+    verification_store::init_verification_store_with_runtime(stores).await;
+    crate::session_catalog::init_session_catalog_with_runtime(stores).await;
+    channel_session_store::init_channel_session_store_with_runtime(stores).await;
+    artifact_store::init_artifact_store_with_runtime(stores).await;
+    crate::component_store::init_component_store_with_runtime(stores).await;
+    crate::integration_connection::init_integration_connection_from_runtime(stores).await;
+    crate::component_runtime_store::init_component_runtime_with_runtime(stores).await;
     turn_continuation::init_turn_continuation_store_with_runtime(&composition).await;
     recurring_delivery::init_recurring_delivery_store_with_runtime(&composition).await;
     recurring_feed::init_recurring_feed_store_with_runtime(&composition).await;
@@ -222,9 +233,7 @@ async fn build_platform_inner(
     )
     .await
     .context("failed to register recurring agent-turn job handler")?;
-    openshell_sandbox_run::register_openshell_sandbox_run_handler(agent.runtime.as_ref())
-        .await
-        .context("failed to register openshell sandbox run job handler")?;
+    // The Stasis composition already registers openshell.sandbox.run.
     crate::artifact_maintenance_job::register_artifact_maintenance_handler(agent.runtime.as_ref())
         .await
         .context("failed to register artifact maintenance job handler")?;

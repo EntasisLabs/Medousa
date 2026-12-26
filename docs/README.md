@@ -37,7 +37,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Reviews](guides/reviews.md) | Review Forge changes and PRs, and recover a legacy integration target without bypassing fresh review |
 | [Assistant terminal](guides/assistant-terminal.md) | Run assistant shell commands and understand local credential storage |
 | [Packages](guides/packages.md) | Optional computer, coding, model, channel, and [MCP server permissions](guides/packages.md#manage-mcp-tools) |
-| [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedules, specialists, and Activity |
+| [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedule persistence, scheduled model selection, specialists, and Activity |
 | [Phone pairing](guides/phone-pairing.md) | Name paired workshops, refresh stale connections, and add optional portals |
 | [RNDR iPhone live chat](guides/rndr-ios-live-chat.md) | Pair a test workshop over Iroh and qualify send and resume on cellular |
 | [RNDR iPhone fixture chat](guides/rndr-ios-fixture-chat.md) | Run the developer simulator demo and exercise chat recovery |

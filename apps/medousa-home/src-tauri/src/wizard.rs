@@ -361,7 +361,7 @@ pub async fn wizard_apply_screen1(
         .map(str::to_string);
 
     let mut dto = TuiDefaultsDto {
-        backend: Some("surreal-mem".to_string()),
+        backend: Some("surreal-kv".to_string()),
         provider: Some(provider.clone()),
         model: Some(model.clone()),
         base_url: base_url.clone(),

@@ -32,7 +32,7 @@ use medousa::local_daemon_auth;
 use medousa::user_profiles::UserProfileRegistry;
 use medousa::{
     PlatformBuildConfig, apply_daemon_env, build_daemon_platform, channel_delivery,
-    load_product_config, parse_backend, remove_surrealkv_lock,
+    load_product_config, parse_backend,
 };
 use tokio::sync::{RwLock, watch};
 
@@ -350,9 +350,7 @@ async fn start_daemon() -> Result<()> {
         Err(err) => tracing::warn!(error = %err, "could not raise RLIMIT_NOFILE"),
     }
 
-    let backend_name = find_arg_value(&args, "--backend")
-        .unwrap_or("in-memory")
-        .to_string();
+    let backend_name = daemon_backend(&args)?;
     // Load an optional `.env` overlay before any native env application so the
     // file can supply stasis/grapheme settings (timezone, module timeouts,
     // feature toggles) without overriding values the native config flow sets.
@@ -1405,7 +1403,6 @@ async fn start_daemon() -> Result<()> {
             tracing::error!(%error, "workspace persistence did not reach durable storage before shutdown");
         }
         tracing::info!("stopping");
-        remove_surrealkv_lock(&parse_backend(Some(&state.backend)));
     })
     .await
     .context("medousa-daemon server failed")?;
@@ -1415,8 +1412,71 @@ async fn start_daemon() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "medousa_daemon\n\nusage:\n  cargo run -p medousa --bin medousa_daemon -- [options]\n\ncore options:\n  --backend <backend>                       Runtime backend: in-memory|surreal-mem|surreal-kv:<path>\n  --provider <provider>                     Optional LLM provider override\n  --model <model>                           Optional LLM model override\n  --base-url <url>                          Optional provider base URL override\n  --bind <host:port>                        HTTP bind address (default: 127.0.0.1:7419)\n  --interval-ms <n>                         Scheduler tick interval ms (default: 1000)\n  --worker-id <id>                          Scheduler worker id (default: medousa-daemon)\n  --once                                    Run a single scheduler tick and exit\n\nheartbeat options:\n  --heartbeat-min-significance <0..1>       Notify threshold (default: 0.65)\n  --heartbeat-dead-letter-weight <f32>      Dead-letter contribution weight\n  --heartbeat-failed-weight <f32>           Failed-jobs contribution weight\n  --heartbeat-outbox-weight <f32>           Pending-outbox contribution weight\n  --heartbeat-activity-weight <f32>         Runtime activity contribution weight\n  --heartbeat-min-notify-interval-secs <n>  Min notify interval seconds (default: 0)\n  --heartbeat-quiet-start-hour-utc <0..23>  Quiet-hours start hour UTC\n  --heartbeat-quiet-end-hour-utc <0..23>    Quiet-hours end hour UTC\n  --heartbeat-webhook-url <url>             Optional outbound heartbeat webhook\n  --heartbeat-jsonl <path>                  Optional heartbeat JSONL sink path\n\ndashboard action auth options:\n  --dashboard-action-bearer-token <token>       Require bearer token on /action/* routes\n  --dashboard-action-required-role <role>       Require role claim on /action/* routes\n  --dashboard-action-role-claim-header <name>   Role header (default: x-stasis-role)\n\nfirst-run flow:\n  1) start daemon\n  2) run: cargo run -p medousa-cli --bin medousa_cli -- daemon-first-run --daemon-url http://127.0.0.1:7419\n  3) run report flow from the printed guidance\n"
+        "medousa_daemon\n\nusage:\n  cargo run -p medousa --bin medousa_daemon -- [options]\n\ncore options:\n  --backend <backend>                       Runtime backend: surreal-kv (default)|surreal-kv:<path>|surreal-ws:<endpoint>|in-memory|surreal-mem\n  --provider <provider>                     Optional LLM provider override\n  --model <model>                           Optional LLM model override\n  --base-url <url>                          Optional provider base URL override\n  --bind <host:port>                        HTTP bind address (default: 127.0.0.1:7419)\n  --interval-ms <n>                         Scheduler tick interval ms (default: 1000)\n  --worker-id <id>                          Scheduler worker id (default: medousa-daemon)\n  --once                                    Run a single scheduler tick and exit\n\nheartbeat options:\n  --heartbeat-min-significance <0..1>       Notify threshold (default: 0.65)\n  --heartbeat-dead-letter-weight <f32>      Dead-letter contribution weight\n  --heartbeat-failed-weight <f32>           Failed-jobs contribution weight\n  --heartbeat-outbox-weight <f32>           Pending-outbox contribution weight\n  --heartbeat-activity-weight <f32>         Runtime activity contribution weight\n  --heartbeat-min-notify-interval-secs <n>  Min notify interval seconds (default: 0)\n  --heartbeat-quiet-start-hour-utc <0..23>  Quiet-hours start hour UTC\n  --heartbeat-quiet-end-hour-utc <0..23>    Quiet-hours end hour UTC\n  --heartbeat-webhook-url <url>             Optional outbound heartbeat webhook\n  --heartbeat-jsonl <path>                  Optional heartbeat JSONL sink path\n\ndashboard action auth options:\n  --dashboard-action-bearer-token <token>       Require bearer token on /action/* routes\n  --dashboard-action-required-role <role>       Require role claim on /action/* routes\n  --dashboard-action-role-claim-header <name>   Role header (default: x-stasis-role)\n\nfirst-run flow:\n  1) start daemon\n  2) run: cargo run -p medousa-cli --bin medousa_cli -- daemon-first-run --daemon-url http://127.0.0.1:7419\n  3) run report flow from the printed guidance\n"
     );
+}
+
+/// Validate before startup so health never advertises an unrecognized backend
+/// while the scheduler is silently using memory.
+fn daemon_backend(args: &[String]) -> Result<String> {
+    let mut backend = None;
+    for (i, arg) in args.iter().enumerate() {
+        let value = if arg == "--backend" {
+            args.get(i + 1)
+                .context("--backend requires a value")?
+                .as_str()
+        } else if let Some(value) = arg.strip_prefix("--backend=") {
+            value
+        } else {
+            continue;
+        };
+        anyhow::ensure!(backend.is_none(), "specify --backend only once");
+        backend = Some(value.trim());
+    }
+    let raw = backend.unwrap_or("surreal-kv");
+    let (kind, arg) = raw
+        .split_once(':')
+        .map_or((raw, None), |(kind, value)| (kind, Some(value.trim())));
+    match (kind.to_ascii_lowercase().as_str(), arg) {
+        ("surreal-kv" | "surrealkv", None) => Ok("surreal-kv".into()),
+        ("surreal-kv" | "surrealkv", Some(path)) if !path.is_empty() => {
+            Ok(format!("surreal-kv:{path}"))
+        }
+        ("surreal-ws", Some(url)) if !url.is_empty() => Ok(format!("surreal-ws:{url}")),
+        ("in-memory" | "surreal-mem", None) => Ok(kind.to_ascii_lowercase()),
+        _ => anyhow::bail!(
+            "invalid --backend, expected surreal-kv[:path], surreal-ws:<endpoint>, in-memory or surreal-mem"
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn persistent_default_and_explicit_ephemeral_backends() {
+    assert_eq!(daemon_backend(&[]).unwrap(), "surreal-kv");
+    for (input, expected) in [
+        ("surrealkv", "surreal-kv"),
+        ("surrealkv:/Data/Jobs", "surreal-kv:/Data/Jobs"),
+        (
+            "surreal-ws:ws://localhost:8000",
+            "surreal-ws:ws://localhost:8000",
+        ),
+        ("in-memory", "in-memory"),
+        ("surreal-mem", "surreal-mem"),
+    ] {
+        assert_eq!(
+            daemon_backend(&["--backend".into(), input.into()]).unwrap(),
+            expected
+        );
+    }
+    for bad in [
+        "--backend",
+        "--backend=unknown",
+        "--backend=surreal-kv:",
+        "--backend=",
+    ] {
+        assert!(daemon_backend(&[bad.into()]).is_err());
+    }
 }
 
 fn find_arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {

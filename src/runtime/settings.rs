@@ -274,7 +274,7 @@ pub fn env_overrides_validation_errors(raw: &str) -> Vec<String> {
 }
 
 pub fn resolve_backend_name(value: Option<&str>) -> String {
-    let raw = value.unwrap_or("surreal-mem").trim();
+    let raw = value.unwrap_or("surreal-kv").trim();
     if raw.eq_ignore_ascii_case("in-memory") {
         return "in-memory".to_string();
     }
@@ -288,7 +288,7 @@ pub fn resolve_backend_name(value: Option<&str>) -> String {
         return raw.to_string();
     }
 
-    "surreal-mem".to_string()
+    "surreal-kv".to_string()
 }
 
 pub fn resolve_theme_id_name(value: Option<&str>) -> String {
@@ -421,7 +421,8 @@ mod tests {
             resolve_backend_name(Some("surreal-kv:/tmp/medousa/runtime.surrealkv")),
             "surreal-kv:/tmp/medousa/runtime.surrealkv"
         );
-        assert_eq!(resolve_backend_name(Some("unknown")), "surreal-mem");
+        assert_eq!(resolve_backend_name(None), "surreal-kv");
+        assert_eq!(resolve_backend_name(Some("unknown")), "surreal-kv");
     }
 
     #[test]

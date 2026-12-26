@@ -201,7 +201,7 @@ fn body_text(state: &WizardState) -> Text<'static> {
             lines.push(option_line(
                 matches!(state.backend_choice, BackendChoice::SurrealMem),
                 "surreal-mem",
-                "durable in-memory session store",
+                "in-memory store, cleared on restart",
             ));
             lines.push(option_line(
                 matches!(state.backend_choice, BackendChoice::SurrealKv { .. }),

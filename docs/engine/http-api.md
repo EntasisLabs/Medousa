@@ -324,6 +324,15 @@ turns and other session-owned mutations.
 
 ## Jobs & recurring
 
+The daemon defaults to `surreal-kv` in the workshop data directory
+(`runtime.surrealkv`). Check `backend` in `GET /v1/health`. The daemon
+normalizes the legacy spelling `surrealkv` and rejects unknown backend flags
+at startup. The explicit `in-memory` and `surreal-mem` modes lose jobs on exit.
+For upgrades from file-backed chat storage, set `MEDOUSA_KEEP_FILE_STORES=1`
+on each local SurrealKV launch to keep using existing chat, catalog, artifact
+and integration files alongside the persistent scheduler. This setting does
+not import jobs from a running daemon.
+
 | Method | Path | Types | SDK |
 |--------|------|-------|-----|
 | POST | `/v1/jobs/ask` | `EnqueueAskRequest` → `EnqueueResponse` | `jobs().enqueue_ask` |
