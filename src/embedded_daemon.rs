@@ -97,7 +97,6 @@ use medousa_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stasis::application::orchestration::prompt_pipeline::PromptExecutionPipeline;
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolLoopExecutionRequest,
 };
@@ -2360,7 +2359,6 @@ impl EmbeddedDaemon {
             return;
         }
 
-        let prompt_pipeline = PromptExecutionPipeline::new(self.chat_client.clone());
         let tool_registry: Arc<dyn ToolRegistry> = if agent_mode == AgentModeId::Instant {
             Arc::new(EmbeddedModeToolRegistry::instant(
                 self.tool_registry.clone(),
@@ -2372,7 +2370,7 @@ impl EmbeddedDaemon {
         } else {
             self.tool_registry.clone()
         };
-        let tool_loop = MedousaToolLoopPipeline::new(prompt_pipeline, tool_registry)
+        let tool_loop = MedousaToolLoopPipeline::new(self.chat_client.clone(), tool_registry)
             .with_window_policy(
                 crate::model_capability_registry::window::inference_window_policy(
                     context.route().provider(),

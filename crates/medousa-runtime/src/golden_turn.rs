@@ -35,9 +35,7 @@ use sha2::Digest as _;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use stasis::application::orchestration::prompt_pipeline::{
-    PromptExecutionContext, PromptExecutionPipeline,
-};
+use stasis::application::orchestration::prompt_pipeline::PromptExecutionContext;
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolLoopExecutionRequest,
 };
@@ -557,7 +555,7 @@ fn golden_execution_boundary() -> Arc<TurnExecutionBoundary> {
 #[test]
 fn tool_loop_future_stays_small_for_scoped_callers() {
     let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![text_response("done")]))),
+        Arc::new(ScriptedClient::new(vec![text_response("done")])),
         Arc::new(InMemoryToolRegistry::default()),
     );
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 3);
@@ -625,6 +623,23 @@ async fn run_golden(
     max_rounds: usize,
     stream: bool,
 ) -> GoldenOutcome {
+    run_profile(
+        user_prompt,
+        steps,
+        max_rounds,
+        stream,
+        crate::completion_fsm::TurnCompletionProfile::ForegroundPrincipal,
+    )
+    .await
+}
+
+async fn run_profile(
+    user_prompt: &str,
+    steps: Vec<ChatResponse>,
+    max_rounds: usize,
+    stream: bool,
+    profile: crate::completion_fsm::TurnCompletionProfile,
+) -> GoldenOutcome {
     let registry = InMemoryToolRegistry::default();
     registry.register_tool(DataProbeTool).unwrap();
     registry.register_tool(FailedProbeTool).unwrap();
@@ -633,11 +648,8 @@ async fn run_golden(
 
     let client = Arc::new(ScriptedClient::new(steps));
     let registry = Arc::new(registry);
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        registry.clone(),
-    )
-    .with_window_policy(golden_window_policy());
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), registry.clone())
+        .with_window_policy(golden_window_policy());
 
     let capturing_ports = Arc::new(CapturingPorts::default());
     let runtime_ports = RuntimePorts::new()
@@ -646,6 +658,7 @@ async fn run_golden(
         .with_turn_presentation(capturing_ports.clone());
     let checkpoints = CapturingCheckpoints::default();
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, runtime_ports, max_rounds);
+    gate.completion_profile = profile;
     gate.active_turn_checkpoint_sink = Some(Arc::new(checkpoints.clone()));
     // Golden fixtures exercise the legacy ceiling contract explicitly. Product
     // executions default to unlimited rounds unless the compatibility flag is on.
@@ -695,11 +708,8 @@ async fn run_golden(
         let mut route = Some(PreparedRoute {
             provider: "offline".into(),
             model: "scripted".into(),
-            pipeline: MedousaToolLoopPipeline::new(
-                PromptExecutionPipeline::new(client.clone()),
-                registry.clone(),
-            )
-            .with_window_policy(golden_window_policy()),
+            pipeline: MedousaToolLoopPipeline::new(client.clone(), registry.clone())
+                .with_window_policy(golden_window_policy()),
             request: request.clone(),
             prior_messages: Vec::new(),
             gate: config.clone(),
@@ -820,10 +830,7 @@ async fn golden_streaming_tool_loop_can_finish_after_180_virtual_seconds() {
         ]),
         delay: Duration::from_secs(91),
     });
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    );
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry));
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 4);
     let request = ToolLoopExecutionRequest {
         user_prompt: "check two items, then report the result".to_string(),
@@ -892,11 +899,8 @@ async fn golden_screenshot_pixels_are_transient_between_model_rounds() {
         tool_response(vec![tool_call("screenshot_probe", json!({}))]),
         tool_response(vec![finish_call("Done after inspecting the pixels.")]),
     ]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(golden_window_policy());
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(golden_window_policy());
     let runtime_ports = RuntimePorts::new()
         .with_tool_observation_hydration(Arc::new(GoldenScreenshotHydrationPort));
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, runtime_ports, 4);
@@ -959,19 +963,16 @@ async fn golden_first_request_attributes_runtime_layers_and_unknown_media() {
     let client = Arc::new(ScriptedClient::new(vec![text_response("Direct answer")]));
     let observed = Arc::new(Mutex::new(Vec::new()));
     let captured = observed.clone();
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(golden_window_policy())
-    .with_first_request_context(crate::request_context::FirstRequestContextConfig {
-        inference_observer: None,
-        assembly: None,
-        observer: Some(Arc::new(move |footprint| {
-            captured.lock().unwrap().push(footprint);
-            Box::pin(async {})
-        })),
-    });
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(golden_window_policy())
+        .with_first_request_context(crate::request_context::FirstRequestContextConfig {
+            inference_observer: None,
+            assembly: None,
+            observer: Some(Arc::new(move |footprint| {
+                captured.lock().unwrap().push(footprint);
+                Box::pin(async {})
+            })),
+        });
     let ports = Arc::new(CapturingPorts::default());
     let mut gate = ToolLoopCompletionGate::new_for_execution(
         1,
@@ -1070,10 +1071,7 @@ async fn golden_round_context_is_injected_before_the_next_inference() {
         tool_response(vec![tool_call("data_probe", json!({ "q": "state" }))]),
         tool_response(vec![finish_call("Done after observing the delta.")]),
     ]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    );
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry));
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 4);
     gate.round_context_provider = Some(Arc::new(OneShotRoundContext::new()));
     let request = ToolLoopExecutionRequest {
@@ -1119,10 +1117,7 @@ async fn golden_round_pointer_replaces_previous_without_replaying_context() {
         tool_response(vec![tool_call("data_probe", json!({ "q": "more" }))]),
         tool_response(vec![finish_call("Done after observing the delta.")]),
     ]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    );
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry));
     let mut gate = ToolLoopCompletionGate::new_for_execution(1, RuntimePorts::new(), 4);
     gate.round_context_provider = Some(Arc::new(RevisionPointer(AtomicU64::new(0))));
     let request = ToolLoopExecutionRequest {
@@ -1171,11 +1166,8 @@ async fn golden_large_tool_output_is_bounded_for_model_but_preserved_in_receipt(
         tool_response(vec![tool_call("large_data_probe", json!({}))]),
         tool_response(vec![finish_call("Done after the focused observation.")]),
     ]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(golden_window_policy());
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(golden_window_policy());
     let request = ToolLoopExecutionRequest {
         user_prompt: "inspect the large probe".to_string(),
         system_prompt: None,
@@ -1221,7 +1213,7 @@ async fn golden_model_visible_tools_refresh_after_a_tool_round() {
         text_response("done"),
     ]));
     let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
+        client.clone(),
         Arc::new(RevealingRegistry {
             revealed: AtomicBool::new(false),
         }),
@@ -1781,22 +1773,15 @@ async fn golden_long_productive_sequence_is_not_stopped_by_failure_guard() {
 
 #[tokio::test]
 async fn golden_changed_failed_batches_allow_recovery() {
-    for transport_error in [false, true] {
-        let mut steps = (0..4)
-            .map(|attempt| {
-                tool_response(vec![tool_call(
-                    "failed_probe",
-                    json!({"transport_error": transport_error, "attempt": attempt}),
-                )])
-            })
-            .collect::<Vec<_>>();
-        steps.push(tool_response(vec![tool_call("data_probe", json!({}))]));
-        steps.push(tool_response(vec![finish_call("Recovered and finished.")]));
-        let outcome = run_golden("recover from failed tools", steps, 10, false).await;
-        assert_eq!(outcome.termination_reason, "cognition_turn_finish");
-        assert_eq!(outcome.text, "Recovered and finished.");
-        assert_eq!(outcome.rounds_executed, 6);
-    }
+    let mut steps = (0..4)
+        .map(|attempt| tool_response(vec![tool_call("failed_probe", json!({"attempt": attempt}))]))
+        .collect::<Vec<_>>();
+    steps.push(tool_response(vec![tool_call("data_probe", json!({}))]));
+    steps.push(tool_response(vec![finish_call("Recovered and finished.")]));
+    let outcome = run_golden("recover from failed tools", steps, 10, false).await;
+    assert_eq!(outcome.termination_reason, "cognition_turn_finish");
+    assert_eq!(outcome.text, "Recovered and finished.");
+    assert_eq!(outcome.rounds_executed, 6);
 }
 
 #[tokio::test]
@@ -1834,11 +1819,8 @@ async fn terminal_controls_close_without_draining_or_waiting_for_workers() {
             tool_response(vec![tool_call(DataProbeTool.name(), json!({}))]),
             tool_response(vec![terminal]),
         ]));
-        let pipeline = MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(client.clone()),
-            Arc::new(registry),
-        )
-        .with_window_policy(golden_window_policy());
+        let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+            .with_window_policy(golden_window_policy());
         let mut ports = RuntimePorts::new();
         ports.session_events = Some(Arc::new(Results(Mutex::new(0))));
         let mut gate = ToolLoopCompletionGate::new_for_execution(1, ports, 5);
@@ -1893,11 +1875,9 @@ async fn shared_streaming_turn_denied_tool_then_recovery() {
 #[tokio::test]
 async fn shared_streaming_turn_cancelled_before_provider() {
     let client = Arc::new(ScriptedClient::new(vec![text_response("not delivered")]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(InMemoryToolRegistry::default()),
-    )
-    .with_window_policy(golden_window_policy());
+    let pipeline =
+        MedousaToolLoopPipeline::new(client.clone(), Arc::new(InMemoryToolRegistry::default()))
+            .with_window_policy(golden_window_policy());
     let sink = Arc::new(CapturingPorts::default());
     let mut turn = crate::turn_orchestration::TurnOrchestration::new(sink.clone(), 1);
     let cancellation = CancellationToken::new();
@@ -1952,10 +1932,10 @@ async fn scoped_legacy_fallback_reaches_context_aware_leaf() {
     let registry = InMemoryToolRegistry::default();
     registry.register_tool(ContextLeaf(seen.clone())).unwrap();
     let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![
+        Arc::new(ScriptedClient::new(vec![
             text_response("draft"),
             text_response("done"),
-        ]))),
+        ])),
         Arc::new(registry),
     )
     .with_execution_scope("fallback-scope".into())
@@ -1991,9 +1971,7 @@ async fn scoped_provider_cannot_claim_host_fallback_identity() {
     let mut call = tool_call("data_probe", json!({"round":1}));
     call.call_id = "legacy-fallback".into();
     let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(Arc::new(ScriptedClient::new(vec![tool_response(vec![
-            call,
-        ])]))),
+        Arc::new(ScriptedClient::new(vec![tool_response(vec![call])])),
         Arc::new(registry),
     )
     .with_execution_scope("test-scope".into())
@@ -2016,4 +1994,35 @@ async fn scoped_provider_cannot_claim_host_fallback_identity() {
             .to_string()
             .contains("reserved or duplicate action identity")
     );
+}
+
+#[tokio::test]
+async fn controlled_progress_then_terminal_has_exact_dispatch_counts() {
+    use crate::completion_fsm::TurnCompletionProfile::*;
+    for profile in [ForegroundPrincipal, WorkerSynthesis, HostScheduler] {
+        for stream in [false, true] {
+            for (terminal, reason) in [
+                (finish_call("done"), "cognition_turn_finish"),
+                (checkpoint_call("wait"), "cognition_turn_checkpoint"),
+            ] {
+                let out = run_profile(
+                    "probe",
+                    vec![
+                        tool_response(vec![tool_call("data_probe", json!({}))]),
+                        text_response("progress"),
+                        tool_response(vec![terminal]),
+                        text_response("unexpected"),
+                    ],
+                    5,
+                    stream,
+                    profile,
+                )
+                .await;
+                assert_eq!(out.request_count, 3);
+                assert_eq!(out.tool_invocations, ["data_probe", COGNITION_TURN]);
+                assert_eq!(out.termination_reason, reason);
+                assert_eq!(out.streamed, if stream { vec!["progress"] } else { vec![] });
+            }
+        }
+    }
 }

@@ -184,14 +184,14 @@ fn route(
         provider: "offline".into(),
         model: "vision".into(),
         pipeline: MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(Arc::new(Script {
+            Arc::new(Script {
                 host: host.clone(),
                 fail,
                 revoke,
                 retry,
                 selected,
                 rounds: Mutex::new(0),
-            })),
+            }),
             Arc::new(InMemoryToolRegistry::default()),
         )
         .with_window_policy(InferenceWindowPolicy {

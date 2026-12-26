@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crate::identity_store_ext::MedousaIdentityMemoryStore;
 use locus_core_rs::NodeStore;
 use medousa_runtime::MedousaToolLoopPipeline;
-use stasis::application::orchestration::prompt_pipeline::PromptExecutionPipeline;
 use stasis::application::orchestration::tool_registry::ToolRegistry;
 use stasis::application::use_cases::identity_memory_service::IdentityMemoryService;
 use stasis::ports::outbound::ai_chat_client::AiChatClient;
@@ -46,8 +45,7 @@ pub(crate) fn build_tool_loop_pipeline_for_target(
         chat_client,
         window_policy.clone(),
     ));
-    let prompt_pipeline = PromptExecutionPipeline::new(chat_client);
-    MedousaToolLoopPipeline::new(prompt_pipeline, tool_registry)
+    MedousaToolLoopPipeline::new(chat_client, tool_registry)
         .with_window_policy(window_policy)
         .with_parallel_execution_settings_provider(Arc::new(
             crate::execution_policy::load_parallel_execution_settings,
@@ -304,7 +302,6 @@ pub(crate) async fn assemble_agent_runtime_with_delegation(
         chat_client,
         window_policy.clone(),
     ));
-    let prompt_pipeline = PromptExecutionPipeline::new(chat_client);
     let base_registry: Arc<dyn ToolRegistry> = Arc::new(tool_registry);
     let client_tool_registry: Arc<dyn ToolRegistry> = Arc::new(ClientToolRegistry::new(
         base_registry,
@@ -316,12 +313,11 @@ pub(crate) async fn assemble_agent_runtime_with_delegation(
         allowed_grapheme_modules,
         EngineExecutionLane::Interactive,
     ));
-    let tool_loop_pipeline =
-        MedousaToolLoopPipeline::new(prompt_pipeline, guarded_registry.clone())
-            .with_window_policy(window_policy)
-            .with_parallel_execution_settings_provider(Arc::new(
-                crate::execution_policy::load_parallel_execution_settings,
-            ));
+    let tool_loop_pipeline = MedousaToolLoopPipeline::new(chat_client, guarded_registry.clone())
+        .with_window_policy(window_policy)
+        .with_parallel_execution_settings_provider(Arc::new(
+            crate::execution_policy::load_parallel_execution_settings,
+        ));
 
     Ok(MedousaAgentRuntime {
         _event_drain: None,

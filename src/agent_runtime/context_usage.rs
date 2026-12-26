@@ -338,7 +338,9 @@ fn estimate_single_tool_chars(tool: &genai::chat::Tool) -> usize {
         .unwrap_or_else(|_| tool.name.to_string().chars().count() + 64)
 }
 
-pub use medousa_types::context_display::{operator_summary, usage_fill_percent, format_context_usage_text};
+pub use medousa_types::context_display::{
+    format_context_usage_text, operator_summary, usage_fill_percent,
+};
 
 /// Latest inference accounting and safe projections, also for non-first rounds.
 pub fn inference_usage_report(
@@ -515,9 +517,7 @@ mod tests {
         };
         use medousa_runtime::context::{ContextCoordinator, ContextCost, ContextOwner, Retention};
         use medousa_runtime::request_context::FirstRequestContextConfig;
-        use stasis::application::orchestration::prompt_pipeline::{
-            PromptExecutionContext, PromptExecutionPipeline,
-        };
+        use stasis::application::orchestration::prompt_pipeline::PromptExecutionContext;
         use stasis::application::orchestration::tool_loop_pipeline::{
             ToolCallMode, ToolLoopExecutionRequest,
         };
@@ -619,25 +619,22 @@ mod tests {
                     None,
                 ));
             }
-            let pipeline = medousa_runtime::MedousaToolLoopPipeline::new(
-                PromptExecutionPipeline::new(client.clone()),
-                registry,
-            )
-            .with_first_request_context(FirstRequestContextConfig {
-                inference_observer: None,
-                assembly: Some({
-                    let mut report = seed.report(Default::default());
-                    report.prepared_messages_digest =
-                        Some(medousa_runtime::context::prepared_messages_digest(&[
-                            genai::chat::ChatMessage::user("question"),
-                        ]));
-                    report
-                }),
-                observer: Some(Arc::new(move |footprint| {
-                    captured.lock().unwrap().push(footprint);
-                    Box::pin(async {})
-                })),
-            });
+            let pipeline = medousa_runtime::MedousaToolLoopPipeline::new(client.clone(), registry)
+                .with_first_request_context(FirstRequestContextConfig {
+                    inference_observer: None,
+                    assembly: Some({
+                        let mut report = seed.report(Default::default());
+                        report.prepared_messages_digest =
+                            Some(medousa_runtime::context::prepared_messages_digest(&[
+                                genai::chat::ChatMessage::user("question"),
+                            ]));
+                        report
+                    }),
+                    observer: Some(Arc::new(move |footprint| {
+                        captured.lock().unwrap().push(footprint);
+                        Box::pin(async {})
+                    })),
+                });
             let request = ToolLoopExecutionRequest {
                 user_prompt: "question".into(),
                 system_prompt: Some("policy".into()),
@@ -704,10 +701,8 @@ mod tests {
         assert!(!unknown.known);
         assert!(measure_tool_schema_footprint_for_tools(&[]).known);
         let failed_client = Arc::new(Client::default());
-        let failed_pipeline = medousa_runtime::MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(failed_client.clone()),
-            failed,
-        );
+        let failed_pipeline =
+            medousa_runtime::MedousaToolLoopPipeline::new(failed_client.clone(), failed);
         let request = ToolLoopExecutionRequest {
             user_prompt: "question".into(),
             system_prompt: Some("policy".into()),

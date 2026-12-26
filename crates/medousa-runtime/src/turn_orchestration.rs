@@ -111,7 +111,7 @@ pub struct TargetAttempt<'a> {
     pub resume: &'a mut Option<crate::ActiveTurnResumeState>,
     pub require_safe_resume: bool,
     pub last_error: &'a mut String,
-    pub visible_output: &'a mut bool,
+    pub replay_blocked: &'a mut bool,
 }
 
 // A failed boundary write must not authorize replay from an older snapshot.
@@ -167,6 +167,10 @@ impl crate::ActiveTurnCheckpointSink for ReplayCheckpoint {
     }
 }
 
+fn unresolved_tool(error: &StasisError) -> bool {
+    matches!(error, StasisError::PortFailure(reason) if reason == crate::tool_loop::UNKNOWN_TOOL_OUTCOME)
+}
+
 fn cancelled() -> bool {
     crate::active_turn_execution_boundary().is_some_and(|boundary| {
         boundary.cancellation().is_cancelled()
@@ -219,11 +223,16 @@ impl TurnOrchestration {
                     Some(target.current_user_message.clone()),
                 )
                 .await;
-            *target.visible_output |= report.emitted;
+            *target.replay_blocked |= report.emitted;
             let err = match result {
                 Ok(response) => return TargetAttemptOutcome::Complete(Box::new(Ok(response))),
                 Err(err) => err,
             };
+            if unresolved_tool(&err) {
+                // Neither target failover nor hosted recovery may repeat this effect.
+                *target.replay_blocked = true;
+                return TargetAttemptOutcome::Complete(Box::new(Err(err)));
+            }
             let failure = classify(&err.to_string());
             *target.last_error = failure.debug_message;
             if report.emitted {
@@ -800,7 +809,7 @@ impl TurnOrchestration {
                         resume: turn.resume,
                         require_safe_resume,
                         last_error: &mut last_error,
-                        visible_output: &mut replay_blocked,
+                        replay_blocked: &mut replay_blocked,
                     },
                     |error| {
                         let mut policy = classify(error);
@@ -882,7 +891,10 @@ impl TurnOrchestration {
                             .await;
                         break;
                     }
-                    if cancelled() || fence.is_some_and(|f| f.blocks_replay(false)) {
+                    if unresolved_tool(&error)
+                        || cancelled()
+                        || fence.is_some_and(|f| f.blocks_replay(false))
+                    {
                         turn.orchestration.final_mode = "tool_loop_error_non_retryable".into();
                         turn.mark_failure(&last_error, false);
                         return RoutedTurnOutcome::Failed(last_error);

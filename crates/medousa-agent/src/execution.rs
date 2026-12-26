@@ -233,16 +233,13 @@ pub(super) async fn execute(
         events: events.clone(),
     });
     let pipeline = || {
-        MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(model.clone()),
-            registry.clone(),
-        )
-        .with_execution_scope(scope.clone())
-        .with_window_policy(policy.clone())
-        .with_parallel_execution_settings(ParallelExecutionSettings {
-            parallel_tool_calls_enabled: false,
-            ..Default::default()
-        })
+        MedousaToolLoopPipeline::new(model.clone(), registry.clone())
+            .with_execution_scope(scope.clone())
+            .with_window_policy(policy.clone())
+            .with_parallel_execution_settings(ParallelExecutionSettings {
+                parallel_tool_calls_enabled: false,
+                ..Default::default()
+            })
     };
     #[cfg(feature = "locus")]
     let recall_context = match &c.recall {

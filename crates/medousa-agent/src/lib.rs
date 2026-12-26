@@ -17,7 +17,7 @@ use medousa_runtime::{
     windowed_client::WindowedChatClient,
 };
 use stasis::application::orchestration::{
-    prompt_pipeline::{PromptExecutionContext, PromptExecutionPipeline},
+    prompt_pipeline::PromptExecutionContext,
     tool_loop_pipeline::{ToolCallMode, ToolLoopExecutionRequest},
 };
 use std::{

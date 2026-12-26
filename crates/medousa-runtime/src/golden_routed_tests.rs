@@ -213,7 +213,7 @@ async fn run_with_mode(
     register_golden_turn_tool(&registry);
     let registry = Arc::new(registry);
     let pipeline = |model: Arc<Model>| {
-        MedousaToolLoopPipeline::new(PromptExecutionPipeline::new(model), registry.clone())
+        MedousaToolLoopPipeline::new(model, registry.clone())
             .with_window_policy(golden_window_policy())
     };
     let followup_pipeline = pipeline(followup);
@@ -922,28 +922,40 @@ async fn prepared_checkpoint_failures_stop_at_the_failed_boundary() {
 }
 
 #[tokio::test]
-async fn prepared_transport_failure_keeps_batch_unresolved() {
-    let checkpoint = Arc::new(Checkpoint::default());
-    let primary = Model::new(vec![
-        Step::Reply(Box::new(tool_response(vec![tool_call(
-            "failed_probe",
-            json!({"transport_error": true}),
-        )]))),
-        end("must not run"),
-    ]);
-    let f = run_with_mode(
-        Mode::Prepared,
-        &[primary.clone(), empty()],
-        empty(),
-        Some(checkpoint.clone()),
-        true,
-        true,
-        false,
-        token(),
-    )
-    .await;
-    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
-    assert_eq!(primary.count(), 1);
-    assert_eq!(f.prepared, [0]);
-    assert!(checkpoint.latest_safe_resume().is_err());
+async fn transport_failure_skips_later_serial_effects_and_blocks_route_replay() {
+    for mode in [Mode::Hosted, Mode::Prepared, Mode::PreparedHosted] {
+        let checkpoint = Arc::new(Checkpoint::default());
+        let primary = Model::new(vec![
+            Step::Reply(Box::new(tool_response(vec![
+                tool_call("failed_probe", json!({"transport_error": true})),
+                tool_call("data_probe", json!({"must_not_run":true})),
+            ]))),
+            end("must not run"),
+        ]);
+        let f = run_with_mode(
+            mode,
+            &[primary.clone(), empty()],
+            empty(),
+            Some(checkpoint.clone()),
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+        assert_eq!(primary.count(), 1);
+        assert_eq!(
+            f.ports
+                .snapshot()
+                .iter()
+                .filter(|e| matches!(e, Ev::ToolStarted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(f.prepared, [0]);
+        if mode != Mode::Hosted {
+            assert!(checkpoint.latest_safe_resume().is_err());
+        }
+    }
 }
