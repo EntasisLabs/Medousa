@@ -289,6 +289,48 @@ impl StoreRoot {
             .map(|metadata| store_metadata(&metadata))
             .map_err(|error| StoreRootError::io("root_metadata", error))
     }
+    /// Traverse a restricted transfer path without following any symlink.
+    /// Trust root and the executing account, not arbitrary writable trees.
+    /// Held descriptors prevent pathname redirection, not independent renames
+    /// by an account with equivalent filesystem authority.
+    pub fn open_transfer_parent(path: &Path) -> Result<Self, StoreRootError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use cap_std::fs::MetadataExt as UnixMetadataExt;
+            let (anchor, segments) = absolute_path_parts(path)?;
+            let mut current = Dir::open_ambient_dir(anchor, ambient_authority())
+                .map_err(|e| StoreRootError::io("transfer_anchor", e))?;
+            // SAFETY: geteuid takes no arguments and has no memory effects.
+            let uid = unsafe { libc::geteuid() };
+            let check = |dir: &Dir| -> Result<(), StoreRootError> {
+                let info = dir
+                    .dir_metadata()
+                    .map_err(|e| StoreRootError::io("transfer_parent", e))?;
+                if !matches!(UnixMetadataExt::uid(&info), owner if owner == 0 || owner == uid)
+                    || UnixMetadataExt::mode(&info) & 0o022 != 0
+                {
+                    return Err(StoreRootError::InvalidPath("untrusted_transfer_parent"));
+                }
+                Ok(())
+            };
+            for segment in segments {
+                check(&current)?;
+                current = current
+                    .open_dir_nofollow(&segment)
+                    .map_err(|e| StoreRootError::io("transfer_ancestor", e))?;
+            }
+            check(&current)?;
+            Ok(Self { dir: current })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Err(StoreRootError::InvalidPath(
+                "restricted_transfer_parent_unsupported",
+            ))
+        }
+    }
+
     /// Open an existing trusted root using ambient authority exactly once.
     pub fn open(path: &Path) -> Result<Self, StoreRootError> {
         let dir = Dir::open_ambient_dir(path, ambient_authority())
@@ -682,6 +724,36 @@ impl StoreRoot {
         self.atomic_publish(path, bytes, true, "atomic_create")
     }
 
+    /// Stream a new private file into a held parent; never replace an existing leaf.
+    /// The caller must validate the stream before returning success from `write`.
+    pub fn atomic_create_private_with(
+        &self,
+        path: &impl StoreRootPath,
+        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<(), StoreRootError> {
+        self.atomic_publish_with_stages(
+            path,
+            |file| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(cap_std::fs::Permissions::from_std(
+                        std::fs::Permissions::from_mode(0o600),
+                    ))?;
+                }
+                write(file)
+            },
+            true,
+            "atomic_create_private",
+            |_| Ok::<_, std::convert::Infallible>(()),
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            AtomicWriteError::Store(error) => error,
+            AtomicWriteError::Stage(never) => match never {},
+        })
+    }
+
     /// Return evidence from the staged file handle, never from a possibly
     /// replaced destination path after publication.
     pub fn atomic_publish_witness(
@@ -770,6 +842,11 @@ impl StoreRoot {
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        if operation == "atomic_create_private" {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
         let mut file = parent.open_with(&temporary, &options).map_err(|error| {
             AtomicWriteError::Store(StoreRootError::io("create_temporary", error))
         })?;

@@ -244,7 +244,6 @@ pub(super) async fn execute(
             ..Default::default()
         })
     };
-    let followup = pipeline();
     #[cfg(feature = "locus")]
     let recall_context = match &c.recall {
         Some(grant) => grant.context(prompt, &policy).await,
@@ -300,59 +299,42 @@ pub(super) async fn execute(
         max_continuations: 0,
     };
     let sink: SharedAgentStreamSink = events.clone();
-    let mut stream = TurnOrchestration::new(sink.clone(), 1);
-    let outcome = with_turn_execution_boundary(
+    let outcome = prepared::execute(
+        PreparedTurnRequest {
+            turn_id: 1,
+            sink: &sink,
+            route_count: 1,
+            current_user_message: ChatMessage::user(prompt),
+            orchestration: &mut TurnOrchestrationState::default(),
+            budget: &budget,
+            session_scratch: &Default::default(),
+            scratch: &mut None,
+            max_rounds: l.max_rounds,
+            round_ceiling: l.max_rounds,
+            checkpoint: None,
+            resume: &mut None,
+        },
         Arc::new(TurnExecutionBoundary::new(
             events.cancel.clone(),
             Some(deadline),
         )),
-        Box::pin(stream.run_routed_turn(
-            RoutedTurn {
-                turn_id: 1,
-                sink: &sink,
-                route_count: 1,
-                current_user_message: ChatMessage::user(prompt),
-                orchestration: &mut TurnOrchestrationState::default(),
-                budget: &budget,
-                session_scratch: &Default::default(),
-                scratch: &mut None,
-                max_rounds: l.max_rounds,
-                round_ceiling: l.max_rounds,
-                checkpoint: None,
-                resume: &mut None,
-                require_safe_resume: true,
-                followup_pipeline: &followup,
-                followup_gate: &gate,
-                continuation_rounds: 0,
-                continuation_ceiling: 0,
-                retry_rounds: 0,
-                retry_ceiling: 0,
-                retry_count: 0,
-                retry_request: FollowupRequest {
-                    request: request.clone(),
-                    prior_messages: vec![],
-                },
-            },
-            |_| {
-                ready(Some(PreparedRoute {
-                    provider: "injected".into(),
-                    model: "local".into(),
-                    pipeline: pipeline(),
-                    request: request.clone(),
-                    prior_messages: history.clone(),
-                    gate: gate.clone(),
-                }))
-            },
-            |e| TargetFailurePolicy {
-                debug_message: e.into(),
-                category: "embedded".into(),
-                retry_same_target: false,
-                advance_fallback: false,
-            },
-            |_, reason| reason.into(),
-            |_| ready(()),
-            |_, _, _| ready(None),
-        )),
+        |_| {
+            ready(prepared::RoutePreparation::eligible(PreparedRoute {
+                provider: "injected".into(),
+                model: "local".into(),
+                pipeline: pipeline(),
+                request: request.clone(),
+                prior_messages: history.clone(),
+                gate: gate.clone(),
+            }))
+        },
+        |e| TargetFailurePolicy {
+            debug_message: e.into(),
+            category: "embedded".into(),
+            retry_same_target: false,
+            advance_fallback: false,
+        },
+        |_, reason| reason.into(),
     )
     .await;
     check_stop(&events.cancel, deadline, &events)?;

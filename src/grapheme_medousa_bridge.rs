@@ -97,6 +97,9 @@ pub(crate) fn medousa_and_shell_capability_interceptor()
                 "Grapheme execution was cancelled".to_string(),
             )));
         }
+        if let Some(result) = crate::grapheme_secret_bridge::try_daemon_call(call) {
+            return Some(result);
+        }
         if let Some(result) = crate::grapheme_secret_bridge::try_secret_capability_call(call) {
             return Some(result);
         }
@@ -108,7 +111,8 @@ pub(crate) fn medousa_and_shell_capability_interceptor()
 }
 
 fn register_medousa_host_module(registry: &mut grapheme_runtime::ModuleRegistry) {
-    registry.register_host_module(crate::grapheme_host_catalog::automation_host_module_manifest());
+    registry.register_host_module(crate::grapheme_daemon::manifest());
+    registry.register_host_module(medousa_script_preview::event::manifest());
     registry.register_host_module(crate::grapheme_host_catalog::medousa_host_module_manifest());
     registry.register_host_module(
         crate::grapheme_host_catalog::grapheme_secrets_host_module_manifest(),
@@ -364,11 +368,11 @@ fn try_medousa_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError
         crate::grapheme_agent_tools::DISCOVER | crate::grapheme_agent_tools::INVOKE => {
             crate::grapheme_agent_tools::dispatch(&op, &call.args)
         }
-        crate::grapheme_agent_tools::ASK_BOT => Err(HostCallError::Fatal(
-            "medousa.ask_bot requires an enabled event subscription with Bot approval".into(),
-        )),
-        crate::grapheme_agent_tools::CONTEXT => Err(HostCallError::Fatal(
+        crate::grapheme_daemon::CONTEXT => Err(HostCallError::Fatal(
             "medousa.context requires an active event subscription run".into(),
+        )),
+        crate::grapheme_daemon::ASK_BOT => Err(HostCallError::Fatal(
+            "medousa.ask_bot requires an enabled event subscription with Bot approval".into(),
         )),
         "digest" => handle_digest(&call.args),
         "synthesize" => handle_synthesize(&call.args),

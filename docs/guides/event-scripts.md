@@ -6,7 +6,7 @@ Automation is **off by default**. Save a script, register a disabled subscriptio
 
 Use a native client on the daemon machine, with a current local operator bearer over loopback. Use a persistent credential if the subscription needs to survive a restart. Never put the bearer in the script. Browser, portal, worker and remote requests aren't accepted. The active workshop identity must own the work.
 
-1. Check `GET /v1/grapheme/modules` and `GET /v1/grapheme/allowlist`: if restricted, `automation` must already be allowed. Use your active workshop authority ID and an existing owned Forge `work_id`. This feature never changes the allowlist setting.
+1. Read `GET /v1/grapheme/catalog` for `workshop`. Use an existing owned Forge `work_id`. Check `GET /v1/grapheme/allowlist`: if restricted, `automation` must already be allowed. This feature never changes that setting.
 2. Save this JSON with `POST /v1/grapheme/scripts` (use a fresh name). Keep the returned `script.id`, `script.version` and full `script.body_hash`.
 
 ```json
@@ -52,6 +52,8 @@ For [review.graph](../../examples/grapheme/review.graph), save the script with `
 
 `medousa.ask_bot` uses the event owner's identity and the existing Bot-backed job admission. The review script waits for the Reviewer: `CLEAN` creates an inbox notice, other completed review text goes to the Coder as attributed findings, and a missing approval or failed review stops the run. It never approves or applies the work. `medousa.ask_bot` is event-only; it is not channel `ingest`, which starts or resumes a channel conversation rather than selecting an enrolled Bot.
 
+Previously saved `daemon.*` scripts retain their existing route-based behavior and checks. They are not automatically rewritten or granted agent-tool approvals. Keep using the exact saved revision until you explicitly migrate and enable the replacement.
+
 ## Turn and merge signals
 
 Use `kind: "merged"` without a source for a proven integration. For `after_tool_loop` (orchestrator loop result) or `turn_ended` (committed interactive terminal event), add `source` to **register** with the exact session ID. For example:
@@ -60,7 +62,7 @@ Use `kind: "merged"` without a source for a proven integration. For `after_tool_
 {"op":"register","id":"turns","kind":"turn_ended","source":"ses_example","script":{"id":"observe","version":1,"body_hash":"replace"}}
 ```
 
-Use `query Observe { medousa.context() }` to record the event as the result. `fact.payload` includes `session_id`, `turn_id` and `ok`. Only enabled matching sessions are recorded. Avoid triggering more turns in the watched session. A failed signal write is logged, not reconstructed from the transcript.
+Use `query Observe { medousa.context() }` to record the event as the result. Existing scripts using `daemon.context()` can keep that spelling with the `daemon` module allowed. `fact.payload` includes `session_id`, `turn_id` and `ok`. Only enabled matching sessions are recorded. Avoid triggering more turns in the watched session. A failed signal write is logged, not reconstructed from the transcript.
 
 ## Approve a CI or webhook source
 

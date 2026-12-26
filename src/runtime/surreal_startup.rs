@@ -41,22 +41,21 @@ pub fn ensure_runtime_backend_prerequisites(backend: &RuntimeBackend) -> Result<
     Ok(())
 }
 
-/// Remove a leftover SurrealKV `LOCK` file before opening the database.
+/// SurrealKV takes an OS lock on this file. Never unlink it to bypass a
+/// live writer. A file left by an exited process can be reused as-is.
 pub fn clear_stale_surrealkv_lock(backend: &RuntimeBackend) -> Result<()> {
-    let Some(lock_path) = surrealkv_lock_path(backend) else {
-        return Ok(());
-    };
-    if !lock_path.exists() {
-        return Ok(());
+    if let Some(path) = surrealkv_lock_path(backend)
+        && path.exists()
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.try_lock().map_err(|err| {
+            anyhow::anyhow!("SurrealKV lock at {} is unavailable: {err}", path.display())
+        })?;
     }
-
-    std::fs::remove_file(&lock_path).with_context(|| {
-        format!(
-            "failed to remove stale SurrealKV lock at {} — another medousa_daemon may be running. \
-             Stop it before retrying, or remove the lock manually if no daemon is running.",
-            lock_path.display()
-        )
-    })
+    Ok(())
 }
 
 /// Path to the SurrealKV lock file for diagnostics (`None` for non-KV backends).
@@ -217,7 +216,7 @@ mod backend_tests {
     use super::*;
 
     #[test]
-    fn persistent_prerequisites_strip_query_and_clear_stale_lock() {
+    fn persistent_prerequisites_strip_query_and_preserve_writer_lock() {
         let sandbox = tempfile::tempdir().expect("sandbox");
         let database = sandbox.path().join("runtime.surrealkv");
         std::fs::create_dir_all(&database).expect("database directory");
@@ -231,6 +230,15 @@ mod backend_tests {
         ensure_runtime_backend_prerequisites(&backend).expect("runtime prerequisites");
 
         assert_eq!(surrealkv_lock_path(&backend), Some(database.join("LOCK")));
-        assert!(!database.join("LOCK").exists());
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(database.join("LOCK"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(ensure_runtime_backend_prerequisites(&backend).is_err());
+        assert!(database.join("LOCK").exists());
+        drop(lock);
+        ensure_runtime_backend_prerequisites(&backend).expect("reuse released lock");
     }
 }

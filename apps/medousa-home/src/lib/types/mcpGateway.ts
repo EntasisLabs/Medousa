@@ -78,6 +78,7 @@ export interface McpServerUpsertRequest {
   clearBearerToken?: boolean;
   toolTags?: Record<string, string[]>;
   disabledTools?: string[];
+  allowedEffectClasses?: string[];
   useMock?: boolean;
 }
 

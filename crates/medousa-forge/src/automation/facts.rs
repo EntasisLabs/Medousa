@@ -178,35 +178,10 @@ mod tests {
             .into_iter()
             .map(|(_, e)| e)
             .collect();
-        let expected = serde_json::json!([
-            {
-                "version": 1,
-                "id": "work-demo:9:accepted",
-                "workshop": "shop",
-                "work_id": "work-demo",
-                "origin": "forge",
-                "causation": "op-demo",
-                "at": "2026-01-01T00:00:00Z",
-                "fact": {
-                    "type": "forge.project.accepted",
-                    "disposition": "base_fast_forwarded"
-                }
-            },
-            {
-                "version": 1,
-                "id": "work-demo:9:merged",
-                "workshop": "shop",
-                "work_id": "work-demo",
-                "origin": "forge",
-                "causation": "op-demo",
-                "at": "2026-01-01T00:00:00Z",
-                "fact": {
-                    "type": "forge.project.merged",
-                    "old_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "new_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                }
-            }
-        ]);
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../architecture/event-automation/forge-v1.json"
+        ))
+        .unwrap();
         assert_eq!(serde_json::to_value(rows).unwrap(), expected);
     }
     #[test]

@@ -4507,6 +4507,22 @@
       "trust_group": "portal"
     },
     {
+      "body_limit": 1024,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "workshop.read"
+      ],
+      "feature_profile": "core",
+      "method": "GET",
+      "operation_id": "grapheme.catalog.get",
+      "path": "/v1/grapheme/catalog",
+      "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
       "body_limit": 1048576,
       "bootstrap_public": false,
       "browser_policy": "native_only",
@@ -4646,6 +4662,38 @@
       "operation_id": "grapheme.modules.by_module_id.ops.get",
       "path": "/v1/grapheme/modules/{module_id}/ops",
       "rate_limit_class": "read",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
+      "body_limit": 8192,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.execute"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "grapheme.preview.dry_run.post",
+      "path": "/v1/grapheme/preview/dry-run",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "portal"
+    },
+    {
+      "body_limit": 8192,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.execute"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "grapheme.preview.validate.post",
+      "path": "/v1/grapheme/preview/validate",
+      "rate_limit_class": "administration",
       "stream_transport": null,
       "streaming": false,
       "trust_group": "portal"
@@ -7669,6 +7717,22 @@
       "method": "POST",
       "operation_id": "ssh.targets.by_id.access.post",
       "path": "/v1/ssh/targets/{id}/access",
+      "rate_limit_class": "administration",
+      "stream_transport": null,
+      "streaming": false,
+      "trust_group": "administration"
+    },
+    {
+      "body_limit": 65536,
+      "bootstrap_public": false,
+      "browser_policy": "native_only",
+      "capabilities": [
+        "admin.runtime"
+      ],
+      "feature_profile": "core",
+      "method": "POST",
+      "operation_id": "ssh.targets.by_id.transfer_policy.post",
+      "path": "/v1/ssh/targets/{id}/transfer-policy",
       "rate_limit_class": "administration",
       "stream_transport": null,
       "streaming": false,

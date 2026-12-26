@@ -1478,12 +1478,12 @@ mod tests {
         let with_pairing = build_declared_route_inventory(true);
         // Includes chat stickies and the native-only legacy Forge target repair route.
         // Pairing adds 19 pairing and five federation routes.
-        assert_eq!(without_pairing.entries().len(), 534);
-        assert_eq!(with_pairing.entries().len(), 558);
+        assert_eq!(without_pairing.entries().len(), 538);
+        assert_eq!(with_pairing.entries().len(), 562);
 
         let json = with_pairing.to_pretty_json().expect("serialize inventory");
         let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
-        assert_eq!(rows.len(), 558);
+        assert_eq!(rows.len(), 562);
         assert_eq!(rows[0]["path"], "/health");
         for method in ["POST", "DELETE"] {
             assert!(rows.iter().any(|row| {
@@ -1777,14 +1777,14 @@ mod tests {
             .chain(&grapheme)
             .collect::<Vec<_>>();
 
-        assert_eq!(entries.len(), 26);
+        assert_eq!(entries.len(), 29);
         for (capability, count) in [
-            ("workshop.read", 9),
+            ("workshop.read", 10),
             ("workshop.interact", 2),
             ("content.read", 2),
             ("content.write", 3),
             ("admin.runtime", 3),
-            ("admin.execute", 7),
+            ("admin.execute", 9),
         ] {
             assert_eq!(
                 entries

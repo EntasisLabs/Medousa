@@ -226,7 +226,7 @@ pub fn resolve_daemon_launch_backend(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| "in-memory".to_string())
+        .unwrap_or_else(|| "surreal-kv".to_string())
 }
 
 /// Keep `onboard_profile.daemon_backend` aligned with the canonical surreal endpoint.

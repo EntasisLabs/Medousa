@@ -538,6 +538,8 @@ pub enum DaemonOperation {
     GraphemeAllowlistPut,
     #[serde(rename = "grapheme.automation.post")]
     GraphemeAutomationPost,
+    #[serde(rename = "grapheme.catalog.get")]
+    GraphemeCatalogGet,
     #[serde(rename = "grapheme.compile.post")]
     GraphemeCompilePost,
     #[serde(rename = "grapheme.hooks.by_work.by_source.post")]
@@ -556,6 +558,10 @@ pub enum DaemonOperation {
     GraphemeModulesGet,
     #[serde(rename = "grapheme.modules.load.post")]
     GraphemeModulesLoadPost,
+    #[serde(rename = "grapheme.preview.dry_run.post")]
+    GraphemePreviewDryRunPost,
+    #[serde(rename = "grapheme.preview.validate.post")]
+    GraphemePreviewValidatePost,
     #[serde(rename = "grapheme.run.post")]
     GraphemeRunPost,
     #[serde(rename = "grapheme.scripts.by_script_id.delete")]
@@ -964,6 +970,8 @@ pub enum DaemonOperation {
     SshTargetsByIdAccessPost,
     #[serde(rename = "ssh.targets.by_id.delete")]
     SshTargetsByIdDelete,
+    #[serde(rename = "ssh.targets.by_id.transfer_policy.post")]
+    SshTargetsByIdTransferPolicyPost,
     #[serde(rename = "ssh.targets.get")]
     SshTargetsGet,
     #[serde(rename = "ssh.targets.post")]
@@ -1392,6 +1400,7 @@ impl DaemonOperation {
             Self::GraphemeAllowlistGet => "grapheme.allowlist.get",
             Self::GraphemeAllowlistPut => "grapheme.allowlist.put",
             Self::GraphemeAutomationPost => "grapheme.automation.post",
+            Self::GraphemeCatalogGet => "grapheme.catalog.get",
             Self::GraphemeCompilePost => "grapheme.compile.post",
             Self::GraphemeHooksByWorkBySourcePost => "grapheme.hooks.by_work.by_source.post",
             Self::GraphemeLifecycleGet => "grapheme.lifecycle.get",
@@ -1401,6 +1410,8 @@ impl DaemonOperation {
             Self::GraphemeModulesByModuleIdOpsGet => "grapheme.modules.by_module_id.ops.get",
             Self::GraphemeModulesGet => "grapheme.modules.get",
             Self::GraphemeModulesLoadPost => "grapheme.modules.load.post",
+            Self::GraphemePreviewDryRunPost => "grapheme.preview.dry_run.post",
+            Self::GraphemePreviewValidatePost => "grapheme.preview.validate.post",
             Self::GraphemeRunPost => "grapheme.run.post",
             Self::GraphemeScriptsByScriptIdDelete => "grapheme.scripts.by_script_id.delete",
             Self::GraphemeScriptsByScriptIdGet => "grapheme.scripts.by_script_id.get",
@@ -1605,6 +1616,7 @@ impl DaemonOperation {
             Self::SshInspectPost => "ssh.inspect.post",
             Self::SshTargetsByIdAccessPost => "ssh.targets.by_id.access.post",
             Self::SshTargetsByIdDelete => "ssh.targets.by_id.delete",
+            Self::SshTargetsByIdTransferPolicyPost => "ssh.targets.by_id.transfer_policy.post",
             Self::SshTargetsGet => "ssh.targets.get",
             Self::SshTargetsPost => "ssh.targets.post",
             Self::SshTerminalPost => "ssh.terminal.post",

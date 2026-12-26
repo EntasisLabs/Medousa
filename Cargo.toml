@@ -44,6 +44,8 @@ members = [
     "crates/medousa-browser",
     "crates/medousa-adapter-common",
     "crates/medousa-forge",
+    "crates/medousa-admission",
+    "crates/medousa-script-preview",
     "crates/medousa-code",
     "crates/medousa-session",
     "adapters/medousa-telegram",
@@ -99,6 +101,7 @@ medousa-store = { path = "crates/medousa-store", optional = true }
 medousa-work = { path = "crates/medousa-work", optional = true }
 medousa-sdk = { path = "crates/medousa-sdk", optional = true }
 medousa-acp-client = { path = "crates/medousa-acp-client", optional = true }
+medousa-script-preview = { path = "crates/medousa-script-preview", optional = true }
 medousa-forge = { path = "crates/medousa-forge", optional = true }
 medousa-session = { path = "crates/medousa-session", optional = true }
 portable-pty = { version = "0.9", optional = true }
@@ -133,7 +136,6 @@ dirs = { version = "5", optional = true }
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
 futures-util = { version = "0.3", optional = true }
 stasis-rs = { workspace = true }
-grapheme-artifact = { version = "0.6.0", optional = true }
 grapheme-sdk = { version = "0.12.0", default-features = false, features = ["host"], optional = true }
 grapheme-wasm = { version = "0.12.0", optional = true }
 grapheme-compiler = { version = "0.12.0", default-features = false, optional = true }
@@ -247,7 +249,7 @@ grapheme-extended = [
     "dep:grapheme-lsp",
 ]
 full-daemon = [
-    "dep:grapheme-artifact",
+    "dep:medousa-script-preview",
     "medousa-types/json-schema",
     "stasis-rs/llm-genai",
     "surrealdb/kv-surrealkv",

@@ -461,3 +461,560 @@ fn setup_routes_require_native_operator_access() {
         assert!(!entry.bootstrap_public);
     }
 }
+
+#[cfg(unix)]
+async fn await_transfer(host: &SshHost, id: &str) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let receipt = host.transfer_status("user:alice", id, false).await.unwrap();
+            if !matches!(receipt["status"].as_str(), Some("starting" | "running"))
+                && !host.transfers.lock().await.contains_key(id)
+            {
+                return receipt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_transfer_binary_roundtrip_and_grant_fences() {
+    use medousa_types::ssh_transfer::Direction;
+    use sha2::{Digest, Sha256};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // The fake SSH only executes the daemon's fixed command, locally; no network.
+    let host = fake_host(&temp, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    let bytes: Vec<u8> = (0..200_000).map(|i| (i % 256) as u8).collect();
+    let local = root.join("source");
+    let remote = root.join("remote 'file");
+    std::fs::write(&local, &bytes).unwrap();
+    let file = FileGrant {
+        direction: Direction::Upload,
+        local_path: local.to_str().unwrap().into(),
+        remote_path: remote.to_str().unwrap().into(),
+        size_bytes: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let mut input = TransferInput {
+        target_id: id.clone(),
+        request_key: "upload".into(),
+        file: file.clone().into(),
+    };
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    let download = FileGrant {
+        direction: Direction::Download,
+        local_path: root.join("download").to_str().unwrap().into(),
+        ..file.clone()
+    };
+    host.test_set_transfer_policy(
+        "user:alice",
+        &id,
+        TransferPolicy::Restricted {
+            rules: vec![],
+            legacy_grants: vec![file.clone(), download.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(host.transfer("user:bob", input.clone()).await.is_err());
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let tid = start["transfer_id"].as_str().unwrap();
+    assert_eq!(await_transfer(&host, tid).await["status"], "succeeded");
+    assert_eq!(std::fs::read(&remote).unwrap(), bytes);
+    assert_eq!(
+        host.transfer("user:alice", input.clone()).await.unwrap()["status"],
+        "succeeded"
+    );
+    assert!(host.transfer_status("user:bob", tid, true).await.is_err());
+    input.file = download.into();
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    input.request_key = "download".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    assert_eq!(std::fs::read(&input.file.local_path).unwrap(), bytes);
+    input.file = file.into();
+    input.request_key = "no-clobber".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    std::fs::write(&local, b"wrong").unwrap();
+    input.request_key = "checksum".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    std::fs::remove_file(&local).unwrap();
+    std::os::unix::fs::symlink(&remote, &local).unwrap();
+    input.request_key = "symlink".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "failed"
+    );
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Off)
+        .await
+        .unwrap();
+    input.request_key = "revoked".into();
+    assert!(host.transfer("user:alice", input).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_transfer_cancel_and_restart_never_replay() {
+    use medousa_types::ssh_transfer::Direction;
+    use sha2::{Digest, Sha256};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host = fake_host(&temp, "exec sleep 30").await;
+    let id = save(&host).await;
+    let path = root.join("source");
+    std::fs::write(&path, b"binary\0").unwrap();
+    let file = FileGrant {
+        direction: Direction::Upload,
+        local_path: path.to_str().unwrap().into(),
+        remote_path: root.join("destination").to_str().unwrap().into(),
+        size_bytes: 7,
+        sha256: format!("{:x}", Sha256::digest(b"binary\0")),
+    };
+    host.test_set_transfer_policy(
+        "user:alice",
+        &id,
+        TransferPolicy::Restricted {
+            rules: vec![],
+            legacy_grants: vec![file.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    let input = TransferInput {
+        target_id: id,
+        request_key: "cancel".into(),
+        file: file.into(),
+    };
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let tid = start["transfer_id"].as_str().unwrap();
+    host.transfer_status("user:alice", tid, true).await.unwrap();
+    let terminal = await_transfer(&host, tid).await;
+    assert!(matches!(
+        terminal["status"].as_str(),
+        Some("cancelled" | "unknown")
+    ));
+    let reopened = super::tests::host(&temp).await;
+    assert_eq!(
+        reopened.transfer("user:alice", input).await.unwrap(),
+        terminal
+    );
+    assert!(!root.join("destination").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_policy_without_hashes_roundtrip_and_independent_terminal() {
+    use medousa_types::ssh_transfer::{Direction, TransferFile};
+    use sha2::{Digest, Sha256};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host = fake_host(&temp, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    let bytes = b"binary\0payload\xff";
+    let mut input = TransferInput {
+        target_id: id.clone(),
+        request_key: "broad-upload".into(),
+        file: TransferFile {
+            direction: Direction::Upload,
+            local_path: root.join("source").display().to_string(),
+            remote_path: root.join("remote").display().to_string(),
+            size_bytes: None,
+            sha256: None,
+        },
+    };
+    std::fs::write(&input.file.local_path, bytes).unwrap();
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    assert!(
+        host.test_set_transfer_policy("user:bob", &id, TransferPolicy::Full)
+            .await
+            .is_err()
+    );
+    host.test_set_transfer_policy(
+        "user:alice",
+        &id,
+        TransferPolicy::Restricted {
+            rules: vec![],
+            legacy_grants: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Full)
+        .await
+        .unwrap();
+    host.set_access("user:alice", &id, false).await.unwrap();
+    assert!(host.access("user:alice", &id, true).await.is_err());
+    assert!(
+        host.set_transfer_grants("user:alice", &id, true, Some(vec![]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        host.targets("user:alice", true).await["targets"][0]["transfer_policy"]["mode"],
+        "full"
+    );
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let receipt = await_transfer(&host, start["transfer_id"].as_str().unwrap()).await;
+    assert_eq!(receipt["status"], "succeeded", "{receipt}");
+    assert_eq!(
+        receipt["verified_content"]["digest"]["hex"],
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    input.file.direction = Direction::Download;
+    input.file.local_path = root.join("download").display().to_string();
+    input.request_key = "broad-download".into();
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    let receipt = await_transfer(&host, start["transfer_id"].as_str().unwrap()).await;
+    assert_eq!(receipt["status"], "succeeded", "{receipt}");
+    assert_eq!(std::fs::read(&input.file.local_path).unwrap(), bytes);
+    assert_eq!(receipt["verified_content"]["size_bytes"], bytes.len());
+    input.request_key = "wrong-hash".into();
+    input.file.local_path = root.join("wrong").display().to_string();
+    input.file.size_bytes = Some(bytes.len() as u64);
+    input.file.sha256 = Some("0".repeat(64));
+    let start = host.transfer("user:alice", input.clone()).await.unwrap();
+    assert_ne!(
+        await_transfer(&host, start["transfer_id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    assert!(!std::path::Path::new(&input.file.local_path).exists());
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Off)
+        .await
+        .unwrap();
+    input.request_key = "off".into();
+    assert!(host.transfer("user:alice", input).await.is_err());
+}
+
+#[tokio::test]
+async fn migration_preserves_only_previously_effective_exact_grants() {
+    use medousa_types::ssh_transfer::Direction;
+    let temp = TempDir::new().unwrap();
+    let original = host(&temp).await;
+    let on = save(&original).await;
+    let off = save(&original).await;
+    let grant = FileGrant {
+        direction: Direction::Upload,
+        local_path: "/tmp/local".into(),
+        remote_path: "/tmp/remote".into(),
+        size_bytes: 0,
+        sha256: "0".repeat(64),
+    };
+    let mut old = original.store.lock().await.clone();
+    old.transfer_policies.clear();
+    old.transfer_policy_revisions.clear();
+    old.targets.get_mut(&off).unwrap().config.agent_access = false;
+    old.transfer_grants.insert(on.clone(), vec![grant.clone()]);
+    old.transfer_grants.insert(off.clone(), vec![grant.clone()]);
+    original.persist(&old).await.unwrap();
+    let upgraded = host(&temp).await;
+    let exact = TransferInput {
+        target_id: on.clone(),
+        request_key: "migration".into(),
+        file: grant.into(),
+    };
+    assert!(
+        upgraded
+            .authorize_transfer("user:alice", &exact)
+            .await
+            .is_ok()
+    );
+    let mut broad = exact.clone();
+    broad.file.size_bytes = None;
+    broad.file.sha256 = None;
+    assert!(
+        upgraded
+            .authorize_transfer("user:alice", &broad)
+            .await
+            .is_err()
+    );
+    upgraded.set_access("user:alice", &on, false).await.unwrap();
+    upgraded.set_access("user:alice", &off, true).await.unwrap();
+    assert!(
+        upgraded
+            .authorize_transfer("user:alice", &exact)
+            .await
+            .is_ok()
+    );
+    let disabled = TransferInput {
+        target_id: off,
+        ..exact
+    };
+    assert!(
+        upgraded
+            .authorize_transfer("user:alice", &disabled)
+            .await
+            .is_err()
+    );
+    assert!(upgraded.store.lock().await.transfer_grants.is_empty());
+}
+
+#[tokio::test]
+async fn restricted_policy_matches_both_paths_and_direction_not_prefixes() {
+    use medousa_types::ssh_transfer::{Direction, TransferFile};
+    let temp = TempDir::new().unwrap();
+    let host = host(&temp).await;
+    let id = save(&host).await;
+    let policy = serde_json::from_value(serde_json::json!({"mode":"restricted","rules":[{"local":{"kind":"directory","path":"/data/local"},"remote":{"kind":"exact","path":"/data/remote/file"},"direction":"upload"}]})).unwrap();
+    host.test_set_transfer_policy("user:alice", &id, policy)
+        .await
+        .unwrap();
+    let mut input = TransferInput {
+        target_id: id,
+        request_key: "rule".into(),
+        file: TransferFile {
+            direction: Direction::Upload,
+            local_path: "/data/local/nested/file".into(),
+            remote_path: "/data/remote/file".into(),
+            size_bytes: None,
+            sha256: None,
+        },
+    };
+    assert!(host.authorize_transfer("user:alice", &input).await.is_ok());
+    input.file.direction = Direction::Download;
+    assert!(host.authorize_transfer("user:alice", &input).await.is_err());
+    input.file.direction = Direction::Upload;
+    input.file.local_path = "/data/local-other/file".into();
+    assert!(host.authorize_transfer("user:alice", &input).await.is_err());
+    input.file.local_path = "/data/local/../outside".into();
+    assert!(host.transfer("user:alice", input.clone()).await.is_err());
+    input.file.local_path = "/data/local/file".into();
+    input.file.remote_path = "/data/remote/other".into();
+    assert!(host.authorize_transfer("user:alice", &input).await.is_err());
+}
+
+impl SshHost {
+    async fn test_set_transfer_policy(
+        &self,
+        owner: &str,
+        id: &str,
+        policy: TransferPolicy,
+    ) -> Result<()> {
+        let revision = self.store.lock().await.transfer_policy_revisions[id].clone();
+        self.set_transfer_policy(owner, id, &revision, policy).await
+    }
+}
+
+#[tokio::test]
+async fn policy_revision_is_atomic_persisted_and_never_reused() {
+    use medousa_types::ssh_transfer::TransferPolicyUpdate;
+    let temp = TempDir::new().unwrap();
+    let original = host(&temp).await;
+    let id = save(&original).await;
+    let revision = original.store.lock().await.transfer_policy_revisions[&id].clone();
+    let wire = serde_json::json!({"expected_revision": revision, "mode": "full"});
+    let update: TransferPolicyUpdate = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&update).unwrap(), wire);
+    assert!(
+        serde_json::from_value::<TransferPolicyUpdate>(serde_json::json!({"mode":"off"})).is_err()
+    );
+    assert!(
+        serde_json::from_value::<TransferPolicyUpdate>(
+            serde_json::json!({"mode":"off", "expected_revision": 1})
+        )
+        .is_err()
+    );
+    let (a, b) = tokio::join!(
+        original.set_transfer_policy("user:alice", &id, &revision, TransferPolicy::Full),
+        original.set_transfer_policy("user:alice", &id, &revision, TransferPolicy::Off)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(
+        a.err()
+            .or_else(|| b.err())
+            .unwrap()
+            .is::<transfer::StaleTransferPolicy>()
+    );
+    let before = original.targets("user:alice", false).await;
+    let bytes = std::fs::read(temp.path().join("connections.json")).unwrap();
+    assert!(
+        original
+            .set_transfer_policy("user:alice", &id, &revision, TransferPolicy::Off)
+            .await
+            .unwrap_err()
+            .is::<transfer::StaleTransferPolicy>()
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("connections.json")).unwrap(),
+        bytes
+    );
+    assert_eq!(original.targets("user:alice", false).await, before);
+    let current = before["targets"][0]["transfer_policy_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(revision, current);
+    drop(original);
+    let reopened = host(&temp).await;
+    assert_eq!(reopened.targets("user:alice", false).await, before);
+    reopened
+        .set_transfer_policy("user:alice", &id, &current, TransferPolicy::Off)
+        .await
+        .unwrap();
+    let off = reopened.store.lock().await.transfer_policy_revisions[&id].clone();
+    assert_ne!(off, current);
+    reopened.set_access("user:alice", &id, false).await.unwrap();
+    assert!(
+        reopened
+            .set_transfer_grants("user:alice", &id, true, Some(vec![]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reopened.store.lock().await.transfer_policy_revisions[&id],
+        off
+    );
+    reopened.remove("user:alice", &id).await.unwrap();
+    let replacement = save(&reopened).await;
+    assert_ne!(replacement, id);
+    assert!(
+        reopened
+            .set_transfer_policy("user:alice", &replacement, &off, TransferPolicy::Full)
+            .await
+            .unwrap_err()
+            .is::<transfer::StaleTransferPolicy>()
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn restricted_home_paths_roundtrip_and_reject_escapes() {
+    use medousa_types::ssh_transfer::{Direction, TransferFile};
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let home = std::env::var_os("HOME").expect("home");
+    let files = tempfile::tempdir_in(home).unwrap();
+    let base = files.path().canonicalize().unwrap();
+    let local = base.join("local");
+    let remote = base.join("remote");
+    let outside = base.join("outside");
+    for path in [&local, &remote, &outside] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::create_dir(local.join("nested")).unwrap();
+    std::fs::create_dir(remote.join("nested")).unwrap();
+    std::fs::write(local.join("nested/source"), b"hello\0").unwrap();
+    std::fs::write(outside.join("secret"), b"secret").unwrap();
+    symlink(&outside, local.join("escape")).unwrap();
+    symlink(&outside, remote.join("escape")).unwrap();
+    symlink(outside.join("secret"), local.join("leaf-link")).unwrap();
+    symlink(outside.join("secret"), remote.join("leaf-link")).unwrap();
+    std::fs::hard_link(outside.join("secret"), local.join("hard-link")).unwrap();
+    std::fs::hard_link(outside.join("secret"), remote.join("hard-link")).unwrap();
+    let host = fake_host(&temp, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    let policy = serde_json::from_value(serde_json::json!({"mode":"restricted","rules":[{"local":{"kind":"directory","path":local},"remote":{"kind":"directory","path":remote},"direction":"both"}]})).unwrap();
+    host.test_set_transfer_policy("user:alice", &id, policy)
+        .await
+        .unwrap();
+    for (index, (direction, l, r, success)) in [
+        (Direction::Upload, "nested/source", "nested/file", true),
+        (Direction::Download, "nested/result", "nested/file", true),
+        (Direction::Upload, "escape/secret", "bad1", false),
+        (Direction::Upload, "nested/source", "escape/bad2", false),
+        (Direction::Download, "bad3", "escape/secret", false),
+        (Direction::Download, "escape/bad4", "nested/file", false),
+        (Direction::Upload, "leaf-link", "bad5", false),
+        (Direction::Download, "bad6", "leaf-link", false),
+        (Direction::Upload, "hard-link", "bad7", false),
+        (Direction::Download, "bad8", "hard-link", false),
+        (Direction::Upload, "nested/source", "leaf-link", false),
+        (Direction::Download, "leaf-link", "nested/file", false),
+        (Direction::Upload, "nested/source", "nested/file", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = TransferInput {
+            target_id: id.clone(),
+            request_key: format!("restricted-{index}"),
+            file: TransferFile {
+                direction,
+                local_path: local.join(l).display().to_string(),
+                remote_path: remote.join(r).display().to_string(),
+                size_bytes: None,
+                sha256: None,
+            },
+        };
+        let start = host.transfer("user:alice", input).await.unwrap();
+        let receipt = await_transfer(&host, start["transfer_id"].as_str().unwrap()).await;
+        assert_eq!(
+            receipt["status"] == "succeeded",
+            success,
+            "{index}: {receipt}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(local.join("nested/result")).unwrap(),
+        b"hello\0"
+    );
+    assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"secret");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn revoke_fences_new_admission_and_cancels_only_matching_target() {
+    use tokio_util::sync::CancellationToken;
+    let temp = TempDir::new().unwrap();
+    let host = host(&temp).await;
+    let id = save(&host).await;
+    let other = save(&host).await;
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Full)
+        .await
+        .unwrap();
+    let revision = host.store.lock().await.transfer_policy_revisions[&id].clone();
+    let token = CancellationToken::new();
+    let other_token = CancellationToken::new();
+    host.transfers.lock().await.extend([
+        ("first".into(), (id.clone(), token.clone())),
+        ("second".into(), (other, other_token.clone())),
+    ]);
+    assert!(
+        host.set_transfer_policy("user:alice", &id, "stale", TransferPolicy::Off)
+            .await
+            .unwrap_err()
+            .is::<transfer::StaleTransferPolicy>()
+    );
+    assert!(!token.is_cancelled());
+    assert!(
+        host.set_transfer_policy("user:alice", &id, &revision, TransferPolicy::Full)
+            .await
+            .is_err()
+    );
+    host.set_transfer_policy("user:alice", &id, &revision, TransferPolicy::Off)
+        .await
+        .unwrap();
+    assert!(token.is_cancelled());
+    assert!(!other_token.is_cancelled());
+    assert_eq!(
+        host.targets("user:alice", false).await["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["target_id"] == id)
+            .unwrap()["transfer_policy"]["mode"],
+        "off"
+    );
+    assert!(
+        host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Full)
+            .await
+            .is_err()
+    );
+}

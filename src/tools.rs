@@ -457,7 +457,10 @@ impl CognitionGraphemeRunTool {
         #[cfg(feature = "full-daemon")]
         let (secret_run, execution_source, _lease) = {
             let (agent, lease) = crate::grapheme_agent_tools::interactive_scope(source).await?;
-            if agent.is_none() && input.secret_grant_ids.is_empty() {
+            if agent.is_none()
+                && input.secret_grant_ids.is_empty()
+                && !crate::grapheme_daemon::uses(source)
+            {
                 (None, source.to_string(), lease)
             } else {
                 let materials = if input.secret_grant_ids.is_empty() {

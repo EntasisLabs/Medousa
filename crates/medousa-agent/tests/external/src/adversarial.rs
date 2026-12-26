@@ -371,3 +371,37 @@ async fn overflow_stops_before_tool_dispatch_and_releases_session() {
     assert_eq!(s.prompt("reuse").await.unwrap().text, "done");
     assert_eq!(store.commits.load(SeqCst), 1);
 }
+
+#[tokio::test]
+async fn dropping_direct_prompt_reports_cancellation_once_without_commit() {
+    struct Pending(Arc<Notify>);
+    #[async_trait]
+    impl Model for Pending {
+        async fn complete(
+            &self,
+            _: ChatRequest,
+            _: Option<&ChatOptions>,
+        ) -> ModelResult<ChatResponse> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let entered = Arc::new(Notify::new());
+    let hooks = Arc::new(Hooks::default());
+    let store = Arc::new(Store::default());
+    let agent = Agent::builder()
+        .model(Pending(entered.clone()))
+        .lifecycle(hooks.clone())
+        .storage(store.clone())
+        .build()
+        .unwrap();
+    let session = agent.session();
+    let mut prompt = Box::pin(session.prompt("pending"));
+    tokio::select! {
+        _ = &mut prompt => panic!("unexpected completion"),
+        _ = entered.notified() => (),
+    }
+    drop(prompt);
+    assert_eq!(hooks.take(), ["start", "Cancelled"]);
+    assert_eq!(store.commits.load(SeqCst), 0);
+}

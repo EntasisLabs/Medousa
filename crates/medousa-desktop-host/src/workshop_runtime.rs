@@ -15,7 +15,7 @@ use medousa_types::authority_id::WorkshopScopeId;
 
 pub const DEFAULT_LOCAL_BIND: &str = "127.0.0.1:7419";
 const PUBLIC_LOCAL_BIND: &str = "0.0.0.0:7419";
-const DEFAULT_BACKEND: &str = "surreal-mem";
+const DEFAULT_BACKEND: &str = "surreal-kv";
 const LOCAL_PORT_START: u16 = 7419;
 const LOCAL_PORT_END: u16 = 7499;
 const DEFAULT_LAYA_BIND: &str = "127.0.0.1:7422";

@@ -37,6 +37,8 @@ static RUNS: Lazy<Mutex<HashMap<String, PendingRun>>> = Lazy::new(|| Mutex::new(
 
 struct PendingRun {
     #[cfg(feature = "full-daemon")]
+    daemon: Option<(String, crate::grapheme_daemon::Scope)>,
+    #[cfg(feature = "full-daemon")]
     agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
     #[allow(dead_code)]
     session_id: String,
@@ -53,6 +55,10 @@ struct ActiveSecret {
 }
 
 struct ActiveScope {
+    #[cfg(feature = "full-daemon")]
+    daemon: Option<crate::grapheme_daemon::Scope>,
+    #[cfg(feature = "full-daemon")]
+    expires_at_utc: chrono::DateTime<Utc>,
     secrets: Vec<ActiveSecret>,
     authorized_http_calls: usize,
 }
@@ -79,7 +85,7 @@ pub fn register_run(
 ) -> Result<String, String> {
     #[cfg(feature = "full-daemon")]
     {
-        register_scoped(session_id, secrets, None)
+        register_scoped(session_id, secrets, None, None)
     }
     #[cfg(not(feature = "full-daemon"))]
     {
@@ -89,13 +95,14 @@ pub fn register_run(
 fn register_scoped(
     session_id: String,
     secrets: Vec<GraphemeSecretMaterial>,
+    #[cfg(feature = "full-daemon")] daemon: Option<(String, crate::grapheme_daemon::Scope)>,
     #[cfg(feature = "full-daemon")] agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
 ) -> Result<String, String> {
     #[cfg(feature = "full-daemon")]
-    let has_agent = agent.is_some();
+    let has_scope = agent.is_some() || daemon.is_some();
     #[cfg(not(feature = "full-daemon"))]
-    let has_agent = false;
-    if secrets.is_empty() && !has_agent {
+    let has_scope = false;
+    if secrets.is_empty() && !has_scope {
         return Err("a Grapheme secret run requires at least one grant".to_string());
     }
     let now = Utc::now();
@@ -110,6 +117,8 @@ fn register_scoped(
         PendingRun {
             #[cfg(feature = "full-daemon")]
             agent,
+            #[cfg(feature = "full-daemon")]
+            daemon,
             session_id,
             expires_at_utc: now + chrono::Duration::seconds(RUN_TTL_SECS),
             secrets,
@@ -200,8 +209,16 @@ pub(crate) fn prepare_agent_run_guard(
     if source_contains_secret_grant(&prepared_source) {
         return Err("Grapheme source contains an unattached secret grant".to_string());
     }
+    let daemon = if crate::grapheme_daemon::uses(&prepared_source) {
+        Some((
+            prepared_source.clone(),
+            crate::grapheme_daemon::agent_scope(&prepared_source)?,
+        ))
+    } else {
+        None
+    };
     let agent = agent.map(|scope| (prepared_source.clone(), scope));
-    let token = register_scoped(session_id, secrets, agent)?;
+    let token = register_scoped(session_id, secrets, daemon, agent)?;
     Ok((GraphemeRunTokenGuard { token }, prepared_source))
 }
 
@@ -238,6 +255,19 @@ pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, 
     with_source_scope(token, "", execute)
 }
 
+#[cfg(feature = "full-daemon")]
+pub(crate) fn manual_guard(
+    source: &str,
+    scope: crate::grapheme_daemon::Scope,
+) -> Result<GraphemeRunTokenGuard, String> {
+    register_scoped(
+        "workshop_grapheme_run".into(),
+        vec![],
+        Some((source.to_owned(), scope)),
+        None,
+    )
+    .map(|token| GraphemeRunTokenGuard { token })
+}
 pub(crate) fn with_source_scope<T>(
     token: &str,
     source: &str,
@@ -258,6 +288,18 @@ pub(crate) fn with_source_scope<T>(
         None => None,
     };
     let scope = ActiveScope {
+        #[cfg(feature = "full-daemon")]
+        daemon: match run.daemon {
+            Some((expected, scope)) => {
+                if expected != source {
+                    return Err("Grapheme run source mismatch".into());
+                }
+                Some(scope)
+            }
+            None => None,
+        },
+        #[cfg(feature = "full-daemon")]
+        expires_at_utc: run.expires_at_utc,
         secrets: run
             .secrets
             .into_iter()
@@ -801,4 +843,64 @@ query UnauthorizedCall {
         assert_eq!(format!("{:?}", result.execution.outcome), "FatalFailure");
         assert!(result.final_state.to_string().contains("not approved"));
     }
+}
+
+#[cfg(feature = "full-daemon")]
+pub(crate) fn try_daemon_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError>> {
+    if call.module.as_deref() != Some("daemon") {
+        return None;
+    }
+    Some(ACTIVE_SCOPE.with(|slot| {
+        let run = slot.borrow();
+        let run = run
+            .as_ref()
+            .ok_or_else(|| HostCallError::Fatal("no active Grapheme run".into()))?;
+        if run.expires_at_utc <= Utc::now() {
+            return Err(HostCallError::Fatal("expired Grapheme run".into()));
+        }
+        let scope = run
+            .daemon
+            .as_ref()
+            .ok_or_else(|| HostCallError::Fatal("no admitted caller".into()))?;
+        scope
+            .dispatch(&call.op, &call.args)
+            .map_err(|e| HostCallError::Fatal(e.to_string()))
+    }))
+}
+
+#[cfg(all(test, feature = "full-daemon"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn normal_daemon_run_is_one_shot_and_bound() {
+    use crate::{grapheme_daemon as code, request_principal::RequestPrincipal};
+    let (host, log) = code::tests::fixture("CLEAN");
+    let scope = code::Scope {
+        host,
+        runtime: tokio::runtime::Handle::current(),
+        principal: RequestPrincipal::worker("fixture"),
+        check: std::sync::Arc::new(|| Ok(())),
+        input: json!({}),
+    };
+    let source = r#"query Ask {
+        daemon.bots__ask__post(body: {bot: "Reviewer", prompt: "request", request_id: "unique"})
+        daemon.bots__ask__by_job_id__get(path: {job_id: $state.ticket.job_id})
+    }"#;
+    let guard = manual_guard(source, scope).unwrap();
+    let payload = secure_payload_ref(source, guard.token());
+    let job: Value = serde_json::from_str(payload.strip_prefix("grapheme:json:").unwrap()).unwrap();
+    let engine = crate::grapheme_medousa_bridge::medousa_workflow_engine();
+    let output = engine
+        .execute_grapheme_source(job["source"].as_str().unwrap(), Some(&job["state_current"]))
+        .await
+        .unwrap();
+    assert_eq!(output.final_state["current"]["result"], "CLEAN");
+    assert!(!output.final_state.to_string().contains(guard.token()));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert!(
+        engine
+            .execute_grapheme_source(source, Some(&job["state_current"]))
+            .await
+            .is_err()
+    );
+    let _ = engine.execute_grapheme_source(source, None).await;
+    assert_eq!(log.lock().unwrap().len(), 1);
 }

@@ -310,11 +310,18 @@ impl CognitionStickyMutateTool {
         let (_session, _lease) = crate::session_deletion::acquire_mutation_for_str(&chat)
             .map_err(StasisError::PortFailure)?;
         let store = store_for_runtime(&self.runtime).map_err(StasisError::PortFailure)?;
-        let board = store
-            .mutate(&profile, &chat, action.into_request())
-            .await
-            .map_err(|e| StasisError::PortFailure(e.to_string()))?;
-        Ok(ExternalJson::new(json!(board)))
+        match store.mutate(&profile, &chat, action.into_request()).await {
+            Ok(board) => Ok(ExternalJson::new(json!(board))),
+            // The model can correct a rejected request. A storage failure could
+            // have happened after the write, so keep that outcome uncertain.
+            Err(error) if error.is::<crate::chat_stickies::StickyRequestRejected>() => {
+                let failure = StasisError::PortFailure(error.to_string());
+                Ok(ExternalJson::new(
+                    medousa_runtime::tool_loop::tool_output_from_invoke(Err(failure)),
+                ))
+            }
+            Err(error) => Err(StasisError::PortFailure(error.to_string())),
+        }
     }
 }
 

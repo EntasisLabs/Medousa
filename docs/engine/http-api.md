@@ -324,6 +324,15 @@ turns and other session-owned mutations.
 
 ## Jobs & recurring
 
+The daemon defaults to `surreal-kv` in the workshop data directory
+(`runtime.surrealkv`). Check `backend` in `GET /v1/health`. The daemon
+normalizes the legacy spelling `surrealkv` and rejects unknown backend flags
+at startup. The explicit `in-memory` and `surreal-mem` modes lose jobs on exit.
+For upgrades from file-backed chat storage, set `MEDOUSA_KEEP_FILE_STORES=1`
+on each local SurrealKV launch to keep using existing chat, catalog, artifact
+and integration files alongside the persistent scheduler. This setting does
+not import jobs from a running daemon.
+
 | Method | Path | Types | SDK |
 |--------|------|-------|-----|
 | POST | `/v1/jobs/ask` | `EnqueueAskRequest` → `EnqueueResponse` | `jobs().enqueue_ask` |
@@ -339,6 +348,12 @@ turns and other session-owned mutations.
 | DELETE | `/v1/recurring/{recurring_id}` | delete | `http().delete` |
 | GET | `/v1/recurring/{recurring_id}/runs` | runs | `http().get` |
 | GET | `/v1/recurring/{recurring_id}/delivery` | delivery status | `http().get` |
+
+For `POST /v1/recurring/prompt` with `execution_mode` set to `agent_turn`,
+omit `model_hint` or use `auto` to follow the workshop's main inference profile
+at each run. Use `provider:model` to pin both. A bare hint matching the main
+model keeps its configured provider. Existing agent payloads with an explicit
+provider and model keep that pair.
 
 For retry-safe `POST /v1/jobs/ask` admission, set `idempotency_key` to a stable
 value for one intended request. The workshop scopes it to the authenticated
@@ -1078,6 +1093,9 @@ See [extensions.md](extensions.md).
 |--------|------|
 | POST | `/v1/grapheme/hooks/{work}/{source}` ([signed delivery](../guides/event-scripts.md); native workshop.interact, approved source, raw body up to 256 KiB) |
 | POST | `/v1/grapheme/automation` ([local owner commands](../guides/event-scripts.md); native loopback, admin.execute, content.read and workspace.write) |
+| GET | `/v1/grapheme/catalog` |
+| POST | `/v1/grapheme/preview/validate` |
+| POST | `/v1/grapheme/preview/dry-run` ([static preview](../guides/grapheme-preview.md)) |
 | GET | `/v1/grapheme/modules` |
 | GET | `/v1/grapheme/modules/{module_id}` |
 | GET | `/v1/grapheme/modules/{module_id}/ops` |

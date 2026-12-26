@@ -66,9 +66,28 @@ Each server is one MCP connection the gateway manages.
 | `bearer_token_configured` | Secret-free presence flag managed by Medousa. Do not edit it to configure a token. |
 | `use_mock` | `true` = mock tools only (no subprocess) |
 | `allowed_lanes` | `interactive`, `scheduled`, … |
-| `allowed_effect_classes` | Policy hints: `external_read`, `external_write`, `external_side_effect` |
+| `allowed_effect_classes` | Permitted tool effects and approval rules (see below) |
 | `tool_tags` | Per-tool capability ids and search aliases used by MCP discovery |
 | `disabled_tools` | Tool names hidden from discovery and denied at invoke time |
+
+### Server permissions
+
+The gateway checks the tool’s catalog classification on every call. Each
+`allowed_effect_classes` entry names an effect. Omitting an effect blocks it,
+including when a caller supplies one-time approval. A plain name keeps daemon
+policy. The suffix `:ask` requires approval even when the daemon would allow
+the call. The suffix `:allow` satisfies an interactive approval prompt only.
+Explicit denials and policy service failures still block execution.
+
+| [App setting](guides/packages.md#manage-mcp-tools) | `allowed_effect_classes` |
+|---|---|
+| Default | `["external_read", "external_write", "external_side_effect"]` |
+| Read only | `["external_read"]` |
+| Ask before changes | `["external_read", "external_write:ask", "external_side_effect:ask"]` |
+| Full access | `["external_read:allow", "external_write:allow", "external_side_effect:allow"]` |
+
+Restart the gateway after editing the file. Older gateway builds reject effects
+with suffixes. Upgrade the gateway before selecting these presets.
 
 ## Example servers
 

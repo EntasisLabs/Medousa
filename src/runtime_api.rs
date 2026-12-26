@@ -94,6 +94,9 @@ pub enum RuntimeQueryAction {
     #[serde(rename = "ssh.execution")]
     SshExecution(crate::daemon::ssh::ExecutionQuery),
     #[cfg(feature = "full-daemon")]
+    #[serde(rename = "ssh.transfer_status")]
+    SshTransferStatus(crate::daemon::ssh::TransferQuery),
+    #[cfg(feature = "full-daemon")]
     #[serde(rename = "work.project_review")]
     ProjectReview(ProjectReviewQuery),
     #[cfg(feature = "full-daemon")]
@@ -145,6 +148,12 @@ pub enum RuntimeMutateAction {
     #[cfg(feature = "full-daemon")]
     #[serde(rename = "ssh.run")]
     SshRun(crate::daemon::ssh::RunInput),
+    #[cfg(feature = "full-daemon")]
+    #[serde(rename = "ssh.transfer")]
+    SshTransfer(crate::daemon::ssh::TransferInput),
+    #[cfg(feature = "full-daemon")]
+    #[serde(rename = "ssh.transfer_cancel")]
+    SshTransferCancel(crate::daemon::ssh::TransferQuery),
     #[cfg(feature = "full-daemon")]
     #[serde(rename = "ssh.open_terminal")]
     SshOpenTerminal(crate::daemon::ssh::TerminalInput),
@@ -443,6 +452,7 @@ impl JsonSchema for RuntimeQueryAction {
                 [
                     "ssh.targets",
                     "ssh.execution",
+                    "ssh.transfer_status",
                     "work.project_review",
                     "work.project_review_file",
                     "work.graph",
@@ -481,6 +491,8 @@ impl JsonSchema for RuntimeMutateAction {
         let actions = [
             "runtime.stop",
             "ssh.run",
+            "ssh.transfer",
+            "ssh.transfer_cancel",
             "ssh.open_terminal",
             "ssh.terminal_input",
             "work.repair_git_target",
@@ -589,12 +601,27 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::TargetsQuery>(
                 QUERY_ID,
                 "ssh.targets",
-                "Discover saved SSH targets explicitly enabled for your owner. Setup and grants live in Connection settings; models cannot add hosts or widen access",
+                "Discover saved SSH targets with terminal agent_access or independent transfer_policy enabled for your owner. Setup and grants live in Connection settings; models cannot add hosts or widen access",
             ),
             typed_action_schema::<crate::daemon::ssh::ExecutionQuery>(
                 QUERY_ID,
                 "ssh.execution",
                 "Inspect a durable SSH receipt. Poll starting/running without reissuing commands; unknown means inspect remote state, not retry",
+            ),
+            typed_action_schema::<crate::daemon::ssh::TransferQuery>(
+                QUERY_ID,
+                "ssh.transfer_status",
+                "Poll a durable file transfer receipt; unknown requires destination inspection, never automatic replay",
+            ),
+            typed_action_schema::<crate::daemon::ssh::TransferInput>(
+                MUTATE_ID,
+                "ssh.transfer",
+                "Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
+            ),
+            typed_action_schema::<crate::daemon::ssh::TransferQuery>(
+                MUTATE_ID,
+                "ssh.transfer_cancel",
+                "Request best-effort cancellation of an owned transfer; poll its status, publication may already have occurred",
             ),
             typed_action_schema::<crate::daemon::ssh::RunInput>(
                 MUTATE_ID,
@@ -780,7 +807,7 @@ impl CognitionRuntimeQueryTool {
 
 #[medousa_tool(id = MUTATE_ID)]
 impl CognitionRuntimeMutateTool {
-    /// Mutate durable runtime work. SSH: discover granted targets with runtime query ssh.targets; use ssh.run then poll ssh.execution, reusing request_key on retries. ssh.open_terminal/ssh.terminal_input provide interactive access. Do not replay changes with an unknown remote outcome. Native undertaking lifecycle: work.prepare_merge, work.repair_git_target (legacy full-OID recovery only; invalidates approvals without merging), work.approve_project, work.apply_project, work.request_project_changes, work.discard_project. First inspect exact sealed evidence with runtime query work.project_review and work.project_review_file. Use existing user intent; do not repeatedly ask for approval already given. Callbacks can continue the owner lifecycle, but delegated executors cannot approve or integrate work. work.create_project creates a user-authorized undertaking on this workshop and returns forge_work_id for peer_handoff or peer_propose without changing this chat or launching a coder. work.coordinate registers a bounded native executor/reviewer handoff without issuing grants. work.record saves session-independent intent; work.resolve refreshes exact native vault metadata; work.reconcile repairs vault identity metadata; work.resolve_project observes owned Forge projects, work, and pinned overlays; work.resolve_content observes artifacts, components, and feeds without executing work. job.enqueue and workflow.run execute through their native admission. Fetch fields with cognition_schema types=[...].
+    /// Mutate durable runtime work. SSH: discover granted targets with runtime query ssh.targets; use ssh.run then poll ssh.execution, reusing request_key on retries. ssh.transfer streams files within operator-granted transfer policy; poll ssh.transfer_status or request ssh.transfer_cancel. ssh.open_terminal/ssh.terminal_input provide interactive access. Do not replay changes with an unknown remote outcome. Native undertaking lifecycle: work.prepare_merge, work.repair_git_target (legacy full-OID recovery only; invalidates approvals without merging), work.approve_project, work.apply_project, work.request_project_changes, work.discard_project. First inspect exact sealed evidence with runtime query work.project_review and work.project_review_file. Use existing user intent; do not repeatedly ask for approval already given. Callbacks can continue the owner lifecycle, but delegated executors cannot approve or integrate work. work.create_project creates a user-authorized undertaking on this workshop and returns forge_work_id for peer_handoff or peer_propose without changing this chat or launching a coder. work.coordinate registers a bounded native executor/reviewer handoff without issuing grants. work.record saves session-independent intent; work.resolve refreshes exact native vault metadata; work.reconcile repairs vault identity metadata; work.resolve_project observes owned Forge projects, work, and pinned overlays; work.resolve_content observes artifacts, components, and feeds without executing work. job.enqueue and workflow.run execute through their native admission. Fetch fields with cognition_schema types=[...].
     async fn invoke_typed(
         &self,
         action: RuntimeMutateAction,
@@ -830,6 +857,15 @@ async fn dispatch_query(
                 .map_err(runtime_error)?
                 .targets(&owner, true)
                 .await)
+        }
+        #[cfg(feature = "full-daemon")]
+        RuntimeQueryAction::SshTransferStatus(input) => {
+            let owner = crate::daemon::ssh::turn_owner().map_err(runtime_error)?;
+            crate::daemon::ssh::local_host()
+                .map_err(runtime_error)?
+                .transfer_status(&owner, &input.transfer_id, false)
+                .await
+                .map_err(runtime_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeQueryAction::SshExecution(input) => {
@@ -920,6 +956,24 @@ async fn dispatch_mutate(
     action: RuntimeMutateAction,
 ) -> stasis::prelude::Result<Value> {
     match action {
+        #[cfg(feature = "full-daemon")]
+        RuntimeMutateAction::SshTransfer(input) => {
+            let owner = crate::daemon::ssh::turn_owner().map_err(runtime_error)?;
+            crate::daemon::ssh::local_host()
+                .map_err(runtime_error)?
+                .transfer(&owner, input)
+                .await
+                .map_err(runtime_error)
+        }
+        #[cfg(feature = "full-daemon")]
+        RuntimeMutateAction::SshTransferCancel(input) => {
+            let owner = crate::daemon::ssh::turn_owner().map_err(runtime_error)?;
+            crate::daemon::ssh::local_host()
+                .map_err(runtime_error)?
+                .transfer_status(&owner, &input.transfer_id, true)
+                .await
+                .map_err(runtime_error)
+        }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshRun(input) => {
             let owner = crate::daemon::ssh::turn_owner().map_err(runtime_error)?;

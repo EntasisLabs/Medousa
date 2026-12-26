@@ -26,7 +26,7 @@
   const BACKEND_LABELS: Record<(typeof BACKEND_OPTIONS)[number], { label: string; hint: string }> = {
     "surreal-mem": {
       label: "Surreal (memory)",
-      hint: "Default — fast in-process store",
+      hint: "Cleared when the engine stops",
     },
     "in-memory": {
       label: "In-memory",
@@ -34,7 +34,7 @@
     },
     "surreal-kv": {
       label: "Surreal (disk)",
-      hint: "Persists across restarts",
+      hint: "Default — persists across restarts",
     },
   };
 
@@ -187,10 +187,10 @@
       WEB_SEARCH_PROVIDER_OPTIONS[0]!,
   );
   const activeBackend = $derived(
-    (workshopDefaults.draft.backend ?? "surreal-mem") as (typeof BACKEND_OPTIONS)[number],
+    (workshopDefaults.draft.backend ?? "surreal-kv") as (typeof BACKEND_OPTIONS)[number],
   );
   const activeBackendMeta = $derived(
-    BACKEND_LABELS[activeBackend] ?? BACKEND_LABELS["surreal-mem"],
+    BACKEND_LABELS[activeBackend] ?? BACKEND_LABELS["surreal-kv"],
   );
 
   const runtimeSummary = $derived.by(() => {

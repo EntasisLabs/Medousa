@@ -185,9 +185,9 @@ checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
 
 [[package]]
 name = "ammonia"
-version = "4.2.6"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ff51a816ac1c26ca15222a619c97b5a88a6b5ffc6884d3c4fdd72bb210b7be"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser 0.38.0",
  "html5ever 0.40.1",
@@ -6759,7 +6759,6 @@ dependencies = [
  "futures-util",
  "genai",
  "getrandom 0.2.17",
- "grapheme-artifact",
  "grapheme-compiler",
  "grapheme-lsp",
  "grapheme-runtime",
@@ -6797,6 +6796,7 @@ dependencies = [
  "medousa-mcp-gateway",
  "medousa-mcp-server",
  "medousa-runtime",
+ "medousa-script-preview",
  "medousa-sdk",
  "medousa-secrets",
  "medousa-session",
@@ -6880,6 +6880,21 @@ dependencies = [
  "medousa-types",
  "reqwest 0.12.28",
  "telegram-escape",
+ "tokio",
+]
+
+[[package]]
+name = "medousa-admission"
+version = "0.12.0"
+dependencies = [
+ "chrono",
+ "medousa-forge",
+ "serde_json",
+ "sha2 0.10.9",
+ "stasis-rs",
+ "surrealdb",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -7340,6 +7355,20 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "medousa-script-preview"
+version = "0.1.0"
+dependencies = [
+ "grapheme-artifact",
+ "grapheme-compiler",
+ "grapheme-runtime",
+ "grapheme-sdk",
+ "medousa-forge",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -192,6 +192,32 @@ pub trait ToolObservationHydrationPort: Send + Sync {
     ) -> RuntimePortFuture<Result<Option<HydratedToolObservation>, String>>;
 }
 
+// Internal replay observations, independent of optional presentation ports.
+#[derive(Default)]
+pub(crate) struct RouteReplayFence {
+    effect: std::sync::atomic::AtomicBool,
+    visible: std::sync::atomic::AtomicBool,
+}
+impl RouteReplayFence {
+    pub(crate) fn blocks_replay(&self, has_checkpoint: bool) -> bool {
+        self.visible() || (!has_checkpoint && self.effect())
+    }
+    fn effect(&self) -> bool {
+        self.effect.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn visible(&self) -> bool {
+        self.visible.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn observe(&self, visible: bool) {
+        self.effect
+            .store(true, std::sync::atomic::Ordering::Release);
+        if visible {
+            self.visible
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Cloneable per-turn adapter composition.
 ///
 /// Stasis capabilities and queue ownership decide which work a daemon accepts.
@@ -199,6 +225,7 @@ pub trait ToolObservationHydrationPort: Send + Sync {
 /// an absent adapter cannot create a second runtime capability source of truth.
 #[derive(Clone, Default)]
 pub struct RuntimePorts {
+    route_replay_fence: Option<Arc<RouteReplayFence>>,
     pub session_events: Option<Arc<dyn SessionEventsPort>>,
     ledger_sink: Option<Arc<dyn TurnLedgerSink>>,
     delegation_control: Option<Arc<dyn DelegationControlPort>>,
@@ -212,6 +239,21 @@ pub struct RuntimePorts {
 }
 
 impl RuntimePorts {
+    pub(crate) fn with_route_replay_fence(mut self, fence: Arc<RouteReplayFence>) -> Self {
+        self.route_replay_fence = Some(fence);
+        self
+    }
+
+    pub(crate) fn is_prepared(&self) -> bool {
+        self.route_replay_fence.is_some()
+    }
+
+    pub(crate) fn observe_route_effect(&self, visible: bool) {
+        if let Some(fence) = &self.route_replay_fence {
+            fence.observe(visible);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

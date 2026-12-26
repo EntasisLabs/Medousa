@@ -56,6 +56,17 @@ pub struct ToolLaneState {
 pub trait ToolRoundContextProvider: Send + Sync {
     fn context_for_next_round(&self) -> stasis::prelude::Result<Option<String>>;
 
+    /// Async extension of the original provider contract. Legacy providers retain
+    /// their existing ordering and behavior; host adapters can await storage.
+    fn refresh_context(&self) -> StickyContextFuture<'_> {
+        Box::pin(async { self.context_for_next_round() })
+    }
+
+    /// A missing volatile snapshot may explicitly clear the prior projection.
+    fn clears_absent_context(&self) -> bool {
+        false
+    }
+
     /// Domain-owned authoritative state, separate from tool lifecycle activity.
     fn work_context_projection(&self) -> WorkContextFuture<'_> {
         Box::pin(async { Ok(None) })
@@ -119,19 +130,23 @@ impl HostTurnContext {
 /// The marker lives in the transcript so replacement also works after checkpoint restore.
 pub fn push_round_context(messages: &mut Vec<ChatMessage>, context: String, replace: bool) {
     if replace {
-        messages.retain(|message| {
-            message.role != genai::chat::ChatRole::System
-                || message
-                    .content
-                    .first_text()
-                    .is_none_or(|text| !text.starts_with(ROUND_CONTEXT_PREFIX))
-        });
+        clear_round_context(messages);
         messages.push(ChatMessage::system(format!(
             "{ROUND_CONTEXT_PREFIX}\n{context}"
         )));
     } else {
         messages.push(ChatMessage::system(context));
     }
+}
+
+pub fn clear_round_context(messages: &mut Vec<ChatMessage>) {
+    messages.retain(|message| {
+        message.role != genai::chat::ChatRole::System
+            || message
+                .content
+                .first_text()
+                .is_none_or(|text| !text.starts_with(ROUND_CONTEXT_PREFIX))
+    });
 }
 
 /// Clear even on an empty snapshot: resolved/removed notes must not linger.

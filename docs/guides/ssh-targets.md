@@ -43,6 +43,22 @@ address and select **SSH · server name**. The SSH picker supports arrow keys
 and Enter; Escape returns to the previous Spotlight view. If no servers are
 saved, **Manage SSH servers** opens their settings.
 
+## Take over a running SSH terminal
+
+In the native desktop app, open **Terminal → Live SSH sessions**. Choose
+**Take over** for the server you want. If several sessions share a name, match
+the short ID to the start of the session ID. Use **Refresh** on the start screen
+or **Refresh sessions** in the sidebar if the session just started.
+
+This opens the existing terminal with its recent output and current prompt.
+Choosing **Open** brings an attached tab back into view. The server shortcut
+in Spotlight starts a separate login.
+
+The terminal stays shared. An agent with access can still read output and
+send input. To block further agent interaction, turn off **Agents** for that
+server in **Settings → Connection**. This affects the entire server and leaves
+your terminal open.
+
 ## Ask Medousa to work with the server
 
 For example: “Check why the backup failed on Homelab.” Agents discover only SSH
@@ -64,9 +80,29 @@ paths in a hosted SSH terminal do not open workshop-local files. SSH sessions do
 not provide the Code view, remote file browsing, or remote job recovery across
 an SSH disconnect.
 
-Turn off **Agent access** to block new agent operations and terminal input.
+Turn off **Agent access** to block new agent commands and terminal input. Managed file transfers have a separate permission.
 Commands already dispatched may finish, and an operator's open terminal remains
 usable. Removing the target prevents further connections; it does not undo
 remote work or revoke the server account's SSH key. Setup requires workshop
 operator access. A paired phone can manage targets through its connected
 workshop with that access; opening a terminal view is desktop-only in this version.
+## Managed file transfers
+
+Managed file transfers are off by default, independently of terminal access.
+The per-server transfer policy can allow both upload and download, or restrict
+them to a whitelist of local and remote paths. An empty whitelist denies all
+transfers. Full access uses the existing workshop and SSH account permissions;
+it does not elevate privileges. Configure the policy with a compatible native
+client or the owner-only API/SDK. Older clients must not be used to edit it.
+
+Ask Medousa to upload or download a file by giving its source and destination.
+There is no need to supply the size or SHA-256 in full access or whitelist mode.
+The daemon verifies content automatically. Existing destination files are never
+overwritten. The adapter requires Python 3 on the POSIX SSH server and existing
+destination directories. New whitelist rules support ordinary private macOS and Linux home-directory
+trees with symlink-free paths. They are not an OS sandbox against another process
+with the same account access; see the
+[managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers)
+for current limitations. Turning transfers off blocks new transfers and requests
+cancellation of in-flight transfers; a file already published is not undone. Wait
+for active transfers on that target before enabling or changing a whitelist.

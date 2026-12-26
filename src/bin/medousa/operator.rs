@@ -177,7 +177,7 @@ fn run_onboard(args: &[String], mode: Mode) -> Result<()> {
         .map(ToString::to_string)
         .or_else(|| profile.daemon_backend.clone())
         .or_else(|| defaults.backend.clone())
-        .unwrap_or_else(|| "in-memory".to_string());
+        .unwrap_or_else(|| "surreal-kv".to_string());
 
     let initial_daemon_url = find_arg_value(args, "--daemon-url")
         .map(str::trim)
@@ -435,7 +435,7 @@ fn run_onboard(args: &[String], mode: Mode) -> Result<()> {
     }
 
     if selected.backend.trim().is_empty() {
-        selected.backend = "in-memory".to_string();
+        selected.backend = "surreal-kv".to_string();
     } else {
         selected.backend = selected.backend.trim().to_string();
     }
@@ -579,7 +579,7 @@ fn run_onboard(args: &[String], mode: Mode) -> Result<()> {
             println!("       Restart with: medousa start daemon-restart");
         } else {
             ensure_daemon_running(&daemon_launch_backend, &plan)?;
-            if wait_for_daemon_healthy(&plan.health_url, Duration::from_secs(20)) {
+            if wait_for_daemon_healthy(&plan.health_url, DAEMON_READY_TIMEOUT) {
                 print_daemon_ready_messages(&plan, false);
             } else {
                 println!(
@@ -1137,7 +1137,7 @@ fn run_doctor(args: &[String]) -> Result<()> {
         .daemon_backend
         .clone()
         .or_else(|| defaults.backend.clone())
-        .unwrap_or_else(|| "in-memory".to_string());
+        .unwrap_or_else(|| "surreal-kv".to_string());
     let computer_driver =
         medousa::daemon::computer_driver_host::collect_computer_driver_doctor_report();
 
@@ -2464,6 +2464,10 @@ fn print_daemon_ready_messages(plan: &DaemonLaunchPlan, already_running: bool) {
     }
 }
 
+// The daemon binds before opening persistent stores and recovering the workshop.
+// A successful TCP connect can precede the first /health response by over 30s.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(90);
+
 fn wait_for_daemon_healthy(daemon_url: &str, timeout: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
@@ -2505,7 +2509,7 @@ fn restart_daemon_service(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> 
         ));
     }
     ensure_daemon_running(backend, plan)?;
-    if wait_for_daemon_healthy(&plan.health_url, Duration::from_secs(30)) {
+    if wait_for_daemon_healthy(&plan.health_url, DAEMON_READY_TIMEOUT) {
         print_daemon_ready_messages(plan, false);
         Ok(())
     } else {
@@ -3018,7 +3022,7 @@ fn start_daemon_service(backend: &str, plan: &DaemonLaunchPlan) -> Result<()> {
         return Ok(());
     }
     ensure_daemon_running(backend, plan)?;
-    if wait_for_daemon_healthy(&plan.health_url, Duration::from_secs(30)) {
+    if wait_for_daemon_healthy(&plan.health_url, DAEMON_READY_TIMEOUT) {
         print_daemon_ready_messages(plan, false);
     } else {
         println!(

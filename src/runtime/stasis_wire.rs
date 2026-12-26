@@ -189,6 +189,11 @@ async fn build_in_memory_daemon_composition(
         .build_with_handles()
         .await?;
 
+    // The Surreal path registers this when wiring its existing composition.
+    crate::openshell_sandbox_run::register_openshell_sandbox_run_handler(&runtime)
+        .await
+        .context("register openshell sandbox run handler")?;
+
     channel_delivery::seed_internal_outbox_endpoint_for_runtime(
         &runtime,
         Some(in_memory_endpoint_store),

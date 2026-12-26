@@ -613,6 +613,7 @@ See [python.md](python.md).
 - Runtime worker capacity (`GET/PUT /v1/runtime/workers`)
 - [Code Mode and signed deliveries](../guides/event-scripts.md): `grapheme.run.post` takes `source`; `grapheme.hooks.by_work.by_source.post` requires the original signed bytes and `X-Hub-Signature-256`, not a reserialized JSON object.
 - [Event subscriptions, inbox and replay](../guides/event-scripts.md): `grapheme.automation.post` (native loopback operator only).
+- [Static script preview](../guides/grapheme-preview.md): `grapheme.catalog.get`, `grapheme.preview.validate.post`, `grapheme.preview.dry_run.post` (native only).
 - Identity, grapheme, workflows (full surface)
 - Ingest SSE stream
 - Environment patch semantics (`cognition_environment_patch` ops — no HTTP patch route; use `environment().put_spec`)
@@ -707,3 +708,15 @@ future native proposal pairs. Every pair needs its own execution grants and the
 fix/review data contracts; no execution grant is issued by registration. Query
 results expose distinct round pins/results and the active/final result. See
 [whole plans and fix/review](../engine/work-units.md#whole-provider-plans-and-bounded-native-fixreview).
+
+### Managed SSH file transfer policy
+
+The Rust SDK exposes `client.runtime().set_ssh_transfer_policy(target_id, &request)`
+for operator-only updates using `medousa_types::ssh_transfer::TransferPolicyUpdate` (required `expected_revision`
+from `transfer_policy_revision` in the target listing, plus the flattened policy).
+HTTP 409 means refresh and reconfirm the edit, not an automatic retry.
+`set_ssh_access` is independent terminal access on policy-aware daemons.
+Transfer actions use the shared `TransferInput` and `TransferQuery`
+wire types through the native runtime tool surface. See
+[managed file transfers](../engine/agent-tools.md#managed-file-transfers) for the
+full authorization and receipt semantics.

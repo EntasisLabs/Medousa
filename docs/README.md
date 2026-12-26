@@ -36,8 +36,8 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Spotlight conversations](guides/spotlight-conversations.md) | Address conversations, attach screenshots and resources, and make wireframes without leaving Spotlight |
 | [Reviews](guides/reviews.md) | Review Forge changes and PRs, and recover a legacy integration target without bypassing fresh review |
 | [Assistant terminal](guides/assistant-terminal.md) | Run assistant shell commands and understand local credential storage |
-| [Packages](guides/packages.md) | Optional computer, coding, model, channel, and MCP capabilities |
-| [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedules, specialists, and Activity |
+| [Packages](guides/packages.md) | Optional computer, coding, model, channel, and [MCP server permissions](guides/packages.md#manage-mcp-tools) |
+| [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedule persistence, scheduled model selection, specialists, and Activity |
 | [Phone pairing](guides/phone-pairing.md) | Name paired workshops, refresh stale connections, and add optional portals |
 | [RNDR iPhone live chat](guides/rndr-ios-live-chat.md) | Pair a test workshop over Iroh and qualify send and resume on cellular |
 | [RNDR iPhone fixture chat](guides/rndr-ios-fixture-chat.md) | Run the developer simulator demo and exercise chat recovery |
@@ -45,7 +45,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Medousa Live on iPhone](guides/medousa-live-ios.md) | Continuous in-app voice, controls, requirements, and preview limits |
 | [Medousa Live in CarPlay](guides/medousa-carplay.md) | Development companion controls, setup, and qualification limits |
 | [Peers & Nearby](guides/peers-and-nearby.md) | LAN / tunnel workshops and paired-worker session renewal |
-| [SSH targets](guides/ssh-targets.md) | Connect named servers and open workshop or SSH terminals from Spotlight |
+| [SSH targets](guides/ssh-targets.md) | Connect servers, open terminals from Spotlight, and take over a live SSH session |
 | [Memory & identity](guides/memory-and-identity.md) | Teach who you are |
 | [Your profile in the native app](guides/profile.md) | Open your profile from the rail avatar, tell Medousa about you, and browse recent memories |
 | [Notes and vaults](guides/notes-and-vaults.md) | Switch linked vaults, search across them, and discuss notes with separate context |
@@ -85,6 +85,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 |-------|----------------|
 | [Install & self-host](cookbook/install-and-self-host.md) | `install.sh`, setup, doctor, data paths |
 | [Run event scripts](guides/event-scripts.md) | Run Grapheme on Forge, turn, CI and webhook events; dispatch Bot reviews |
+| [Grapheme event preview](guides/grapheme-preview.md) | Check a saved script against a sample without running it |
 | [Configuration reference](configuration-reference.md) | **All env vars** — LLM, MCP, Locus, grapheme, channels |
 | [CLI & workspace](cookbook/cli-and-workspace.md) | Daemon control with the CLI and TUI, launcher commands, `start daemon --inference` |
 | [Channels & chat commands](cookbook/channels-and-chat.md) | Discord, Telegram, Slack, WhatsApp, slash commands |

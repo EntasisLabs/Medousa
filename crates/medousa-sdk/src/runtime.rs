@@ -18,6 +18,31 @@ pub struct RuntimeApi<'a> {
 
 #[cfg(feature = "async")]
 impl RuntimeApi<'_> {
+    /// Operator-only: toggle SSH terminal access. Legacy exact grant updates
+    /// are rejected by policy-aware daemons.
+    pub async fn set_ssh_access(
+        &self,
+        target_id: &str,
+        request: &medousa_types::ssh_transfer::AccessInput,
+    ) -> Result<serde_json::Value, crate::SdkError> {
+        let path = crate::op::op_path(&ops::SSH_TARGETS_BY_ID_ACCESS_POST, &[("id", target_id)])?;
+        self.client.http().post(&path, request).await
+    }
+
+    /// Operator-only: replace the independent transfer policy on an owned target.
+    /// Never fall back to the legacy access endpoint on unsupported daemons.
+    pub async fn set_ssh_transfer_policy(
+        &self,
+        target_id: &str,
+        request: &medousa_types::ssh_transfer::TransferPolicyUpdate,
+    ) -> Result<serde_json::Value, crate::SdkError> {
+        let path = crate::op::op_path(
+            &ops::SSH_TARGETS_BY_ID_TRANSFER_POLICY_POST,
+            &[("id", target_id)],
+        )?;
+        self.client.http().post(&path, request).await
+    }
+
     pub async fn agent_modes(&self) -> Result<AgentModeListResponse, crate::SdkError> {
         self.client.http().get(ops::AGENT_MODES_GET.path).await
     }

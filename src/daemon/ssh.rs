@@ -3,9 +3,12 @@
 mod http;
 mod model;
 mod process;
+mod transfer;
+pub use transfer::{FileGrant, TransferInput, TransferQuery};
 #[cfg(test)]
 mod tests;
 pub use http::surface;
+pub use medousa_types::ssh_transfer::TransferPolicy;
 pub use model::{ExecutionQuery, RunInput, TargetsQuery, TerminalInput, TerminalWriteInput};
 
 use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal};
@@ -39,6 +42,34 @@ pub async fn compose(
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Store {
     targets: BTreeMap<String, Target>,
+    #[serde(default)]
+    transfer_grants: BTreeMap<String, Vec<FileGrant>>,
+    #[serde(default)]
+    transfer_policies: BTreeMap<String, TransferPolicy>,
+    #[serde(default)]
+    transfer_policy_revisions: BTreeMap<String, String>,
+}
+
+impl Store {
+    fn bump_transfer_revision(&mut self, id: &str) -> String {
+        let revision = uuid::Uuid::new_v4().to_string();
+        self.transfer_policy_revisions
+            .insert(id.into(), revision.clone());
+        revision
+    }
+
+    fn transfer_policy(&self, target: &Target) -> TransferPolicy {
+        self.transfer_policies
+            .get(&target.id)
+            .cloned()
+            .unwrap_or_else(|| match self.transfer_grants.get(&target.id) {
+                Some(grants) if target.config.agent_access => TransferPolicy::Restricted {
+                    rules: vec![],
+                    legacy_grants: grants.clone(),
+                },
+                _ => TransferPolicy::Off,
+            })
+    }
 }
 
 pub struct SshHost {
@@ -48,6 +79,7 @@ pub struct SshHost {
     store: Mutex<Store>,
     slots: Arc<tokio::sync::Semaphore>,
     ssh_program: PathBuf,
+    transfers: Mutex<BTreeMap<String, (String, tokio_util::sync::CancellationToken)>>,
 }
 
 impl SshHost {
@@ -57,11 +89,22 @@ impl SshHost {
         shell: Arc<super::shell_session_host::ShellSessionHost>,
     ) -> Result<Arc<Self>> {
         let path = root.join("connections.json");
-        let store: Store = match tokio::fs::read(&path).await {
+        let mut store: Store = match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
             Err(e) => return Err(e.into()),
         };
+        // Freeze the old coupled grants at upgrade: a later terminal toggle
+        // cannot resurrect disabled grants or erase migrated exact grants.
+        let ids: Vec<_> = store.targets.keys().cloned().collect();
+        for id in ids {
+            let policy = store.transfer_policy(&store.targets[&id]);
+            let migrated = store.transfer_policies.insert(id.clone(), policy).is_none();
+            if migrated || !store.transfer_policy_revisions.contains_key(&id) {
+                store.bump_transfer_revision(&id);
+            }
+        }
+        store.transfer_grants.clear();
         let host = Arc::new(Self {
             root,
             shell,
@@ -69,6 +112,7 @@ impl SshHost {
             store: Mutex::new(store),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ssh_program: "ssh".into(),
+            transfers: Mutex::new(BTreeMap::new()),
         });
         host.persist(&*host.store.lock().await).await?;
         host.recover().await?;
@@ -105,6 +149,8 @@ impl SshHost {
                     file.write_all(&bytes)?;
                     file.sync_all()?;
                     std::fs::rename(&temporary, root.join(name))?;
+                    #[cfg(unix)]
+                    std::fs::File::open(&root)?.sync_all()?;
                     Ok(())
                 })())
             })
@@ -145,6 +191,12 @@ impl SshHost {
             let name = file.file_name().to_string_lossy().to_string();
             if let Some(id) = name
                 .strip_suffix(".json")
+                .filter(|n| n.starts_with("ssh-transfer-"))
+            {
+                self.recover_transfer(id).await?;
+            }
+            if let Some(id) = name
+                .strip_suffix(".json")
                 .filter(|n| n.starts_with("ssh-exec-"))
             {
                 self.update_execution(id, |record| {
@@ -167,7 +219,15 @@ impl SshHost {
         let mut store = self.store.lock().await;
         let mut next = store.clone();
         let result = mutate(&mut next)?;
-        self.persist(&next).await?;
+        if let Err(error) = self.persist(&next).await {
+            // A directory sync can fail after rename. Never continue authorizing
+            // against an older in-memory revision in that case.
+            *store = match tokio::fs::read(self.root.join("connections.json")).await {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                Err(_) => Store::default(),
+            };
+            return Err(error);
+        }
         *store = next;
         Ok(result)
     }
@@ -177,8 +237,20 @@ impl SshHost {
         let targets: Vec<_> = store
             .targets
             .values()
-            .filter(|t| t.owner == owner && (!agents_only || t.config.agent_access))
-            .map(Target::summary)
+            .filter(|t| {
+                t.owner == owner
+                    && (!agents_only
+                        || t.config.agent_access
+                        || store.transfer_policy(t) != TransferPolicy::Off)
+            })
+            .map(|target| {
+                let mut summary = target.summary();
+                summary["transfer_grants"] = serde_json::json!(Vec::<FileGrant>::new());
+                summary["transfer_policy"] = serde_json::json!(store.transfer_policy(target));
+                summary["transfer_policy_revision"] =
+                    serde_json::json!(store.transfer_policy_revisions[&target.id]);
+                summary
+            })
             .collect();
         serde_json::json!({"targets": targets})
     }
@@ -197,7 +269,14 @@ impl SshHost {
                 bail!("SSH target capacity reached; remove an unused connection");
             }
             store.targets.insert(target.id.clone(), target.clone());
-            Ok(target.summary())
+            store
+                .transfer_policies
+                .insert(target.id.clone(), TransferPolicy::Off);
+            let mut summary = target.summary();
+            summary["transfer_policy"] = serde_json::json!(TransferPolicy::Off);
+            summary["transfer_policy_revision"] =
+                serde_json::json!(store.bump_transfer_revision(&target.id));
+            Ok(summary)
         })
         .await
     }
@@ -216,23 +295,22 @@ impl SshHost {
         Ok(target)
     }
 
+    #[cfg(test)]
     async fn set_access(&self, owner: &str, id: &str, enabled: bool) -> Result<()> {
-        self.change(|store| {
-            let target = store
-                .targets
-                .get_mut(id)
-                .filter(|t| t.owner == owner)
-                .ok_or_else(|| anyhow::anyhow!("SSH target not found for this owner"))?;
-            target.config.agent_access = enabled;
-            Ok(())
-        })
-        .await
+        self.set_transfer_grants(owner, id, enabled, None).await
     }
 
     async fn remove(&self, owner: &str, id: &str) -> Result<()> {
+        let active = self.transfers.lock().await;
+        if active.values().any(|(target_id, _)| target_id == id) {
+            bail!("wait for active transfers before removing a target");
+        }
         self.access(owner, id, false).await?;
         self.change(|store| {
             store.targets.remove(id);
+            store.transfer_grants.remove(id);
+            store.transfer_policies.remove(id);
+            store.transfer_policy_revisions.remove(id);
             Ok(())
         })
         .await

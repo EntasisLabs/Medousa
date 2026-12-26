@@ -84,6 +84,8 @@ pub struct McpServerUpsertRequest {
     #[serde(default)]
     pub disabled_tools: Option<Vec<String>>,
     #[serde(default)]
+    pub allowed_effect_classes: Option<Vec<String>>,
+    #[serde(default)]
     pub use_mock: bool,
 }
 
@@ -439,6 +441,8 @@ fn server_from_request(
         .iter()
         .find(|entry| entry.id.eq_ignore_ascii_case(&server.id));
     if let Some(existing) = existing {
+        server.allowed_lanes = existing.allowed_lanes.clone();
+        server.allowed_effect_classes = existing.allowed_effect_classes.clone();
         if request.tool_tags.is_none() {
             server.tool_tags = existing.tool_tags.clone();
         }
@@ -447,6 +451,9 @@ fn server_from_request(
         }
     }
 
+    if let Some(effects) = &request.allowed_effect_classes {
+        server.allowed_effect_classes = effects.clone();
+    }
     if matches!(server.transport.as_str(), "http" | "sse") && !server.use_mock {
         let credentials = medousa_mcp_gateway::SecureMcpOAuthBundleStore::new(medousa_data_dir())
             .map_err(|error| format!("initialize MCP credential storage: {error}"))?;

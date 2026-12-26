@@ -9,8 +9,12 @@ use medousa_engine::{AgentStreamSink, SharedAgentStreamSink, receipt::ArtifactRe
 use medousa_runtime::{
     MedousaToolLoopPipeline, RuntimePorts, ToolLoopCompletionGateConfig, TurnBudget,
     TurnCompletionProfile, TurnExecutionBoundary, TurnOrchestrationState,
-    execution_policy::ParallelExecutionSettings, inference_window::InferenceWindowPolicy,
-    turn_orchestration::*, windowed_client::WindowedChatClient, with_turn_execution_boundary,
+    execution_policy::ParallelExecutionSettings,
+    inference_window::InferenceWindowPolicy,
+    turn_orchestration::{
+        PreparedRoute, PreparedTurnRequest, RoutedTurnOutcome, TargetFailurePolicy,
+    },
+    windowed_client::WindowedChatClient,
 };
 use stasis::application::orchestration::{
     prompt_pipeline::{PromptExecutionContext, PromptExecutionPipeline},
@@ -36,14 +40,16 @@ pub use decision::{
 mod evidence;
 pub use evidence::{EvidencePolicy, EvidenceRead, EvidenceRecord, EvidenceStatus};
 mod harness;
+pub mod hosted;
 #[cfg(feature = "locus")]
 pub mod memory;
+pub mod prepared;
 pub use genai::{
     ModelIden,
     adapter::AdapterKind,
     chat::{
-        ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatRole, MessageContent, Tool,
-        ToolCall,
+        ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatRole, ContentPart, MessageContent,
+        Tool, ToolCall,
     },
 };
 pub use harness::{Harness, Profile};
@@ -172,8 +178,7 @@ impl SessionStorage for InMemoryStorage {
 }
 /// Start and pre-commit may reject a turn; finished observes the actual result.
 /// Hooks must be short, nonblocking and nonpanicking. Busy turns do not
-/// invoke hooks. Dropping a direct prompt future abandons it without a
-/// guaranteed finished callback.
+/// invoke hooks. Dropping an admitted direct prompt future reports cancellation.
 pub trait Lifecycle: Send + Sync {
     fn started(&self, _session: &str, _prompt: &str) -> Result<()> {
         Ok(())
@@ -183,6 +188,28 @@ pub trait Lifecycle: Send + Sync {
     }
     fn finished(&self, _session: &str, _result: &Result<TurnResult>) {}
 }
+// Keep completion coupled to the admitted future, including abandonment.
+struct FinishGuard<'a> {
+    hooks: &'a dyn Lifecycle,
+    session: &'a str,
+    cancel: CancellationToken,
+    finished: bool,
+}
+impl FinishGuard<'_> {
+    fn finish(&mut self, result: &Result<TurnResult>) {
+        self.finished = true;
+        self.cancel.cancel();
+        self.hooks.finished(self.session, result);
+    }
+}
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(&Err(Error::Cancelled));
+        }
+    }
+}
+
 struct NoHooks;
 impl Lifecycle for NoHooks {}
 
@@ -518,6 +545,12 @@ impl Session {
         }
         let _cancel_on_drop = cancel.clone().drop_guard();
         let c = &self.agent.0;
+        let mut completion = FinishGuard {
+            hooks: c.hooks.as_ref(),
+            session: &self.id,
+            cancel: cancel.clone(),
+            finished: false,
+        };
         let deadline = Instant::now() + c.limits.deadline;
         *self.evidence.lock().unwrap() = c
             .harness
@@ -560,8 +593,7 @@ impl Session {
             if persist { history.push(ChatMessage::user(prompt)); history.push(ChatMessage::assistant(result.text.clone())); c.storage.commit(&self.id, history)?; }
             Ok(result)
         }.await;
-        cancel.cancel();
-        c.hooks.finished(&self.id, &result);
+        completion.finish(&result);
         result
     }
 }

@@ -1,6 +1,7 @@
 //! Shared execution of prepared turns. Host policy selects models, exposes tools,
 //! persists checkpoints and publishes terminal outcomes; this layer owns bounded
 //! provider streaming and runs the same prompt/tool completion paths for all hosts.
+use crate::ports::RouteReplayFence;
 use crate::provider_stream::{ProviderStreamBridge, ProviderStreamReport, fail_on_stream_overflow};
 use crate::{MedousaToolLoopPipeline, ToolLoopCompletionGate};
 use genai::chat::{ChatMessage, ChatRequest};
@@ -12,6 +13,7 @@ use stasis::application::orchestration::tool_loop_pipeline::{
     ToolLoopExecutionRequest, ToolLoopExecutionResponse,
 };
 use stasis::domain::errors::{Result, StasisError};
+use std::sync::Arc;
 
 /// Per-turn stream ownership spans primary, fallback and continuation attempts.
 /// Drain before delivering a terminal event, not between attempts.
@@ -119,6 +121,14 @@ struct ReplayCheckpoint {
     write_failed: std::sync::atomic::AtomicBool,
 }
 impl crate::ActiveTurnCheckpointSink for ReplayCheckpoint {
+    fn begin_tool_batch(&self, ids: &[String]) -> std::result::Result<(), String> {
+        let result = self.inner.begin_tool_batch(ids);
+        if result.is_err() {
+            self.write_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
     fn persist_boundary(
         &self,
         state: crate::checkpoint::ToolLoopCheckpointState,
@@ -341,6 +351,86 @@ pub struct RoutedTurn<'a> {
     pub retry_request: FollowupRequest,
 }
 
+/// Primary-only prepared execution. Without a checkpoint, completed model
+/// responses and attempted tools close the replay boundary.
+pub struct PreparedTurnRequest<'a> {
+    pub turn_id: u64,
+    pub sink: &'a SharedAgentStreamSink,
+    pub route_count: usize,
+    pub current_user_message: ChatMessage,
+    pub orchestration: &'a mut crate::TurnOrchestrationState,
+    pub budget: &'a crate::TurnBudget,
+    pub session_scratch: &'a medousa_engine::TurnScratchpad,
+    pub scratch: &'a mut Option<medousa_engine::TurnScratchpad>,
+    pub max_rounds: usize,
+    pub round_ceiling: usize,
+    pub checkpoint: Option<std::sync::Arc<dyn crate::ActiveTurnCheckpointSink>>,
+    pub resume: &'a mut Option<crate::ActiveTurnResumeState>,
+}
+
+/// Both entry points use the same ordered target driver. Continuation and
+/// runtime retry are available only through the RoutedTurn configuration.
+pub enum RoutedTurnInput<'a> {
+    Hosted {
+        turn: Box<RoutedTurn<'a>>,
+        /// Prepare routes lazily under the turn's cancellation boundary, as
+        /// the SDK prepared entry point does.
+        prepared_routes: bool,
+    },
+    Prepared(PreparedTurnRequest<'a>),
+}
+
+impl<'a> RoutedTurnInput<'a> {
+    /// A hosted turn, with continuation and retry, whose routes are prepared
+    /// like an SDK prepared turn.
+    pub fn prepared_hosted(turn: RoutedTurn<'a>) -> Self {
+        Self::Hosted {
+            turn: Box::new(turn),
+            prepared_routes: true,
+        }
+    }
+}
+
+impl<'a> From<RoutedTurn<'a>> for RoutedTurnInput<'a> {
+    fn from(turn: RoutedTurn<'a>) -> Self {
+        Self::Hosted {
+            turn: Box::new(turn),
+            prepared_routes: false,
+        }
+    }
+}
+
+impl<'a> From<PreparedTurnRequest<'a>> for RoutedTurnInput<'a> {
+    fn from(turn: PreparedTurnRequest<'a>) -> Self {
+        Self::Prepared(turn)
+    }
+}
+
+impl RoutedTurn<'_> {
+    fn primary(&mut self) -> PreparedTurnRequest<'_> {
+        PreparedTurnRequest {
+            turn_id: self.turn_id,
+            sink: self.sink,
+            route_count: self.route_count,
+            current_user_message: self.current_user_message.clone(),
+            orchestration: self.orchestration,
+            budget: self.budget,
+            session_scratch: self.session_scratch,
+            scratch: self.scratch,
+            max_rounds: self.max_rounds,
+            round_ceiling: self.round_ceiling,
+            checkpoint: self.checkpoint.clone(),
+            resume: self.resume,
+        }
+    }
+}
+
+struct PrimaryOutcome {
+    first: Option<Result<ToolLoopExecutionResponse>>,
+    last_error: String,
+    replay_blocked: bool,
+}
+
 pub enum RoutedTurnOutcome {
     Primary(ToolLoopExecutionResponse),
     Recovered(ToolLoopExecutionResponse),
@@ -348,23 +438,37 @@ pub enum RoutedTurnOutcome {
     Failed(String),
 }
 
+fn mark_failure(
+    checkpoint: Option<&dyn crate::ActiveTurnCheckpointSink>,
+    orchestration: &crate::TurnOrchestrationState,
+    reason: &str,
+    budget_denied: bool,
+) {
+    use crate::checkpoint::{
+        ActiveTurnCheckpointStatus as Status, SafeCheckpointBoundary as Boundary,
+    };
+    if let Some(checkpoint) = checkpoint {
+        let (status, boundary) = if budget_denied {
+            (Status::BudgetExhausted, Boundary::BudgetExhausted)
+        } else {
+            (Status::RecoverableFailure, Boundary::RecoverableFailure)
+        };
+        if let Err(error) =
+            checkpoint.mark_status(status, boundary, Some(reason), Some(orchestration))
+        {
+            tracing::warn!(%error, ?status, ?boundary, "failed to update turn checkpoint status");
+        }
+    }
+}
+
 impl RoutedTurn<'_> {
     fn mark_failure(&self, reason: &str, budget_denied: bool) {
-        use crate::checkpoint::{
-            ActiveTurnCheckpointStatus as Status, SafeCheckpointBoundary as Boundary,
-        };
-        if let Some(checkpoint) = &self.checkpoint {
-            let (status, boundary) = if budget_denied {
-                (Status::BudgetExhausted, Boundary::BudgetExhausted)
-            } else {
-                (Status::RecoverableFailure, Boundary::RecoverableFailure)
-            };
-            if let Err(error) =
-                checkpoint.mark_status(status, boundary, Some(reason), Some(self.orchestration))
-            {
-                tracing::warn!(%error, ?status, ?boundary, "failed to update turn checkpoint status");
-            }
-        }
+        mark_failure(
+            self.checkpoint.as_deref(),
+            self.orchestration,
+            reason,
+            budget_denied,
+        );
     }
 
     async fn followup(
@@ -373,6 +477,7 @@ impl RoutedTurn<'_> {
         request: FollowupRequest,
         rounds: usize,
         ceiling: usize,
+        fence: Option<&Arc<RouteReplayFence>>,
     ) -> (Result<ToolLoopExecutionResponse>, ProviderStreamReport) {
         let seed = crate::turn_context::scratch_seed_for_tool_loop(
             self.session_scratch,
@@ -388,6 +493,9 @@ impl RoutedTurn<'_> {
             None,
             None,
         );
+        if let Some(fence) = fence {
+            gate.runtime_ports = gate.runtime_ports.with_route_replay_fence(fence.clone());
+        }
         stream
             .tool_attempt(
                 self.followup_pipeline,
@@ -427,6 +535,7 @@ impl TurnOrchestration {
     /// hook preserves the host's publication point before continuation starts.
     /// All output is drained before returning the terminal outcome to delivery.
     pub async fn run_routed_turn<
+        'a,
         Prepare,
         PrepareFuture,
         Publish,
@@ -435,8 +544,8 @@ impl TurnOrchestration {
         ContinueFuture,
     >(
         &mut self,
-        mut turn: RoutedTurn<'_>,
-        mut prepare: Prepare,
+        turn: impl Into<RoutedTurnInput<'a>>,
+        prepare: Prepare,
         classify: impl Fn(&str) -> TargetFailurePolicy,
         route_notice: impl Fn(usize, &str) -> String,
         publish: Publish,
@@ -454,61 +563,82 @@ impl TurnOrchestration {
         ) -> ContinueFuture,
         ContinueFuture: std::future::Future<Output = Option<FollowupRequest>> + Send,
     {
-        turn.orchestration.final_mode = "tool_loop".into();
-        let mut first = None;
-        let mut last_error = String::new();
-        let mut visible = false;
-        for index in 0..turn.route_count {
-            let Some(route) = prepare(index).await else {
-                continue;
-            };
-            if let Some(checkpoint) = &turn.checkpoint
-                && let Err(error) = checkpoint.set_model_route(&route.provider, &route.model)
-            {
-                tracing::warn!(%error, "failed to update turn checkpoint model route");
-            }
-            turn.sink.notice(route_notice(index, "attempt")).await;
-            match self
-                .run_target(
-                    TargetAttempt {
-                        pipeline: &route.pipeline,
-                        request: route.request,
-                        prior_messages: route.prior_messages,
-                        current_user_message: turn.current_user_message.clone(),
-                        gate: &route.gate,
-                        orchestration: turn.orchestration,
-                        budget: turn.budget,
-                        session_scratch: turn.session_scratch,
-                        scratch: turn.scratch,
-                        max_rounds: turn.max_rounds,
-                        round_ceiling: turn.round_ceiling,
-                        checkpoint: turn.checkpoint.clone(),
-                        resume: turn.resume,
-                        require_safe_resume: turn.require_safe_resume,
-                        last_error: &mut last_error,
-                        visible_output: &mut visible,
-                    },
-                    &classify,
-                    |reason| route_notice(index, reason),
-                    turn.sink,
-                )
-                .await
-            {
-                TargetAttemptOutcome::Complete(result) => {
-                    if result.is_ok() {
-                        turn.sink
-                            .model_receipt(turn.turn_id, route.provider, route.model)
-                            .await;
-                    }
-                    first = Some(*result);
-                    break;
+        let (mut turn, prepared_routes) = match turn.into() {
+            RoutedTurnInput::Hosted {
+                turn,
+                prepared_routes,
+            } => (turn, prepared_routes),
+            RoutedTurnInput::Prepared(mut turn) => {
+                let require_safe_resume = turn.checkpoint.is_some();
+                let PrimaryOutcome {
+                    first, last_error, ..
+                } = self
+                    .run_primary_routes(
+                        &mut turn,
+                        require_safe_resume,
+                        true,
+                        prepare,
+                        &classify,
+                        &route_notice,
+                    )
+                    .await;
+                if let Some(result) = &first {
+                    publish(result.is_ok()).await;
                 }
-                TargetAttemptOutcome::NextTarget => continue,
+                let outcome = match first {
+                    Some(Ok(response)) => RoutedTurnOutcome::Primary(response),
+                    Some(Err(error)) => {
+                        turn.orchestration.final_mode = "tool_loop_error_non_retryable".into();
+                        let error = error.to_string();
+                        mark_failure(
+                            turn.checkpoint.as_deref(),
+                            turn.orchestration,
+                            &error,
+                            false,
+                        );
+                        RoutedTurnOutcome::Failed(error)
+                    }
+                    None => {
+                        turn.orchestration.final_mode = "inference_targets_exhausted".into();
+                        let error = if last_error.trim().is_empty() {
+                            "all inference targets failed".into()
+                        } else {
+                            last_error
+                        };
+                        mark_failure(
+                            turn.checkpoint.as_deref(),
+                            turn.orchestration,
+                            &error,
+                            false,
+                        );
+                        RoutedTurnOutcome::Failed(error)
+                    }
+                };
+                self.drain().await;
+                return outcome;
             }
-        }
+        };
+        let require_safe_resume = turn.require_safe_resume;
+        let PrimaryOutcome {
+            first,
+            mut last_error,
+            replay_blocked,
+        } = self
+            .run_primary_routes(
+                &mut turn.primary(),
+                require_safe_resume,
+                prepared_routes,
+                prepare,
+                &classify,
+                &route_notice,
+            )
+            .await;
         if let Some(result) = &first {
             publish(result.is_ok()).await;
         }
+        // Hosted followups have no checkpoint. A recovery attempt may itself
+        // run a tool before failing, so guard the entire retry loop.
+        let followup_fence = prepared_routes.then(|| Arc::new(RouteReplayFence::default()));
         let outcome = match first {
             Some(Ok(mut response)) => {
                 turn.sink
@@ -538,6 +668,7 @@ impl TurnOrchestration {
                                 request,
                                 turn.continuation_rounds,
                                 turn.continuation_ceiling,
+                                followup_fence.as_ref(),
                             )
                             .await
                             .0
@@ -562,12 +693,13 @@ impl TurnOrchestration {
             }
             Some(Err(error)) => {
                 let error = error.to_string();
-                if !visible
+                if !replay_blocked
                     && !cancelled()
                     && let Some(reason) =
                         legacy_retryable_runtime_reason(&error, turn.require_safe_resume)
                 {
-                    self.recover(&mut turn, reason, error).await
+                    self.recover(&mut turn, reason, error, followup_fence.as_ref())
+                        .await
                 } else {
                     turn.sink
                         .notice("◈ retry_policy retry_count=0 retry_reason=not_runtime".into())
@@ -590,11 +722,132 @@ impl TurnOrchestration {
         outcome
     }
 
+    async fn run_primary_routes<Prepare, PrepareFuture>(
+        &self,
+        turn: &mut PreparedTurnRequest<'_>,
+        require_safe_resume: bool,
+        prepared: bool,
+        mut prepare: Prepare,
+        classify: impl Fn(&str) -> TargetFailurePolicy,
+        route_notice: impl Fn(usize, &str) -> String,
+    ) -> PrimaryOutcome
+    where
+        Prepare: FnMut(usize) -> PrepareFuture,
+        PrepareFuture: std::future::Future<Output = Option<PreparedRoute>> + Send,
+    {
+        turn.orchestration.final_mode = "tool_loop".into();
+        let mut first = None;
+        let mut last_error = String::new();
+        let mut replay_blocked = false;
+        for index in 0..turn.route_count {
+            let route = if prepared {
+                if cancelled() {
+                    first = Some(Err(StasisError::PortFailure("turn cancelled".into())));
+                    break;
+                }
+                match crate::await_turn_boundary(prepare(index)).await {
+                    Ok(route) => route,
+                    Err(error) => {
+                        first = Some(Err(StasisError::PortFailure(error.to_string())));
+                        break;
+                    }
+                }
+            } else {
+                prepare(index).await
+            };
+            let Some(mut route) = route else {
+                continue;
+            };
+            if prepared && cancelled() {
+                first = Some(Err(StasisError::PortFailure("turn cancelled".into())));
+                break;
+            }
+            let fence = prepared.then(|| Arc::new(RouteReplayFence::default()));
+            if let Some(fence) = &fence {
+                route.gate.runtime_ports = route
+                    .gate
+                    .runtime_ports
+                    .with_route_replay_fence(fence.clone());
+            }
+            if let Some(checkpoint) = &turn.checkpoint
+                && let Err(error) = checkpoint.set_model_route(&route.provider, &route.model)
+            {
+                if prepared {
+                    first = Some(Err(StasisError::PortFailure(format!(
+                        "unsafe checkpoint route: {error}"
+                    ))));
+                    break;
+                }
+                tracing::warn!(%error, "failed to update turn checkpoint model route");
+            }
+            turn.sink.notice(route_notice(index, "attempt")).await;
+            let has_checkpoint = turn.checkpoint.is_some();
+            let outcome = self
+                .run_target(
+                    TargetAttempt {
+                        pipeline: &route.pipeline,
+                        request: route.request,
+                        prior_messages: route.prior_messages,
+                        current_user_message: turn.current_user_message.clone(),
+                        gate: &route.gate,
+                        orchestration: turn.orchestration,
+                        budget: turn.budget,
+                        session_scratch: turn.session_scratch,
+                        scratch: turn.scratch,
+                        max_rounds: turn.max_rounds,
+                        round_ceiling: turn.round_ceiling,
+                        checkpoint: turn.checkpoint.clone(),
+                        resume: turn.resume,
+                        require_safe_resume,
+                        last_error: &mut last_error,
+                        visible_output: &mut replay_blocked,
+                    },
+                    |error| {
+                        let mut policy = classify(error);
+                        if fence
+                            .as_ref()
+                            .is_some_and(|f| f.blocks_replay(has_checkpoint))
+                        {
+                            policy.retry_same_target = false;
+                            policy.advance_fallback = false;
+                        }
+                        policy
+                    },
+                    |reason| route_notice(index, reason),
+                    turn.sink,
+                )
+                .await;
+            // Hosted turns have an additional recovery path outside the route
+            // loop. It must honor the same boundary as retry and fallback.
+            replay_blocked |= fence
+                .as_ref()
+                .is_some_and(|f| f.blocks_replay(has_checkpoint));
+            match outcome {
+                TargetAttemptOutcome::Complete(result) => {
+                    if result.is_ok() {
+                        turn.sink
+                            .model_receipt(turn.turn_id, route.provider, route.model)
+                            .await;
+                    }
+                    first = Some(*result);
+                    break;
+                }
+                TargetAttemptOutcome::NextTarget => continue,
+            }
+        }
+        PrimaryOutcome {
+            first,
+            last_error,
+            replay_blocked,
+        }
+    }
+
     async fn recover(
         &self,
         turn: &mut RoutedTurn<'_>,
         reason: &str,
         mut last_error: String,
+        fence: Option<&Arc<RouteReplayFence>>,
     ) -> RoutedTurnOutcome {
         let mut stopped = false;
         for count in 1..=turn.retry_count {
@@ -613,7 +866,7 @@ impl TurnOrchestration {
                 prior_messages: turn.retry_request.prior_messages.clone(),
             };
             let (result, report) = turn
-                .followup(self, request, rounds, turn.retry_ceiling)
+                .followup(self, request, rounds, turn.retry_ceiling, fence)
                 .await;
             match result {
                 Ok(response) => {
@@ -629,7 +882,7 @@ impl TurnOrchestration {
                             .await;
                         break;
                     }
-                    if cancelled() {
+                    if cancelled() || fence.is_some_and(|f| f.blocks_replay(false)) {
                         turn.orchestration.final_mode = "tool_loop_error_non_retryable".into();
                         turn.mark_failure(&last_error, false);
                         return RoutedTurnOutcome::Failed(last_error);

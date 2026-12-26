@@ -135,7 +135,7 @@ pub async fn sync_recurring_schedule(
     definition.timezone = "UTC".to_string();
     definition.next_run_at = definition.compute_next_run_at(now)?;
 
-    runtime.register_recurring(definition.clone()).await?;
+    runtime.save_recurring(definition.clone()).await?;
     Ok(definition)
 }
 
