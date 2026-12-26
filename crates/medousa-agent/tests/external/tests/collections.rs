@@ -385,6 +385,17 @@ async fn shell_scope_fence_and_validation() {
         first
     );
     assert_ne!(
+        first["execution_id"],
+        registry
+            .invoke_tool_with_context(
+                "shell_exec",
+                input.clone(),
+                ToolContext::new("same").with_execution_scope("another-scope")
+            )
+            .await
+            .unwrap()["execution_id"]
+    );
+    assert_ne!(
         registry
             .invoke_tool("shell_exec", input.clone())
             .await

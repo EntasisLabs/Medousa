@@ -9,8 +9,12 @@ use medousa_engine::{AgentStreamSink, SharedAgentStreamSink, receipt::ArtifactRe
 use medousa_runtime::{
     MedousaToolLoopPipeline, RuntimePorts, ToolLoopCompletionGateConfig, TurnBudget,
     TurnCompletionProfile, TurnExecutionBoundary, TurnOrchestrationState,
-    execution_policy::ParallelExecutionSettings, inference_window::InferenceWindowPolicy,
-    turn_orchestration::*, windowed_client::WindowedChatClient, with_turn_execution_boundary,
+    execution_policy::ParallelExecutionSettings,
+    inference_window::InferenceWindowPolicy,
+    turn_orchestration::{
+        PreparedRoute, PreparedTurnRequest, RoutedTurnOutcome, TargetFailurePolicy,
+    },
+    windowed_client::WindowedChatClient,
 };
 use stasis::application::orchestration::{
     prompt_pipeline::{PromptExecutionContext, PromptExecutionPipeline},
@@ -25,15 +29,27 @@ use std::{
 use tokio::sync::mpsc;
 
 pub use async_trait::async_trait;
+mod actions;
+pub use actions::{ActionOutcome, ActionReceipt};
+mod decision;
+pub use decision::{
+    DecisionBudget, DecisionChoice, DecisionModel, DecisionOutcome, DecisionProposal,
+    DecisionRequest, DecisionTrace, DiscoveryPolicy, Passage, PassageIdentity, ReadCandidate,
+    RenderReceipt, RetrievalNeed, RetrievalPolicy, RetrievalSignal, RetrievalTrace,
+};
+mod evidence;
+pub use evidence::{EvidencePolicy, EvidenceRead, EvidenceRecord, EvidenceStatus};
 mod harness;
+pub mod hosted;
 #[cfg(feature = "locus")]
 pub mod memory;
+pub mod prepared;
 pub use genai::{
     ModelIden,
     adapter::AdapterKind,
     chat::{
-        ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatRole, MessageContent, Tool,
-        ToolCall,
+        ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatRole, ContentPart, MessageContent,
+        Tool, ToolCall,
     },
 };
 pub use harness::{Harness, Profile};
@@ -102,6 +118,11 @@ pub struct TurnResult {
     pub text: String,
     pub tools: Vec<ToolInvocation>,
     pub rounds: usize,
+    /// Optional provenance records from the actual final model context.
+    pub evidence: Vec<EvidenceRecord>,
+    /// Only present for finite discovery mode; abstention is not a supported answer.
+    pub decision_outcome: Option<DecisionOutcome>,
+    pub decision_trace: Vec<DecisionTrace>,
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -120,6 +141,11 @@ pub enum Event {
         id: String,
         invocation: ToolInvocation,
         round: usize,
+    },
+    DecisionProjected {
+        revision: String,
+        retrieval: Vec<RetrievalTrace>,
+        deterministic: bool,
     },
     Terminal(Result<TurnResult>),
 }
@@ -152,8 +178,7 @@ impl SessionStorage for InMemoryStorage {
 }
 /// Start and pre-commit may reject a turn; finished observes the actual result.
 /// Hooks must be short, nonblocking and nonpanicking. Busy turns do not
-/// invoke hooks. Dropping a direct prompt future abandons it without a
-/// guaranteed finished callback.
+/// invoke hooks. Dropping an admitted direct prompt future reports cancellation.
 pub trait Lifecycle: Send + Sync {
     fn started(&self, _session: &str, _prompt: &str) -> Result<()> {
         Ok(())
@@ -163,6 +188,28 @@ pub trait Lifecycle: Send + Sync {
     }
     fn finished(&self, _session: &str, _result: &Result<TurnResult>) {}
 }
+// Keep completion coupled to the admitted future, including abandonment.
+struct FinishGuard<'a> {
+    hooks: &'a dyn Lifecycle,
+    session: &'a str,
+    cancel: CancellationToken,
+    finished: bool,
+}
+impl FinishGuard<'_> {
+    fn finish(&mut self, result: &Result<TurnResult>) {
+        self.finished = true;
+        self.cancel.cancel();
+        self.hooks.finished(self.session, result);
+    }
+}
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(&Err(Error::Cancelled));
+        }
+    }
+}
+
 struct NoHooks;
 impl Lifecycle for NoHooks {}
 
@@ -193,6 +240,7 @@ struct Config {
     limits: Limits,
     system: Option<String>,
     harness: Option<Harness>,
+    decision: Option<Arc<decision::DecisionConfig>>,
     #[cfg(feature = "locus")]
     recall: Option<memory::RecallGrant>,
 }
@@ -207,6 +255,7 @@ pub struct AgentBuilder {
     limits: Limits,
     system: Option<String>,
     harness: Option<Harness>,
+    decision: Option<decision::DecisionConfig>,
     #[cfg(feature = "locus")]
     recall: Option<memory::RecallGrant>,
 }
@@ -221,6 +270,7 @@ impl Agent {
             limits: Limits::default(),
             system: None,
             harness: None,
+            decision: None,
             #[cfg(feature = "locus")]
             recall: None,
         }
@@ -230,6 +280,8 @@ impl Agent {
             agent: self.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             active: Arc::new(tokio::sync::Mutex::new(())),
+            journal: Default::default(),
+            evidence: Default::default(),
         }
     }
     /// Stateless convenience; does not retain history in the configured store.
@@ -242,6 +294,23 @@ impl Agent {
 impl AgentBuilder {
     pub fn model(mut self, model: impl Model + 'static) -> Self {
         self.model = Some(Arc::new(model));
+        self
+    }
+    /// Opt into finite discovery decisions. Only explicitly declared trusted
+    /// reads can dispatch; ordinary Model chat is not used in this mode.
+    pub fn discovery_model(
+        mut self,
+        policy: DiscoveryPolicy,
+        model: impl DecisionModel + 'static,
+    ) -> Self {
+        self.decision = Some(decision::DecisionConfig {
+            model: Arc::new(model),
+            discovery: policy,
+            retrieval: None,
+        });
+        if self.harness.is_none() {
+            self.harness = Some(Profile::Minimal.configuration());
+        }
         self
     }
     pub fn shared_model(mut self, model: Arc<dyn Model>) -> Self {
@@ -294,7 +363,29 @@ impl AgentBuilder {
         self.system = Some(text.into());
         self
     }
+    pub fn retrieval_policy(mut self, policy: impl RetrievalPolicy + 'static) -> Result<Self> {
+        self.decision
+            .as_mut()
+            .ok_or_else(|| Error::Configuration("retrieval requires discovery model".into()))?
+            .retrieval = Some(Arc::new(policy));
+        Ok(self)
+    }
     pub fn build(self) -> Result<Agent> {
+        if let Some(decision) = &self.decision {
+            if self.harness.as_ref().is_none_or(|h| h.evidence.is_some()) || self.model.is_some() {
+                return Err(Error::Configuration(
+                    "discovery requires a harness, without checklist or ordinary model".into(),
+                ));
+            }
+            if !decision.discovery.reads.is_empty() {
+                EvidencePolicy {
+                    reads: decision.discovery.reads.clone(),
+                    project_observed: true,
+                }
+                .validate()?;
+            }
+        }
+        let decision_enabled = self.decision.is_some();
         if let Some(harness) = &self.harness {
             harness.validate()?;
             if self.limits.max_rounds > 1024
@@ -358,6 +449,7 @@ impl AgentBuilder {
         Ok(Agent(Arc::new(Config {
             model: self
                 .model
+                .or_else(|| decision_enabled.then(|| Arc::new(decision::NoChat) as Arc<dyn Model>))
                 .ok_or_else(|| Error::Configuration("model required".into()))?,
             registry: Arc::new(registry),
             storage: self.storage,
@@ -365,6 +457,7 @@ impl AgentBuilder {
             limits: self.limits,
             system: self.system,
             harness: self.harness,
+            decision: self.decision.map(Arc::new),
             #[cfg(feature = "locus")]
             recall: self.recall,
         })))
@@ -376,8 +469,23 @@ pub struct Session {
     agent: Agent,
     id: String,
     active: Arc<tokio::sync::Mutex<()>>,
+    journal: actions::Journal,
+    evidence: Arc<Mutex<Option<evidence::EvidenceState>>>,
 }
 impl Session {
+    /// Most recent turn-local evidence records.
+    pub fn evidence_records(&self) -> Vec<EvidenceRecord> {
+        self.evidence
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(Vec::new, |state| state.records())
+    }
+    /// Most recent turn-local action receipts, including interrupted dispatches.
+    /// Not persisted by session storage; inspect before explicitly starting new work.
+    pub fn action_receipts(&self) -> Vec<ActionReceipt> {
+        self.journal.lock().unwrap().clone()
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -418,13 +526,55 @@ impl Session {
         persist: bool,
     ) -> Result<TurnResult> {
         let _guard = self.active.try_lock().map_err(|_| Error::Busy)?;
+        // Do not silently discard ambiguous effects on a subsequent prompt.
+        // The previous turn's host manifest can establish that an exact read
+        // had no effects to reconcile; it cannot establish a successful read.
+        {
+            let mut journal = self.journal.lock().unwrap();
+            let evidence = self.evidence.lock().unwrap();
+            if journal.iter().any(|r| match r.outcome {
+                ActionOutcome::Executing => true,
+                ActionOutcome::Unknown | ActionOutcome::Cancelled => !evidence
+                    .as_ref()
+                    .is_some_and(|state| state.declares_read(&r.name, &r.input)),
+                _ => false,
+            }) {
+                return Err(Error::Execution("previous action outcome unresolved; inspect receipts and reconcile externally before starting a new session".into()));
+            }
+            journal.clear();
+        }
         let _cancel_on_drop = cancel.clone().drop_guard();
         let c = &self.agent.0;
+        let mut completion = FinishGuard {
+            hooks: c.hooks.as_ref(),
+            session: &self.id,
+            cancel: cancel.clone(),
+            finished: false,
+        };
         let deadline = Instant::now() + c.limits.deadline;
+        *self.evidence.lock().unwrap() = c
+            .harness
+            .as_ref()
+            .and_then(|h| h.evidence.clone())
+            .map(evidence::EvidenceState::new)
+            .or_else(|| {
+                c.decision.as_ref().map(|d| {
+                    evidence::EvidenceState::discovery(EvidencePolicy {
+                        reads: d.discovery.reads.clone(),
+                        project_observed: true,
+                    })
+                })
+            });
         let events = Arc::new(Events {
             tx,
             cancel: cancel.clone(),
             failure: Mutex::new(None),
+            journal: self.journal.clone(),
+            evidence: self.evidence.clone(),
+            decision: Mutex::new(decision::DecisionState {
+                enabled: c.decision.is_some(),
+                ..Default::default()
+            }),
         });
         let result = async {
             check_stop(&cancel, deadline, &events)?;
@@ -443,8 +593,7 @@ impl Session {
             if persist { history.push(ChatMessage::user(prompt)); history.push(ChatMessage::assistant(result.text.clone())); c.storage.commit(&self.id, history)?; }
             Ok(result)
         }.await;
-        cancel.cancel();
-        c.hooks.finished(&self.id, &result);
+        completion.finish(&result);
         result
     }
 }
@@ -491,6 +640,9 @@ struct Events {
     tx: Option<mpsc::Sender<Event>>,
     cancel: CancellationToken,
     failure: Mutex<Option<Error>>,
+    decision: Mutex<decision::DecisionState>,
+    journal: actions::Journal,
+    evidence: Arc<Mutex<Option<evidence::EvidenceState>>>,
 }
 impl Events {
     fn stop(&self, error: Error) {

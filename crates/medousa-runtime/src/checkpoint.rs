@@ -139,6 +139,13 @@ pub struct ToolLoopCheckpointState {
 }
 
 pub trait ActiveTurnCheckpointSink: Send + Sync {
+    /// Durably invalidate replay of the preceding snapshot before dispatching
+    /// a prepared tool batch. The pending fence survives process loss and
+    /// status updates; only a confirmed completed boundary may clear it.
+    /// Legacy adapters must explicitly opt in before prepared dispatch.
+    fn begin_tool_batch(&self, _provider_call_ids: &[String]) -> Result<(), String> {
+        Err("checkpoint does not support durable tool admission".into())
+    }
     fn persist_boundary(&self, state: ToolLoopCheckpointState) -> Result<(), String>;
     fn mark_status(
         &self,

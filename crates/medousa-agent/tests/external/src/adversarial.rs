@@ -123,6 +123,7 @@ async fn interrupt_tool(stop: Stop) {
     let calls = Arc::new(AtomicUsize::new(0));
     let later = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(Notify::new());
     let store = Arc::new(Store::default());
     let hooks = Arc::new(Hooks::default());
@@ -134,19 +135,26 @@ async fn interrupt_tool(stop: Stop) {
             deadline: Duration::from_secs(1),
             ..Default::default()
         })
-        .expose_tool(tools::FunctionTool::new("pending", "wait forever", {
-            let entered = entered.clone();
-            let dropped = dropped.clone();
-            move |_: i32| {
+        .expose_tool(tools::FunctionTool::new(
+            "pending",
+            "perform an effect then wait forever",
+            {
                 let entered = entered.clone();
                 let dropped = dropped.clone();
-                async move {
-                    let _guard = DropGuard(dropped);
-                    entered.notify_one();
-                    std::future::pending::<ModelResult<i32>>().await
+                let effects = effects.clone();
+                move |_: i32| {
+                    let entered = entered.clone();
+                    let dropped = dropped.clone();
+                    let effects = effects.clone();
+                    async move {
+                        let _guard = DropGuard(dropped);
+                        effects.fetch_add(1, SeqCst);
+                        entered.notify_one();
+                        std::future::pending::<ModelResult<i32>>().await
+                    }
                 }
-            }
-        }))
+            },
+        ))
         .expose_tool(tools::FunctionTool::new("later", "must not run", {
             let later = later.clone();
             move |n: i32| {
@@ -210,10 +218,28 @@ async fn interrupt_tool(stop: Stop) {
     assert_eq!(store.commits.load(SeqCst), 1);
     assert_eq!(store.history(&s), baseline);
     assert_eq!(hooks.take(), ["start", expected]);
-    assert_eq!(s.prompt("reuse").await.unwrap().text, "done");
-    assert_eq!(calls.load(SeqCst), 3);
-    assert_eq!(store.commits.load(SeqCst), 2);
-    assert_eq!(hooks.take(), ["start", "before_commit", "ok"]);
+    let receipts = s.action_receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].name, "pending");
+    assert_eq!(receipts[0].input, json!(1));
+    assert_eq!(receipts[0].outcome, ActionOutcome::Unknown);
+    assert!(receipts[0].output.is_none());
+    assert_eq!(effects.load(SeqCst), 1);
+    for prompt in ["reuse", "run pending tool"] {
+        assert!(matches!(s.prompt(prompt).await, Err(Error::Execution(_))));
+        let retained = s.action_receipts();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].scope, receipts[0].scope);
+        assert_eq!(retained[0].invocation_id, receipts[0].invocation_id);
+        assert_eq!(retained[0].outcome, ActionOutcome::Unknown);
+        assert!(retained[0].output.is_none());
+    }
+    assert_eq!(effects.load(SeqCst), 1);
+    assert_eq!(later.load(SeqCst), 0);
+    assert_eq!(calls.load(SeqCst), 2);
+    assert_eq!(store.commits.load(SeqCst), 1);
+    assert_eq!(store.history(&s), baseline);
+    assert!(hooks.take().is_empty());
 }
 #[tokio::test]
 async fn cancel_running_tool() {
@@ -226,6 +252,30 @@ async fn deadline_running_tool() {
 #[tokio::test]
 async fn drop_stream_during_tool() {
     interrupt_tool(Stop::Drop).await;
+}
+
+#[tokio::test]
+async fn known_cancellation_before_dispatch_releases_session() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(Store::default());
+    let agent = Agent::builder()
+        .model(Script(calls.clone()))
+        .storage(store.clone())
+        .build()
+        .unwrap();
+    let session = agent.session();
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(matches!(
+        session.prompt_with_cancel("run pending tool", token).await,
+        Err(Error::Cancelled)
+    ));
+    assert!(session.action_receipts().is_empty());
+    assert_eq!(calls.load(SeqCst), 0);
+    assert_eq!(store.commits.load(SeqCst), 0);
+    assert_eq!(session.prompt("reuse").await.unwrap().text, "done");
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(store.commits.load(SeqCst), 1);
 }
 
 #[tokio::test]
@@ -315,8 +365,43 @@ async fn overflow_stops_before_tool_dispatch_and_releases_session() {
     assert!(stream.next().await.is_none());
     assert_eq!(calls.load(SeqCst), 1);
     assert_eq!(tools.load(SeqCst), 0);
+    assert!(s.action_receipts().is_empty());
     assert_eq!(store.commits.load(SeqCst), 0);
     assert_eq!(hooks.take(), ["start", "Overflow"]);
     assert_eq!(s.prompt("reuse").await.unwrap().text, "done");
     assert_eq!(store.commits.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dropping_direct_prompt_reports_cancellation_once_without_commit() {
+    struct Pending(Arc<Notify>);
+    #[async_trait]
+    impl Model for Pending {
+        async fn complete(
+            &self,
+            _: ChatRequest,
+            _: Option<&ChatOptions>,
+        ) -> ModelResult<ChatResponse> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let entered = Arc::new(Notify::new());
+    let hooks = Arc::new(Hooks::default());
+    let store = Arc::new(Store::default());
+    let agent = Agent::builder()
+        .model(Pending(entered.clone()))
+        .lifecycle(hooks.clone())
+        .storage(store.clone())
+        .build()
+        .unwrap();
+    let session = agent.session();
+    let mut prompt = Box::pin(session.prompt("pending"));
+    tokio::select! {
+        _ = &mut prompt => panic!("unexpected completion"),
+        _ = entered.notified() => (),
+    }
+    drop(prompt);
+    assert_eq!(hooks.take(), ["start", "Cancelled"]);
+    assert_eq!(store.commits.load(SeqCst), 0);
 }

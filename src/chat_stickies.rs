@@ -240,6 +240,18 @@ fn scope_key(profile: &str, chat: &str) -> Result<String> {
     Ok(format!("{}:{profile}{}:{chat}", profile.len(), chat.len()))
 }
 
+/// The request failed validation before this invocation attempted a write.
+#[derive(Debug)]
+pub(crate) struct StickyRequestRejected(anyhow::Error);
+
+impl std::fmt::Display for StickyRequestRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for StickyRequestRejected {}
+
 #[derive(Clone)]
 pub struct ChatStickyStore {
     db: Surreal<Any>,
@@ -307,7 +319,7 @@ impl ChatStickyStore {
         let key = scope_key(profile, chat)?;
         let stored = self.load(&key).await?;
         let current = stored.clone().unwrap_or_default();
-        let Some(next) = current.apply(&request)? else {
+        let Some(next) = current.apply(&request).map_err(StickyRequestRejected)? else {
             return Ok(current.board());
         };
         let row = DbBoard {
@@ -493,6 +505,12 @@ mod tests {
             .await?
             .check()?;
         let store = ChatStickyStore::new(db.clone());
+        let rejected = store
+            .mutate("p", "chat", put(99, "stale"))
+            .await
+            .unwrap_err();
+        assert!(rejected.is::<StickyRequestRejected>());
+        assert_eq!(store.read("p", "chat").await?.revision, 0);
         store.mutate("p", "chat", put(0, "a")).await?;
         let reopened = ChatStickyStore::new(db.clone());
         assert_eq!(reopened.read("p", "chat").await?.revision, 1);

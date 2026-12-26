@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use stasis::application::orchestration::prompt_pipeline::{
     PromptExecutionContext, PromptExecutionPipeline, PromptExecutionRequest,
 };
+use stasis::application::orchestration::tool_context::ToolContext;
 use stasis::application::orchestration::tool_loop_pipeline::{
     ToolCallMode, ToolInvocation, ToolLoopExecutionRequest, ToolLoopExecutionResponse,
 };
@@ -104,14 +105,27 @@ pub async fn with_tool_registry<F: Future>(
     ACTIVE_TOOL_REGISTRY.scope(registry, future).await
 }
 
+// Reserved for the host-selected fallback, never a provider action ID.
+const LEGACY_FALLBACK_ACTION_ID: &str = "legacy-fallback";
+
 async fn invoke_registered_tool(
     registry: Arc<dyn ToolRegistry>,
     name: &str,
     input: Value,
+    context: Option<ToolContext>,
 ) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(registry.invoke_tool(name, input)),
+        await_turn_boundary(async {
+            match context {
+                Some(context) => {
+                    registry
+                        .invoke_tool_with_context(name, input, context)
+                        .await
+                }
+                None => registry.invoke_tool(name, input).await,
+            }
+        }),
     )
     .await
 }
@@ -123,6 +137,8 @@ pub struct MedousaToolLoopPipeline {
     parallel_execution_settings_provider: Arc<dyn ParallelExecutionSettingsProvider>,
     first_request_context: crate::request_context::FirstRequestContextConfig,
     window_policy: crate::inference_window::InferenceWindowPolicy,
+    execution_scope: Option<String>,
+    refresh_catalog_before_inference: bool,
 }
 
 #[derive(Clone)]
@@ -156,7 +172,30 @@ impl MedousaToolLoopPipeline {
             parallel_execution_settings_provider: Arc::new(ParallelExecutionSettings::default),
             first_request_context: Default::default(),
             window_policy: Default::default(),
+            execution_scope: None,
+            refresh_catalog_before_inference: false,
         }
+    }
+
+    /// Bind a host-owned logical execution scope across pipeline instances.
+    /// The registry must reconcile duplicate invocation IDs within this scope.
+    pub fn with_execution_scope(mut self, scope: String) -> Self {
+        self.execution_scope = Some(scope);
+        self
+    }
+
+    /// Install the host's live registry projection for every inference, including
+    /// retries, restored loops and text-only continuations.
+    pub fn with_live_registry(mut self, registry: Arc<dyn ToolRegistry>) -> Self {
+        self.tool_registry = registry;
+        self.refresh_catalog_before_inference = true;
+        self
+    }
+
+    fn action_context(&self, call_id: &str) -> Option<ToolContext> {
+        self.execution_scope
+            .as_ref()
+            .map(|scope| ToolContext::new(call_id).with_execution_scope(scope.clone()))
     }
 
     async fn execute_prompt_in_window(
@@ -173,14 +212,22 @@ impl MedousaToolLoopPipeline {
         if let Some(provider) =
             completion_gate.and_then(|gate| gate.round_context_provider.as_deref())
         {
-            if let Some(world) = provider.context_for_next_round()? {
+            if let Some(world) =
+                await_turn_result("round context refresh", provider.refresh_context()).await?
+            {
                 push_round_context(
                     &mut context.tool_lane.messages,
                     perception.observe_round_context(&world),
                     provider.replaces_previous_context(),
                 );
+            } else if provider.clears_absent_context() && provider.replaces_previous_context() {
+                crate::turn_context::clear_round_context(&mut context.tool_lane.messages);
             }
-            let sticky = provider.sticky_context_for_next_round().await?;
+            let sticky = await_turn_result(
+                "sticky context refresh",
+                provider.sticky_context_for_next_round(),
+            )
+            .await?;
             crate::turn_context::replace_sticky_context(&mut context.user_lane_prefix, None);
             crate::turn_context::replace_sticky_context(&mut context.tool_lane.messages, sticky);
         }
@@ -337,14 +384,17 @@ impl MedousaToolLoopPipeline {
         completion_gate: Option<&mut ToolLoopCompletionGate<'_>>,
         current_turn_user_message: Option<ChatMessage>,
     ) -> Result<ToolLoopExecutionResponse> {
-        crate::inference_window::with_turn_window(self.execute_internal(
+        // Keep the large loop state machine out of the enclosing host and
+        // task-local scope futures. Poll it in place, preserving the active
+        // turn's context and cancellation (do not spawn a separate task).
+        crate::inference_window::with_turn_window(Box::pin(self.execute_internal(
             request,
             prior_messages,
             chunk_tx,
             max_tool_rounds,
             completion_gate,
             current_turn_user_message,
-        ))
+        )))
         .await
     }
 
@@ -459,8 +509,11 @@ impl MedousaToolLoopPipeline {
             turn_ctx.scratchpad = seed.clone();
         }
 
-        let mut tools =
-            await_turn_result("tool catalog lookup", self.tool_registry.list_tools()).await?;
+        let mut tools = if self.refresh_catalog_before_inference {
+            Vec::new()
+        } else {
+            await_turn_result("tool catalog lookup", self.tool_registry.list_tools()).await?
+        };
         if has_selected_tool {
             let selected_sanitized =
                 sanitize_tool_name_for_model(shared_inputs.selected_tool_name());
@@ -549,7 +602,7 @@ impl MedousaToolLoopPipeline {
         // that capture centralized so new counters cannot drift between paths.
         macro_rules! persist_checkpoint {
             ($boundary:expr, $status:expr, $reason:expr, $outstanding:expr, $tools:expr, $call_ids:expr $(,)?) => {{
-                persist_loop_checkpoint(
+                let saved = persist_loop_checkpoint(
                     completion_gate.as_deref(),
                     $boundary,
                     $status,
@@ -564,7 +617,18 @@ impl MedousaToolLoopPipeline {
                     &loop_awareness,
                     $tools,
                     $call_ids,
-                )
+                );
+                if !saved
+                    && completion_gate.as_deref().is_some_and(|gate| {
+                        gate.runtime_ports.is_prepared()
+                            && gate.active_turn_checkpoint_sink.is_some()
+                    })
+                {
+                    return Err(StasisError::PortFailure(
+                        "unsafe checkpoint boundary write".into(),
+                    ));
+                }
+                saved
             }};
         }
 
@@ -584,7 +648,10 @@ impl MedousaToolLoopPipeline {
         let mut repeated_tool_failures = RepeatedToolFailureGuard::default();
         let mut repeated_successes = RepeatedSuccessfulCallGuard::default();
         let mut past_budget_noted = false;
-        if !tools.is_empty() || completion_profile == TurnCompletionProfile::EmbeddedAgent {
+        if self.refresh_catalog_before_inference
+            || !tools.is_empty()
+            || completion_profile == TurnCompletionProfile::EmbeddedAgent
+        {
             while !enforce_tool_round_limit || rounds_executed < effective_max_tool_rounds {
                 receive_session_events(
                     completion_gate.as_deref(),
@@ -681,10 +748,16 @@ impl MedousaToolLoopPipeline {
                     .as_ref()
                     .and_then(|gate| gate.round_context_provider.as_ref())
                     && provider.replaces_previous_context()
-                    && let Some(context) = provider.context_for_next_round()?
                 {
-                    let context = perception_governor.observe_round_context(&context);
-                    push_round_context(&mut turn_ctx.tool_lane.messages, context, true);
+                    let context =
+                        await_turn_result("round context refresh", provider.refresh_context())
+                            .await?;
+                    if let Some(context) = context {
+                        let context = perception_governor.observe_round_context(&context);
+                        push_round_context(&mut turn_ctx.tool_lane.messages, context, true);
+                    } else if provider.clears_absent_context() {
+                        crate::turn_context::clear_round_context(&mut turn_ctx.tool_lane.messages);
+                    }
                 }
                 perception_governor.compact_tool_history(&mut turn_ctx.tool_lane.messages);
                 // Sticky residency has its own model-aware whole-note budget. It
@@ -706,6 +779,23 @@ impl MedousaToolLoopPipeline {
                         &mut turn_ctx.tool_lane.messages,
                         context,
                     );
+                }
+                if self.refresh_catalog_before_inference {
+                    tools = await_turn_result(
+                        "live tool catalog refresh",
+                        self.tool_registry.list_tools(),
+                    )
+                    .await?;
+                    if has_selected_tool {
+                        let selected =
+                            sanitize_tool_name_for_model(shared_inputs.selected_tool_name());
+                        let prefix = format!("{selected}_");
+                        tools.retain(|tool| {
+                            tool.name.as_str() == shared_inputs.selected_tool_name()
+                                || tool.name.as_str() == selected
+                                || tool.name.as_str().starts_with(&prefix)
+                        });
+                    }
                 }
                 let systems = usize::from(
                     shared_inputs
@@ -1171,6 +1261,19 @@ impl MedousaToolLoopPipeline {
                     }
                 }
 
+                if self.execution_scope.is_some() {
+                    let mut ids = HashSet::new();
+                    if tool_calls.iter().any(|call| {
+                        call.call_id.is_empty()
+                            || call.call_id == LEGACY_FALLBACK_ACTION_ID
+                            || !ids.insert(call.call_id.as_str())
+                    }) {
+                        return Err(StasisError::PortFailure(
+                            "missing, reserved or duplicate action identity in tool batch".into(),
+                        ));
+                    }
+                }
+
                 let terminal_calls_in_batch = tool_calls
                     .iter()
                     .filter(|call| is_terminal_turn_tool_name(&call.fn_name, &call.fn_arguments))
@@ -1202,6 +1305,7 @@ impl MedousaToolLoopPipeline {
                     tool_calls.iter().map(|call| call.fn_name.clone()).collect();
                 let round_provider_call_ids: Vec<String> =
                     tool_calls.iter().map(|call| call.call_id.clone()).collect();
+                begin_prepared_batch(completion_gate.as_deref(), &round_provider_call_ids)?;
                 let round_tool_calls = tool_calls.clone();
                 let mut completed_provider_call_ids = HashSet::new();
                 let mut hydration_requests = Vec::new();
@@ -1217,6 +1321,7 @@ impl MedousaToolLoopPipeline {
                         )
                         .await;
                         let registry = self.tool_registry.clone();
+                        let action_context = self.action_context(&call.call_id);
                         let execution_boundary =
                             active_turn_execution_boundary().ok_or_else(|| {
                                 turn_boundary_failure(
@@ -1235,6 +1340,7 @@ impl MedousaToolLoopPipeline {
                                         registry,
                                         &call.fn_name,
                                         call.fn_arguments.clone(),
+                                        action_context,
                                     )
                                     .await
                                 });
@@ -1271,7 +1377,7 @@ impl MedousaToolLoopPipeline {
                             completion_gate.as_deref(),
                             &call.fn_name,
                             &call.fn_arguments,
-                            tool_output_from_invoke(output),
+                            prepared_tool_output(completion_gate.as_deref(), output),
                             &mut turn_ctx.scratchpad.open_gaps,
                         );
                         let tool_output_text = perception_governor
@@ -1323,6 +1429,7 @@ impl MedousaToolLoopPipeline {
                             self.tool_registry.clone(),
                             &call.fn_name,
                             call.fn_arguments.clone(),
+                            self.action_context(&call.call_id),
                         )
                         .await
                         .map_err(|error| turn_boundary_failure("tool invocation", error))?;
@@ -1330,7 +1437,7 @@ impl MedousaToolLoopPipeline {
                             completion_gate.as_deref(),
                             &call.fn_name,
                             &call.fn_arguments,
-                            tool_output_from_invoke(output),
+                            prepared_tool_output(completion_gate.as_deref(), output),
                             &mut turn_ctx.scratchpad.open_gaps,
                         );
 
@@ -1430,6 +1537,19 @@ impl MedousaToolLoopPipeline {
                 }
 
                 let round_invocations = &invocations[invocations_before..];
+                if completion_gate
+                    .as_deref()
+                    .is_some_and(|gate| gate.runtime_ports.is_prepared())
+                    && (completed_provider_call_ids.len() != round_tool_calls.len()
+                        || round_invocations
+                            .iter()
+                            .any(|invocation| uncertain_tool_output(&invocation.tool_output)))
+                {
+                    return Err(StasisError::PortFailure(
+                        "tool outcome unknown; reconcile before resuming".into(),
+                    ));
+                }
+
                 tool_batches_completed = tool_batches_completed.saturating_add(1);
                 record_round_digest_from_invocations(&mut turn_ctx.scratchpad, round_invocations);
                 sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
@@ -1437,7 +1557,9 @@ impl MedousaToolLoopPipeline {
                     .as_ref()
                     .and_then(|gate| gate.round_context_provider.as_ref())
                     && !provider.replaces_previous_context()
-                    && let Some(context) = provider.context_for_next_round()?
+                    && let Some(context) =
+                        await_turn_result("round context refresh", provider.refresh_context())
+                            .await?
                 {
                     let context = perception_governor.observe_round_context(&context);
                     push_round_context(
@@ -1457,7 +1579,7 @@ impl MedousaToolLoopPipeline {
                 }
                 // A mode-owned registry may reveal a narrower or wider model-visible
                 // subset between rounds, but it cannot change its authority superset.
-                if !has_selected_tool {
+                if !has_selected_tool && !self.refresh_catalog_before_inference {
                     tools =
                         await_turn_result("tool catalog refresh", self.tool_registry.list_tools())
                             .await?;
@@ -2037,14 +2159,31 @@ impl MedousaToolLoopPipeline {
             .await?
             .text
         };
+        if let Some(gate) = completion_gate.as_deref() {
+            gate.runtime_ports.observe_route_effect(false);
+        }
+        begin_prepared_batch(
+            completion_gate.as_deref(),
+            &[LEGACY_FALLBACK_ACTION_ID.into()],
+        )?;
         let tool_result = invoke_registered_tool(
             self.tool_registry.clone(),
             shared_inputs.selected_tool_name(),
             (*shared_inputs.tool_input).clone(),
+            self.action_context(LEGACY_FALLBACK_ACTION_ID),
         )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;
-        let tool_output = tool_output_from_invoke(tool_result);
+        let tool_output = prepared_tool_output(completion_gate.as_deref(), tool_result);
+        if completion_gate
+            .as_deref()
+            .is_some_and(|gate| gate.runtime_ports.is_prepared())
+            && uncertain_tool_output(&tool_output)
+        {
+            return Err(StasisError::PortFailure(
+                "tool outcome unknown; reconcile before resuming".into(),
+            ));
+        }
 
         let synthesis_prompt = build_fallback_synthesis_prompt(
             &shared_inputs.user_prompt,
@@ -2077,6 +2216,20 @@ impl MedousaToolLoopPipeline {
             tool_output: tool_output.clone(),
         };
 
+        if completion_gate
+            .as_deref()
+            .is_some_and(|gate| gate.runtime_ports.is_prepared())
+        {
+            invocations.push(fallback_invocation.clone());
+            persist_checkpoint!(
+                SafeCheckpointBoundary::Terminal,
+                ActiveTurnCheckpointStatus::Completed,
+                Some("legacy_fallback_no_model_tool_call"),
+                None,
+                &[],
+                &[],
+            );
+        }
         Ok(ToolLoopExecutionResponse {
             text: final_response.text,
             metadata: final_response.metadata,
@@ -2426,13 +2579,64 @@ pub fn tool_output_from_invoke(result: Result<Value>) -> Value {
     }
 }
 
+/// A registry may use this exact error only when it can prove no leaf was admitted.
+/// Errors returned by an admitted leaf must not be converted to this rejection.
+pub const TOOL_AUTHORITY_DENIED_BEFORE_DISPATCH: &str = "host tool authority denied";
+
+fn prepared_tool_output(gate: Option<&ToolLoopCompletionGate<'_>>, result: Result<Value>) -> Value {
+    match result {
+        Err(StasisError::PortFailure(ref reason))
+            if reason == TOOL_AUTHORITY_DENIED_BEFORE_DISPATCH =>
+        {
+            tool_output_from_invoke(result)
+        }
+        Err(error) if gate.is_some_and(|gate| gate.runtime_ports.is_prepared()) => {
+            serde_json::json!({"ok": false, "status": "outcome_unknown", "error": error.to_string()})
+        }
+        other => tool_output_from_invoke(other),
+    }
+}
+
+fn uncertain_tool_output(output: &Value) -> bool {
+    matches!(
+        output.get("status").and_then(Value::as_str),
+        Some(
+            "unknown"
+                | "outcome_unknown"
+                | "cancelled"
+                | "canceled"
+                | "running"
+                | "executing"
+                | "pending"
+                | "queued"
+                | "admitted"
+        )
+    ) || output
+        .get("exit_code")
+        .is_some_and(|code| code.as_i64().is_none())
+}
+
+fn begin_prepared_batch(gate: Option<&ToolLoopCompletionGate<'_>>, ids: &[String]) -> Result<()> {
+    if let Some(gate) = gate
+        && gate.runtime_ports.is_prepared()
+        && let Some(checkpoint) = &gate.active_turn_checkpoint_sink
+    {
+        checkpoint.begin_tool_batch(ids).map_err(|error| {
+            StasisError::PortFailure(format!("unsafe checkpoint tool admission: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
 async fn start_tool_run(
     gate: Option<&ToolLoopCompletionGate<'_>>,
     tool_name: &str,
     tool_input: &Value,
     tool_round: usize,
 ) -> Option<String> {
-    let events = gate?.runtime_ports.tool_run_events()?;
+    let gate = gate?;
+    gate.runtime_ports.observe_route_effect(false);
+    let events = gate.runtime_ports.tool_run_events()?;
     Some(
         events
             .started(ToolRunStart {
@@ -2449,6 +2653,10 @@ async fn complete_model_response(
     model_round: usize,
     response_text: Option<String>,
 ) {
+    if let Some(gate) = gate {
+        gate.runtime_ports
+            .observe_route_effect(response_text.as_ref().is_some_and(|text| !text.is_empty()));
+    }
     let Some(events) = gate.and_then(|gate| gate.runtime_ports.model_response_events()) else {
         return;
     };

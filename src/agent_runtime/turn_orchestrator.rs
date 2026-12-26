@@ -980,6 +980,10 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
     } = params;
 
     let is_coder_turn = agent_mode.id == crate::daemon_api::AgentModeId::Coder;
+    // Rollout switch: run Assistant routes through the SDK prepared route
+    // handling. Keep hosted continuation and respect prepared replay boundaries.
+    let prepared_assistant = agent_mode.id == crate::daemon_api::AgentModeId::Assistant
+        && std::env::var("MEDOUSA_PREPARED_ASSISTANT").as_deref() == Ok("1");
     let mut pending_active_turn_resume = active_turn_resume;
     let has_active_turn_resume = pending_active_turn_resume.is_some();
     let restores_interrupted_budget = pending_active_turn_resume
@@ -1535,7 +1539,8 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         .max(1);
     let inference_target_total = inference_targets.len().max(1);
     use medousa_runtime::turn_orchestration::{
-        FollowupRequest, PreparedRoute, RoutedTurn, RoutedTurnOutcome, TargetFailurePolicy,
+        FollowupRequest, PreparedRoute, RoutedTurn, RoutedTurnInput, RoutedTurnOutcome,
+        TargetFailurePolicy,
     };
     let continuation_rounds = activation
         .max_tool_rounds
@@ -1545,41 +1550,47 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
         .max_tool_rounds
         .min(retry_max_rounds.max(activation.max_tool_rounds))
         .max(1);
+    let routed_turn = RoutedTurn {
+        turn_id,
+        sink: &sink,
+        route_count: inference_targets.len(),
+        current_user_message: current_turn_user_message.clone(),
+        orchestration: &mut orchestration_state,
+        budget: &turn_budget,
+        session_scratch: &session_scratch_seed,
+        scratch: &mut last_tool_scratch,
+        max_rounds: loop_max_rounds,
+        round_ceiling: host_tool_round_budget_ceiling(&turn_loop_settings, loop_max_rounds),
+        checkpoint: active_turn_checkpoint_sink.clone(),
+        resume: &mut pending_active_turn_resume,
+        require_safe_resume: is_coder_turn,
+        followup_pipeline: &pipeline,
+        followup_gate: &completion_gate_config,
+        continuation_rounds,
+        continuation_ceiling: host_tool_round_budget_ceiling(
+            &turn_loop_settings,
+            continuation_rounds,
+        ),
+        retry_rounds,
+        retry_ceiling: host_tool_round_budget_ceiling(&turn_loop_settings, retry_rounds),
+        retry_count: retry_max_retries,
+        retry_request: FollowupRequest {
+            request: request.clone(),
+            prior_messages: crate::media_vision::prior_messages_for_target(
+                prior_messages.clone(),
+                &provider,
+                &model,
+            ),
+        },
+    };
+    let routed_turn = if prepared_assistant {
+        RoutedTurnInput::prepared_hosted(routed_turn)
+    } else {
+        RoutedTurnInput::from(routed_turn)
+    };
     let outcome = stream_bridge
         .run_routed_turn(
-            RoutedTurn {
-                turn_id,
-                sink: &sink,
-                route_count: inference_targets.len(),
-                current_user_message: current_turn_user_message.clone(),
-                orchestration: &mut orchestration_state,
-                budget: &turn_budget,
-                session_scratch: &session_scratch_seed,
-                scratch: &mut last_tool_scratch,
-                max_rounds: loop_max_rounds,
-                round_ceiling: host_tool_round_budget_ceiling(&turn_loop_settings, loop_max_rounds),
-                checkpoint: active_turn_checkpoint_sink.clone(),
-                resume: &mut pending_active_turn_resume,
-                require_safe_resume: is_coder_turn,
-                followup_pipeline: &pipeline,
-                followup_gate: &completion_gate_config,
-                continuation_rounds,
-                continuation_ceiling: host_tool_round_budget_ceiling(
-                    &turn_loop_settings,
-                    continuation_rounds,
-                ),
-                retry_rounds,
-                retry_ceiling: host_tool_round_budget_ceiling(&turn_loop_settings, retry_rounds),
-                retry_count: retry_max_retries,
-                retry_request: FollowupRequest {
-                    request: request.clone(),
-                    prior_messages: crate::media_vision::prior_messages_for_target(
-                        prior_messages.clone(),
-                        &provider,
-                        &model,
-                    ),
-                },
-            },
+            routed_turn,
             |attempt_index: usize| {
                 let target = &inference_targets[attempt_index];
                 let sink = &sink;
@@ -1704,14 +1715,14 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                                 .unwrap_or(channel_delivery::CHANNEL_INTERACTIVE),
                         )
                         && let Some(continuation_prompt) = build_continuation_prompt(
-                            &original_prompt,
+                            original_prompt,
                             &final_text,
                             &combined_invocations,
                         )
                     {
                         let continuation_compiler_output = compile_interactive_context_prompt(
                             &continuation_prompt,
-                            &continuation_response_depth_mode,
+                            continuation_response_depth_mode,
                             continuation_stage_route.as_ref(),
                             continuation_recall_readiness,
                         );
@@ -1738,14 +1749,14 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
 
                         let continuation_request = ToolLoopExecutionRequest {
                             user_prompt: continuation_compiled_prompt,
-                            system_prompt: Some(super::modes::system_prompt_for_mode(&agent_mode)),
+                            system_prompt: Some(super::modes::system_prompt_for_mode(agent_mode)),
                             context: prompt_ctx.clone(),
                             tool_name: String::new(),
                             tool_input: Value::Null,
                             tool_call_mode: ToolCallMode::Auto,
                         };
                         let continuation_prior_messages =
-                            build_continuation_prior_messages(&original_prompt, &final_text);
+                            build_continuation_prior_messages(original_prompt, &final_text);
 
                         Some(FollowupRequest {
                             request: continuation_request,

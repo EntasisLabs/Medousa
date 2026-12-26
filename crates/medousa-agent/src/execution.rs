@@ -13,6 +13,11 @@ struct Meter {
     events: Arc<Events>,
     deadline: Instant,
     used: Mutex<(usize, u64)>,
+    decision: Option<Arc<decision::DecisionConfig>>,
+    scope: String,
+    task: String,
+    system: Option<String>,
+    tool_bytes: (usize, usize),
 }
 #[async_trait]
 impl Model for Meter {
@@ -25,7 +30,7 @@ impl Model for Meter {
     }
     async fn complete_stream(
         &self,
-        req: ChatRequest,
+        mut req: ChatRequest,
         opts: Option<&ChatOptions>,
         tx: Option<&mpsc::Sender<StreamDelta>>,
     ) -> ModelResult<ChatResponse> {
@@ -34,6 +39,84 @@ impl Model for Meter {
             StasisError::PortFailure(e.to_string())
         };
         check_stop(&self.events.cancel, self.deadline, &self.events).map_err(fail)?;
+        if let Some(config) = &self.decision {
+            let records = {
+                let mut state = self.events.evidence.lock().unwrap();
+                let evidence = state.as_mut().expect("discovery evidence state");
+                evidence.observe(&mut req);
+                evidence.records()
+            };
+            let (rounds, tokens) = *self.used.lock().unwrap();
+            let budget = DecisionBudget {
+                rounds_remaining: self.limits.max_rounds.saturating_sub(rounds),
+                estimated_tokens_remaining: self.limits.total_tokens.saturating_sub(tokens),
+                input_token_limit: self.policy.input_budget(),
+                output_token_limit: self.limits.output_tokens,
+                argument_bytes: self.tool_bytes.0,
+                result_bytes: self.tool_bytes.1,
+                milliseconds_remaining: self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            };
+            let observed: Vec<_> = records
+                .iter()
+                .filter(|r| r.status == EvidenceStatus::Observed)
+                .cloned()
+                .collect();
+            let needs = config
+                .retrieval
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.needs(&self.task, &observed));
+            if needs.len() > 64 || needs.iter().any(|n| n.targets.len() > 64) {
+                return Err(fail(Error::Configuration(
+                    "retrieval signals exceed finite projection limits".into(),
+                )));
+            }
+            let request = decision::prepare(
+                &self.scope,
+                &self.task,
+                self.system.clone(),
+                &records,
+                req.tools.as_deref().unwrap_or_default(),
+                budget,
+                needs,
+            );
+            let estimated_input = self.policy.text_tokens(
+                &serde_json::to_string(&request)
+                    .map_err(|e| fail(Error::Execution(e.to_string())))?,
+            );
+            let cost = u64::from(estimated_input) + u64::from(self.limits.output_tokens);
+            if rounds >= self.limits.max_rounds
+                || cost > request.budget.estimated_tokens_remaining
+                || estimated_input > self.policy.input_budget()
+            {
+                return Err(fail(Error::Budget(
+                    "decision projection estimated tokens or rounds".into(),
+                )));
+            }
+            *self.used.lock().unwrap() = (rounds + 1, tokens + cost);
+            let response = decision::decide(config, request, &records, &self.events)
+                .await
+                .map_err(|error| {
+                    if let Some(evidence) = self.events.evidence.lock().unwrap().as_mut() {
+                        evidence.invalidate_observed();
+                    }
+                    fail(error)
+                })?;
+            check_stop(&self.events.cancel, self.deadline, &self.events).map_err(fail)?;
+            if self
+                .policy
+                .text_tokens(&serde_json::to_string(&response.content).unwrap_or_default())
+                > self.limits.output_tokens
+            {
+                return Err(fail(Error::Budget(
+                    "decision output estimated tokens".into(),
+                )));
+            }
+            return Ok(response);
+        }
         {
             let mut used = self.used.lock().unwrap();
             let cost = u64::from(self.policy.estimate(&req).total_tokens)
@@ -47,6 +130,9 @@ impl Model for Meter {
             }
             used.0 += 1;
             used.1 += cost;
+        }
+        if let Some(evidence) = self.events.evidence.lock().unwrap().as_mut() {
+            evidence.observe(&mut req);
         }
         let mut options = opts.cloned().unwrap_or_default();
         options.max_tokens = Some(
@@ -113,6 +199,8 @@ pub(super) async fn execute(
         output_reserve: l.output_tokens,
         ..Default::default()
     };
+    let scope = uuid::Uuid::new_v4().to_string();
+    let decision_system = c.decision.as_ref().map(|_| format!("{}\nSelect only a current candidate handle. Use [evidence:ALIAS] for delivered passages. Report conflicts, ask or abstain if evidence is insufficient. Provenance is not entailment.", c.system.as_deref().unwrap_or_default()));
     let meter = Arc::new(Meter {
         inner: c.model.clone(),
         limits: l.clone(),
@@ -120,6 +208,14 @@ pub(super) async fn execute(
         events: events.clone(),
         deadline,
         used: Mutex::new((0, 0)),
+        decision: c.decision.clone(),
+        scope: scope.clone(),
+        task: prompt.into(),
+        system: decision_system,
+        tool_bytes: c
+            .harness
+            .as_ref()
+            .map_or((0, 0), |h| (h.tool_argument_bytes, h.tool_result_bytes)),
     });
     let model = Arc::new(WindowedChatClient::new(meter.clone(), policy.clone()));
     let registry: Arc<dyn ToolRegistry> = match &c.harness {
@@ -128,18 +224,26 @@ pub(super) async fn execute(
         ),
         None => c.registry.clone(),
     };
+    let registry: Arc<dyn ToolRegistry> = Arc::new(actions::ScopedRegistry {
+        inner: registry,
+        scope: scope.clone(),
+        deadline,
+        argument_bytes: c.harness.as_ref().map(|h| h.tool_argument_bytes),
+        result_bytes: c.harness.as_ref().map(|h| h.tool_result_bytes),
+        events: events.clone(),
+    });
     let pipeline = || {
         MedousaToolLoopPipeline::new(
             PromptExecutionPipeline::new(model.clone()),
             registry.clone(),
         )
+        .with_execution_scope(scope.clone())
         .with_window_policy(policy.clone())
         .with_parallel_execution_settings(ParallelExecutionSettings {
             parallel_tool_calls_enabled: false,
             ..Default::default()
         })
     };
-    let followup = pipeline();
     #[cfg(feature = "locus")]
     let recall_context = match &c.recall {
         Some(grant) => grant.context(prompt, &policy).await,
@@ -164,7 +268,7 @@ pub(super) async fn execute(
         round_context_provider: recall_context,
         wake_hooks: None,
     };
-    let system_prompt = if c.harness.as_ref().is_some_and(|h| h.concise_prompt) {
+    let mut system_prompt = if c.harness.as_ref().is_some_and(|h| h.concise_prompt) {
         Some(format!(
             "{}\nUse listed tools when needed. Correct invalid arguments. Report blockers honestly. Return a concise final answer grounded in results.",
             c.system.as_deref().unwrap_or_default()
@@ -172,6 +276,11 @@ pub(super) async fn execute(
     } else {
         c.system.clone()
     };
+    if let Some(evidence) = events.evidence.lock().unwrap().as_ref() {
+        system_prompt
+            .get_or_insert_with(String::new)
+            .push_str(&evidence.instructions());
+    }
     let request = ToolLoopExecutionRequest {
         user_prompt: prompt.into(),
         system_prompt,
@@ -190,59 +299,42 @@ pub(super) async fn execute(
         max_continuations: 0,
     };
     let sink: SharedAgentStreamSink = events.clone();
-    let mut stream = TurnOrchestration::new(sink.clone(), 1);
-    let outcome = with_turn_execution_boundary(
+    let outcome = prepared::execute(
+        PreparedTurnRequest {
+            turn_id: 1,
+            sink: &sink,
+            route_count: 1,
+            current_user_message: ChatMessage::user(prompt),
+            orchestration: &mut TurnOrchestrationState::default(),
+            budget: &budget,
+            session_scratch: &Default::default(),
+            scratch: &mut None,
+            max_rounds: l.max_rounds,
+            round_ceiling: l.max_rounds,
+            checkpoint: None,
+            resume: &mut None,
+        },
         Arc::new(TurnExecutionBoundary::new(
             events.cancel.clone(),
             Some(deadline),
         )),
-        Box::pin(stream.run_routed_turn(
-            RoutedTurn {
-                turn_id: 1,
-                sink: &sink,
-                route_count: 1,
-                current_user_message: ChatMessage::user(prompt),
-                orchestration: &mut TurnOrchestrationState::default(),
-                budget: &budget,
-                session_scratch: &Default::default(),
-                scratch: &mut None,
-                max_rounds: l.max_rounds,
-                round_ceiling: l.max_rounds,
-                checkpoint: None,
-                resume: &mut None,
-                require_safe_resume: true,
-                followup_pipeline: &followup,
-                followup_gate: &gate,
-                continuation_rounds: 0,
-                continuation_ceiling: 0,
-                retry_rounds: 0,
-                retry_ceiling: 0,
-                retry_count: 0,
-                retry_request: FollowupRequest {
-                    request: request.clone(),
-                    prior_messages: vec![],
-                },
-            },
-            |_| {
-                ready(Some(PreparedRoute {
-                    provider: "injected".into(),
-                    model: "local".into(),
-                    pipeline: pipeline(),
-                    request: request.clone(),
-                    prior_messages: history.clone(),
-                    gate: gate.clone(),
-                }))
-            },
-            |e| TargetFailurePolicy {
-                debug_message: e.into(),
-                category: "embedded".into(),
-                retry_same_target: false,
-                advance_fallback: false,
-            },
-            |_, reason| reason.into(),
-            |_| ready(()),
-            |_, _, _| ready(None),
-        )),
+        |_| {
+            ready(prepared::RoutePreparation::eligible(PreparedRoute {
+                provider: "injected".into(),
+                model: "local".into(),
+                pipeline: pipeline(),
+                request: request.clone(),
+                prior_messages: history.clone(),
+                gate: gate.clone(),
+            }))
+        },
+        |e| TargetFailurePolicy {
+            debug_message: e.into(),
+            category: "embedded".into(),
+            retry_same_target: false,
+            advance_fallback: false,
+        },
+        |_, reason| reason.into(),
     )
     .await;
     check_stop(&events.cancel, deadline, &events)?;
@@ -250,13 +342,42 @@ pub(super) async fn execute(
         RoutedTurnOutcome::Primary(r) | RoutedTurnOutcome::Recovered(r)
             if r.termination_reason == "direct_prose" =>
         {
-            if c.harness.as_ref().is_some_and(|h| h.require_resolved_tools) {
-                harness::verify_receipts(&r.tool_invocations)?;
+            let decision_outcome = events.decision.lock().unwrap().outcome;
+            if matches!(
+                decision_outcome,
+                Some(DecisionOutcome::AskUser | DecisionOutcome::Abstain)
+            ) {
+                // A typed, non-success terminal result may report settled read
+                // failures, never an ambiguous or executing action.
+                actions::verify_settled(&events.journal)?;
+            } else {
+                actions::verify(
+                    &events.journal,
+                    c.harness.as_ref().is_some_and(|h| h.require_resolved_tools),
+                )?;
+            }
+            let evidence = {
+                let state = events.evidence.lock().unwrap();
+                if let Some(state) = state.as_ref() {
+                    state.verify(&r.text)?;
+                    state.records()
+                } else {
+                    Vec::new()
+                }
+            };
+            let decisions = events.decision.lock().unwrap();
+            if decisions.enabled && decisions.outcome.is_none() {
+                return Err(Error::Execution(
+                    "missing terminal discovery decision".into(),
+                ));
             }
             Ok(TurnResult {
                 text: r.text,
                 tools: r.tool_invocations,
                 rounds: meter.used.lock().unwrap().0,
+                evidence,
+                decision_outcome: decisions.outcome,
+                decision_trace: decisions.traces.clone(),
             })
         }
         RoutedTurnOutcome::Primary(r) | RoutedTurnOutcome::Recovered(r)

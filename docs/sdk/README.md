@@ -311,6 +311,33 @@ The default collection provides bounded literal text search using the same
 implementation as daemon vault and artifact search. No filesystem, shell,
 MCP or workflow tools are registered implicitly.
 
+### Prepared routes
+
+For applications that already compose their model, tool registry, history and
+completion policy, `medousa_agent::prepared::execute` accepts a
+`PreparedTurnRequest`, cancellation/deadline boundary, asynchronous ordered
+factory and failure classifier. Return `RoutePreparation::eligible(route)`
+with an injected pipeline, request and target-specific history, or
+`RoutePreparation::Ineligible { reason }` to skip a candidate. The factory is
+lazy: the runtime prepares only visited candidates, reuses a prepared target
+for its bounded same-target retry, and stops on visible output, uncertain
+effects or cancellation. An exact safe checkpoint may permit replay under
+existing runtime rules. The host supplies eligibility (including vision),
+credentials, hydration, receipt sink and tool authority; the SDK does not
+look them up. One route and a non-retryable classifier preserve one-shot
+execution. No worker fallback, implicit continuation or session write is
+added. Existing `Agent::builder().model(...)` consumers remain unchanged.
+
+See the executable independent consumer fixture in
+`crates/medousa-agent/tests/external/tests/prepared.rs` for a complete example.
+
+For local qualification, start the daemon with `MEDOUSA_PREPARED_ASSISTANT=1`
+to exercise prepared routing on foreground Assistant turns. The host retains
+continuation, history and terminal delivery. Without a checkpoint, a completed
+model response or attempted tool call blocks automatic retry, fallback and
+recovery of that attempt. A settled failure receipt can still go back to the
+model. This switch adds no crash recovery. Leave it unset for the default path.
+
 Opt-in `medousa-agent` features (also available on `medousa-tools`):
 
 - `filesystem`: `filesystem::read_only(&absolute_root)` binds an existing
@@ -342,6 +369,39 @@ DB backend; the pre-existing GenAI HTTP transitive dependency remains.
 Locus recall is available only through the explicit port adapter described below;
 daemon memory policy and session authority remain host-owned.
 Daemon tool IDs, input/output schemas and policy remain unchanged.
+
+### Host-admitted execution (portable SDK)
+
+For an existing host session, use `medousa_agent::hosted::execute_hosted`
+with an `AdmittedTurn` and the `prepared::PreparedTurnRequest`. This is an
+alternative to the SDK-owned `Agent::session()` convenience API, not another
+session store. Supply the canonical session/turn IDs, numeric stream ID and
+opaque execution scope from your admission system. The ordered route factory
+receives that identity and supplies the host's transient history projection,
+model, window policy and runtime ports for each eligible target. Keep canonical
+history (including non-text parts), active-turn ownership, cancellation and
+terminal settlement in your host; this API does not write history or allocate
+session IDs. A returned text response alone is not a durable completion receipt.
+
+Implement `HostTools` over the host's live authorized registry. An absent grant
+denies all calls. Within an active grant, `names: None` means no additional name
+filter on the authorized catalog, while `Some(empty)` exposes nothing. Grant
+expiry and generation, exact advertised schema, scoped invocation identity and
+current membership are rechecked before dispatch. The host's `dispatch` must
+atomically fence that generation and expiry at leaf admission and authorize the
+arguments; a catalog lookup is not an authority receipt. Host-owned receipts
+must reconcile repeated invocation identities. Do not expose provider-managed
+side-effecting tools that bypass host dispatch.
+
+Optional `hosted::round_context` adapts a read-only `HostContext` source to the
+runtime's existing per-round provider. It awaits context then memory before
+catalog refresh and inference, replaces the previous volatile projection, and
+applies a combined byte ceiling plus the existing runtime context budget.
+`Omitted`, `Unavailable` and `Included("".into())` are distinct; host policy
+controls provenance and redaction. Errors fail the attempt rather than silently
+reusing stale context. The SDK does not persist memory or infer tool authority
+from this data. Existing standalone sessions and the prepared route API are
+unchanged.
 
 ### Adaptive harness profiles
 

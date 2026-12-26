@@ -8,7 +8,7 @@ use std::future::ready;
 
 #[derive(Clone)]
 enum Step {
-    Reply(ChatResponse),
+    Reply(Box<ChatResponse>),
     Error,
     VisibleError,
     Cancel(CancellationToken),
@@ -56,7 +56,7 @@ impl AiChatClient for Model {
                 if let (Some(tx), Some(text)) = (tx, response.first_text()) {
                     tx.send(StreamDelta::Content(text.into())).await.unwrap();
                 }
-                Ok(response)
+                Ok(*response)
             }
             Step::Error => Err(StasisError::PortFailure("transport unavailable".into())),
             Step::VisibleError => {
@@ -78,10 +78,21 @@ impl AiChatClient for Model {
 struct Checkpoint {
     state: Mutex<Option<ToolLoopCheckpointState>>,
     events: Mutex<Vec<String>>,
+    pending: Mutex<bool>,
+    fail_route: bool,
+    fail_admission: bool,
+    fail_terminal: bool,
     fail_read: bool,
     fail_batch_write: bool,
 }
 impl ActiveTurnCheckpointSink for Checkpoint {
+    fn begin_tool_batch(&self, _: &[String]) -> Result<(), String> {
+        if self.fail_admission {
+            return Err("admission unavailable".into());
+        }
+        *self.pending.lock().unwrap() = true;
+        Ok(())
+    }
     fn persist_boundary(&self, state: ToolLoopCheckpointState) -> Result<(), String> {
         self.events
             .lock()
@@ -89,6 +100,15 @@ impl ActiveTurnCheckpointSink for Checkpoint {
             .push(format!("write:{:?}", state.boundary));
         if self.fail_batch_write && state.boundary == SafeCheckpointBoundary::ToolBatchCompleted {
             return Err("write unavailable".into());
+        }
+        if self.fail_terminal && state.boundary == SafeCheckpointBoundary::Terminal {
+            return Err("terminal unavailable".into());
+        }
+        if matches!(
+            state.boundary,
+            SafeCheckpointBoundary::ToolBatchCompleted | SafeCheckpointBoundary::Terminal
+        ) {
+            *self.pending.lock().unwrap() = false;
         }
         *self.state.lock().unwrap() = Some(state);
         Ok(())
@@ -108,6 +128,9 @@ impl ActiveTurnCheckpointSink for Checkpoint {
     }
     fn latest_safe_resume(&self) -> Result<Option<ActiveTurnResumeState>, String> {
         self.events.lock().unwrap().push("read".into());
+        if *self.pending.lock().unwrap() {
+            return Err("unresolved tool batch".into());
+        }
         if self.fail_read {
             return Err("read unavailable".into());
         }
@@ -133,6 +156,9 @@ impl ActiveTurnCheckpointSink for Checkpoint {
     }
     fn set_model_route(&self, _: &str, model: &str) -> Result<(), String> {
         self.events.lock().unwrap().push(format!("route:{model}"));
+        if self.fail_route {
+            return Err("route write unavailable".into());
+        }
         Ok(())
     }
 }
@@ -151,6 +177,16 @@ impl crate::ports::SessionEventsPort for Inbox {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    /// Daemon hosted turn with continuation and retry.
+    Hosted,
+    /// The same hosted turn with SDK prepared route handling.
+    PreparedHosted,
+    /// SDK primary-only prepared turn.
+    Prepared,
+}
+
 struct Fixture {
     outcome: RoutedTurnOutcome,
     state: TurnOrchestrationState,
@@ -160,7 +196,9 @@ struct Fixture {
     inbox: Arc<Inbox>,
 }
 
-async fn run(
+#[allow(clippy::too_many_arguments)]
+async fn run_with_mode(
+    mode: Mode,
     models: &[Arc<Model>],
     followup: Arc<Model>,
     checkpoint: Option<Arc<Checkpoint>>,
@@ -171,6 +209,7 @@ async fn run(
 ) -> Fixture {
     let registry = InMemoryToolRegistry::default();
     registry.register_tool(DataProbeTool).unwrap();
+    registry.register_tool(FailedProbeTool).unwrap();
     register_golden_turn_tool(&registry);
     let registry = Arc::new(registry);
     let pipeline = |model: Arc<Model>| {
@@ -222,36 +261,63 @@ async fn run(
     let mut stream = TurnOrchestration::new(sink.clone(), 1);
     let mut prepared = vec![];
     let mut published = vec![];
+    let session_scratch = Default::default();
+    let mut scratch = None;
+    let mut resume = None;
     let outcome = with_turn_execution_boundary(
         Arc::new(TurnExecutionBoundary::new(cancellation, None)),
         stream.run_routed_turn(
-            RoutedTurn {
-                turn_id: 1,
-                sink: &sink,
-                route_count: models.len(),
-                current_user_message: genai::chat::ChatMessage::user("probe"),
-                orchestration: &mut state,
-                budget: &budget,
-                session_scratch: &Default::default(),
-                scratch: &mut None,
-                max_rounds: 8,
-                round_ceiling: 8,
-                checkpoint: checkpoint
-                    .clone()
-                    .map(|c| c as Arc<dyn ActiveTurnCheckpointSink>),
-                resume: &mut None,
-                require_safe_resume: checkpoint.is_some(),
-                followup_pipeline: &followup_pipeline,
-                followup_gate: &config,
-                continuation_rounds: 8,
-                continuation_ceiling: 8,
-                retry_rounds: 8,
-                retry_ceiling: 8,
-                retry_count: 2,
-                retry_request: FollowupRequest {
-                    request: request.clone(),
-                    prior_messages: vec![],
-                },
+            if mode == Mode::Prepared {
+                RoutedTurnInput::from(PreparedTurnRequest {
+                    turn_id: 1,
+                    sink: &sink,
+                    route_count: models.len(),
+                    current_user_message: genai::chat::ChatMessage::user("probe"),
+                    orchestration: &mut state,
+                    budget: &budget,
+                    session_scratch: &session_scratch,
+                    scratch: &mut scratch,
+                    max_rounds: 8,
+                    round_ceiling: 8,
+                    checkpoint: checkpoint
+                        .clone()
+                        .map(|c| c as Arc<dyn ActiveTurnCheckpointSink>),
+                    resume: &mut resume,
+                })
+            } else {
+                let turn = RoutedTurn {
+                    turn_id: 1,
+                    sink: &sink,
+                    route_count: models.len(),
+                    current_user_message: genai::chat::ChatMessage::user("probe"),
+                    orchestration: &mut state,
+                    budget: &budget,
+                    session_scratch: &session_scratch,
+                    scratch: &mut scratch,
+                    max_rounds: 8,
+                    round_ceiling: 8,
+                    checkpoint: checkpoint
+                        .clone()
+                        .map(|c| c as Arc<dyn ActiveTurnCheckpointSink>),
+                    resume: &mut resume,
+                    require_safe_resume: checkpoint.is_some(),
+                    followup_pipeline: &followup_pipeline,
+                    followup_gate: &config,
+                    continuation_rounds: 8,
+                    continuation_ceiling: 8,
+                    retry_rounds: 8,
+                    retry_ceiling: 8,
+                    retry_count: 2,
+                    retry_request: FollowupRequest {
+                        request: request.clone(),
+                        prior_messages: vec![],
+                    },
+                };
+                if mode == Mode::PreparedHosted {
+                    RoutedTurnInput::prepared_hosted(turn)
+                } else {
+                    RoutedTurnInput::from(turn)
+                }
             },
             |index| {
                 prepared.push(index);
@@ -293,14 +359,295 @@ async fn run(
         inbox,
     }
 }
+async fn run(
+    models: &[Arc<Model>],
+    followup: Arc<Model>,
+    checkpoint: Option<Arc<Checkpoint>>,
+    retry_same: bool,
+    fallback: bool,
+    continuation: bool,
+    cancellation: CancellationToken,
+) -> Fixture {
+    run_with_mode(
+        Mode::Hosted,
+        models,
+        followup,
+        checkpoint,
+        retry_same,
+        fallback,
+        continuation,
+        cancellation,
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_matches_legacy_order_and_receipts() {
+    let mut traces = vec![];
+    for mode in [Mode::Hosted, Mode::PreparedHosted, Mode::Prepared] {
+        let first = Model::new(vec![Step::Error, Step::Error]);
+        let second = Model::new(vec![end("done")]);
+        let f = run_with_mode(
+            mode,
+            &[first.clone(), second.clone()],
+            empty(),
+            None,
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "done"));
+        assert_eq!((first.count(), second.count()), (2, 1));
+        let routes = f
+            .ports
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("route:"))
+            .cloned()
+            .collect::<Vec<_>>();
+        traces.push((f.prepared, f.ports.snapshot(), routes, f.published));
+    }
+    assert_eq!(traces[0], traces[1]);
+    assert_eq!(traces[0], traces[2]);
+}
+
+fn outcome_summary(outcome: &RoutedTurnOutcome) -> String {
+    match outcome {
+        RoutedTurnOutcome::Primary(r) => {
+            format!("primary:{}:{}", r.text, r.tool_invocations.len())
+        }
+        RoutedTurnOutcome::Recovered(r) => {
+            format!("recovered:{}:{}", r.text, r.tool_invocations.len())
+        }
+        RoutedTurnOutcome::RetryBudgetDenied => "retry_budget_denied".into(),
+        RoutedTurnOutcome::Failed(error) => format!("failed:{error}"),
+    }
+}
+
+fn route_notices(f: &Fixture) -> Vec<String> {
+    f.ports
+        .notices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("route:"))
+        .cloned()
+        .collect()
+}
+
+/// An explicit failure receipt is a settled result, unlike a lost connection.
+#[tokio::test]
+async fn settled_failed_tool_is_returned_to_the_model() {
+    let mut traces = vec![];
+    for mode in [Mode::Hosted, Mode::PreparedHosted, Mode::Prepared] {
+        let primary = Model::new(vec![
+            Step::Reply(Box::new(tool_response(vec![tool_call(
+                "failed_probe",
+                json!({"transport_error": false}),
+            )]))),
+            end("handled"),
+        ]);
+        let f = run_with_mode(
+            mode,
+            &[primary.clone(), empty()],
+            empty(),
+            None,
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(&f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "handled"));
+        assert_eq!(primary.count(), 2);
+        traces.push((
+            outcome_summary(&f.outcome),
+            f.ports.snapshot(),
+            route_notices(&f),
+        ));
+    }
+    assert_eq!(traces[0], traces[1]);
+    assert_eq!(traces[0], traces[2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_does_not_repeat_uncheckpointed_effects_or_unknown_outcomes() {
+    for mode in [Mode::Prepared, Mode::PreparedHosted] {
+        for transport_error in [false, true] {
+            let steps = if transport_error {
+                vec![
+                    Step::Reply(Box::new(tool_response(vec![tool_call(
+                        "failed_probe",
+                        json!({"transport_error": true}),
+                    )]))),
+                    end("must not continue"),
+                ]
+            } else {
+                vec![probe(), Step::Error, probe(), end("repeated")]
+            };
+            let primary = Model::new(steps);
+            let recovery = Model::new(vec![end("must not recover")]);
+            let f = run_with_mode(
+                mode,
+                &[primary.clone(), empty()],
+                recovery.clone(),
+                None,
+                true,
+                true,
+                false,
+                token(),
+            )
+            .await;
+            let started = f
+                .ports
+                .snapshot()
+                .iter()
+                .filter(|event| matches!(event, Ev::ToolStarted { .. }))
+                .count();
+            assert_eq!(started, 1, "{mode:?}: duplicate tool after failure");
+            assert_eq!(primary.count(), if transport_error { 1 } else { 2 });
+            assert_eq!(f.prepared, [0]);
+            assert_eq!(recovery.count(), 0);
+            assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_hosted_stops_if_recovery_itself_attempted_a_tool() {
+    let recovery = Model::new(vec![probe(), Step::Error, probe(), end("repeated")]);
+    let f = run_with_mode(
+        Mode::PreparedHosted,
+        &[Model::new(vec![Step::Error])],
+        recovery.clone(),
+        None,
+        false,
+        false,
+        false,
+        token(),
+    )
+    .await;
+    assert_eq!(recovery.count(), 2);
+    assert_eq!(f.state.retries, 1);
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+}
+
+/// Prepared route handling does not drop the hosted continuation or retry.
+#[tokio::test]
+async fn prepared_hosted_keeps_continuation_and_retry() {
+    let mut traces = vec![];
+    for mode in [Mode::Hosted, Mode::PreparedHosted] {
+        let retry = Model::new(vec![Step::Error, end("recovered")]);
+        let f = run_with_mode(
+            mode,
+            &[Model::new(vec![Step::Error])],
+            retry.clone(),
+            None,
+            false,
+            false,
+            false,
+            token(),
+        )
+        .await;
+        let recovered = (outcome_summary(&f.outcome), retry.count(), f.state.retries);
+        let next = Model::new(vec![end("synthesis")]);
+        let f = run_with_mode(
+            mode,
+            &[Model::new(vec![end("draft")])],
+            next.clone(),
+            None,
+            false,
+            false,
+            true,
+            token(),
+        )
+        .await;
+        let continued = (
+            outcome_summary(&f.outcome),
+            next.count(),
+            f.state.continuations,
+        );
+        traces.push((recovered, continued));
+    }
+    let ((recovered, retry_calls, retries), (continued, next_calls, continuations)) = &traces[0];
+    assert!(recovered.starts_with("recovered:recovered:"), "{recovered}");
+    assert_eq!((*retry_calls, *retries), (2, 2));
+    assert_eq!(continued, "primary:synthesis:2");
+    assert_eq!((*next_calls, *continuations), (1, 1));
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[tokio::test]
+async fn prepared_never_replays_visible_output() {
+    let f = run_with_mode(
+        Mode::Prepared,
+        &[Model::new(vec![Step::VisibleError]), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+    assert_eq!(f.prepared, [0]);
+    let cancel = token();
+    let f = run_with_mode(
+        Mode::Prepared,
+        &[Model::new(vec![Step::Cancel(cancel.clone())]), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        cancel,
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("cancel")));
+    assert_eq!(f.prepared, [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_exact_checkpoint_reuses_completed_receipt() {
+    let primary = Model::new(vec![probe(), Step::Error, end("done")]);
+    let f = run_with_mode(
+        Mode::Prepared,
+        std::slice::from_ref(&primary),
+        empty(),
+        Some(Arc::new(Checkpoint::default())),
+        true,
+        false,
+        false,
+        token(),
+    )
+    .await;
+    assert!(
+        matches!(f.outcome, RoutedTurnOutcome::Primary(r) if r.text == "done" && r.tool_invocations.iter().filter(|i| i.tool_name == "data_probe").count() == 1)
+    );
+    assert_eq!(primary.count(), 3);
+    assert_eq!(
+        f.ports
+            .snapshot()
+            .iter()
+            .filter(|e| matches!(e, Ev::ToolStarted { tool, .. } if tool == "data_probe"))
+            .count(),
+        1
+    );
+}
+
 fn end(text: &str) -> Step {
-    Step::Reply(tool_response(vec![finish_call(text)]))
+    Step::Reply(Box::new(tool_response(vec![finish_call(text)])))
 }
 fn probe() -> Step {
-    Step::Reply(tool_response(vec![tool_call(
+    Step::Reply(Box::new(tool_response(vec![tool_call(
         "data_probe",
         json!({"q":"once"}),
-    )]))
+    )])))
 }
 fn empty() -> Arc<Model> {
     Model::new(vec![])
@@ -351,7 +698,16 @@ async fn fallback_after_same_target_exhaustion_and_session_event() {
 #[tokio::test(start_paused = true)]
 async fn all_routes_exhausted_without_legacy_retry() {
     let model = Model::new(vec![Step::Error, Step::Error]);
-    let f = run(&[model.clone()], empty(), None, true, true, false, token()).await;
+    let f = run(
+        std::slice::from_ref(&model),
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
     assert!(
         matches!(f.outcome, RoutedTurnOutcome::Failed(e) if e.contains("transport unavailable"))
     );
@@ -424,7 +780,7 @@ async fn checkpoint_resume_does_not_repeat_completed_tool() {
     let checkpoint = Arc::new(Checkpoint::default());
     let primary = Model::new(vec![probe(), Step::Error, end("done")]);
     let f = run(
-        &[primary.clone()],
+        std::slice::from_ref(&primary),
         empty(),
         Some(checkpoint.clone()),
         true,
@@ -499,4 +855,95 @@ async fn in_flight_cancel_never_falls_back_or_retries() {
     assert_eq!(primary.count(), 1);
     assert_eq!(f.prepared, [0]);
     assert_eq!(f.published, [false]);
+}
+
+#[tokio::test]
+async fn failed_checkpoint_route_write_never_dispatches_model() {
+    let checkpoint = Arc::new(Checkpoint {
+        fail_route: true,
+        ..Default::default()
+    });
+    let primary = Model::new(vec![end("unexpected")]);
+    let f = run_with_mode(
+        Mode::Prepared,
+        std::slice::from_ref(&primary),
+        empty(),
+        Some(checkpoint),
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+    assert_eq!(primary.count(), 0);
+}
+
+#[tokio::test]
+async fn prepared_checkpoint_failures_stop_at_the_failed_boundary() {
+    for (admission, batch, terminal, models, tools) in [
+        (true, false, false, 1, 0),
+        (false, true, false, 1, 1),
+        (false, false, true, 2, 1),
+    ] {
+        let checkpoint = Arc::new(Checkpoint {
+            fail_admission: admission,
+            fail_batch_write: batch,
+            fail_terminal: terminal,
+            ..Default::default()
+        });
+        let primary = Model::new(vec![probe(), end("done")]);
+        let f = run_with_mode(
+            Mode::Prepared,
+            &[primary.clone(), empty()],
+            empty(),
+            Some(checkpoint.clone()),
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+        assert_eq!(primary.count(), models);
+        assert_eq!(f.prepared, [0]);
+        assert_eq!(
+            f.ports
+                .snapshot()
+                .iter()
+                .filter(|e| matches!(e, Ev::ToolStarted { tool, .. } if tool == "data_probe"))
+                .count(),
+            tools
+        );
+        if batch {
+            assert!(checkpoint.latest_safe_resume().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_transport_failure_keeps_batch_unresolved() {
+    let checkpoint = Arc::new(Checkpoint::default());
+    let primary = Model::new(vec![
+        Step::Reply(Box::new(tool_response(vec![tool_call(
+            "failed_probe",
+            json!({"transport_error": true}),
+        )]))),
+        end("must not run"),
+    ]);
+    let f = run_with_mode(
+        Mode::Prepared,
+        &[primary.clone(), empty()],
+        empty(),
+        Some(checkpoint.clone()),
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+    assert_eq!(primary.count(), 1);
+    assert_eq!(f.prepared, [0]);
+    assert!(checkpoint.latest_safe_resume().is_err());
 }
