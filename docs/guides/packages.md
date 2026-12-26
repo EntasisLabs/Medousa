@@ -87,7 +87,26 @@ brain** and choose the power button. The next local turn loads it again.
 ## Manage MCP tools
 
 After installing the MCP gateway, open **Settings → MCP** and connect a server.
-Open **Tools** on that server to disable individual tools or add discovery hints.
+In the native app, open **Tools → Server permissions** on that server. Choose a
+level and select **Save & restart**. The gateway restarts for all servers, but
+only the selected server’s permission changes. To revoke access, choose a more
+restrictive level and save again.
+
+| Permission | What happens in chat |
+|---|---|
+| Default | The workshop decides when to ask. Existing configurations keep their rules. |
+| Read only | Only tools classified as reads are available. |
+| Ask before changes | Medousa asks before using a tool that can change external data. |
+| Full access | Enabled tools can run without separate MCP approval, including tools that can spend money or delete resources. |
+
+Full access applies to all chats using this gateway and includes newly discovered
+tools unless disabled. Disabled tools and explicit policy denials still apply.
+Scheduled jobs keep their own restrictions. The provider still controls access
+to your account. A server can route many operations through one tool. For
+example, DigitalOcean’s `invoke_tool` can both list and delete Droplets, so
+**Read only** blocks it even for a list request.
+
+Open **Tools** to disable individual tools or add discovery hints.
 Hints are comma-separated capability ids or natural search words; for example,
 `web_research`, `web`, and `internet` let Medousa find a web-search tool even
 when the server's own description uses different language.

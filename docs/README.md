@@ -36,7 +36,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Spotlight conversations](guides/spotlight-conversations.md) | Address conversations, attach screenshots and resources, and make wireframes without leaving Spotlight |
 | [Reviews](guides/reviews.md) | Review Forge changes and PRs, and recover a legacy integration target without bypassing fresh review |
 | [Assistant terminal](guides/assistant-terminal.md) | Run assistant shell commands and understand local credential storage |
-| [Packages](guides/packages.md) | Optional computer, coding, model, channel, and MCP capabilities |
+| [Packages](guides/packages.md) | Optional computer, coding, model, channel, and [MCP server permissions](guides/packages.md#manage-mcp-tools) |
 | [Workshop & Automations](guides/workshop-and-automations.md) | Run list, schedules, specialists, and Activity |
 | [Phone pairing](guides/phone-pairing.md) | Name paired workshops, refresh stale connections, and add optional portals |
 | [RNDR iPhone live chat](guides/rndr-ios-live-chat.md) | Pair a test workshop over Iroh and qualify send and resume on cellular |

@@ -22,8 +22,8 @@ use crate::mcp_gateway::server_config::{McpGatewayFullConfig, McpServerConfig};
 use medousa_types::mcp_gateway_api::{
     BeginMcpOAuthRequest, BeginMcpOAuthResponse, CompleteMcpOAuthResponse,
     DisconnectMcpOAuthResponse, McpEffectClass, McpInvokeError, McpInvokeRequest,
-    McpInvokeResponse, McpOAuthStatusResponse, McpPolicyEvaluateRequest, McpServerSummary,
-    McpServersResponse, McpToolAnnotations, McpToolCatalogEntry, McpTurnLane,
+    McpInvokeResponse, McpOAuthStatusResponse, McpPolicyDecision, McpPolicyEvaluateRequest,
+    McpServerSummary, McpServersResponse, McpToolAnnotations, McpToolCatalogEntry, McpTurnLane,
 };
 use medousa_types::mcp_gateway_api::{McpCatalogSyncEntry, McpCatalogSyncResponse};
 use medousa_types::mcp_turn_token::verify_mcp_turn_token;
@@ -229,18 +229,20 @@ impl ServerRegistry {
                         server.server_id == tool.server_id
                             && (server.connected || server.tool_count > 0)
                     }) || self.config.servers.is_empty();
-                    let tool_enabled = self
-                        .config
-                        .server_by_id(&tool.server_id)
-                        .is_none_or(|server| server.tool_enabled(&tool.tool_name));
-                    let available = tool_enabled && runtime_available;
+                    let server = self.config.server_by_id(&tool.server_id);
+                    let tool_enabled = server.is_none_or(|s| s.tool_enabled(&tool.tool_name));
+                    let permitted =
+                        server.is_none_or(|s| effect_permission(s, tool.effect_class).is_some());
+                    let available = tool_enabled && permitted && runtime_available;
                     McpCatalogSyncEntry {
                         server_id: tool.server_id.clone(),
                         tool_name: tool.tool_name.clone(),
                         title: tool.title.clone(),
                         capability_ids: tool.capability_ids.clone(),
                         available,
-                        unavailable_reason: if tool_enabled {
+                        unavailable_reason: if tool_enabled && !permitted {
+                            Some("Blocked by server permissions".to_string())
+                        } else if tool_enabled {
                             runtime.and_then(|server| server.last_error.clone())
                         } else {
                             Some("tool disabled".to_string())
@@ -265,7 +267,7 @@ impl ServerRegistry {
             .filter(|tool| {
                 self.config
                     .server_by_id(&tool.server_id)
-                    .is_none_or(|server| server.tool_enabled(&tool.tool_name))
+                    .is_none_or(|server| tool_permitted(server, tool))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -465,7 +467,7 @@ impl ServerRegistry {
             response
         };
 
-        if !effect_allowed(server, tool.effect_class) {
+        let Some(permission) = effect_permission(server, tool.effect_class) else {
             return fail_for_tool(
                 "effect_denied",
                 format!(
@@ -478,22 +480,47 @@ impl ServerRegistry {
                 ),
                 false,
             );
-        }
+        };
 
+        // Always evaluate the daemon's policy. A saved grant replaces a prompt,
+        // never an explicit denial, a failed check or a background restriction.
+        let interactive = request.turn_context.lane == McpTurnLane::Interactive;
+        let approved = interactive && request.operator_approval_granted == Some(true);
         let policy_request = McpPolicyEvaluateRequest {
             action: "mcp.invoke".to_string(),
             server_id: request.server_id.clone(),
             tool_name: request.tool_name.clone(),
             effect_class: tool.effect_class,
             turn_context: request.turn_context.clone(),
-            operator_approval_granted: request.operator_approval_granted,
+            operator_approval_granted: request
+                .operator_approval_granted
+                .filter(|_| permission != EffectPermission::Allow),
         };
 
         match self.policy.evaluate(&policy_request).await {
-            Ok(policy) if policy.allowed => {}
+            Ok(policy) if policy.allowed && policy.decision == McpPolicyDecision::Allow => {
+                if permission == EffectPermission::Ask && !approved {
+                    return fail_for_tool(
+                        "approval_required",
+                        format!(
+                            "{} requires approval before changes. {}",
+                            server.title,
+                            tool.approval_summary.as_deref().unwrap_or_default()
+                        ),
+                        false,
+                    );
+                }
+            }
+            Ok(policy)
+                if interactive
+                    && permission == EffectPermission::Allow
+                    && policy.decision == McpPolicyDecision::ApprovalRequired
+                    && policy.approval_required => {}
             Ok(policy) => {
                 return fail_for_tool(
-                    if policy.approval_required {
+                    if policy.approval_required
+                        && policy.decision == McpPolicyDecision::ApprovalRequired
+                    {
                         "approval_required"
                     } else {
                         "policy_denied"
@@ -568,7 +595,7 @@ impl ServerRegistry {
             .filter(|tool| {
                 self.config
                     .server_by_id(&tool.server_id)
-                    .is_none_or(|server| server.tool_enabled(&tool.tool_name))
+                    .is_none_or(|server| tool_permitted(server, tool))
             })
             .count();
         (registered, connected, enabled_tools)
@@ -836,6 +863,30 @@ fn configure_tool_entry(
 ) -> McpToolCatalogEntry {
     tool.server_id = server.id.clone();
     tool.server_title = server.title.clone();
+    // Describe the actual permission to the agent as well as enforcing it.
+    // Keep the remaining guidance on idempotence and remote effects.
+    match effect_permission(server, tool.effect_class) {
+        Some(EffectPermission::Allow) => {
+            tool.approval_summary = None;
+            let effect = match tool.effect_class {
+                McpEffectClass::ExternalRead => "Reads external data.",
+                McpEffectClass::ExternalWrite => "Changes external data.",
+                McpEffectClass::ExternalSideEffect => "May perform destructive external actions.",
+            };
+            let hint = format!(
+                "{effect} This server has Full access in chat. No separate MCP approval is needed for an authorized task."
+            );
+            if let Some(first) = tool.planning_hints.first_mut() {
+                *first = hint;
+            } else {
+                tool.planning_hints.push(hint);
+            }
+        }
+        Some(EffectPermission::Ask) => tool
+            .planning_hints
+            .push("This server requires operator approval before this tool can run.".into()),
+        _ => {}
+    }
     if let Some(configured) = server
         .tool_tags
         .iter()
@@ -860,10 +911,14 @@ fn merge_capability_ids(target: &mut Vec<String>, configured: &[String]) {
     }
 }
 
+fn tool_permitted(server: &McpServerConfig, tool: &McpToolCatalogEntry) -> bool {
+    server.tool_enabled(&tool.tool_name) && effect_permission(server, tool.effect_class).is_some()
+}
+
 fn enabled_tool_count(server: &McpServerConfig, tools: &[McpToolCatalogEntry]) -> usize {
     tools
         .iter()
-        .filter(|tool| server.tool_enabled(&tool.tool_name))
+        .filter(|tool| tool_permitted(server, tool))
         .count()
 }
 
@@ -910,11 +965,30 @@ fn lane_allowed(server: &McpServerConfig, lane: McpTurnLane) -> bool {
         .any(|allowed| allowed.eq_ignore_ascii_case(lane.as_str()))
 }
 
-fn effect_allowed(server: &McpServerConfig, effect: McpEffectClass) -> bool {
-    server
-        .allowed_effect_classes
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(effect.as_str()))
+/// Unqualified entries retain the daemon defaults. Qualifying the effect in
+/// the existing allowlist makes older gateways fail closed on new grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectPermission {
+    Default,
+    Ask,
+    Allow,
+}
+
+fn effect_permission(server: &McpServerConfig, effect: McpEffectClass) -> Option<EffectPermission> {
+    let mut matches = server.allowed_effect_classes.iter().filter_map(|entry| {
+        let (name, mode) = entry.split_once(':').unwrap_or((entry, ""));
+        name.eq_ignore_ascii_case(effect.as_str()).then_some(mode)
+    });
+    let mode = matches.next()?;
+    if matches.any(|other| other != mode) {
+        return None;
+    }
+    match mode {
+        "" => Some(EffectPermission::Default),
+        "ask" => Some(EffectPermission::Ask),
+        "allow" => Some(EffectPermission::Allow),
+        _ => None,
+    }
 }
 
 pub fn infer_effect_class(tool_name: &str, description: Option<&str>) -> McpEffectClass {
@@ -1108,6 +1182,158 @@ mod tests {
             }],
         });
         ServerRegistry::new(config)
+    }
+
+    struct FixedPolicy(McpPolicyDecision);
+
+    #[async_trait::async_trait]
+    impl McpPolicyEvaluator for FixedPolicy {
+        async fn evaluate(
+            &self,
+            _: &McpPolicyEvaluateRequest,
+        ) -> Result<medousa_types::mcp_gateway_api::McpPolicyEvaluateResponse> {
+            Ok(medousa_types::mcp_gateway_api::McpPolicyEvaluateResponse {
+                allowed: self.0 == McpPolicyDecision::Allow,
+                decision: self.0,
+                approval_required: self.0 == McpPolicyDecision::ApprovalRequired,
+                reason: "fixture policy".into(),
+            })
+        }
+    }
+
+    fn invocation(id: &str, tool: &str, lane: McpTurnLane) -> McpInvokeRequest {
+        let context = medousa_types::mcp_gateway_api::McpTurnContext {
+            turn_id: "turn".into(),
+            session_id: "session".into(),
+            user_id: "user".into(),
+            channel_id: "chat".into(),
+            lane,
+            policy_profile: None,
+        };
+        McpInvokeRequest {
+            server_id: id.into(),
+            tool_name: tool.into(),
+            input: json!({}),
+            turn_token: medousa_types::mcp_turn_token::mint_mcp_turn_token(&context).unwrap(),
+            turn_context: context,
+            operator_approval_granted: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_access_only_replaces_the_selected_servers_interactive_prompt() {
+        use McpPolicyDecision::{ApprovalRequired, Deny};
+        use McpTurnLane::{Interactive, Scheduled};
+        let mut config = (*test_registry().config).clone();
+        let mut mail = config.servers[0].clone();
+        mail.id = "gmail".into();
+        mail.allowed_lanes.push("scheduled".into());
+        mail.allowed_effect_classes = vec!["external_side_effect:allow".into()];
+        config.servers.push(mail);
+        let config = Arc::new(config);
+        let registry = ServerRegistry::with_policy_evaluator(
+            config.clone(),
+            Arc::new(FixedPolicy(ApprovalRequired)),
+        );
+        registry.bootstrap().await;
+        let tools = registry.discover("send_message", Some("gmail"), 1).await;
+        assert!(tools[0].approval_summary.is_none());
+        assert!(tools[0].planning_hints[0].contains("Full access"));
+        let send = invocation("gmail", "send_message", Interactive);
+        for _ in 0..2 {
+            assert!(registry.invoke(send.clone(), true).await.ok);
+        }
+        assert_eq!(
+            registry
+                .invoke(invocation("notion", "search_pages", Interactive), true)
+                .await
+                .error
+                .unwrap()
+                .code,
+            "approval_required"
+        );
+        assert_eq!(
+            registry
+                .invoke(invocation("gmail", "send_message", Scheduled), true)
+                .await
+                .error
+                .unwrap()
+                .code,
+            "approval_required"
+        );
+        assert_eq!(
+            registry
+                .invoke(send.clone(), false)
+                .await
+                .error
+                .unwrap()
+                .code,
+            "invokes_disabled"
+        );
+        let denied = ServerRegistry::with_policy_evaluator(config, Arc::new(FixedPolicy(Deny)));
+        denied.bootstrap().await;
+        assert_eq!(
+            denied.invoke(send, true).await.error.unwrap().code,
+            "policy_denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_and_ask_are_enforced_before_execution() {
+        let mut config = (*test_registry().config).clone();
+        let registry = ServerRegistry::with_policy_evaluator(
+            Arc::new(config.clone()),
+            Arc::new(FixedPolicy(McpPolicyDecision::Allow)),
+        );
+        registry.bootstrap().await;
+        let mut create = invocation("notion", "create_page", McpTurnLane::Interactive);
+        create.operator_approval_granted = Some(true);
+        assert_eq!(
+            registry
+                .invoke(create.clone(), true)
+                .await
+                .error
+                .unwrap()
+                .code,
+            "effect_denied"
+        );
+        assert!(
+            registry
+                .discover("create_page", Some("notion"), 10)
+                .await
+                .iter()
+                .all(|t| t.tool_name != "create_page")
+        );
+        assert!(
+            registry
+                .catalog_sync()
+                .await
+                .entries
+                .iter()
+                .any(|t| t.tool_name == "create_page" && !t.available)
+        );
+        config.servers[0]
+            .allowed_effect_classes
+            .push("external_write:ask".into());
+        let ask = ServerRegistry::with_policy_evaluator(
+            Arc::new(config),
+            Arc::new(FixedPolicy(McpPolicyDecision::Allow)),
+        );
+        ask.bootstrap().await;
+        assert!(
+            ask.invoke(
+                invocation("notion", "search_pages", McpTurnLane::Interactive),
+                true
+            )
+            .await
+            .ok
+        );
+        assert!(ask.invoke(create.clone(), true).await.ok);
+        create.operator_approval_granted = None;
+        assert_eq!(
+            ask.invoke(create, true).await.error.unwrap().code,
+            "approval_required"
+        );
     }
 
     #[tokio::test]

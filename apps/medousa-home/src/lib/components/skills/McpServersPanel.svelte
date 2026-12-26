@@ -28,6 +28,7 @@
   } from "$lib/utils/mcpGatewayApi";
   import { isTauri } from "$lib/window";
   import { onThisHostPhrase } from "$lib/platformCopy";
+  import McpServerPermissions from "./McpServerPermissions.svelte";
   import McpServerToolsPanel from "$lib/components/skills/McpServerToolsPanel.svelte";
   import McpBearerTokenField from "$lib/components/skills/McpBearerTokenField.svelte";
 
@@ -75,6 +76,7 @@
   let formClearBearerToken = $state(false);
   let formToolTags = $state<Record<string, string[]>>({});
   let formDisabledTools = $state<string[]>([]);
+  let formEffects = $state<string[] | undefined>();
   let expandedToolsServerId = $state<string | null>(null);
 
   const connectedCount = $derived(servers.filter((s) => s.connected).length);
@@ -136,6 +138,7 @@
     formClearBearerToken = false;
     formToolTags = {};
     formDisabledTools = [];
+    formEffects = undefined;
     showForm = false;
   }
 
@@ -152,6 +155,7 @@
     formClearBearerToken = false;
     formToolTags = {};
     formDisabledTools = [];
+    formEffects = undefined;
     showForm = true;
     error = null;
     statusMessage = null;
@@ -184,6 +188,7 @@
     formClearBearerToken = false;
     formToolTags = {};
     formDisabledTools = [];
+    formEffects = undefined;
     formTransport = "stdio";
     showForm = true;
     error = null;
@@ -194,7 +199,7 @@
       const config = loaded.config.servers.find(
         (entry) => entry.id.toLowerCase() === server.serverId.toLowerCase(),
       );
-      if (!config) return;
+      if (!config || !showForm || formId !== server.serverId) return;
       formTransport = transportFromConfig(config);
       formCommand = config.command ?? "";
       formArgs = config.args.join(" ");
@@ -203,6 +208,7 @@
       formBearerTokenConfigured = config.bearerTokenConfigured;
       formToolTags = config.toolTags;
       formDisabledTools = config.disabledTools;
+      formEffects ??= config.allowedEffectClasses;
     } catch {
       // Keep id/title; user can re-enter connection details.
     }
@@ -269,6 +275,8 @@
     statusMessage = null;
     try {
       const request = buildRequest();
+      request.allowedEffectClasses = formEffects;
+      request.enabled = servers.find((s) => s.serverId === request.id)?.enabled ?? true;
       const result = await applyMcpServer(request);
       resetForm();
       if (signIn) {
@@ -429,6 +437,8 @@
           />
         </label>
       </div>
+
+      <McpServerPermissions bind:effects={formEffects} disabled={busy} />
 
       <div>
         <p class="workshop-label mb-2">How it connects</p>
