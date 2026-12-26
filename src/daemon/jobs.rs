@@ -886,22 +886,16 @@ pub async fn register_recurring_prompt(
             )
         }
         "agent_turn" | "agent-turn" => {
-            let provider = crate::resolve_llm_provider(None);
-            let model = crate::resolve_llm_model(
-                request
-                    .model_hint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty()),
-            );
+            // Keep the hint separate. An unpinned schedule follows the workshop
+            // profile at execution time, even when that profile changes.
             let agent_payload = crate::recurring_agent_turn::build_recurring_agent_turn_payload(
                 &prompt,
                 &fallback_session_id,
                 request.system_prompt.clone(),
                 request.policy_profile.clone(),
                 request.model_hint.clone(),
-                Some(provider),
-                Some(model),
+                None,
+                None,
                 manuscript_id.clone(),
                 scheduled_tool_allowlist,
                 max_tool_rounds,

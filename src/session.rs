@@ -181,17 +181,20 @@ pub fn tui_api_key_configured() -> bool {
     )
 }
 
+// ChatGPT sign-in and local inference never use the legacy workshop API key.
+// Avoid opening Keychain for it during startup, catalog refresh or a scheduled run.
+fn api_key_provider(provider: &str) -> Option<ProviderId> {
+    let provider = ProviderId::parse(&provider.to_ascii_lowercase()).ok()?;
+    matches!(
+        crate::inference_router::provider_credential_requirement(provider.as_str()),
+        crate::inference_router::ProviderCredentialRequirement::ApiKey
+    )
+    .then_some(provider)
+}
+
 /// Per-provider API key (Phase 3). Falls back to legacy workshop key when provider matches main.
 pub fn load_provider_api_key(provider: &str) -> Option<String> {
-    let provider = provider.to_ascii_lowercase();
-    let provider = ProviderId::parse(&provider).ok()?;
-    if provider.as_str() == "ollama"
-        || provider.as_str() == "local"
-        || provider.as_str() == "lmstudio"
-        || provider.as_str() == "lm-studio"
-    {
-        return None;
-    }
+    let provider = api_key_provider(provider)?;
 
     if let Some(value) = crate::integration_connection::load_provider_secret(provider.as_str()) {
         return Some(value);
@@ -209,16 +212,9 @@ pub fn load_provider_api_key(provider: &str) -> Option<String> {
 }
 
 pub fn provider_api_key_configured(provider: &str) -> bool {
-    let provider = provider.trim().to_ascii_lowercase();
-    let Ok(provider) = ProviderId::parse(&provider) else {
+    let Some(provider) = api_key_provider(provider.trim()) else {
         return false;
     };
-    if matches!(
-        provider.as_str(),
-        "ollama" | "local" | "lmstudio" | "lm-studio"
-    ) {
-        return false;
-    }
     if crate::integration_connection::kind_secret_configured(
         provider.as_str(),
         IntegrationSecretSlot::ApiKey,
@@ -748,6 +744,16 @@ mod provider_authority_tests {
     use medousa_types::secrets::{ConnectionId, InstallationId, IntegrationSecretSlot};
 
     use super::*;
+
+    #[test]
+    fn oauth_and_local_inference_never_request_legacy_api_keys() {
+        for name in ["openai-codex", "OpenAI-Codex", "medousa-local", "ollama"] {
+            assert!(api_key_provider(name).is_none());
+            assert!(load_provider_api_key(name).is_none());
+            assert!(!provider_api_key_configured(name));
+        }
+        assert_eq!(api_key_provider("OpenAI").unwrap().as_str(), "openai");
+    }
 
     #[test]
     fn provider_secret_paths_are_opaque_and_reject_traversal() {

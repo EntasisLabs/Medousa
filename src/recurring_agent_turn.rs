@@ -46,6 +46,37 @@ pub struct RecurringAgentTurnJobPayload {
 }
 
 impl RecurringAgentTurnJobPayload {
+    fn model_route(
+        &self,
+        defaults: &crate::session_mapping::IngestSessionRuntimeConfig,
+    ) -> (String, String) {
+        let explicit = |value: &str| !crate::model_route::is_auto_model_hint(value);
+        let provider = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| explicit(v));
+        let model = self.model.as_deref().map(str::trim).filter(|v| explicit(v));
+        if let (Some(provider), Some(model)) = (provider, model) {
+            return (provider.to_owned(), model.to_owned());
+        }
+
+        let hint = model.or(self.model_hint.as_deref()).map(str::trim);
+        let (resolved_provider, resolved_model) =
+            crate::daemon::ingest::resolve_api_model_routing(hint, defaults);
+        // A bare GPT name normally infers the API provider. Preserve the
+        // configured sign-in when the hint names the workshop's own model.
+        let resolved_provider = if hint == Some(defaults.draft_model.as_str()) {
+            defaults.draft_provider.clone()
+        } else {
+            resolved_provider
+        };
+        (
+            provider.map(str::to_owned).unwrap_or(resolved_provider),
+            resolved_model,
+        )
+    }
+
     pub fn to_payload_ref(&self) -> StasisResult<String> {
         serde_json::to_string(self).map_err(|err| {
             StasisError::PortFailure(format!(
@@ -230,20 +261,17 @@ impl JobHandler for RecurringAgentTurnJobHandler {
             payload.session_id,
         );
 
-        let provider = payload
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| crate::resolve_llm_provider(Some(value)))
-            .unwrap_or_else(|| crate::resolve_llm_provider(None));
-        let model = payload
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| crate::resolve_llm_model(Some(value)))
-            .unwrap_or_else(|| crate::resolve_llm_model(None));
+        let execution = self
+            .agent
+            .forge_authority()
+            .and_then(|forge| forge.execution())
+            .unwrap_or_else(|| Arc::new(medousa_forge::execution::ForgeExecutionService::new()));
+        let defaults = crate::daemon::ingest::workshop_runtime_config(&execution)
+            .await
+            .map_err(|err| {
+                StasisError::PortFailure(format!("reading scheduled model settings: {err}"))
+            })?;
+        let (provider, model) = payload.model_route(&defaults);
 
         let stage_routing = StageRoutingMatrix::default_for(&provider, &model);
         let identity_user_id = crate::user_profiles::resolve_workshop_identity_user_id();
@@ -494,6 +522,68 @@ fn fatal_outcome(message: &str) -> JobExecutionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workshop_defaults() -> crate::session_mapping::IngestSessionRuntimeConfig {
+        crate::session_mapping::IngestSessionRuntimeConfig {
+            draft_provider: "openai-codex".into(),
+            draft_model: "gpt-6.2-sol".into(),
+            response_depth_mode: "standard".into(),
+            reasoning_effort: "medium".into(),
+        }
+    }
+
+    #[test]
+    fn unpinned_schedule_follows_the_current_workshop_profile() {
+        let payload: RecurringAgentTurnJobPayload = serde_json::from_str(
+            r#"{"user_prompt":"Review services","session_id":"watch","scheduled_tool_allowlist":["cognition_runtime_query"]}"#,
+        ).unwrap();
+        let mut defaults = workshop_defaults();
+        assert_eq!(
+            payload.model_route(&defaults),
+            ("openai-codex".into(), "gpt-6.2-sol".into())
+        );
+        defaults.draft_provider = "local".into();
+        defaults.draft_model = "new-model".into();
+        assert_eq!(
+            payload.model_route(&defaults),
+            ("local".into(), "new-model".into())
+        );
+    }
+
+    #[test]
+    fn schedule_preserves_explicit_routes_and_resolves_hints() {
+        let defaults = workshop_defaults();
+        let mut payload = build_recurring_agent_turn_payload(
+            "Review services",
+            "watch",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+        );
+        for hint in [None, Some("auto"), Some("gpt-6.2-sol")] {
+            payload.model_hint = hint.map(str::to_owned);
+            assert_eq!(
+                payload.model_route(&defaults),
+                ("openai-codex".into(), "gpt-6.2-sol".into())
+            );
+        }
+        payload.model_hint = Some("openai:gpt-6.2-sol".into());
+        assert_eq!(
+            payload.model_route(&defaults),
+            ("openai".into(), "gpt-6.2-sol".into())
+        );
+        payload.provider = Some("openai".into());
+        payload.model = Some("gpt-4o-mini".into());
+        assert_eq!(
+            payload.model_route(&defaults),
+            ("openai".into(), "gpt-4o-mini".into())
+        );
+    }
 
     #[tokio::test]
     async fn captured_agent_error_is_preserved_as_failure() {

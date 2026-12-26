@@ -340,6 +340,12 @@ turns and other session-owned mutations.
 | GET | `/v1/recurring/{recurring_id}/runs` | runs | `http().get` |
 | GET | `/v1/recurring/{recurring_id}/delivery` | delivery status | `http().get` |
 
+For `POST /v1/recurring/prompt` with `execution_mode` set to `agent_turn`,
+omit `model_hint` or use `auto` to follow the workshop's main inference profile
+at each run. Use `provider:model` to pin both. A bare hint matching the main
+model keeps its configured provider. Existing agent payloads with an explicit
+provider and model keep that pair.
+
 For retry-safe `POST /v1/jobs/ask` admission, set `idempotency_key` to a stable
 value for one intended request. The workshop scopes it to the authenticated
 principal and returns the same job ID after a lost response or restart while the

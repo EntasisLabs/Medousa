@@ -27,6 +27,11 @@ the Run list does not invent a last result when none is recorded.
 Prompt schedules currently support editing and pause/resume. Their abbreviated
 prompt preview is never used to run an incomplete copy on demand.
 
+Scheduled agent turns use the workshop's main provider and model at the start
+of each run unless the schedule specifies its own model. Changing the main
+profile applies to the next unpinned run. A model selected for one chat only
+applies to that chat. Changing the model leaves scheduled tool permissions intact.
+
 The **Scripts** and **Flows** links below the list keep the existing workbenches
 available. On mobile, Automations retains its Scripts, Flows, and Schedules
 sections; Agents is a separate destination.
