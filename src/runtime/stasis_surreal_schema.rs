@@ -13,9 +13,6 @@ pub const DAEMON_PERSISTENCE_SCHEMA_REVISION: u32 = 1;
 /// Schemaless table definitions for Stasis runtime stores. Matches table names in stasis-rs
 /// (`surreal_recurring_store`, `surreal_workflow_definition_store`, etc.).
 const STASIS_RUNTIME_TABLES: &[&str] = &[
-    "DEFINE TABLE job",
-    "DEFINE TABLE job_attempt",
-    "DEFINE TABLE outbox_event",
     "DEFINE TABLE recurring_definition",
     "DEFINE TABLE workflow_definition",
     "DEFINE TABLE workflow_revision",
@@ -51,6 +48,8 @@ async fn apply_schema_statements(db: &Surreal<Any>, statements: &[&str]) -> anyh
 
 pub async fn ensure_stasis_runtime_schema(runtime: &RuntimeComposition) -> anyhow::Result<()> {
     if let RuntimeComposition::Surreal(rt) = runtime {
+        // Boot recovery reads pending execution receipts even on an empty store.
+        rt.job_store.initialize_execution_schema().await?;
         apply_schema_statements(&rt.job_store.db(), STASIS_RUNTIME_TABLES).await?;
         eprintln!("Stasis runtime Surreal tables ensured (dashboard + scheduler)");
     }
@@ -82,6 +81,7 @@ mod tests {
             panic!("expected Surreal runtime");
         };
         for table in [
+            "job_execution_receipt",
             "delivery_endpoint",
             "endpoint_delivery_status",
             "recurring_definition",
