@@ -43,6 +43,22 @@ address and select **SSH · server name**. The SSH picker supports arrow keys
 and Enter; Escape returns to the previous Spotlight view. If no servers are
 saved, **Manage SSH servers** opens their settings.
 
+## Take over a running SSH terminal
+
+In the native desktop app, open **Terminal → Live SSH sessions**. Choose
+**Take over** for the server you want. If several sessions share a name, match
+the short ID to the start of the session ID. Use **Refresh** on the start screen
+or **Refresh sessions** in the sidebar if the session just started.
+
+This opens the existing terminal with its recent output and current prompt.
+Choosing **Open** brings an attached tab back into view. The server shortcut
+in Spotlight starts a separate login.
+
+The terminal stays shared. An agent with access can still read output and
+send input. To block further agent interaction, turn off **Agents** for that
+server in **Settings → Connection**. This affects the entire server and leaves
+your terminal open.
+
 ## Ask Medousa to work with the server
 
 For example: “Check why the backup failed on Homelab.” Agents discover only SSH

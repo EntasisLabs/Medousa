@@ -45,7 +45,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Medousa Live on iPhone](guides/medousa-live-ios.md) | Continuous in-app voice, controls, requirements, and preview limits |
 | [Medousa Live in CarPlay](guides/medousa-carplay.md) | Development companion controls, setup, and qualification limits |
 | [Peers & Nearby](guides/peers-and-nearby.md) | LAN / tunnel workshops and paired-worker session renewal |
-| [SSH targets](guides/ssh-targets.md) | Connect named servers and open workshop or SSH terminals from Spotlight |
+| [SSH targets](guides/ssh-targets.md) | Connect servers, open terminals from Spotlight, and take over a live SSH session |
 | [Memory & identity](guides/memory-and-identity.md) | Teach who you are |
 | [Your profile in the native app](guides/profile.md) | Open your profile from the rail avatar, tell Medousa about you, and browse recent memories |
 | [Notes and vaults](guides/notes-and-vaults.md) | Switch linked vaults, search across them, and discuss notes with separate context |
