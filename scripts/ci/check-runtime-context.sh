@@ -9,12 +9,16 @@ cd "${repo_root}"
 # return is process-global mutable request ownership or an optional respawn.
 forbidden='set_active_tool_sink|with_optional_turn_execution_context|SNAPSHOT_TX|ACT_TX|NAV_STATE_TX|FIND_TX|RwLock<Option<TurnContinuationScope>>'
 
-if ! command -v rg >/dev/null 2>&1; then
-  echo "runtime-context guard: ripgrep is required" >&2
-  exit 2
-fi
+# The Linux runner has grep but may not have ripgrep installed.
+roots=(src apps/medousa-home/src-tauri/src)
+for root in "${roots[@]}"; do
+  if [[ ! -d "$root" ]]; then
+    echo "runtime-context guard: missing source directory $root" >&2
+    exit 2
+  fi
+done
 
-if rg --line-number --glob '*.rs' "${forbidden}" src apps/medousa-home/src-tauri/src; then
+if grep -rEn --include='*.rs' "${forbidden}" "${roots[@]}"; then
   echo "runtime-context guard: forbidden request-state compatibility symbol found" >&2
   exit 1
 else
