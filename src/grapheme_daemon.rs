@@ -373,6 +373,7 @@ pub(crate) fn required(source: &str) -> Result<Vec<String>> {
         .compile_artifact(source)?
         .required_capabilities)
 }
+pub(crate) const CONTEXT: &str = "context";
 pub(crate) const ASK_BOT: &str = "ask_bot";
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
@@ -511,6 +512,7 @@ pub(crate) fn execute_event(
             }
             let result = match call.module.as_deref() {
                 Some("daemon") => scope.dispatch(&call.op, &call.args),
+                Some("medousa") if call.op == CONTEXT => Ok(scope.input.clone()),
                 Some("medousa") if call.op == ASK_BOT => {
                     bots.ask(&scope, &call.args).inspect_err(|error| {
                         *bot_error_sink.lock().unwrap() = Some(error.to_string());
@@ -727,6 +729,24 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    async fn saved_event_scripts_keep_medousa_context() {
+        let (host, calls) = fixture("CLEAN");
+        let input = json!({"run_id": 12, "fact": {"payload": {"ok": true}}});
+        let scope = Scope {
+            host,
+            principal: RequestPrincipal::worker("fixture"),
+            runtime: tokio::runtime::Handle::current(),
+            check: Arc::new(|| Ok(())),
+            input: input.clone(),
+        };
+        let source = "query Observe { medousa.context() }";
+        let allowed = capabilities(source, &["medousa".into()]).unwrap();
+        let (output, action) = execute(scope, source, &allowed).unwrap();
+        assert_eq!(output, input);
+        assert!(action.is_none());
+        assert!(calls.lock().unwrap().is_empty());
     }
     #[test]
     fn catalog_compiles() {

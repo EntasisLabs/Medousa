@@ -62,7 +62,7 @@ Use `kind: "merged"` without a source for a proven integration. For `after_tool_
 {"op":"register","id":"turns","kind":"turn_ended","source":"ses_example","script":{"id":"observe","version":1,"body_hash":"replace"}}
 ```
 
-Use `query Observe { daemon.context() }` to record the event as the result. `fact.payload` includes `session_id`, `turn_id` and `ok`. Only enabled matching sessions are recorded. Avoid triggering more turns in the watched session. A failed signal write is logged, not reconstructed from the transcript.
+Use `query Observe { medousa.context() }` to record the event as the result. Existing scripts using `daemon.context()` can keep that spelling with the `daemon` module allowed. `fact.payload` includes `session_id`, `turn_id` and `ok`. Only enabled matching sessions are recorded. Avoid triggering more turns in the watched session. A failed signal write is logged, not reconstructed from the transcript.
 
 ## Approve a CI or webhook source
 

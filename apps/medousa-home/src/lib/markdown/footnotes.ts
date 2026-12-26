@@ -1,3 +1,4 @@
+import { escapeHtml, escapeAttr } from "./escape";
 /**
  * Obsidian-compatible footnote parsing helpers.
  * Syntax: `[^id]` + `[^id]: text`, and inline `^[text]`.
@@ -221,22 +222,6 @@ export function footnoteRefHtml(id: string, n: number): string {
   return `<sup class="markdown-footnote-ref"><a href="#fn-${slug}" id="fnref-${slug}" data-footnote-ref="${escapeAttr(id)}">${n}</a></sup>`;
 }
 
-function escapeAttr(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 /** Replace refs/inline in bodyWithoutDefs with HTML superscripts (fence-aware). */
 export function replaceFootnoteMarkers(

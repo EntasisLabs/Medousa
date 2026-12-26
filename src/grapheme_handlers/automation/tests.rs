@@ -170,7 +170,10 @@ fn recorded_attempt_to_inbox_replay_and_restart() {
         control(&host, enable("failure", 2));
         runtime.block_on(host.sweep()).unwrap();
         assert!(history(&host).is_empty());
-        let worker = runtime.block_on(async { host.spawn() });
+        let worker = {
+            let _guard = runtime.enter();
+            host.spawn()
+        };
         finish(&host.forge, &item.id, true);
         for _ in 0..100 {
             if !inbox(&host).is_empty() {

@@ -949,6 +949,26 @@ mod tests {
         assert_reclaimed(&manager, shell).await;
     }
 
+    // Diagnostic only: never use a numeric PID snapshot as authority to signal
+    // a process. On Linux stat also distinguishes a live descendant from a
+    // zombie that has exited but has not yet been reaped by its new parent.
+    #[cfg(unix)]
+    fn process_diagnostic(pid: i32) -> String {
+        let exists = unsafe { libc::kill(pid, 0) };
+        let probe = if exists == 0 {
+            "exists".to_owned()
+        } else {
+            std::io::Error::last_os_error().to_string()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            format!("pid={pid}, kill(0)={probe}, proc_stat={stat:?}")
+        }
+        #[cfg(not(target_os = "linux"))]
+        format!("pid={pid}, kill(0)={probe}")
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn normal_finish_destroys_shell_and_its_background_child() {
@@ -967,8 +987,26 @@ mod tests {
             .parse()
             .unwrap();
         owner.release();
-        assert!(manager.destroy(&shell.meta.session_id).await);
-        wait_for(|| unsafe { libc::kill(child, 0) } == -1).await;
+        assert!(
+            manager.destroy(&shell.meta.session_id).await,
+            "destroy unconfirmed: exited={}, exit_code={:?}, output_finished={}, shell: {}; background: {}",
+            shell.exited(),
+            shell.exit_code(),
+            shell.output_finished(),
+            process_diagnostic(shell.process_id().unwrap() as i32),
+            process_diagnostic(child),
+        );
+        let child_exit = tokio::time::timeout(Duration::from_secs(8), async {
+            while unsafe { libc::kill(child, 0) } != -1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            child_exit.is_ok(),
+            "background child still present after confirmed destroy: {}",
+            process_diagnostic(child),
+        );
         assert_reclaimed(&manager, shell).await;
     }
 

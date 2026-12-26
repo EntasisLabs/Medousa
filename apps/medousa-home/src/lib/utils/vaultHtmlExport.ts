@@ -1,3 +1,4 @@
+import { escapeHtml } from "../markdown/escape";
 /**
  * Vault note → self-contained HTML via shared export prep.
  * Reuses the hydrated print-paper mount (Liquid frozen, chrome stripped) and
@@ -38,14 +39,6 @@ export async function saveVaultNoteMarkdownBlob(
   filename: string,
 ): Promise<boolean> {
   return saveExportBlob(blob, filename, "markdown");
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 /** Hydrate note markdown → self-contained HTML blob. */

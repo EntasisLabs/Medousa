@@ -2672,18 +2672,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 
 [[package]]
-name = "fastbloom"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
-dependencies = [
- "foldhash 0.2.0",
- "libm",
- "portable-atomic",
- "siphasher",
-]
-
-[[package]]
 name = "fastrand"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3200,8 +3188,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.1.3",
- "windows-result 0.3.4",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -3531,9 +3519,9 @@ dependencies = [
 
 [[package]]
 name = "grapheme-runtime"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fec072de9a977994d5f1d8ac50d8b3ca0d835caaea3e9fdfa0569dbaf5b7d86b"
+checksum = "d4c433380c9fc3f750f6a8975f485cbe74111bc7442ad3912a4b092dcc337769"
 dependencies = [
  "grapheme-artifact",
  "grapheme-signatures",
@@ -4141,12 +4129,12 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry 0.5.3",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -4203,7 +4191,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -5119,9 +5107,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -5254,6 +5242,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "locus-sqlite-adapter"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93a273430a05524b67635ae4f8221ae854c6a8de3ef38a55e697af0e3334a26f"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "locus-core-rs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -5585,6 +5589,7 @@ dependencies = [
  "medousa-secrets",
  "medousa-store",
  "medousa-tool-macros",
+ "medousa-tools",
  "medousa-types",
  "medousa-world",
  "once_cell",
@@ -6035,6 +6040,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "medousa-tools"
+version = "0.12.0"
+dependencies = [
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "stasis-rs",
 ]
 
 [[package]]
@@ -6612,7 +6627,7 @@ dependencies = [
  "pin-project-lite",
  "rustc-hash 2.1.4",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -6654,7 +6669,7 @@ checksum = "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -6813,7 +6828,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 3.5.0",
+ "proc-macro-crate 1.3.1",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -8213,7 +8228,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.4",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8228,7 +8243,6 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "fastbloom",
  "getrandom 0.4.2",
  "lru-slab",
  "rand 0.10.1",
@@ -8253,7 +8267,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -8909,9 +8923,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.0",
  "fallible-iterator 0.3.0",
@@ -10127,9 +10141,8 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stasis-rs"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56456b2f8edca0e6aeb5949e14a1546f583605179fee352ca41e7bcbefd87eb8"
+version = "0.19.0"
+source = "git+https://github.com/EntasisLabs/stasis.git?rev=c84276a5e8cec30e632547f1f32a1f31b343c69d#c84276a5e8cec30e632547f1f32a1f31b343c69d"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -10144,15 +10157,15 @@ dependencies = [
  "genai",
  "getrandom 0.2.17",
  "grapheme-compiler",
+ "grapheme-runtime",
  "grapheme-sdk",
  "grapheme-wasm",
  "h2",
  "hex",
  "locus-core-rs",
  "locus-sdk",
+ "locus-sqlite-adapter",
  "locus-surreal-adapter",
- "quinn-proto",
- "regex",
  "reqwest 0.12.28",
  "rustls",
  "rustls-webpki",
@@ -10175,9 +10188,8 @@ dependencies = [
 
 [[package]]
 name = "stasis-rs-macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18f7569c18968f0f70398ee5d7bca5716feba6611e554084b585b86119aae569"
+version = "0.19.0"
+source = "git+https://github.com/EntasisLabs/stasis.git?rev=c84276a5e8cec30e632547f1f32a1f31b343c69d#c84276a5e8cec30e632547f1f32a1f31b343c69d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11748,7 +11760,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.4.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -13150,7 +13162,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14530,7 +14542,7 @@ dependencies = [
  "indexmap 2.15.0",
  "libc",
  "memchr",
- "nix 0.31.3",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

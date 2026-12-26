@@ -3,6 +3,7 @@
 mod facts;
 use crate::{
     ForgeError, Result,
+    events::TransitionEvent,
     execution::{ExecutionClass, MAX_STORE_PAYLOAD_BYTES},
     forge::Forge,
     model::{AcceptedDisposition, WorkId},
@@ -144,6 +145,47 @@ impl Ledger {
     }
 }
 
+pub struct ScriptSource {
+    pub events: Vec<TransitionEvent>,
+    pub facts: Vec<(u64, Envelope)>,
+}
+
+/// Read the bounded authoritative journal and projected facts for a work item.
+/// Caller must already be on the StoreIo lane.
+pub fn script_source(
+    forge: &Forge,
+    workshop: &str,
+    work_id: &WorkId,
+    owner: &str,
+) -> Result<ScriptSource> {
+    WorkId::parse_storage(workshop).map_err(invalid)?;
+    WorkId::parse_storage(work_id.as_str()).map_err(invalid)?;
+    let store = forge.store();
+    workshop_bound(store, workshop)?;
+    if !store.item_exists(work_id) {
+        return Err(ForgeError::WorkNotFound(work_id.clone()));
+    }
+    let events = {
+        let _guard = store.lock_item(work_id)?;
+        crate::compaction::replay_bounded(store, work_id)?
+    };
+    let item = crate::fold(&events)?;
+    if item.owner != owner
+        || item.id != *work_id
+        || events.iter().enumerate().any(|(i, e)| {
+            e.seq != i as u64 + 1
+                || e.work_id != *work_id
+                || e.schema_version != crate::events::EVENT_SCHEMA_VERSION
+        })
+    {
+        return Err(invalid("source identity mismatch"));
+    }
+    let facts = facts::project(workshop, &events)?;
+    Ok(ScriptSource { events, facts })
+}
+
+pub type ScriptProjection = (Vec<TransitionEvent>, Vec<(u64, Envelope)>);
+
 /// Construct only from a trusted daemon Forge handle and its authenticated
 /// workshop identity. First staging pins the root; no untrusted request API.
 #[derive(Clone)]
@@ -165,32 +207,9 @@ impl Projector {
     }
     /// Read the same bounded authoritative source without staging or changing
     /// inert receipts. Caller must already be on the StoreIo lane.
-    pub fn script_source(
-        &self,
-        owner: &str,
-    ) -> Result<(Vec<crate::events::TransitionEvent>, Vec<(u64, Envelope)>)> {
-        let store = self.forge.store();
-        workshop_bound(store, &self.workshop)?;
-        if !store.item_exists(&self.work_id) {
-            return Err(ForgeError::WorkNotFound(self.work_id.clone()));
-        }
-        let events = {
-            let _guard = store.lock_item(&self.work_id)?;
-            crate::compaction::replay_bounded(store, &self.work_id)?
-        };
-        let item = crate::fold(&events)?;
-        if item.owner != owner
-            || item.id != self.work_id
-            || events.iter().enumerate().any(|(i, e)| {
-                e.seq != i as u64 + 1
-                    || e.work_id != self.work_id
-                    || e.schema_version != crate::events::EVENT_SCHEMA_VERSION
-            })
-        {
-            return Err(invalid("source identity mismatch"));
-        }
-        let facts = facts::project(&self.workshop, &events)?;
-        Ok((events, facts))
+    pub fn script_source(&self, owner: &str) -> Result<ScriptProjection> {
+        let source = script_source(&self.forge, &self.workshop, &self.work_id, owner)?;
+        Ok((source.events, source.facts))
     }
     /// Stage an inert revision with compare-and-set semantics (zero for new).
     pub async fn stage(&self, id: String, expected: u64, predicate: Predicate) -> Result<u64> {

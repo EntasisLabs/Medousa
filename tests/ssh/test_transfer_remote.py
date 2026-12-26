@@ -16,10 +16,15 @@ class TransferProtocol(unittest.TestCase):
             path = root / "file ' name"
             data = bytes(range(256)) * 1000
             def run(direction, path, body=b'', digest=hashlib.sha256(data).hexdigest()):
-                header = json.dumps(dict(direction=direction, path=str(path), size_bytes=len(data), sha256=digest)).encode() + b'\n'
+                header = json.dumps(dict(direction=direction, path=str(path), size_bytes=len(data), sha256=digest, restricted=False)).encode() + b'\n'
                 return subprocess.run([sys.executable, '-I', str(HELPER)], input=header+body, capture_output=True, timeout=5)
             self.assertEqual(run('upload', path, data).stdout, b'OK\n')
-            self.assertEqual(run('download', path).stdout, b'OK\n'+data)
+            reply = run('download', path)
+            self.assertEqual(reply.returncode, 0)
+            self.assertEqual(reply.stdout[:3], b'OK\n')
+            self.assertEqual(int.from_bytes(reply.stdout[3:11], 'big'), len(data))
+            self.assertEqual(reply.stdout[11:75], hashlib.sha256(data).hexdigest().encode('ascii'))
+            self.assertEqual(reply.stdout[75:], data)
             self.assertNotEqual(run('upload', path, data).returncode, 0)
             self.assertEqual(path.read_bytes(), data)
             for body in (data[:-1], data+b'x', b'x'*len(data)):
@@ -39,7 +44,7 @@ class TransferProtocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp).resolve()
             path = root / 'destination'
-            header = json.dumps(dict(direction='upload', path=str(path), size_bytes=1000000, sha256='0'*64)).encode() + b'\n'
+            header = json.dumps(dict(direction='upload', path=str(path), size_bytes=1000000, sha256='0'*64, restricted=False)).encode() + b'\n'
             with subprocess.Popen([sys.executable, '-I', str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 proc.stdin.write(header + b'partial')
                 proc.stdin.flush()

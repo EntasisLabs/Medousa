@@ -36,6 +36,7 @@ pub fn medousa_host_module_manifest() -> ModuleManifest {
             agent_tool_op(crate::grapheme_agent_tools::DISCOVER),
             agent_tool_op(crate::grapheme_agent_tools::INVOKE),
             agent_tool_op(crate::grapheme_daemon::ASK_BOT),
+            agent_tool_op(crate::grapheme_daemon::CONTEXT),
             ExportedOp {
                 op: "digest".to_string(),
                 input_schema_ref: None,
@@ -319,6 +320,7 @@ fn host_op_arg_rows(module_id: &str, op: &str) -> Vec<grapheme_sdk::OperationArg
             arg("wait", "boolean", false),
             arg("findings", "string", false),
         ],
+        (MEDOUSA_MODULE, crate::grapheme_daemon::CONTEXT) => Vec::new(),
         (MEDOUSA_MODULE, "digest") => vec![arg("text", "string", false)],
         (MEDOUSA_MODULE, "synthesize") | (MEDOUSA_MODULE, "deliver") => {
             vec![arg("payload", "any", false)]

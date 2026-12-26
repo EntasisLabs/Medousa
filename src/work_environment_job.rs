@@ -1318,11 +1318,24 @@ mod tests {
         let mut progress: WorkEnvironmentJobProgress =
             serde_json::from_str(job.progress_json.as_deref().unwrap()).unwrap();
         progress.phase = phase;
+        // Simulate losing progress before a crash, then obtain a real native
+        // lease that expires immediately. Recovery, not save, retires it.
         job.progress_json = Some(serde_json::to_string(&progress).unwrap());
-        job.state = JobState::Running;
-        job.lease_owner = Some("dead-worker".to_string());
-        job.lease_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        job.scheduled_at = Utc::now();
         runtime.job_store.save(job).await.unwrap();
+        let lease = runtime
+            .job_store
+            .lease_due("default", "dead-worker", Utc::now(), 0, &capabilities())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.id, job_id);
+        assert_eq!(lease.state, JobState::Leased);
+        assert!(
+            lease
+                .lease_expires_at
+                .is_some_and(|expiry| expiry <= Utc::now())
+        );
     }
 
     #[tokio::test]
@@ -1487,16 +1500,15 @@ mod tests {
             .await
             .unwrap();
 
-        let mut interrupted = runtime
+        let interrupted = runtime
             .job_store
             .get("phase-5-recovery-job")
             .await
             .unwrap()
             .unwrap();
-        interrupted.state = JobState::Running;
-        interrupted.lease_owner = Some("dead-worker".to_string());
-        interrupted.lease_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
-        runtime.job_store.save(interrupted).await.unwrap();
+        let progress: WorkEnvironmentJobProgress =
+            serde_json::from_str(interrupted.progress_json.as_deref().unwrap()).unwrap();
+        expire_and_rewind(&runtime, &interrupted.id, progress.phase).await;
 
         let completed = process_until_terminal(&runtime, "phase-5-recovery-job").await;
         assert_eq!(completed.state, JobState::Succeeded);

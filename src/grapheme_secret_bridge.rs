@@ -36,8 +36,10 @@ pub use crate::grapheme_grants::{
 static RUNS: Lazy<Mutex<HashMap<String, PendingRun>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 struct PendingRun {
-    agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
+    #[cfg(feature = "full-daemon")]
     daemon: Option<(String, crate::grapheme_daemon::Scope)>,
+    #[cfg(feature = "full-daemon")]
+    agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
     #[allow(dead_code)]
     session_id: String,
     expires_at_utc: chrono::DateTime<Utc>,
@@ -53,7 +55,9 @@ struct ActiveSecret {
 }
 
 struct ActiveScope {
+    #[cfg(feature = "full-daemon")]
     daemon: Option<crate::grapheme_daemon::Scope>,
+    #[cfg(feature = "full-daemon")]
     expires_at_utc: chrono::DateTime<Utc>,
     secrets: Vec<ActiveSecret>,
     authorized_http_calls: usize,
@@ -79,15 +83,26 @@ pub fn register_run(
     session_id: String,
     secrets: Vec<GraphemeSecretMaterial>,
 ) -> Result<String, String> {
-    register_scoped(session_id, secrets, None, None)
+    #[cfg(feature = "full-daemon")]
+    {
+        register_scoped(session_id, secrets, None, None)
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        register_scoped(session_id, secrets)
+    }
 }
 fn register_scoped(
     session_id: String,
     secrets: Vec<GraphemeSecretMaterial>,
-    daemon: Option<(String, crate::grapheme_daemon::Scope)>,
-    agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
+    #[cfg(feature = "full-daemon")] daemon: Option<(String, crate::grapheme_daemon::Scope)>,
+    #[cfg(feature = "full-daemon")] agent: Option<(String, crate::grapheme_agent_tools::Scope)>,
 ) -> Result<String, String> {
-    if secrets.is_empty() && daemon.is_none() && agent.is_none() {
+    #[cfg(feature = "full-daemon")]
+    let has_scope = agent.is_some() || daemon.is_some();
+    #[cfg(not(feature = "full-daemon"))]
+    let has_scope = false;
+    if secrets.is_empty() && !has_scope {
         return Err("a Grapheme secret run requires at least one grant".to_string());
     }
     let now = Utc::now();
@@ -100,7 +115,9 @@ fn register_scoped(
     runs.insert(
         token.clone(),
         PendingRun {
+            #[cfg(feature = "full-daemon")]
             agent,
+            #[cfg(feature = "full-daemon")]
             daemon,
             session_id,
             expires_at_utc: now + chrono::Duration::seconds(RUN_TTL_SECS),
@@ -141,9 +158,39 @@ pub fn prepare_run_guard(
     source: &str,
     secrets: Vec<GraphemeSecretMaterial>,
 ) -> Result<(GraphemeRunTokenGuard, String), String> {
-    prepare_agent_run_guard(session_id, source, secrets, None)
+    #[cfg(feature = "full-daemon")]
+    {
+        prepare_agent_run_guard(session_id, source, secrets, None)
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        prepare_scoped_run_guard(session_id, source, secrets)
+    }
 }
 
+#[cfg(not(feature = "full-daemon"))]
+fn prepare_scoped_run_guard(
+    session_id: String,
+    source: &str,
+    mut secrets: Vec<GraphemeSecretMaterial>,
+) -> Result<(GraphemeRunTokenGuard, String), String> {
+    let mut prepared_source = source.to_string();
+    for secret in &mut secrets {
+        if !prepared_source.contains(&secret.grant_id) {
+            return Err("Grapheme source does not reference every attached grant".to_string());
+        }
+        let alias = format!("sref-{}", Uuid::new_v4().simple());
+        prepared_source = prepared_source.replace(&secret.grant_id, &alias);
+        secret.grant_id = alias;
+    }
+    if source_contains_secret_grant(&prepared_source) {
+        return Err("Grapheme source contains an unattached secret grant".to_string());
+    }
+    let token = register_scoped(session_id, secrets)?;
+    Ok((GraphemeRunTokenGuard { token }, prepared_source))
+}
+
+#[cfg(feature = "full-daemon")]
 pub(crate) fn prepare_agent_run_guard(
     session_id: String,
     source: &str,
@@ -207,6 +254,8 @@ pub fn split_execution_state(
 pub fn with_run_scope<T>(token: &str, execute: impl FnOnce() -> T) -> Result<T, String> {
     with_source_scope(token, "", execute)
 }
+
+#[cfg(feature = "full-daemon")]
 pub(crate) fn manual_guard(
     source: &str,
     scope: crate::grapheme_daemon::Scope,
@@ -224,6 +273,7 @@ pub(crate) fn with_source_scope<T>(
     source: &str,
     execute: impl FnOnce() -> T,
 ) -> Result<T, String> {
+    let _ = source;
     let run = {
         let now = Utc::now();
         let mut runs = RUNS.lock().expect("Grapheme secret run store");
@@ -231,12 +281,14 @@ pub(crate) fn with_source_scope<T>(
         runs.remove(token)
             .ok_or_else(|| "Grapheme secret run token is unknown or expired".to_string())?
     };
+    #[cfg(feature = "full-daemon")]
     let agent = match run.agent {
         Some((expected, scope)) if expected == source => Some(scope),
         Some(_) => return Err("Grapheme run source mismatch".into()),
         None => None,
     };
     let scope = ActiveScope {
+        #[cfg(feature = "full-daemon")]
         daemon: match run.daemon {
             Some((expected, scope)) => {
                 if expected != source {
@@ -246,6 +298,7 @@ pub(crate) fn with_source_scope<T>(
             }
             None => None,
         },
+        #[cfg(feature = "full-daemon")]
         expires_at_utc: run.expires_at_utc,
         secrets: run
             .secrets
@@ -268,7 +321,14 @@ pub(crate) fn with_source_scope<T>(
         Ok(())
     })?;
     let _guard = ActiveScopeGuard;
-    Ok(crate::grapheme_agent_tools::with_scope(agent, execute))
+    #[cfg(feature = "full-daemon")]
+    {
+        Ok(crate::grapheme_agent_tools::with_scope(agent, execute))
+    }
+    #[cfg(not(feature = "full-daemon"))]
+    {
+        Ok(execute())
+    }
 }
 
 pub fn try_secret_capability_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError>> {
@@ -785,6 +845,7 @@ query UnauthorizedCall {
     }
 }
 
+#[cfg(feature = "full-daemon")]
 pub(crate) fn try_daemon_call(call: &CapabilityCall) -> Option<Result<Value, HostCallError>> {
     if call.module.as_deref() != Some("daemon") {
         return None;
@@ -807,7 +868,7 @@ pub(crate) fn try_daemon_call(call: &CapabilityCall) -> Option<Result<Value, Hos
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-daemon"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn normal_daemon_run_is_one_shot_and_bound() {
     use crate::{grapheme_daemon as code, request_principal::RequestPrincipal};

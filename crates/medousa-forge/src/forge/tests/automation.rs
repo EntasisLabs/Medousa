@@ -1,5 +1,5 @@
 use super::*;
-use crate::automation::{Dispatch, Fact, Predicate, Projector, Status};
+use crate::automation::{Dispatch, Fact, Predicate, Projector, Status, script_source};
 use medousa_store::{
     FileTransaction, PersistenceError, PersistenceErrorKind, TransactionFaultPoint as Point,
     TransactionFaults,
@@ -203,6 +203,12 @@ fn actual_dispositions_and_approval_are_not_merge_proof() {
         let id = d.id.clone();
         forge.decide(&item.id, d, &actor()).unwrap();
         assert!(rt.block_on(p.reconcile()).unwrap().is_empty());
+        assert!(
+            script_source(&forge, "shop", &item.id, "user-1")
+                .unwrap()
+                .facts
+                .is_empty()
+        );
         STOP_INTEGRATION.set("disposition");
         assert!(forge.apply_decision(&item.id, &id, &actor()).is_err());
         drop(forge);
@@ -212,7 +218,25 @@ fn actual_dispositions_and_approval_are_not_merge_proof() {
         let rows = rt.block_on(p.reconcile()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event.fact, Fact::Accepted { disposition });
+        let source = script_source(&boot, "shop", &item.id, "user-1").unwrap();
+        assert_eq!(source.facts.len(), 1);
+        assert_eq!(source.facts[0].1, rows[0].event);
     }
+}
+
+#[test]
+fn script_source_validates_owner_and_workshop() {
+    let fx = fixture();
+    let forge = Forge::open(&fx.forge_root).unwrap();
+    let (item, _, _, _) = to_awaiting_review(&fx, &forge);
+    assert!(script_source(&forge, "", &item.id, "user-1").is_err());
+    assert!(script_source(&forge, "shop", &item.id, "other-owner").is_err());
+    assert!(
+        script_source(&forge, "shop", &item.id, "user-1")
+            .unwrap()
+            .facts
+            .is_empty()
+    );
 }
 
 #[test]
@@ -228,6 +252,7 @@ fn isolation_and_corrupt_state_fail_closed() {
         .unwrap();
     let wrong = Projector::new(forge.clone(), "other".into(), item.id.clone()).unwrap();
     assert!(rt.block_on(wrong.reconcile()).is_err());
+    assert!(wrong.script_source("user-1").is_err());
     assert!(
         rt.block_on(wrong.stage("one".into(), 0, Predicate::Merged))
             .is_err()
@@ -374,8 +399,15 @@ fn witnessed_crash_recovers_only_the_authorized_transition() {
                 "owner edit"
             );
             let rows = rt.block_on(open(&fx, id, None).reconcile()).unwrap();
+            let facts = script_source(&boot, "shop", id, "user-1").unwrap().facts;
+            let merged_facts: Vec<_> = facts
+                .iter()
+                .filter(|(_, e)| matches!(e.fact, Fact::Merged { .. }))
+                .collect();
+            assert_eq!(merged_facts.len(), usize::from(merged));
             assert_eq!(rows.len(), if merged { 2 } else { 0 });
             if merged {
+                assert_eq!(merged_facts[0].1, rows[0].event);
                 assert_ne!(rows[0].subscription, rows[1].subscription);
                 assert_eq!(rows[0].event, rows[1].event);
                 assert_eq!(
@@ -386,8 +418,8 @@ fn witnessed_crash_recovers_only_the_authorized_transition() {
                     }
                 );
             }
-            if let Some(last) = previous.replace(rows.clone()) {
-                assert_eq!(last, rows);
+            if let Some(last) = previous.replace((facts.clone(), rows.clone())) {
+                assert_eq!(last, (facts, rows));
             }
         }
     }
