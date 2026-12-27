@@ -761,8 +761,12 @@ mod tests {
     #[test]
     fn windows_helper_roundtrip_and_no_clobber() {
         use std::io::Write;
+        // Windows TEMP can contain a shortened profile name (e.g. RUNNER~1).
+        // Send the real drive path, as the helper deliberately rejects aliases.
         let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("test ' data.bin");
+        let absolute = temp.path().canonicalize().unwrap();
+        let path = absolute.to_str().unwrap();
+        let file = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)).join("test ' data.bin");
         let exchange = |upload: bool, data: &[u8]| {
             let command = windows_command();
             let mut child = std::process::Command::new("powershell.exe")
