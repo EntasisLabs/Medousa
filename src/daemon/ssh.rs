@@ -2,6 +2,7 @@
 //! or receive private keys. Execution receipts survive Home and daemon restarts.
 mod http;
 mod model;
+mod observation;
 mod process;
 mod transfer;
 pub use transfer::{FileGrant, TransferInput, TransferQuery};
@@ -10,6 +11,7 @@ mod tests;
 pub use http::surface;
 pub use medousa_types::ssh_transfer::TransferPolicy;
 pub use model::{ExecutionQuery, RunInput, TargetsQuery, TerminalInput, TerminalWriteInput};
+pub(crate) use observation::observe_receipt;
 
 use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal};
 use anyhow::{Result, bail};

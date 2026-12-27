@@ -717,6 +717,9 @@ from `transfer_policy_revision` in the target listing, plus the flattened policy
 HTTP 409 means refresh and reconfirm the edit, not an automatic retry.
 `set_ssh_access` is independent terminal access on policy-aware daemons.
 Transfer actions use the shared `TransferInput` and `TransferQuery`
-wire types through the native runtime tool surface. See
+wire types through the native runtime tool surface. For an uncertain command
+or transfer, the agent queries `ssh.execution` and `ssh.transfer_status` return
+`status: observed`, `remote_outcome_unknown: true` and `remote.status: unknown`.
+Verify remote state before taking further action. See
 [managed file transfers](../engine/agent-tools.md#managed-file-transfers) for the
 full authorization and receipt semantics.

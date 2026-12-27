@@ -186,7 +186,15 @@ only use saved targets enabled for their frozen turn owner. No Forge undertaking
 is required and no operator credential is borrowed by the model-facing tools.
 
 `ssh.run` returns an execution ID immediately. Poll `ssh.execution` for
-`starting`, `running`, `succeeded`, `failed`, `not_started`, or `unknown`.
+`starting`, `running`, `succeeded`, `failed`, or `not_started`. When a saved
+command or transfer has an uncertain outcome, the read-only tool returns
+`status: observed` with `remote_outcome_unknown: true`. The original `unknown`
+status, exit code and error (when present) are under `remote`. IDs and captured
+output remain at the top level. The agent can inspect diagnostics and check
+remote state without replaying the earlier operation. The stored receipt and
+mutation results keep their original status. The read view also decodes
+consistently NUL-padded ASCII output from Windows commands such as `wsl.exe`.
+
 Reuse the exact `request_key` and parameters for retries: a durable receipt
 prevents replay even after a daemon restart. A conflicting retry is rejected.
 Output is retained up to 64 KiB for each of stdout and stderr; excess is drained.
@@ -289,7 +297,7 @@ and hashes remotely, sends bounded size/digest metadata, and the daemon independ
 checks the received bytes before publishing. Poll
 `cognition_runtime_query` with `action: "ssh.transfer_status"` and `transfer_id`.
 `ssh.transfer_cancel` takes the same ID. Reuse the same request key and arguments
-only to retrieve the existing receipt; conflicting requests fail. `unknown`
+only to retrieve the existing receipt; conflicting requests fail. `remote.status: unknown`
 means publication may have happened; inspect before issuing a new request.
 Cancellation is best-effort. Successful receipts include a Stasis-compatible
 content descriptor; bytes transferred are progress, not proof of publication.

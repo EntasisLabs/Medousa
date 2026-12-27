@@ -606,12 +606,12 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::ExecutionQuery>(
                 QUERY_ID,
                 "ssh.execution",
-                "Inspect a durable SSH receipt. Poll starting/running without reissuing commands; unknown means inspect remote state, not retry",
+                "Inspect a durable SSH receipt. Poll starting/running without reissuing commands. For observed with remote_outcome_unknown, inspect output and verify remote state without replaying the command. Use exact WSL distribution names from wsl.exe --list --quiet",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferQuery>(
                 QUERY_ID,
                 "ssh.transfer_status",
-                "Poll a durable file transfer receipt; unknown requires destination inspection, never automatic replay",
+                "Poll a durable file transfer receipt. For observed with remote_outcome_unknown, inspect the destination without repeating the transfer",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferInput>(
                 MUTATE_ID,
@@ -865,6 +865,7 @@ async fn dispatch_query(
                 .map_err(runtime_error)?
                 .transfer_status(&owner, &input.transfer_id, false)
                 .await
+                .map(crate::daemon::ssh::observe_receipt)
                 .map_err(runtime_error)
         }
         #[cfg(feature = "full-daemon")]
@@ -874,6 +875,7 @@ async fn dispatch_query(
                 .map_err(runtime_error)?
                 .status(&owner, &input.execution_id)
                 .await
+                .map(crate::daemon::ssh::observe_receipt)
                 .map_err(runtime_error)
         }
 
