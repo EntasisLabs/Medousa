@@ -1134,6 +1134,60 @@ mod tests {
         assert!(restarted.claim(&m.id).unwrap().is_none());
     }
     #[test]
+    fn worker_can_initiate_only_an_execution_scoped_parent_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("messages.sqlite3"));
+        let mut progress = message("a", "a", "worker");
+        progress.target_execution = Some(
+            super::super::checked_parent_address(Some("parent".into()), Some("parent"), "worker")
+                .unwrap(),
+        );
+        let saved = store
+            .enqueue_agent(progress.clone(), "progress", Admission::Assignment)
+            .unwrap();
+        assert_eq!(
+            store
+                .enqueue_agent(progress, "progress", Admission::Assignment)
+                .unwrap()
+                .id,
+            saved.id
+        );
+        for other in ["sibling", "replacement", "worker"] {
+            assert!(
+                store
+                    .inbox_matching("user:alice", "a", other, false, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store
+                .inbox_matching("user:alice", "a", "parent", false, |_| true)
+                .unwrap()[0]
+                .id,
+            saved.id
+        );
+        assert!(store.enqueue(message("a", "a", "worker"), "self").is_err());
+        let mut unauthorized = message("a", "a", "unrelated");
+        unauthorized.target_execution = Some("parent".into());
+        assert!(
+            store
+                .enqueue_agent(unauthorized, "later", Admission::Existing)
+                .is_err()
+        );
+        for active in [None, Some("replacement")] {
+            assert!(
+                super::super::checked_parent_address(Some("parent".into()), active, "worker")
+                    .is_err()
+            );
+        }
+        assert!(
+            super::super::checked_parent_address(Some("worker".into()), Some("worker"), "worker")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn addressed_worker_and_parent_each_consume_their_own_mail() {
         let dir = tempfile::tempdir().unwrap();
         let store = MessageStore::new(dir.path().join("messages.sqlite3"));

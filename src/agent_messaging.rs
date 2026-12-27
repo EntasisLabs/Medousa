@@ -96,6 +96,16 @@ fn live_session_worker(session: &str, address: &str) -> bool {
     })
 }
 
+fn checked_parent_address(
+    parent: Option<String>,
+    active: Option<&str>,
+    sender: &str,
+) -> stasis::prelude::Result<String> {
+    parent.filter(|id| Some(id.as_str()) == active && id != sender).ok_or_else(|| {
+        invalid_input("The assigning turn is no longer active. Continue the assigned work and return the result with turn.finish. No message was queued.")
+    })
+}
+
 fn targets(profile: &str, query: Option<&str>) -> Result<Vec<Target>> {
     let bots = crate::bot_profiles::BotProfileStore::daemon_default()
         .list(profile)
@@ -285,6 +295,7 @@ fn required(value: Option<String>, field: &str) -> stasis::prelude::Result<Strin
 
 #[medousa_tool(id = TOOL_ID)]
 impl AgentMessageTool {
+    /// A local workshop worker may send a progress message to its own session ID while its assigning turn is active. Use turn.finish for the final result.
     /// Send a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. An active local Coder and its originating chat may message each other immediately using their session IDs. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.
     async fn invoke_typed(&self, input: MessageInput) -> stasis::prelude::Result<Value> {
         let turn = crate::agent_runtime::execution_context::active_turn_execution_context()
@@ -626,6 +637,44 @@ impl AgentMessageTool {
                         }
                         (target, None, None, None)
                     };
+                if target_workshop.is_none()
+                    && target.session_id.as_deref() == Some(source.as_str())
+                {
+                    if principal.kind() == PrincipalKind::Worker
+                        && previous.is_none()
+                        && target_execution.is_none()
+                    {
+                        let parent = crate::agent_runtime::turn_worker::turn_worker_store()
+                            .live_worker_parent(&source_turn, &profile, &source);
+                        let active = crate::turn_ticket::get_active_interactive_turn(
+                            &host.state.turn_tickets,
+                            &source,
+                        )
+                        .await
+                        .turn;
+                        target_execution = Some(checked_parent_address(
+                            parent,
+                            active.as_ref().map(|t| t.turn_id.as_str()),
+                            &source_turn,
+                        )?);
+                        // One execution-scoped send, never a retained chat channel.
+                        admission = channels::Admission::Assignment;
+                    }
+                    if target_execution
+                        .as_deref()
+                        .is_none_or(|id| id == source_turn)
+                    {
+                        return Err(invalid_input(
+                            "An agent cannot message its own chat. No message was queued. Continue the work or use turn.finish to return the result.",
+                        ));
+                    }
+                    if previous.as_ref().is_some_and(|m| {
+                        m.target_execution.as_deref() == Some(source_turn.as_str())
+                            && m.source_session == m.target_session
+                    }) {
+                        admission = channels::Admission::Assignment;
+                    }
+                }
                 let message = host
                     .stored(move |store| {
                         let target_session = target

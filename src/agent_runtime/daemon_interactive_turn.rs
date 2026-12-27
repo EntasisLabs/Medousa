@@ -143,7 +143,7 @@ pub struct InteractiveTurnSessionHooks {
 pub struct InteractiveTurnStreamSink {
     turn_id: String,
     session_id: String,
-    pipeline: TurnPipelineHandle,
+    pipeline: Arc<TurnPipelineHandle>,
     delivery: Option<InteractiveTurnDeliveryContext>,
     session_hooks: InteractiveTurnSessionHooks,
     parts: std::sync::Mutex<TurnPartsAccumulator>,
@@ -1453,6 +1453,11 @@ pub async fn run_daemon_interactive_turn(
                     ),
             ),
         );
+        let pipeline = Arc::new(pipeline);
+        if !stream.channel.bind_pipeline(&pipeline) {
+            tracing::error!(turn_id, "interactive stream already has a sequencer");
+            return;
+        }
         if let Err(error) = pipeline
             .emit_v3(TurnStreamEventV3::Status {
                 phase: "accepted".into(),
@@ -3264,7 +3269,8 @@ mod chronological_sink_tests {
                 0,
                 Arc::new(Semaphore::new(TURN_PIPELINE_BYTE_CAPACITY * 2)),
                 output,
-            ),
+            )
+            .into(),
             delivery: None,
             session_hooks: InteractiveTurnSessionHooks::default(),
             parts: std::sync::Mutex::new(TurnPartsAccumulator::default()),

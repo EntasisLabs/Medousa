@@ -784,6 +784,32 @@ impl TurnWorkerStore {
         Ok(true)
     }
 
+    /// A local worker shares its parent's chat but has a distinct execution.
+    /// Derive the return address from admitted custody, never the tool input.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn live_worker_parent(
+        &self,
+        work_id: &str,
+        owner: &str,
+        session: &str,
+    ) -> Option<String> {
+        let records = self.records.lock().expect("turn worker records");
+        let worker = records.get(work_id)?;
+        if worker.archived
+            || worker.stop_request_id.is_some()
+            || worker.status != TurnWorkStatus::Running
+            || worker.disposition == TurnWorkDisposition::Delegated
+            || worker.session_id != session
+            || worker.identity_user_id.as_deref() != Some(owner)
+        {
+            return None;
+        }
+        worker
+            .parent_turn_correlation_id
+            .clone()
+            .filter(|id| !id.trim().is_empty() && id != work_id)
+    }
+
     pub fn get(&self, work_id: &str) -> Option<TurnWorkRecord> {
         self.records
             .lock()
@@ -2082,6 +2108,39 @@ mod tests {
         let current = store.get("work-stale").unwrap();
         assert!(!current.synthesis_delivered);
         assert_eq!(current.updated_at, updated_at);
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn worker_parent_requires_live_local_custody_in_the_exact_chat() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let mut worker = test_record("child", "session", 7, TurnWorkStatus::Running);
+        worker.identity_user_id = Some("owner".into());
+        worker.parent_turn_correlation_id = Some("parent".into());
+        seed(&store, worker.clone());
+        let parent = || store.live_worker_parent("child", "owner", "session");
+        assert_eq!(parent().as_deref(), Some("parent"));
+        assert!(
+            store
+                .live_worker_parent("child", "other", "session")
+                .is_none()
+        );
+        assert!(
+            store
+                .live_worker_parent("child", "owner", "other")
+                .is_none()
+        );
+        worker.disposition = TurnWorkDisposition::Delegated;
+        seed(&store, worker.clone());
+        assert!(parent().is_none());
+        worker.disposition = TurnWorkDisposition::Parallel;
+        worker.stop_request_id = Some("stop".into());
+        seed(&store, worker.clone());
+        assert!(parent().is_none());
+        worker.stop_request_id = None;
+        worker.status = TurnWorkStatus::Completed;
+        seed(&store, worker);
+        assert!(parent().is_none());
     }
 
     #[cfg(feature = "full-daemon")]

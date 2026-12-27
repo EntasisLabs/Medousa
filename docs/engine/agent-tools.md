@@ -471,6 +471,20 @@ work-environment files are currently refused explicitly rather than silently
 opening a same-named host file; this tool currently accepts daemon-local files.
 It is not added to mobile-foreground or remote-delegation authority ceilings.
 
+### Local worker progress
+
+A running local worker can send progress with `cognition_agent_message`
+using `action=send` and its shared session ID as the target. The daemon
+addresses only the active turn that spawned the worker. This creates no
+persistent channel. A sibling or a later turn cannot consume that message.
+If the parent has ended, the worker can continue and return the result with
+`turn.finish`. A rejected self-send queues nothing.
+
+While the parent is streaming, worker results and UI events share its journal
+sequence. A correlated V3 worker result updates the child thread and leaves
+the parent stream open. Legacy clients receive a nonterminal status update.
+The original worker reports remain in history.
+
 ### Workshop execution placement
 
 `workshop.spawn` accepts an optional `execution_target`:
