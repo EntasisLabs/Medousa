@@ -215,6 +215,9 @@ jobs:
           cache-on-failure: true
       - name: Test root filesystem authority
         run: "cargo test -p medousa --lib store_root::tests::"
+      - name: Test SSH transfers on Windows
+        if: runner.os == 'Windows'
+        run: "cargo test -p medousa --lib daemon::ssh::transfer::tests::windows_helper_roundtrip_and_no_clobber"
       - name: Test held-authority journals
         run: "cargo test -p medousa-engine turn_event_log::tests::"
       - name: Test held-authority model payloads

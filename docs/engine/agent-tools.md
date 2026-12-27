@@ -201,6 +201,12 @@ Output is retained up to 64 KiB for each of stdout and stderr; excess is drained
 SSH exit 255, signal loss, timeout, and unfinished work after restart are
 uncertain remote outcomes, never an automatic invitation to repeat side effects.
 
+The runtime can correct a typed SSH rejection in the same turn when validation
+precedes reservation, cancellation, or sending terminal input. A rejected call
+does not authorize repeating earlier operations in the batch. Receipt storage
+failures, transport failures and uncertain writes never become input rejections
+through error text matching.
+
 `ssh.open_terminal` returns an owned execution and PTY session. Observe or send
 raw input with `ssh.terminal_input`, using `after_sequence` to avoid repeated
 output. Interactive input has no per-command completion guarantee. Private-key
@@ -265,11 +271,14 @@ access. Non-off edits and removal require the target's active transfers to settl
 other targets do not block these operations. A transport or persistence error
 requires refreshing the listing before deciding whether to retry.
 
-**Restricted containment and threat model:** new whitelist rules support Linux
-and macOS on either end. Ordinary private home-directory trees are supported:
-every directory from `/` to the final parent must be owned by root or the executing
+**Restricted containment on POSIX systems** applies to Linux and macOS.
+Ordinary private home-directory trees are supported.
+Every directory from `/` to the final parent must be owned by root or the executing
 account and must not be group/world writable. Use absolute, symlink-free paths
-(e.g. `/private/var/...` rather than `/var/...` on macOS). The local store and
+on both endpoints. After matching the supplied path against its grant, a macOS
+workshop maps only the local system prefixes `/tmp` and `/var/folders` to
+`/private/tmp` and `/private/var/folders`. Restricted transfers still reject
+shared writable ancestors. The local store and
 remote helper walk one component at a time with no-follow directory descriptors;
 actual source opens, staging and no-clobber publication use the held parent, not
 an ambient pathname. Dot traversal, directory/leaf symlinks, nonregular sources,
@@ -302,11 +311,21 @@ means publication may have happened; inspect before issuing a new request.
 Cancellation is best-effort. Successful receipts include a Stasis-compatible
 content descriptor; bytes transferred are progress, not proof of publication.
 
-This initial SSH transport uses the existing pinned-host-key and credential
-configuration with a fixed Python 3 helper sent over SSH (no model-authored
-command or path interpolation). It requires POSIX regular files, canonical ASCII
-absolute paths without symlinks, existing directories and a filesystem supporting
-atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
+The SSH transport uses the saved host key and credentials. POSIX server paths
+select a fixed Python 3 helper. A remote drive path such as
+`C:/Users/Alex/archive.zip` selects a fixed Windows PowerShell helper. Its
+launcher verifies the embedded C# helper length and SHA-256 before loading it.
+Request paths travel in a separate data frame. The server needs an existing
+directory on a fixed drive, permission to use `Add-Type`, and support for
+handle-based no-replace rename. Windows uploads use private staging files.
+Downloads hold a single-link source against replacement and writing during
+hashing and streaming. Both directions reject reparse points and path aliases.
+Windows path rules retain case and drive boundaries and accept either slash.
+A POSIX root rule grants no Windows drives. Restricted Windows transfers check
+ancestor ownership and ACLs. Use private destination trees with trusted parents.
+
+All transfers require canonical ASCII absolute paths, regular files, existing
+directories and atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
 64 KiB chunks, and has a 30-minute network timeout. Source snapshots ensure the content checked by the source is the content
 verified at the destination. Destination publication is atomic and private;
 there is no overwrite or resume mode. Temporary files are cleaned on normal

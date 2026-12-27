@@ -616,7 +616,7 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::TransferInput>(
                 MUTATE_ID,
                 "ssh.transfer",
-                "Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
+                "Use absolute paths, for example /tmp/work/file on macOS and C:/Users/name/file on a Windows SSH server. Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferQuery>(
                 MUTATE_ID,
@@ -817,6 +817,20 @@ impl CognitionRuntimeMutateTool {
 }
 
 #[cfg(feature = "full-daemon")]
+pub(crate) fn ssh_mutation_error(error: anyhow::Error) -> stasis::prelude::StasisError {
+    if error.is::<crate::daemon::ssh::SshRejection>() {
+        medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_RUNTIME_MUTATE,
+            format!(
+                "SSH request rejected before dispatch: {error}. Check earlier receipts. Do not repeat other operations."
+            ),
+        )
+    } else {
+        runtime_error(error)
+    }
+}
+
+#[cfg(feature = "full-daemon")]
 fn runtime_error(error: impl std::fmt::Display) -> stasis::prelude::StasisError {
     stasis::prelude::StasisError::PortFailure(error.to_string())
 }
@@ -965,7 +979,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .transfer(&owner, input)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshTransferCancel(input) => {
@@ -974,7 +988,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .transfer_status(&owner, &input.transfer_id, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshRun(input) => {
@@ -983,7 +997,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .run(&owner, input, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshOpenTerminal(input) => {
@@ -992,7 +1006,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .open_terminal(&owner, input, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshTerminalInput(input) => {
@@ -1001,7 +1015,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .terminal_input(&owner, input)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
 
         #[cfg(feature = "full-daemon")]

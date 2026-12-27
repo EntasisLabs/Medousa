@@ -717,7 +717,10 @@ from `transfer_policy_revision` in the target listing, plus the flattened policy
 HTTP 409 means refresh and reconfirm the edit, not an automatic retry.
 `set_ssh_access` is independent terminal access on policy-aware daemons.
 Transfer actions use the shared `TransferInput` and `TransferQuery`
-wire types through the native runtime tool surface. For an uncertain command
+wire types through the native runtime tool surface. Use an absolute POSIX
+`local_path` on the workshop. A `remote_path` such as `C:/Users/Alex/file`
+selects the Windows helper. A path beginning with `/` selects the POSIX helper.
+The same distinction applies to remote whitelist rules. For an uncertain command
 or transfer, the agent queries `ssh.execution` and `ssh.transfer_status` return
 `status: observed`, `remote_outcome_unknown: true` and `remote.status: unknown`.
 Verify remote state before taking further action. See
