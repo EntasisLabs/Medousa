@@ -236,6 +236,21 @@ impl MessageStore {
     /// Never replay the prior model turn or claim another worker execution.
     pub fn enqueue_work_decision(&self, message: Message) -> Result<WorkDecisionQueue> {
         let connection = self.connection()?;
+        // Once the last worker settles, its durable wake owns the first
+        // decision. Quiet recovery can resume if that turn leaves work open.
+        if let Some(turn) = &message.origin_turn
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_messages
+                 WHERE profile_id=?1 AND target_session=?2 AND source_session=target_session
+                   AND status IN ('queued','delivering')
+                   AND json_extract(payload,'$.wake_source')='worker_result'
+                   AND json_extract(payload,'$.origin_turn')=?3)",
+                params![message.profile_id, message.target_session, turn],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(WorkDecisionQueue::Pending);
+        }
         let mut rows = connection.prepare(
             "SELECT payload FROM agent_messages WHERE profile_id=?1 AND source_turn=?2 AND target_session=?3 AND json_extract(payload,'$.wake_source')='work_unit' ORDER BY rowid DESC LIMIT 5",
         )?;
@@ -790,6 +805,39 @@ mod tests {
         reply.in_reply_to = Some(first.id);
         let sent = reopened.enqueue(reply.clone(), &reply_key).unwrap();
         assert_eq!(reopened.enqueue(reply, &reply_key).unwrap().id, sent.id);
+    }
+
+    #[test]
+    fn pending_worker_wake_defers_only_its_own_quiet_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut batch = message("a", "a", "batch");
+        batch.wake_source = Some("worker_result".into());
+        batch.origin_turn = Some("original".into());
+        let saved = store
+            .enqueue_event(batch, "terminal_worker_result")
+            .unwrap();
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        event.origin_turn = Some("original".into());
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Pending
+        );
+        let mut other = event.clone();
+        other.origin_turn = Some("other".into());
+        other.source_turn = "other-unit".into();
+        assert_eq!(
+            store.enqueue_work_decision(other).unwrap(),
+            WorkDecisionQueue::Queued
+        );
+        store
+            .outcome(&saved.id, MessageStatus::Failed, Some("failed".into()))
+            .unwrap();
+        assert_eq!(
+            store.enqueue_work_decision(event).unwrap(),
+            WorkDecisionQueue::Queued
+        );
     }
 
     #[test]

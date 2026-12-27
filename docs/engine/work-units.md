@@ -523,6 +523,21 @@ state, and expiry; it does not silently refresh native content.
 `budget_usage` reports the aggregate's reserved/settled cost, total admitted
 execution count, and outstanding execution count from that same snapshot.
 
+Parallel workshop workers from the same owner, chat and parent turn keep
+individual reports in chat history. The last return queues one combined wake
+with outcome counts and worker IDs. While workers are returning, the coordinator
+defers quiet recovery for that request.
+
+When exactly one active Assistant unit matches the request and all workers
+succeeded, `work.get` also returns `worker_evidence` (a native `job` reference)
+and `graph_revision`. The receipt attests to the recorded reports only. Check
+the combined deliverables and outstanding reviews before citing that reference in
+`set_state.evidence` with `expected_revision` set to the returned graph revision.
+Failed or cancelled batches do not supply completion evidence. Model claims
+cannot set native availability. A rejected evidence input can be corrected
+before commit. A storage or delivery error with an uncertain outcome still
+requires reconciliation.
+
 For example, inspect accepted work through the existing query tool:
 
 ```json

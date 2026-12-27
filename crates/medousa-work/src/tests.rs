@@ -1803,6 +1803,54 @@ fn work_dag_rejects_cycles_and_parent_cancellation_keeps_shared_child_active() {
 }
 
 #[test]
+fn evidence_rejections_are_correctable_only_before_commit() {
+    let dir = tempdir();
+    let store = WorkGraphStore::open(dir.path()).unwrap();
+    let job = resource(ResourceKind::Job, "worker-result");
+    apply(&store, 0, accept("goal", WorkScope::default()));
+    let decide = |revision, evidence| {
+        store.apply(
+            &domain("user:a"),
+            command(
+                "decide",
+                revision,
+                WorkGraphMutation::SetState {
+                    work_unit_id: "goal".into(),
+                    state: WorkUnitState::Satisfied,
+                    reason: "Checked combined results".into(),
+                    evidence,
+                },
+            ),
+            provenance(),
+        )
+    };
+    assert!(decide(1, vec![]).unwrap_err().rejected_before_write());
+    assert!(
+        decide(1, vec![job.clone()])
+            .unwrap_err()
+            .rejected_before_write()
+    );
+    apply(
+        &store,
+        1,
+        record(job.clone(), "receipt", ResourceResolution::Unresolved),
+    );
+    assert!(
+        decide(2, vec![job.clone()])
+            .unwrap_err()
+            .rejected_before_write()
+    );
+    apply(
+        &store,
+        2,
+        record(job.clone(), "receipt", ResourceResolution::Available),
+    );
+    assert_eq!(decide(3, vec![job.clone()]).unwrap().revision, 4);
+    assert!(decide(3, vec![job]).unwrap().replayed);
+    assert!(!decide(3, vec![]).unwrap_err().rejected_before_write());
+}
+
+#[test]
 fn satisfaction_requires_resolved_evidence_and_children_and_maintenance_stays_open() {
     let dir = tempdir();
     let store = WorkGraphStore::open(dir.path()).unwrap();

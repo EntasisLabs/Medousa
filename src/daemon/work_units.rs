@@ -164,9 +164,9 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
     } = mutation
     {
         if *resolution != ResourceResolution::Unresolved || native_revision.is_some() {
-            bail!(
-                "model resource claims must remain unresolved; native adapters own resolution and revisions"
-            );
+            return Err(medousa_store::PersistenceError::precondition_failed(
+                "model resource claims must remain unresolved; native adapters own resolution and revisions. Use the available reference from work.get or a native adapter",
+            ).into());
         }
         if reference.kind == ResourceKind::Session {
             let id = medousa_types::SessionId::parse(&reference.id)?;
@@ -343,7 +343,12 @@ impl WorkUnitHost {
         self.with_store(move |store| {
             let (unit, readiness_current, budget_usage) =
                 store.inspect_work_unit(&domain, &work_unit_id)?;
-            let mut value = serde_json::to_value(unit)?;
+            let mut value = serde_json::to_value(&unit)?;
+            if let Some((reference, revision)) = assistant::worker_evidence(store, &domain, &unit)?
+            {
+                value["graph_revision"] = revision.into();
+                value["worker_evidence"] = serde_json::to_value(reference)?;
+            }
             value["readiness_current"] = readiness_current.into();
             value["budget_usage"] = serde_json::to_value(budget_usage)?;
             bounded_response(value)
@@ -467,10 +472,21 @@ impl WorkUnitHost {
                         if let WorkGraphMutation::SetState {
                             work_unit_id,
                             state,
+                            evidence,
                             ..
                         } = mutation
                         {
                             let unit = store.work_unit(&domain, work_unit_id)?;
+                            for reference in evidence {
+                                if reference.kind == ResourceKind::Job
+                                    && reference.id.starts_with("worker-results:")
+                                    && reference != &assistant::worker_reference(&domain, &unit)?
+                                {
+                                    return Err(medousa_store::PersistenceError::precondition_failed(
+                                        "Use only worker_evidence from work.get for this work unit",
+                                    ).into());
+                                }
+                            }
                             assistant::validate_owner_state(
                                 &unit,
                                 session.as_deref(),
@@ -780,7 +796,12 @@ mod tests {
         if let WorkGraphMutation::RecordResource { resolution, .. } = &mut mutation {
             *resolution = ResourceResolution::Available;
         }
-        assert!(validate_model_mutation(&domain, &mutation).is_err());
+        assert!(
+            validate_model_mutation(&domain, &mutation)
+                .unwrap_err()
+                .downcast_ref::<medousa_store::PersistenceError>()
+                .is_some_and(|e| e.rejected_before_write())
+        );
         if let WorkGraphMutation::RecordResource {
             resolution,
             native_revision,

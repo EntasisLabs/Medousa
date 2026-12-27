@@ -4,7 +4,109 @@ use medousa_acp_client::coordination::store::CoordinationStore;
 use medousa_types::work_handoff::{PeerHandoffRecord, PeerHandoffReview, PeerHandoffState};
 use sha2::{Digest, Sha256};
 
+const WORKER_ADAPTER: &str = "adapter:workshop-workers";
+
+pub(super) fn worker_reference(domain: &UserDomainRef, unit: &WorkUnit) -> Result<ResourceRef> {
+    let key = serde_json::to_vec(&(domain, &unit.origin, &unit.owner_turn, &unit.work_unit_id))?;
+    Ok(ResourceRef {
+        authority_id: domain.authority_id.clone(),
+        kind: ResourceKind::Job,
+        id: format!("worker-results:{:x}", Sha256::digest(key)),
+    })
+}
+
+pub(super) fn worker_evidence(
+    store: &WorkGraphStore,
+    domain: &UserDomainRef,
+    unit: &WorkUnit,
+) -> Result<Option<(ResourceRef, u64)>> {
+    if unit.owner_turn.is_none() {
+        return Ok(None);
+    }
+    let reference = worker_reference(domain, unit)?;
+    let page = store.query(
+        domain,
+        WorkGraphQuery {
+            anchor: Some(reference.clone()),
+            ..Default::default()
+        },
+    )?;
+    Ok(
+        matches!(page.items.first(), Some(WorkGraphItem::Resource(r))
+        if r.reference == reference && r.provenance.actor_id == WORKER_ADAPTER
+            && r.provenance.source == RecordSource::SystemEvent
+            && r.resolution == ResourceResolution::Available)
+        .then_some((reference, page.revision)),
+    )
+}
+
+fn publish_worker_results(
+    store: &WorkGraphStore,
+    domain: &UserDomainRef,
+    origin: &medousa_types::SessionRef,
+    turn: &str,
+    revision: &str,
+    count: usize,
+    succeeded: bool,
+) -> Result<()> {
+    // A request can own multiple goals. Deliver the results in that case
+    // without guessing which goal the workers were meant to support.
+    let mut matches = store
+        .active_assistant_units(domain, &origin.session_id, usize::MAX)?
+        .into_iter()
+        .filter(|unit| {
+            unit.origin.as_ref() == Some(origin) && unit.owner_turn.as_deref() == Some(turn)
+        });
+    let (Some(unit), None) = (matches.next(), matches.next()) else {
+        return Ok(());
+    };
+    native_graph::publish(
+        store,
+        domain,
+        worker_reference(domain, &unit)?,
+        serde_json::json!({"work_unit_id":unit.work_unit_id, "reports":count, "receipt":revision})
+            .to_string(),
+        revision.to_owned(),
+        if succeeded {
+            ResourceResolution::Available
+        } else {
+            ResourceResolution::Unavailable
+        },
+        WORKER_ADAPTER,
+    )?;
+    Ok(())
+}
+
 impl WorkUnitHost {
+    /// Only the native terminal intake may attest to the committed reports.
+    /// This records execution evidence, never acceptance of the deliverables.
+    pub(crate) async fn register_worker_results(
+        &self,
+        owner: &str,
+        session: &str,
+        turn: &str,
+        revision: &str,
+        count: usize,
+        succeeded: bool,
+    ) -> Result<()> {
+        let domain = UserDomainRef {
+            authority_id: crate::workshop_authority::current()
+                .map_err(anyhow::Error::msg)?
+                .clone(),
+            user_id: owner.into(),
+        };
+        let origin = medousa_types::SessionRef {
+            authority_id: domain.authority_id.clone(),
+            session_id: medousa_types::SessionId::parse(session)?,
+        };
+        let turn = turn.to_owned();
+        let revision = revision.to_owned();
+        self.with_store(move |store| {
+            publish_worker_results(store, &domain, &origin, &turn, &revision, count, succeeded)
+        })
+        .await
+    }
+
     pub(crate) async fn assistant_turn_context(
         &self,
         turn: &TurnExecutionContext,
@@ -313,6 +415,18 @@ impl WorkUnitHost {
                 return Ok(None);
             }
         }
+        // A pending worker owns its return. Don't spend the owner's quiet
+        // recovery attempts while a local wave is still settling.
+        if crate::agent_runtime::turn_worker::turn_worker_store()
+            .parallel_cohort(origin.session_id.as_str(), 0, Some(turn))
+            .iter()
+            .any(|worker| {
+                worker.identity_user_id.as_deref() == Some(&domain.user_id)
+                    && !worker.synthesis_delivered
+            })
+        {
+            return Ok(None);
+        }
         let mut assignments = Vec::new();
         let mut review_due = false;
         let mut running = false;
@@ -365,6 +479,7 @@ impl WorkUnitHost {
         assignments.sort_by_key(|a| matches!(a["state"].as_str(), Some("accepted" | "working")));
         let snapshot = serde_json::json!({"work_unit_id":id, "intent":unit.intent, "completion_condition":unit.completion_condition,
             "state":unit.state, "reason":unit.state_reason, "blocker_audit":unit.blocker_audit, "revision":unit.revision,
+            "worker_evidence":worker_evidence(&self.store, domain, &unit)?.map(|(reference, _)| reference),
             "evidence":unit.state_evidence.iter().take(12).collect::<Vec<_>>(),
             "total_assignments":assignments.len(), "assignment_digest":states_digest,
             "assignments":[]});
@@ -748,6 +863,29 @@ mod loop_tests {
 
     /// Delegate -> 2 Coders -> integrate -> failing test -> repair -> satisfied,
     /// driven only by what the daemon decides to wake the Assistant with.
+    #[test]
+    fn worker_receipt_requires_the_owning_turn_and_success_and_replays_exactly() {
+        let o = outcome();
+        let store = &o.host.store;
+        let unit = store.work_unit(&o.domain, UNIT).unwrap();
+        let publish = |turn, revision, success| {
+            publish_worker_results(store, &o.domain, &o.origin, turn, revision, 24, success)
+                .unwrap()
+        };
+        let evidence = || worker_evidence(store, &o.domain, &unit).unwrap();
+        publish("unrelated", "worker-batch:other", true);
+        assert!(evidence().is_none());
+        publish("human", "worker-batch:mixed", false);
+        assert!(evidence().is_none());
+        publish("human", "worker-batch:complete", true);
+        let (reference, revision) = evidence().unwrap();
+        assert_eq!(reference.kind, ResourceKind::Job);
+        publish("human", "worker-batch:complete", true);
+        assert_eq!(evidence(), Some((reference.clone(), revision)));
+        assert_eq!(store.work_unit(&o.domain, UNIT).unwrap().state, unit.state);
+        assert_eq!(o.wake().unwrap()["worker_evidence"], serde_json::json!(reference));
+    }
+
     #[test]
     fn delegated_outcome_runs_to_satisfied_without_the_user() {
         let o = outcome();

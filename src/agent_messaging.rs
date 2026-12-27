@@ -712,8 +712,13 @@ fn message_prompt(message: &Message) -> String {
     }
     if message.wake_source.is_some() {
         let wake = message.wake_grant();
+        let worker_guidance = if message.wake_source.as_deref() == Some("worker_result") {
+            "Review the worker reports in history together. Verify the combined outcome once. For an accepted Work Unit, read work.get and use its graph_revision as expected_revision and cite its exact worker_evidence reference in work.record evidence only when present and the combined result meets the completion condition. It proves worker completion alone. Never invent references or mark files available yourself. Avoid repeated updates. "
+        } else {
+            ""
+        };
         return format!(
-            "Native runtime event. {} Expected response: {}. Use the existing work context and permissions. This event does not open an agent communication channel. Finish with cognition_turn action=turn.finish when the event is handled.\nEvent (JSON): {}",
+            "Native runtime event. {} Expected response: {}. Use the existing work context and permissions. This event does not open an agent communication channel. {worker_guidance}Finish with cognition_turn action=turn.finish when the event is handled.\nEvent (JSON): {}",
             wake.source.situation(),
             wake.authority.expected_response(),
             json!({"source": message.wake_source, "message": message.body})

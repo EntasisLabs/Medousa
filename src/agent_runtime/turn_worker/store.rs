@@ -876,6 +876,32 @@ impl TurnWorkerStore {
         records
     }
 
+    /// Called under the terminal delivery mutex, after this worker's transcript
+    /// and wait have settled. The final unacknowledged worker owns the wake.
+    #[cfg(feature = "full-daemon")]
+    pub(super) fn ready_worker_batch(
+        &self,
+        record: &TurnWorkRecord,
+    ) -> Option<Vec<TurnWorkRecord>> {
+        let mut cohort = self.parallel_cohort(
+            &record.session_id,
+            record.parent_stream_turn_id,
+            record.parent_turn_correlation_id.as_deref(),
+        );
+        cohort.retain(|r| r.identity_user_id == record.identity_user_id);
+        if !cohort
+            .iter()
+            .any(|r| r.work_id == record.work_id && !r.synthesis_delivered)
+            || cohort.iter().any(|r| {
+                matches!(r.status, TurnWorkStatus::Pending | TurnWorkStatus::Running)
+                    || (r.work_id != record.work_id && !r.synthesis_delivered)
+            })
+        {
+            return None;
+        }
+        Some(cohort)
+    }
+
     /// Claim only a terminal, undelivered cohort. Success must be acknowledged
     /// after host intake; claiming alone never changes durable delivery state.
     pub fn try_claim_parallel_cohort_intake(
@@ -2056,6 +2082,75 @@ mod tests {
         let current = store.get("work-stale").unwrap();
         assert!(!current.synthesis_delivered);
         assert_eq!(current.updated_at, updated_at);
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn wave_wakes_once_after_all_individual_returns_even_across_streams() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let wave = |i: u64| {
+            let mut r = test_record(
+                &format!("work-{i}"),
+                "session",
+                i,
+                TurnWorkStatus::Completed,
+            );
+            r.parent_turn_correlation_id = Some("request".into());
+            r.identity_user_id = Some("owner".into());
+            r
+        };
+        for i in 0..24 {
+            seed(&store, wave(i));
+        }
+        let mut foreign = wave(24);
+        foreign.identity_user_id = Some("other".into());
+        seed(&store, foreign);
+        let mut concurrent = wave(25);
+        concurrent.parent_turn_correlation_id = Some("other".into());
+        seed(&store, concurrent);
+        for i in 0..24 {
+            let mut r = wave(i);
+            let ready = store.ready_worker_batch(&r);
+            if i == 23 {
+                let batch = ready.unwrap();
+                assert_eq!(batch.len(), 24);
+                // Recovery before inbox acknowledgement sees the same ordered batch.
+                let recovered = TurnWorkerStore::empty_for_tests();
+                for worker in batch.iter().rev() {
+                    let bytes = serde_json::to_vec(worker).unwrap();
+                    seed(&recovered, serde_json::from_slice(&bytes).unwrap());
+                }
+                let retry = recovered.ready_worker_batch(&r).unwrap();
+                assert_eq!(
+                    serde_json::to_vec(&retry).unwrap(),
+                    serde_json::to_vec(&batch).unwrap()
+                );
+            } else {
+                assert!(ready.is_none());
+            }
+            r.synthesis_delivered = true;
+            seed(&store, r);
+        }
+        assert!(store.ready_worker_batch(&wave(23)).is_none());
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn mixed_wave_waits_for_running_sibling_and_preserves_failures() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let mut failed = test_record("failed", "session", 7, TurnWorkStatus::Failed);
+        let mut last = test_record("last", "session", 7, TurnWorkStatus::Running);
+        seed(&store, failed.clone());
+        seed(&store, last.clone());
+        assert!(store.ready_worker_batch(&failed).is_none());
+        failed.synthesis_delivered = true;
+        seed(&store, failed);
+        last.status = TurnWorkStatus::Cancelled;
+        seed(&store, last.clone());
+        let batch = store.ready_worker_batch(&last).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().any(|r| r.status == TurnWorkStatus::Failed));
+        assert!(batch.iter().any(|r| r.status == TurnWorkStatus::Cancelled));
     }
 
     #[test]

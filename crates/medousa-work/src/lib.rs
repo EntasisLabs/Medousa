@@ -1149,8 +1149,13 @@ impl Snapshot {
                 if evidence.len() > MAX_SCOPE_MEMBERS {
                     return Err(invalid("too many state evidence references"));
                 }
+                // These checks run against the in-memory snapshot after replay
+                // detection, before any command is committed. Keep storage and
+                // commit errors outside this input-rejection boundary.
                 for reference in &evidence {
-                    self.require_resource(reference, true)?;
+                    self.require_resource(reference, true).map_err(|error| {
+                        PersistenceError::precondition_failed(error.to_string())
+                    })?;
                 }
                 let current = self
                     .work_units
@@ -1172,7 +1177,9 @@ impl Snapshot {
                         ));
                     }
                     if evidence.is_empty() {
-                        return Err(invalid("satisfaction requires evidence"));
+                        return Err(PersistenceError::precondition_failed(
+                            "satisfaction requires evidence. Cite an available ResourceRef from work.get or a native adapter",
+                        ));
                     }
                     for id in current
                         .scope
@@ -1190,8 +1197,8 @@ impl Snapshot {
                         if self.resources[&reference_key(reference)?].resolution
                             != ResourceResolution::Available
                         {
-                            return Err(invalid(
-                                "satisfaction evidence must be resolved by a native adapter",
+                            return Err(PersistenceError::precondition_failed(
+                                "satisfaction evidence must be resolved by a native adapter. Check work.get for worker evidence",
                             ));
                         }
                         if reference.kind == ResourceKind::WorkUnit
