@@ -105,7 +105,9 @@ overwritten. Create the destination directory first.
 - On a Windows SSH server, use a drive path such as
   `C:/Users/Alex/project/archive.zip`. The server needs Windows PowerShell
   with permission to load the transfer helper. Use a Windows path even if you
-  run your build inside WSL.
+  run your build inside WSL. If the transfer stalls for 60 seconds, the Windows
+  helper exits and discards the unfinished upload. Check the destination before
+  retrying if the final confirmation never arrives.
 - On a Mac running the workshop, Medousa recognizes the system aliases
   `/tmp` and `/var/folders` for local files. Links within those folders are
   still blocked. With a path whitelist, use a private home directory because

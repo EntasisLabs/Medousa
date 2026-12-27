@@ -317,7 +317,11 @@ select a fixed Python 3 helper. A remote drive path such as
 launcher verifies the embedded C# helper length and SHA-256 before loading it.
 Request paths travel in a separate data frame. The server needs an existing
 directory on a fixed drive, permission to use `Add-Type`, and support for
-handle-based no-replace rename. Windows uploads use private staging files.
+handle-based no-replace rename. The launcher reads the entire frame from one
+redirected pipe handle. A 60-second inactivity watchdog covers the helper
+bootstrap, payload and final EOF check. On expiry it exits without a receipt.
+Windows uploads mark the private staging file for deletion on handle close
+until verification succeeds and the helper is ready to rename it.
 Downloads hold a single-link source against replacement and writing during
 hashing and streaming. Both directions reject reparse points and path aliases.
 Windows path rules retain case and drive boundaries and accept either slash.

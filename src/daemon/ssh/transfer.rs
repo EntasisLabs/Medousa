@@ -585,10 +585,15 @@ impl SshHost {
 const WINDOWS_HELPER: &[u8] = include_bytes!("transfer_windows.cs");
 
 fn windows_command() -> String {
+    windows_command_with_idle(60_000)
+}
+
+fn windows_command_with_idle(idle_ms: u32) -> String {
     use base64::Engine;
     // Keep the SSH command below cmd.exe's length limit. Pin the exact
     // helper length and digest before loading any code from the stream.
     let script = include_str!("transfer_windows.ps1")
+        .replace("__IDLE_MS__", &idle_ms.to_string())
         .replace("__LENGTH__", &WINDOWS_HELPER.len().to_string())
         .replace(
             "__SHA256__",
@@ -787,7 +792,7 @@ mod tests {
             drop(input);
             child.wait_with_output().unwrap()
         };
-        let data: Vec<u8> = (0..200_000).map(|x| x as u8).collect();
+        let data: Vec<u8> = (0..(5 * 1024 * 1024 + 17)).map(|x| x as u8).collect();
         let first = exchange(true, &data);
         assert!(first.status.success());
         assert_eq!(first.stdout, b"OK\n");
@@ -802,6 +807,48 @@ mod tests {
         expected.extend(&data);
         assert_eq!(download.stdout, expected);
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stalled_upload_exits_without_leaving_a_stage() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().canonicalize().unwrap();
+        let path = absolute.to_str().unwrap();
+        let file = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)).join("stalled.bin");
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(windows_command_with_idle(5_000).split_whitespace().skip(1))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Hold the pipe open after a partial frame, like a stalled SSH session.
+        let mut input = child.stdin.take().unwrap();
+        let header = serde_json::json!({
+            "direction": "upload", "path":file, "size_bytes":100_000,
+            "sha256":"0".repeat(64), "restricted":false
+        });
+        input.write_all(WINDOWS_HELPER).unwrap();
+        writeln!(input, "{header}").unwrap();
+        input.write_all(&[1; 8192]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut staged = false;
+        while child.try_wait().unwrap().is_none() {
+            staged |= std::fs::read_dir(temp.path()).unwrap().next().is_some();
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stalled helper did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let result = child.wait_with_output().unwrap();
+        assert!(staged);
+        assert_eq!(result.status.code(), Some(124));
+        assert!(result.stdout.is_empty());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -821,5 +868,7 @@ mod tests {
         .unwrap();
         assert!(script.contains(&format!("{:x}", Sha256::digest(WINDOWS_HELPER))));
         assert!(script.contains(&WINDOWS_HELPER.len().to_string()));
+        assert!(script.contains("const int IdleMs = 60000;"));
+        assert!(!script.contains("OpenStandardInput"));
     }
 }

@@ -111,13 +111,16 @@ public static class MedousaTransfer {
         } finally { Marshal.FreeHGlobal(p); }
     }
 
-    static void Upload(Stream source, string parent, string path, long size, string hash) {
+    static void Upload(Stream source, string parent, string path, long size, string hash, Action progress) {
         Require(size >= 0 && size <= Limit);
         var name = Path.Combine(parent, ".medousa-transfer-" + Guid.NewGuid().ToString("N"));
         using (var h = Stage(name))
         using (var output = new FileStream(h, FileAccess.Write))
         using (var sha = SHA256.Create()) {
             try {
+                // FileDispositionInfo on the exclusive handle makes Windows
+                // discard the stage even if the watchdog exits during a read.
+                Require(SetFileInformationByHandle(h, 4, BitConverter.GetBytes(1), 4));
                 byte[] chunk = new byte[65536];
                 while (size > 0) {
                     int n = source.Read(chunk, 0, (int)Math.Min(chunk.Length, size));
@@ -125,6 +128,7 @@ public static class MedousaTransfer {
                     sha.TransformBlock(chunk, 0, n, chunk, 0);
                     output.Write(chunk, 0, n);
                     size -= n;
+                    progress();
                 }
                 Require(source.ReadByte() == -1);
                 sha.TransformFinalBlock(chunk, 0, 0);
@@ -137,6 +141,8 @@ public static class MedousaTransfer {
                 byte[] info = new byte[offset + 4 + target.Length + 2];
                 BitConverter.GetBytes(target.Length).CopyTo(info, offset);
                 target.CopyTo(info, offset + 4);
+                progress();
+                Require(SetFileInformationByHandle(h, 4, BitConverter.GetBytes(0), 4));
                 Require(SetFileInformationByHandle(h, 3, info, (uint)info.Length));
                 Published = true;
             } finally {
@@ -149,7 +155,8 @@ public static class MedousaTransfer {
         return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
     }
 
-    public static void Run(Stream src, Stream dst, string path, string direction, long size, string hash, bool restricted) {
+    public static void Run(Stream src, Stream dst, string path, string direction, long size, string hash, bool restricted, Action progress) {
+        progress();
         path = path.Replace('/', '\\');
         Require(path.Length > 3 && path[1] == ':' && path[2] == '\\' && Char.IsLetter(path[0]));
         Require(new DriveInfo(path.Substring(0, 3)).DriveType == DriveType.Fixed);
@@ -167,7 +174,7 @@ public static class MedousaTransfer {
             }
             byte[] ok = new byte[] {79, 75, 10};
             if (direction == "upload") {
-                Upload(src, Path.GetDirectoryName(path), path, size, hash);
+                Upload(src, Path.GetDirectoryName(path), path, size, hash, progress);
                 dst.Write(ok, 0, 3);
             } else {
                 Require(direction == "download");
@@ -175,7 +182,14 @@ public static class MedousaTransfer {
                 using (var file = new FileStream(h, FileAccess.Read))
                 using (var sha = SHA256.Create()) {
                     Require(file.Length <= Limit);
-                    string digest = Hex(sha.ComputeHash(file));
+                    byte[] chunk = new byte[65536];
+                    int n;
+                    while ((n = file.Read(chunk, 0, chunk.Length)) > 0) {
+                        sha.TransformBlock(chunk, 0, n, chunk, 0);
+                        progress();
+                    }
+                    sha.TransformFinalBlock(chunk, 0, 0);
+                    string digest = Hex(sha.Hash);
                     Require(size == -1 || (file.Length == size && hash == digest));
                     file.Position = 0;
                     dst.Write(ok, 0, 3);
@@ -183,7 +197,10 @@ public static class MedousaTransfer {
                     if (BitConverter.IsLittleEndian) Array.Reverse(length);
                     dst.Write(length, 0, 8);
                     dst.Write(Encoding.ASCII.GetBytes(digest), 0, 64);
-                    file.CopyTo(dst, 65536);
+                    while ((n = file.Read(chunk, 0, chunk.Length)) > 0) {
+                        dst.Write(chunk, 0, n);
+                        progress();
+                    }
                 }
             }
             dst.Flush();
