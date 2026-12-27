@@ -2062,6 +2062,7 @@ class PeerHandoffReview(MedousaModel):
 
 
 class PeerHandoffState(Enum):
+    not_started = 'not_started'
     awaiting_acceptance = 'awaiting_acceptance'
     working = 'working'
     awaiting_sender_review = 'awaiting_sender_review'

@@ -113,6 +113,8 @@ pub struct PeerHandoffRecord {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PeerHandoffState {
+    // The host confirmed rejection before the worker started. No report is due.
+    NotStarted,
     AwaitingAcceptance,
     Working,
     AwaitingSenderReview,

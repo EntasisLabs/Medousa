@@ -210,7 +210,10 @@ pub(super) fn validate_owner_state(
             let view = native
                 .handoff_view(&assignment.channel, &assignment.assignment_id)?
                 .ok_or_else(|| anyhow::anyhow!("assignment unavailable"))?;
-            if view.state != PeerHandoffState::Accepted {
+            if !matches!(
+                view.state,
+                PeerHandoffState::Accepted | PeerHandoffState::NotStarted
+            ) {
                 let next = match view.state {
                     PeerHandoffState::ChangesRequested => {
                         "Check the original request against the correction and combined evidence. If fully resolved, use cognition_peer_review with accept on this ORIGINAL receipt and cite the correction in reason. Accepting another assignment does not clear this review. Otherwise keep it open."

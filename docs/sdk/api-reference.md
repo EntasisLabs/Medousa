@@ -630,6 +630,12 @@ the snapshot returned by `changes/git`. See [Forge](../engine/forge.md#explicit-
 for request fields, stale-snapshot behavior, and partial-success handling.
 ## Native coordination approval preview
 
+A direct external handoff can report `not_started` when the host confirms
+the provider was never called after the claim. Its assignment is terminal
+(`failed`) with no worker receipt. An unbound claim alone remains unresolved.
+Repeated acceptance of the same receipt by the same sender returns the original
+review. See [handoff recovery](../engine/coordination.md).
+
 The coordination wire runtime enum now includes `medousa` for native Medousa
 Coder alongside `codex`, `cursor`, and `hermes`. `PeerProposalIntent.runtime`
 is optional on local intake: omission uses the connected workshop's saved

@@ -96,6 +96,27 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn only_proven_rejections_allow_handoff_correction() {
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        let message = "No worker started";
+        let result = checked_tool_call("cognition_peer_handoff", async {
+            Err(handoff_error(
+                crate::daemon::coordination::LaunchRejected(message.into()).into(),
+            ))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, CheckedToolOutput::Rejected(_)));
+        assert!(
+            checked_tool_call("cognition_peer_handoff", async {
+                Err(handoff_error(anyhow::anyhow!(message)))
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn discovery_requires_an_admitted_owner_turn() {
         assert!(
             PeerDiscoverTool
@@ -126,11 +147,19 @@ mod tests {
 
 const PEER_HANDOFF_ID: ToolId = ToolId::new("cognition_peer_handoff");
 const PEER_REVIEW_ID: ToolId = ToolId::new("cognition_peer_review");
+fn handoff_error(err: anyhow::Error) -> StasisError {
+    if err.is::<crate::daemon::coordination::LaunchRejected>() {
+        medousa_runtime::tool_loop::reject_tool_input("cognition_peer_handoff", err.to_string())
+    } else {
+        error(err)
+    }
+}
+
 struct PeerHandoffTool;
 struct PeerReviewTool;
 #[medousa_tool(id = PEER_HANDOFF_ID)]
 impl PeerHandoffTool {
-    /// Delegate user-requested work in an owned Forge project. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.
+    /// Delegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.
     async fn invoke_typed(
         &self,
         input: medousa_types::work_handoff::PeerHandoffIntent,
@@ -140,12 +169,12 @@ impl PeerHandoffTool {
             .ok_or_else(|| error("peer coordination unavailable"))?
             .handoff_for_turn(&turn, input)
             .await
-            .map_err(error)
+            .map_err(handoff_error)
     }
 }
 #[medousa_tool(id = PEER_REVIEW_ID)]
 impl PeerReviewTool {
-    /// Record the sender's acceptance or requested changes for an exact completed handoff. Only the originating sender may decide; executor completion is not sender acceptance. This does not launch another agent or mark a whole project satisfied.
+    /// Record the sender's acceptance or requested changes for an exact completed handoff. Check assignment.get first and skip already reviewed results. Only the originating sender may decide; executor completion is not sender acceptance. This does not launch another agent or mark a whole project satisfied.
     async fn invoke_typed(
         &self,
         input: medousa_types::work_handoff::PeerHandoffReviewInput,

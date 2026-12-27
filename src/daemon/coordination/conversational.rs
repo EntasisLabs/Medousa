@@ -250,7 +250,7 @@ impl LocalPeerDispatcher {
             session_id,
             intent,
             chrono::Duration::hours(1),
-            false,
+            None,
         )
         .await
     }
@@ -261,7 +261,7 @@ impl LocalPeerDispatcher {
         session_id: SessionId,
         intent: PeerProposalIntent,
         ttl: chrono::Duration,
-        handoff: bool,
+        admission: Option<medousa_types::work_handoff::PeerHandoffAdmission>,
     ) -> Result<PeerAssignmentProposal> {
         let owner = actor(principal)?;
         if intent.request_key.trim().is_empty()
@@ -313,7 +313,7 @@ impl LocalPeerDispatcher {
             channel_id: format!("peer_chat_{}", identity(&owner, &session, "channel")),
         };
         // New sender contracts cannot reinterpret legacy proposal/grant identities.
-        let id = intent_identity(&owner, &session, &intent.request_key, handoff);
+        let id = intent_identity(&owner, &session, &intent.request_key, admission.is_some());
         let assignment_id = format!("peer_assignment_{id}");
         let store = self.store.clone();
         let channel_copy = channel.clone();
@@ -325,7 +325,7 @@ impl LocalPeerDispatcher {
         let after = intent.after_entry_seq;
         let through = intent.through_entry_seq;
         let explicit_work = intent.forge_work_id.clone();
-        let (work_id, source, previous) = self
+        let (work_id, work_state, source, previous) = self
             .state
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
@@ -396,7 +396,7 @@ impl LocalPeerDispatcher {
                         attached_sessions: vec![session_copy],
                     })?;
                     let previous = store.proposal_for_assignment(&channel_copy, &saved_id)?;
-                    Ok((work, source, previous))
+                    Ok((work, governed.state, source, previous))
                 })())
             })
             .await??;
@@ -422,6 +422,14 @@ impl LocalPeerDispatcher {
                 self.coding_preferences().await?.select(&peers).ok_or_else(|| anyhow::anyhow!("none of the preferred coding runtimes are available; update coding runtime preferences or request an explicit runtime"))?
             }
         };
+        // Inspect only new direct launches. Replays still need access to their
+        // original receipt even after Forge has closed the work.
+        if previous.is_none()
+            && admission.is_some_and(|a| a.dispatches_immediately())
+            && intent.existing_agent_session_id.is_none()
+        {
+            super::handoff::require_launchable_work(selected_runtime, work_state)?;
+        }
         if let Some(agent_session_id) = intent.existing_agent_session_id.as_deref()
             && selected_runtime != ExternalPeerRuntime::Medousa
         {

@@ -1010,7 +1010,7 @@ export interface PeerHandoffReview {
   verdict: PeerHandoffVerdict;
 }
 
-export type PeerHandoffState = "awaiting_acceptance" | "working" | "awaiting_sender_review" | "accepted" | "changes_requested" | "failed";
+export type PeerHandoffState = "not_started" | "awaiting_acceptance" | "working" | "awaiting_sender_review" | "accepted" | "changes_requested" | "failed";
 
 export interface PeerHandoffView {
   binding?: ExternalPeerAssignmentBinding | null;

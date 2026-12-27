@@ -11,6 +11,14 @@ function work(): PeerProposalReviewRecord {
 }
 
 describe('sender-controlled handoff presentation', () => {
+  it('closes rejected launches without prompting for review or approval', () => {
+    const row = work();
+    row.handoff!.state = 'not_started';
+    expect(peerHandoffPresentation(row, Date.now())).toMatchObject({
+      status: 'Agent did not start', needsApproval: false, nextActor: null, attention: false,
+    });
+  });
+
   it('does not equate a worker result with review when completion policy skips review', () => {
     const row = work();
     row.handoff!.policy = { completion: 'worker_result', responsibility: 'retain' };

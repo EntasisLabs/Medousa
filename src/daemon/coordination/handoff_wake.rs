@@ -23,6 +23,36 @@ impl LocalPeerDispatcher {
         .await?)
     }
 
+    pub(super) async fn settle_rejected_launch(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+    ) -> Result<()> {
+        let wait = self.handoff_wait(request).await?;
+        wait.settle(
+            AgentEnvelopeKind::Failed,
+            &format!("peer-not-started:{}", request.assignment_id),
+            serde_json::json!({"text": "Worker did not start", "outcome": "failed"}),
+        )
+        .await?;
+        let saved = request.clone();
+        self.stored(move |store| store.acknowledge_launch_wait(&saved))
+            .await
+    }
+
+    pub(super) async fn recover_launch_waits(&self) -> Result<()> {
+        let authority = crate::workshop_authority::current()
+            .map_err(anyhow::Error::msg)?
+            .clone();
+        let pending = self
+            .stored(move |store| store.pending_launch_waits(&authority))
+            .await?;
+        for request in pending {
+            self.settle_rejected_launch(&request).await?;
+            tracing::info!(assignment = %request.assignment_id, "settled rejected launch wait");
+        }
+        Ok(())
+    }
+
     pub(super) async fn commit_session_result(
         &self,
         request: &ExternalPeerAssignmentRequest,

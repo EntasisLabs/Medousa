@@ -180,6 +180,122 @@ impl CoordinationStore {
         Ok(())
     }
 
+    pub(super) fn launch_rejected(&self, request: &ExternalPeerAssignmentRequest) -> Result<bool> {
+        let path = object_path(
+            &scope(&request.channel.authority_id),
+            "assistant-terminal",
+            &request.assignment_id,
+        )?;
+        match self.read::<AssistantAssignmentEvent>(&path) {
+            Ok(event) => Ok(event.event_id
+                == format!("peer-not-started:{}", request.assignment_id)
+                && event.assignment_id == request.assignment_id
+                && event.status == AssistantAssignmentStatus::Failed
+                && event.correlation_id == request.idempotency_key),
+            Err(error) if is_missing(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only the launching adapter with proof of pre-provider failure (or an
+    /// offline operator with equivalent evidence) may close a claim this way.
+    /// Absence of a binding alone never establishes that the launch failed.
+    pub fn record_rejected_launch(&self, request: &ExternalPeerAssignmentRequest) -> Result<()> {
+        let channel = &request.channel;
+        let id = &request.assignment_id;
+        let _lock = self.work_assignment_lock(channel, id)?;
+        let handoff = self
+            .handoff(channel, id)?
+            .ok_or_else(|| anyhow::anyhow!("handoff missing"))?;
+        if handoff.request != *request
+            || self.assignment(channel, id)? != *request
+            || !handoff.admission.dispatches_immediately()
+            || request.existing_agent_session_id.is_some()
+            || self.peer_if_recorded(channel, id)?.is_some()
+            || self.receipt_if_recorded(channel, id)?.is_some()
+            || self.work_plan_for_assignment(request)?.is_some()
+        {
+            bail!("cannot close an unrelated, managed or started assignment");
+        }
+        if self.launch_rejected(request)? {
+            return Ok(());
+        }
+        let marker = object_path(channel, "launch-wait", id)?;
+        let pending = medousa_types::work_unit::WorkAssignmentRef {
+            channel: channel.clone(),
+            assignment_id: id.clone(),
+        };
+        if self.root.is_file(&marker)? {
+            anyhow::ensure!(
+                self.read::<medousa_types::work_unit::WorkAssignmentRef>(&marker)? == pending,
+                "launch wait mismatch"
+            );
+            return self.finish_rejected_launch(request);
+        }
+        let view = self.assistant_assignment(&channel.authority_id, id)?;
+        if view.assignment.status != AssistantAssignmentStatus::Pending || view.event_count != 0 {
+            bail!("assignment already has execution evidence");
+        }
+        // Preserve both immutable dispatch indexes. A retry can inspect the
+        // rejection, but can never use this identity to start another worker.
+        self.create(&marker, &pending)?;
+        self.finish_rejected_launch(request)
+    }
+
+    fn finish_rejected_launch(&self, request: &ExternalPeerAssignmentRequest) -> Result<()> {
+        self.observe_assistant_assignment_event(
+            &request.channel.authority_id,
+            &AssistantAssignmentEvent {
+                event_id: format!("peer-not-started:{}", request.assignment_id),
+                assignment_id: request.assignment_id.clone(),
+                native_sequence: 1,
+                status: AssistantAssignmentStatus::Failed,
+                actor_id: "adapter:handoff".into(),
+                correlation_id: request.idempotency_key.clone(),
+                causation_id: None,
+                detail: Some("Launch rejected before provider startup. No worker ran.".into()),
+                next_action: None,
+                references: AssistantAssignmentReferencePatch::default(),
+                observed_at: chrono::Utc::now(),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_launch_waits(
+        &self,
+        authority: &AuthorityId,
+    ) -> Result<Vec<ExternalPeerAssignmentRequest>> {
+        let mut pending = Vec::new();
+        for name in self.record_names(&["lw1-"])? {
+            let name = name?;
+            let entry: medousa_types::work_unit::WorkAssignmentRef =
+                self.read(&StorePath::parse(&name)?)?;
+            if &entry.channel.authority_id != authority
+                || object_path(&entry.channel, "launch-wait", &entry.assignment_id)?.file_name()
+                    != name
+            {
+                continue;
+            }
+            let request = self.assignment(&entry.channel, &entry.assignment_id)?;
+            anyhow::ensure!(
+                request.channel == entry.channel && request.assignment_id == entry.assignment_id,
+                "launch wait identity mismatch"
+            );
+            self.record_rejected_launch(&request)?;
+            pending.push(request);
+        }
+        Ok(pending)
+    }
+
+    pub fn acknowledge_launch_wait(&self, request: &ExternalPeerAssignmentRequest) -> Result<()> {
+        anyhow::ensure!(self.launch_rejected(request)?, "missing launch rejection");
+        let path = object_path(&request.channel, "launch-wait", &request.assignment_id)?;
+        self.root.remove_file(&path)?;
+        self.root.sync_parent_of(&path)?;
+        Ok(())
+    }
+
     pub(crate) fn project_external_binding(
         &self,
         binding: &ExternalPeerAssignmentBinding,

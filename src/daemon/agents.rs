@@ -562,7 +562,7 @@ pub(crate) async fn create_agent_session_service(
     state: AppState,
     body: CreateAgentSessionRequest,
 ) -> Result<CreateAgentSessionResponse, (StatusCode, String)> {
-    create_agent_session_service_with_contract(state, body, false)
+    create_agent_session_service_with_contract(state, body, false, None)
         .await
         .map(|(response, _)| response)
 }
@@ -571,7 +571,8 @@ pub(crate) async fn create_fresh_delegated_agent_session_service(
     state: AppState,
     body: CreateAgentSessionRequest,
 ) -> Result<(CreateAgentSessionResponse, String), (StatusCode, String)> {
-    let (response, workdir) = create_agent_session_service_with_contract(state, body, true).await?;
+    let (response, workdir) =
+        create_agent_session_service_with_contract(state, body, true, None).await?;
     let workdir = workdir.ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -581,10 +582,30 @@ pub(crate) async fn create_fresh_delegated_agent_session_service(
     Ok((response, workdir))
 }
 
+/// Expose the provider boundary only to the peer adapter. A failed handshake
+/// may have created a session, so it must never be classified by its error text.
+pub(super) async fn create_peer_session(
+    state: AppState,
+    body: CreateAgentSessionRequest,
+) -> Result<CreateAgentSessionResponse, anyhow::Error> {
+    let mut attempted = false;
+    create_agent_session_service_with_contract(state, body, false, Some(&mut attempted))
+        .await
+        .map(|(response, _)| response)
+        .map_err(|(_, message)| {
+            if attempted {
+                anyhow::anyhow!(message)
+            } else {
+                anyhow::Error::new(super::coordination::LaunchRejected(message))
+            }
+        })
+}
+
 async fn create_agent_session_service_with_contract(
     state: AppState,
     body: CreateAgentSessionRequest,
     fresh_per_job: bool,
+    provider_attempted: Option<&mut bool>,
 ) -> Result<(CreateAgentSessionResponse, Option<String>), (StatusCode, String)> {
     let command = CreateAgentSessionCommand::try_from(body)
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
@@ -755,6 +776,9 @@ async fn create_agent_session_service_with_contract(
     }).await.map_err(agent_admission_error)??;
 
     let actual_workdir = config.cwd.clone();
+    if let Some(attempted) = provider_attempted {
+        *attempted = true;
+    }
     let provider_start = ACP_CLIENT
         .create_or_resume_session(&config, resume_token.as_deref())
         .await;

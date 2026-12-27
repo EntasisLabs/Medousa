@@ -101,6 +101,16 @@ default, `stage`, or `propose`), and optional `handoff` policy. Discover the own
 and committed context first. Omitted runtime uses saved coding preferences.
 The source chat does not need a project binding.
 
+A new direct external launch requires Forge work in `ready` or `executing`.
+Select a ready checkout if the previous work is already `accepted`. Medousa
+checks before recording a new proposal. A rejection at this point leaves the
+request key available for correction. If the host later confirms a rejection
+after claiming the assignment but before contacting the provider, it keeps
+the claim, closes the assignment as failed and reports the handoff as
+`not_started`. Inspect that assignment before using a fresh key. No worker
+report is due. Missing execution records or a failed handshake alone are
+insufficient evidence to retry.
+
 The assigning Assistant keeps responsibility until it reviews the result. The host
 records `responsibility: retain` and `completion: sender_review`. Older clients
 can still send `transfer` or `worker_result`. A worker receipt means the run
@@ -181,8 +191,10 @@ runs only when the user or a registered workflow calls for one.
 A handoff requiring review remains `awaiting_sender_review` until the originating
 sender calls `cognition_peer_review` with the exact `channel`, `assignment_id`,
 `receipt_id`, `verdict` (`accept` or `changes_requested`) and bounded `reason`.
-The executor and other chats cannot supply the sender's verdict. Exact semantic
-retries retain the original attribution. After requesting changes, the sender can
+The executor and other chats cannot supply the sender's verdict. Check
+`assignment.get` before reviewing. Repeated acceptance by the same sender
+for the same receipt preserves the first reason, turn and timestamp even when
+the explanation changes. A changed request for revisions still conflicts. After requesting changes, the sender can
 accept once it has verified the revision. Acceptance is final.
 Neither completion nor handoff acceptance marks an encompassing work unit or
 project satisfied. Work-scoped execute/review controllers retain their existing

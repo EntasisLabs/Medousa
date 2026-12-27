@@ -4,6 +4,31 @@ use super::*;
 use crate::agent_runtime::execution_context::TurnExecutionContext;
 use medousa_types::{TranscriptEntry, TranscriptEntryRef, work_handoff::*};
 
+#[derive(Debug)]
+pub(crate) struct LaunchRejected(pub String);
+
+impl std::fmt::Display for LaunchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for LaunchRejected {}
+
+pub(super) fn require_launchable_work(
+    runtime: ExternalPeerRuntime,
+    state: medousa_forge::model::WorkState,
+) -> Result<()> {
+    use medousa_forge::model::WorkState;
+    if matches!(state, WorkState::Ready | WorkState::Executing)
+        || (runtime == ExternalPeerRuntime::Medousa && state == WorkState::AwaitingReview)
+    {
+        return Ok(());
+    }
+    Err(LaunchRejected(format!(
+        "Forge work is {state}. No agent started. Select ready or executing work in the authorized project before retrying."
+    )).into())
+}
+
 fn source_for_admission<'a>(
     entries: &'a [TranscriptEntry],
     execution: &medousa_types::ExecutionRef,
@@ -143,7 +168,7 @@ impl LocalPeerDispatcher {
                     existing_agent_session_id: input.existing_agent_session_id,
                 },
                 chrono::Duration::hours(24),
-                true,
+                Some(input.admission),
             )
             .await?;
         let work_unit_id = if dispatch_now && requested_unit.is_none() {
@@ -252,7 +277,21 @@ impl LocalPeerDispatcher {
                 .await??;
             if dispatch_now {
                 self.handoff_wait(&record.request).await?;
-                self.dispatch(&principal, &record.request).await?;
+                if let Err(error) = self.dispatch(&principal, &record.request).await {
+                    if error.is::<LaunchRejected>() {
+                        // The adapter proved it did not attempt a provider call.
+                        // Retain the claim and settle the wait before allowing correction.
+                        let request = record.request.clone();
+                        self.stored(move |store| store.record_rejected_launch(&request))
+                            .await?;
+                        self.settle_rejected_launch(&record.request).await?;
+                        return Err(LaunchRejected(format!(
+                            "{error}. No worker ran. Inspect assignment {} and use a fresh key for corrected work.",
+                            record.request.assignment_id
+                        )).into());
+                    }
+                    return Err(error);
+                }
                 self.wake.notify_one();
             }
         }
@@ -369,6 +408,22 @@ impl LocalPeerDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_checks_match_runtime_workspace_rules() {
+        use medousa_forge::model::WorkState::*;
+        for state in [Ready, Executing] {
+            require_launchable_work(ExternalPeerRuntime::Codex, state).unwrap();
+        }
+        for state in [Accepted, Draft, Provisioning, AwaitingReview, Failed] {
+            assert!(
+                require_launchable_work(ExternalPeerRuntime::Codex, state)
+                    .unwrap_err()
+                    .is::<LaunchRejected>()
+            );
+        }
+        require_launchable_work(ExternalPeerRuntime::Medousa, AwaitingReview).unwrap();
+    }
+
     #[test]
     fn direct_admission_requires_this_turns_committed_human_request() {
         let execution = medousa_types::ExecutionRef {

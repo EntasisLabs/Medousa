@@ -151,6 +151,49 @@ fn fixture_with_route(
     (store, record, binding)
 }
 #[test]
+fn rejected_before_start_survives_restart_without_a_fake_worker_or_replay() {
+    use medousa_types::assistant_assignment::AssistantAssignmentStatus;
+    let root = tempfile::tempdir().unwrap();
+    let (store, record, binding) = fixture(root.path(), PeerHandoffPolicy::default());
+    let r = record.request;
+    let id = &r.assignment_id;
+    let ch = &r.channel;
+    assert_eq!(
+        store.handoff_view(ch, id).unwrap().unwrap().state,
+        PeerHandoffState::AwaitingAcceptance
+    );
+    let mut mismatched = r.clone();
+    mismatched.instructions.push('!');
+    assert!(store.record_rejected_launch(&mismatched).is_err());
+    store.record_rejected_launch(&r).unwrap();
+    drop(store);
+    let store = CoordinationStore::open(root.path()).unwrap();
+    assert_eq!(
+        store.pending_launch_waits(&ch.authority_id).unwrap(),
+        vec![r.clone()]
+    );
+    assert!(store.record_peer(&binding).is_err());
+    assert_eq!(
+        store.claim_assignment(&r).unwrap(),
+        super::super::AssignmentClaim::Existing
+    );
+    let state = store.handoff_view(ch, id).unwrap().unwrap();
+    assert_eq!(state.state, PeerHandoffState::NotStarted);
+    assert!(state.binding.is_none() && state.receipt.is_none() && state.review.is_none());
+    let view = store.assistant_assignment(&ch.authority_id, id).unwrap();
+    assert_eq!(view.assignment.status, AssistantAssignmentStatus::Failed);
+    assert_eq!(view.event_count, 1);
+    store.acknowledge_launch_wait(&r).unwrap();
+    store.record_rejected_launch(&r).unwrap();
+    assert!(
+        store
+            .pending_launch_waits(&ch.authority_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn native_route_survives_reopen_and_conflicting_retry() {
     let root = tempfile::tempdir().unwrap();
     let route = NativeCoderRoute {
@@ -457,6 +500,30 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
             &decision,
         )
         .unwrap();
+    let mut repeated = decision.clone();
+    repeated.reason = "Verified again".into();
+    repeated.turn_id = "later".into();
+    assert!(
+        !store
+            .review_handoff(
+                &binding.channel,
+                &binding.assignment_id,
+                &record.request.owner_session,
+                "owner",
+                &repeated
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .handoff_view(&binding.channel, &binding.assignment_id)
+            .unwrap()
+            .unwrap()
+            .review
+            .unwrap(),
+        decision
+    );
+    assert!(store.record_rejected_launch(&record.request).is_err());
     assert_eq!(
         store
             .handoff_view(&binding.channel, &binding.assignment_id)
@@ -733,6 +800,27 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
         .unwrap();
     assert_eq!(view.state, PeerHandoffState::Accepted);
     assert_eq!(view.review.unwrap().turn_id, "retry");
+    review.reason = "A second verification of the same acceptance".into();
+    review.turn_id = "later".into();
+    assert!(
+        !store
+            .review_handoff(
+                &binding.channel,
+                &binding.assignment_id,
+                &record.request.owner_session,
+                "owner",
+                &review
+            )
+            .unwrap()
+    );
+    let saved = store
+        .handoff_view(&binding.channel, &binding.assignment_id)
+        .unwrap()
+        .unwrap()
+        .review
+        .unwrap();
+    assert_eq!(saved.turn_id, "retry");
+    assert_eq!(saved.reason, "Verified the revisions");
     let events = store
         .assistant_assignment_events(
             &binding.channel.authority_id,

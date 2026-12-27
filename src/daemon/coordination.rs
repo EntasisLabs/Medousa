@@ -32,6 +32,7 @@ pub(crate) mod native_coder;
 pub(crate) mod work;
 pub use conversational::PeerProposalIntent;
 mod handoff;
+pub(crate) use handoff::LaunchRejected;
 mod handoff_wake;
 pub mod http;
 mod owner_intake;
@@ -711,9 +712,12 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
         if !self.discover().await?.iter().any(|candidate| {
             candidate.target == request.target && candidate.availability == PeerAvailability::Ready
         }) {
-            bail!("requested peer runtime became unavailable before provider startup");
+            return Err(LaunchRejected(
+                "Requested runtime became unavailable before provider startup".into(),
+            )
+            .into());
         }
-        let response = super::agents::create_agent_session_service(
+        let response = super::agents::create_peer_session(
             self.host.state.clone(),
             CreateAgentSessionRequest {
                 session_id: request.execution_session.session_id.to_string(),
@@ -728,8 +732,7 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
                 code_context: None,
             },
         )
-        .await
-        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        .await?;
         // Startup can await a provider handshake. Recheck approval before any
         // prompt is sent; on failure retain the uncertain claim and cancel custody.
         let binding = ExternalPeerAssignmentBinding {

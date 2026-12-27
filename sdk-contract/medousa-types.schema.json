@@ -35136,6 +35136,7 @@
       "PeerHandoffState": {
         "type": "string",
         "enum": [
+          "not_started",
           "awaiting_acceptance",
           "working",
           "awaiting_sender_review",
@@ -35918,6 +35919,7 @@
       "PeerHandoffState": {
         "type": "string",
         "enum": [
+          "not_started",
           "awaiting_acceptance",
           "working",
           "awaiting_sender_review",
