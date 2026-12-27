@@ -1047,7 +1047,18 @@ async fn dispatch_mutate(
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkRecord(params) => {
             let (host, turn) = admitted_work_access()?;
-            host.record(&turn, params).await.map_err(runtime_error)
+            host.record(&turn, params).await.map_err(|error| {
+                if error.downcast_ref::<medousa_store::PersistenceError>()
+                    .is_some_and(|e| e.rejected_before_write())
+                {
+                    medousa_runtime::tool_loop::reject_tool_input(
+                        COGNITION_RUNTIME_MUTATE,
+                        format!("{error}. Read the current work graph and recheck your change before resubmitting."),
+                    )
+                } else {
+                    runtime_error(error)
+                }
+            })
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkResolve(params) => {

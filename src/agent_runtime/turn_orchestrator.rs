@@ -1824,6 +1824,18 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 return;
             }
             if response.termination_reason == "cognition_turn_request_input" {
+                // A return may include private review notes in the same model
+                // round. Deliver only the explicit question to the owner.
+                if super::execution_context::active_turn_execution_context()
+                    .and_then(|turn| turn.wake_source())
+                    == Some(medousa_types::wake::WakeSource::PeerTerminal)
+                    && let Some(question) =
+                        medousa_runtime::turn_control::request_input_from_invocations(
+                            &combined_invocations,
+                        )
+                {
+                    final_text = question;
+                }
                 let tool_names = collect_tool_names(&combined_invocations);
                 stream_bridge.drain().await;
                 stage_scratch_for_persist(&sink, &last_tool_scratch).await;

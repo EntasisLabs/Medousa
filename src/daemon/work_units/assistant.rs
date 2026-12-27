@@ -210,11 +210,28 @@ pub(super) fn validate_owner_state(
             let view = native
                 .handoff_view(&assignment.channel, &assignment.assignment_id)?
                 .ok_or_else(|| anyhow::anyhow!("assignment unavailable"))?;
-            anyhow::ensure!(
-                view.state == PeerHandoffState::Accepted,
-                "assignment {} still needs sender review or correction",
-                assignment.assignment_id
-            );
+            if view.state != PeerHandoffState::Accepted {
+                let next = match view.state {
+                    PeerHandoffState::ChangesRequested => {
+                        "Check the original request against the correction and combined evidence. If fully resolved, use cognition_peer_review with accept on this ORIGINAL receipt and cite the correction in reason. Accepting another assignment does not clear this review. Otherwise keep it open."
+                    }
+                    PeerHandoffState::Failed | PeerHandoffState::AwaitingSenderReview => {
+                        "Inspect the receipt with assignment.get and record the sender's verdict with cognition_peer_review."
+                    }
+                    _ => "Wait for the existing assignment to return. Do not dispatch it again.",
+                };
+                let coordinates = serde_json::json!({
+                    "assignment_id": assignment.assignment_id,
+                    "channel": assignment.channel,
+                    "receipt_id": view.receipt.as_ref().map(|r| &r.receipt_id),
+                    "state": view.state,
+                });
+                // This is inside apply_checked_from_turn's pre-write check. Never
+                // infer rejection from a store error or a failed commit.
+                return Err(medousa_store::PersistenceError::precondition_failed(format!(
+                    "Work remains open. {next} Check ALL outstanding reviews before closing. {coordinates}"
+                )).into());
+            }
         }
     }
     Ok(())
@@ -386,7 +403,19 @@ fn decision_message_body(
         _ => 2,
     });
     let mut included = Vec::new();
-    for row in assignments {
+    for mut row in assignments {
+        // Keep the original review coordinates together even when several
+        // large reports would crowd older change requests out of the wake.
+        if row["state"] == "changes_requested"
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "assignment_id" | "channel" | "receipt_id" | "state" | "forge_work_id"
+                )
+            });
+        }
         let bytes = row.to_string().len() + usize::from(!included.is_empty());
         if used + bytes <= MAX_MESSAGE_BODY_BYTES {
             used += bytes;
@@ -430,6 +459,35 @@ mod loop_tests {
         let body = decision_message_body(snapshot, rows);
         assert_eq!(body.len(), crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
         assert_eq!(body, expected.to_string());
+    }
+
+    #[test]
+    fn large_corrections_keep_original_review_coordinates() {
+        use serde_json::json;
+        let rows = (0..9)
+            .map(|id| {
+                json!({
+                    "assignment_id":id, "channel":"owner", "receipt_id":format!("r{id}"),
+                    "state":if id < 5 {"changes_requested"} else {"accepted"},
+                    "report":"x".repeat(2000)
+                })
+            })
+            .collect();
+        let body = decision_message_body(json!({"assignments":[]}), rows);
+        let wake: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for id in 0..5 {
+            assert!(
+                wake["assignments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["assignment_id"] == id
+                        && row["channel"] == "owner"
+                        && row["receipt_id"] == format!("r{id}")
+                        && row["state"] == "changes_requested")
+            );
+        }
+        assert!(body.len() <= crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
     }
 
     #[test]
@@ -693,7 +751,11 @@ mod loop_tests {
         let a = o.delegate("coder-a");
         let b = o.delegate("coder-b");
         let unit = o.host.store.work_unit(&o.domain, UNIT).unwrap();
-        assert_eq!(unit.assignments.len(), 2, "both Coders belong to one outcome");
+        assert_eq!(
+            unit.assignments.len(),
+            2,
+            "both Coders belong to one outcome"
+        );
         assert_eq!(unit.state, WorkUnitState::Active);
 
         // Both Coders running: nothing to decide, no wake.
@@ -715,18 +777,38 @@ mod loop_tests {
         o.review(&b, PeerHandoffVerdict::ChangesRequested);
         let wake = o.wake().expect("a requested change keeps the outcome open");
         assert_eq!(state_of(&wake, "coder-b"), "changes_requested");
-        assert!(o.may_satisfy().is_err(), "cannot finish with a failed integration");
+        assert!(
+            o.may_satisfy().is_err(),
+            "cannot finish with a failed integration"
+        );
 
         // Repair under the same outcome; the unit stays open while it runs.
         let fix = o.delegate("coder-fix");
         assert_eq!(
-            o.host.store.work_unit(&o.domain, UNIT).unwrap().assignments.len(),
+            o.host
+                .store
+                .work_unit(&o.domain, UNIT)
+                .unwrap()
+                .assignments
+                .len(),
             3
         );
         o.returns(&fix, "integration fixed, all tests pass");
         assert!(o.wake().is_some());
         o.review(&fix, PeerHandoffVerdict::Accept);
-        assert!(o.may_satisfy().is_err(), "B's requested change is still open");
+        let rejection = o
+            .may_satisfy()
+            .expect_err("B's requested change is still open");
+        let rejection = rejection
+            .downcast_ref::<medousa_store::PersistenceError>()
+            .unwrap();
+        assert!(rejection.rejected_before_write());
+        assert!(
+            rejection
+                .to_string()
+                .contains(&peer_terminal_receipt_id(&b))
+        );
+        assert!(rejection.to_string().contains("cognition_peer_review"));
         o.review(&b, PeerHandoffVerdict::Accept);
         o.may_satisfy().expect("every contribution is accepted");
     }

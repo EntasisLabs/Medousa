@@ -452,13 +452,23 @@ insensitive); stable Bot/chat IDs disambiguate names. Visibility and Bot
 archival/executor policy are checked at send and delivery. Replies derive the
 destination from the received message and cannot substitute another return
 route. Internal coordination sessions and external-runtime Bots use their own
-admission paths. A sends to an active native Coder using its exact execution
-session ID. A finished assignment requires a new scoped handoff.
+admission paths.
+
+On the same workshop, a native Coder assignment automatically lets the
+originating chat and the Coder message each other. Either may send first,
+including during an automated follow-up. The Coder receives the originating
+session ID at launch. Each send checks the active assignment and its grant.
+Replies cannot cross into a later execution that reuses the same session.
+The assignment creates no permanent chat pair and gives sibling agents no
+access to each other. A finished assignment requires a new scoped handoff.
 
 The workshop's `agent_messages.sqlite3` transactionally stores immutable sender,
 recipient, body, exchange root, retry key identity, and mutable delivery state.
-A message key is bound to owner, source chat, and exact source turn. Reusing a
-key with different content is rejected. Pending queue capacity is 64 and bodies
+A message key is bound to owner, source chat, and exact source turn. When
+`request_key` is omitted or blank, the daemon derives it from the destination,
+workshop, original message ID for a reply, and body. Identical calls in one
+turn share a receipt. Supply distinct keys for intentional repeats. Reusing
+a key with different content is rejected. Pending queue capacity is 64 and bodies
 are limited to 8000 UTF-8 bytes. There is no per-turn send quota, exchange count
 limit, or hop allowance. Hop metadata retains causal correlation and checked
 integer arithmetic; it is not permission to continue. Database I/O is admitted

@@ -1493,15 +1493,21 @@ fn work_survives_sessions_and_restart_and_does_not_merge_by_title() {
     assert!(replay.replayed);
     assert_eq!(replay.revision, original.revision);
     assert_eq!(replay.committed_at, original.committed_at);
+    let stale = restarted
+        .apply(
+            &domain("user:a"),
+            command("new-command", 0, accept("launch-3", WorkScope::default())),
+            provenance(),
+        )
+        .unwrap_err();
+    assert!(stale.rejected_before_write());
     let mut changed = request;
     changed.expected_revision = 2;
-    assert_eq!(
-        restarted
-            .apply(&domain("user:a"), changed, provenance())
-            .unwrap_err()
-            .kind,
-        PersistenceErrorKind::Conflict
-    );
+    let reused = restarted
+        .apply(&domain("user:a"), changed, provenance())
+        .unwrap_err();
+    assert_eq!(reused.kind, PersistenceErrorKind::Conflict);
+    assert!(!reused.rejected_before_write());
     assert_eq!(
         restarted
             .query(&domain("user:a"), query(WorkGraphCollection::WorkUnits))

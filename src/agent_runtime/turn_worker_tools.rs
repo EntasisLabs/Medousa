@@ -136,6 +136,10 @@ struct SpawnTurnWorkerCommand {
     world_ids: Vec<String>,
 }
 
+fn invalid_spawn_input(reason: impl Into<String>) -> StasisError {
+    medousa_runtime::tool_loop::reject_tool_input(COGNITION_SPAWN_TURN_WORKER, reason)
+}
+
 impl TryFrom<SpawnTurnWorkerInput> for SpawnTurnWorkerCommand {
     type Error = StasisError;
 
@@ -146,7 +150,7 @@ impl TryFrom<SpawnTurnWorkerInput> for SpawnTurnWorkerCommand {
             .and_then(|value| TrimmedText::new(value).ok().map(TrimmedText::into_string))
             .map(|raw| {
                 TurnWorkerIntent::parse(&raw).ok_or_else(|| {
-                    StasisError::PortFailure(format!(
+                    invalid_spawn_input(format!(
                         "cognition_spawn_turn_worker: unknown intent '{raw}'"
                     ))
                 })
@@ -172,7 +176,7 @@ fn required_worker_text(value: Option<String>, field: &str) -> Result<String, St
     TrimmedText::new(value.unwrap_or_default())
         .map(TrimmedText::into_string)
         .map_err(|_| {
-            StasisError::PortFailure(format!("cognition_spawn_turn_worker: {field} is required"))
+            invalid_spawn_input(format!("cognition_spawn_turn_worker: {field} is required"))
         })
 }
 
@@ -203,13 +207,13 @@ impl CognitionSpawnTurnWorkerTool {
         ) {
             (Some(intent), _) => intent,
             (None, Some(ms_intent)) => TurnWorkerIntent::parse(ms_intent).ok_or_else(|| {
-                StasisError::PortFailure(format!(
+                invalid_spawn_input(format!(
                     "cognition_spawn_turn_worker: manuscript worker intent '{ms_intent}' is invalid"
                 ))
             })?,
             (None, None) => {
-                return Err(StasisError::PortFailure(
-                    "cognition_spawn_turn_worker: intent is required (or provide manuscript_id with spec.worker.intent)".to_string(),
+                return Err(invalid_spawn_input(
+                    "cognition_spawn_turn_worker: intent is required (or provide manuscript_id with spec.worker.intent)",
                 ));
             }
         };

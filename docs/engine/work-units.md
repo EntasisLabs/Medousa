@@ -31,8 +31,19 @@ receives the original objective, completion condition, and current assignment
 reports. A stopped native Coder leaves an interrupted receipt and its workspace
 for inspection. The assigning Assistant reviews the return, requests corrections
 when needed, and records `set_state: satisfied` with evidence of the combined
-outcome. For a blocker that requires user input, the Assistant records `needs_attention`
-with its reason. The unit stays active for two checks. Reporting the same reason
+outcome. Every original assignment needs acceptance. After verifying a correction,
+the assigning Assistant uses `cognition_peer_review` on the original channel,
+assignment and receipt, with verdict `accept` and evidence in the reason. The
+original review stays in the audit trail. A closure blocked by an outstanding
+review returns the review coordinates before any write. The Assistant can resolve
+that review in the same turn. An uncertain write still stops automatic retries.
+
+Automatic Work Unit checks keep their session lock and journal. Their internal
+steps and conclusions stay out of the chat transcript and notifications.
+Permission, secret, browser and budget prompts still surface. A specific question
+via `turn.request_input` appears in the chat and immediately pauses the unit for
+attention. For a recorded `needs_attention` reason without a direct question,
+the unit stays active for two checks. Reporting the same reason
 on a third distinct turn sets `needs_attention`. A change of reason starts a new
 count. An owner state decision can commit across unrelated graph updates when
 the unit and the evidence it cites still match the observed revision. Session authentication and live runtime policy govern tool access.

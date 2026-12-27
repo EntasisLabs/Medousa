@@ -8,6 +8,22 @@ Deep dive: [turn-runtime-and-lanes.md](../../architecture/turn-runtime-and-lanes
 
 ---
 
+## Correcting rejected tool calls
+
+When the registry schema or typed input validation rejects a call before the operation starts, the
+agent receives a correctable error in the same turn. It can fix that call
+without repeating successful calls in the batch. A stale work graph revision
+requires reading the current state before submitting a corrected command.
+
+If a tool registered as `ToolEffect::Observe` fails during a lookup, the agent
+receives the error and can correct the query or check prerequisites. For
+example, a project review can report that no sealed evidence exists yet.
+The runtime never retries the call automatically.
+
+Use `ToolError::input` or `reject_tool_input` only for validation that happens
+before any effect. If a write loses its connection or a tool with unknown
+effects fails during execution, the runtime stops for reconciliation.
+
 ## Lanes
 
 | Lane | Typical tools | When |
@@ -114,12 +130,14 @@ Source: `src/tool_bootstrap.rs`
 | Handback | `cognition_turn action=turn.checkpoint` — ends this agent turn and waits for principal input; use only when input is needed or work must pause |
 | Finish | `cognition_turn action=turn.finish` — ends tool loop after the full requested outcome is complete or a concrete blocker is reported |
 
-`turn.finish` ends the turn on its first successful standalone call, including
-when `message` and assistant prose are absent. Earlier prose stays in the
-chronological transcript; the runtime does not request another model response
-to repeat it, including external-channel continuation synthesis. Same-response
-prose takes precedence over the optional `message` fallback. `intent` and
-`reason` are control metadata, not reply text.
+The first successful standalone `turn.finish` ends the turn. Medousa uses the
+first nonblank answer from the same response in this order — assistant prose,
+`message`, then `reason`. Treat `reason` as user-visible. Keep private notes out
+of it. The `intent` field remains internal.
+
+To finish silently after delivering an answer, omit both `message` and `reason`
+and send no new prose. Earlier prose stays in the transcript. Medousa does
+not request another model response to repeat it, even on external channels.
 
 `turn.finish` may also carry a short reaction without assistant prose:
 

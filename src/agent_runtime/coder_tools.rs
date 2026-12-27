@@ -12,6 +12,7 @@ use medousa_forge::forge::Forge;
 use medousa_forge::model::{
     ActorRef, ExecutionLease, RecoveryDisposition, ReviewDecisionId, WorkItem, WorkState,
 };
+use medousa_runtime::tool_loop::reject_tool_input;
 use once_cell::sync::Lazy;
 use schemars::JsonSchema;
 use serde::de::Error as _;
@@ -963,7 +964,7 @@ impl ToolRegistry for PortableCoderToolRegistry {
 
     async fn invoke_tool(&self, tool_name: &str, input: Value) -> Result<Value> {
         let id = self.resolve(tool_name)?;
-        let (metadata, input) = take_coder_call(input)?;
+        let (metadata, input) = take_coder_call(tool_name, input)?;
         if coder_reporting_call(id.as_str(), &input) {
             return self.inner.invoke_tool(id.as_str(), input).await;
         }
@@ -979,7 +980,9 @@ impl ToolRegistry for PortableCoderToolRegistry {
             )
             .await;
         }
-        let input = self.bind_input(id.as_str(), input)?;
+        let input = self
+            .bind_input(id.as_str(), input)
+            .map_err(|err| rejected_binding(tool_name, err))?;
         self.verify()?;
         let mut output = self.inner.invoke_tool(id.as_str(), input).await?;
         if id.as_str() == crate::public_api::COGNITION_SCHEMA {
@@ -2502,7 +2505,7 @@ impl CoderBoundToolRegistry {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| StasisError::PortFailure("change_set_id is required".into()))?;
+            .ok_or_else(|| reject_tool_input(tool_name, "change_set_id is required"))?;
         let paths = self
             .change_sets
             .lock()
@@ -3017,16 +3020,19 @@ impl ToolRegistry for CoderBoundToolRegistry {
         }
         let tool_name = tool_id.as_str();
         if coder_reporting_call(tool_name, &input) {
-            let (_, input) = take_coder_call(input)?;
+            let (_, input) = take_coder_call(tool_name, input)?;
             return self.inner.invoke_tool(tool_name, input).await;
         }
         let authority = self.authority()?;
         if tool_name == crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT {
-            let (metadata, input) = take_coder_call(input)?;
-            let input = self.bind_input(tool_name, input)?;
+            let (metadata, input) = take_coder_call(tool_name, input)?;
+            let input = self
+                .bind_input(tool_name, input)
+                .map_err(|err| rejected_binding(tool_name, err))?;
             if input.get("session_id").and_then(Value::as_str).is_none() {
-                return Err(StasisError::PortFailure(
-                    "session_id is required for interrupt".into(),
+                return Err(reject_tool_input(
+                    tool_name,
+                    "session_id is required for interrupt",
                 ));
             }
             self.validate_shell_session(tool_name, &input).await?;
@@ -3064,17 +3070,17 @@ impl ToolRegistry for CoderBoundToolRegistry {
         authority
             .heartbeat_admitted(tool_name, self.entry.clone(), self.folder_identity)
             .await?;
-        let (metadata, input) = take_coder_call(input)?;
+        let (metadata, input) = take_coder_call(tool_name, input)?;
         let intent = metadata.intent;
         let spawn_intent_hint = input
             .get("worker_profile")
             .filter(|value| !value.is_null())
             .map(|value| {
                 let profile = value.as_str().ok_or_else(|| {
-                    StasisError::PortFailure("worker_profile must be a string".into())
+                    reject_tool_input(tool_name, "worker_profile must be a string")
                 })?;
                 crate::agent_runtime::turn_worker::TurnWorkerIntent::parse(profile).ok_or_else(
-                    || StasisError::PortFailure(format!("unknown worker_profile: {profile}")),
+                    || reject_tool_input(tool_name, format!("unknown worker_profile: {profile}")),
                 )
             })
             .transpose()?
@@ -3145,7 +3151,7 @@ impl ToolRegistry for CoderBoundToolRegistry {
                     &Value::Null,
                     Err(&err),
                 ));
-                return Err(err);
+                return Err(rejected_binding(tool_name, err));
             }
         };
         let mut input = input;
@@ -3681,7 +3687,16 @@ fn ensure_spawn_worker_intent(
     }
 }
 
-fn take_coder_call(input: Value) -> Result<(CoderCallMetadata, Value)> {
+// Binding checks arguments and scope before invoking the leaf. Never apply
+// this conversion to the result of the tool itself.
+fn rejected_binding(tool_name: &str, error: StasisError) -> StasisError {
+    match error {
+        StasisError::PortFailure(reason) => reject_tool_input(tool_name, reason),
+        other => other,
+    }
+}
+
+fn take_coder_call(tool_name: &str, input: Value) -> Result<(CoderCallMetadata, Value)> {
     CODER_MODE_ADAPTER.split_call(input).map_err(|error| {
         let message = match &error {
             crate::typed_tools::ModeToolAdapterError::CallInputMustBeObject => {
@@ -3695,7 +3710,7 @@ fn take_coder_call(input: Value) -> Result<(CoderCallMetadata, Value)> {
             }
             _ => error.to_string(),
         };
-        StasisError::PortFailure(message)
+        reject_tool_input(tool_name, message)
     })
 }
 
@@ -5515,10 +5530,13 @@ mod tests {
 
     #[test]
     fn typed_coder_envelope_separates_metadata_from_pointer_input() {
-        let (metadata, input) = take_coder_call(json!({
-            "intent": "  Inspect   the ranked engineering context  ",
-            "limit": 4
-        }))
+        let (metadata, input) = take_coder_call(
+            COGNITION_ENGINEERING_POINTERS,
+            json!({
+                "intent": "  Inspect   the ranked engineering context  ",
+                "limit": 4
+            }),
+        )
         .expect("typed Coder envelope");
         let intent = metadata.intent;
         assert_eq!(intent.as_str(), "Inspect the ranked engineering context");
@@ -5564,7 +5582,8 @@ mod tests {
             .expect("typed pointer output schema");
 
         for invalid in [json!({ "limit": 4 }), json!({ "intent": 42, "limit": 4 })] {
-            let error = take_coder_call(invalid).expect_err("intent must be a string");
+            let error = take_coder_call(COGNITION_ENGINEERING_POINTERS, invalid)
+                .expect_err("intent must be a string");
             assert!(error.to_string().contains("Coder tool intent is required"));
         }
     }

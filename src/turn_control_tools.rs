@@ -456,12 +456,12 @@ pub struct TurnFinishInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<String>,
-    /// Optional short note for logs (not shown to the user)
+    /// User-visible fallback when both prose and message are blank. Keep private notes out of this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
     /// Whether the host must interpret/integrate this result before showing it.
-    /// Set false when `message` or the accompanying prose is already a complete principal-facing answer.
+    /// Set false when the accompanying prose, `message` or fallback `reason` is already a complete principal-facing answer.
     #[serde(default = "default_needs_synthesis")]
     pub(crate) needs_synthesis: bool,
     /// Reactions to apply to the current user message.
@@ -520,7 +520,7 @@ pub enum TurnFinishOutput {
 
 #[medousa_tool(id = COGNITION_TURN_FINISH_ID)]
 impl CognitionTurnFinishTool {
-    /// End ActiveWork only after the full requested outcome is complete and verified, or when a concrete blocker prevents further authorized progress and is clearly reported. A successful turn.finish ends the turn even without a message or new prose. Omit message when the answer was already delivered or no reply is needed; message is an optional fallback for a tool-only response. Set needs_synthesis=false when the prose is already the complete principal-facing answer. Progress is not completion.
+    /// End ActiveWork only after the full requested outcome is complete and verified, or when a concrete blocker prevents further authorized progress and is clearly reported. A successful turn.finish ends the turn immediately. Without accompanying prose, the user sees message or, if blank, reason. Omit both fields when the answer was already delivered or no reply is needed. Set needs_synthesis=false when the answer is complete. Progress is not completion.
     pub(crate) async fn invoke_typed(
         &self,
         input: TurnFinishInput,

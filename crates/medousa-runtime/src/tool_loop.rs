@@ -88,8 +88,86 @@ where
         .map_err(|error| turn_boundary_failure(operation, error))?
 }
 
+enum SafeFailure {
+    InvalidInput(String),
+    ReadFailed(String),
+}
+
 tokio::task_local! {
     static ACTIVE_TOOL_REGISTRY: Arc<dyn ToolRegistry>;
+    static CALL_FAILURE: (String, std::cell::RefCell<Option<SafeFailure>>);
+}
+
+/// Mark a locally rejected input only before the requested operation can act.
+/// A backend's error text alone cannot certify that a call was rejected.
+pub fn reject_tool_input(tool: &str, reason: impl Into<String>) -> StasisError {
+    let reason = reason.into();
+    let _ = CALL_FAILURE.try_with(|(name, rejection)| {
+        if name == tool {
+            rejection.replace(Some(SafeFailure::InvalidInput(reason.clone())));
+        }
+    });
+    StasisError::PortFailure(reason)
+}
+
+/// Called at the registered read-only implementation, never on the result of
+/// a whole registry or an outer wrapper that might also have performed writes.
+pub fn record_read_failure(tool: &str, error: &StasisError) {
+    if let StasisError::PortFailure(reason) = error {
+        let _ = CALL_FAILURE.try_with(|(name, failure)| {
+            if name == tool && failure.borrow().is_none() {
+                failure.replace(Some(SafeFailure::ReadFailed(reason.clone())));
+            }
+        });
+    }
+}
+
+/// Keep rejection provenance separate from untrusted JSON for action journals.
+pub enum CheckedToolOutput {
+    Rejected(Value),
+    Returned(Value),
+}
+
+pub async fn with_tool_validation(
+    name: &str,
+    call: impl Future<Output = Result<Value>>,
+) -> Result<Value> {
+    match checked_tool_call(name, call).await? {
+        CheckedToolOutput::Rejected(value) | CheckedToolOutput::Returned(value) => Ok(value),
+    }
+}
+
+/// Stasis erases the error type at the registry boundary. Keep the failure
+/// evidence local to one call, including in parallel batches and nested tools.
+pub async fn checked_tool_call(
+    name: &str,
+    call: impl Future<Output = Result<Value>>,
+) -> Result<CheckedToolOutput> {
+    CALL_FAILURE
+        .scope((name.to_owned(), Default::default()), async {
+            let result = call.await;
+            if let Err(error @ StasisError::PortFailure(message)) = &result {
+                match CALL_FAILURE.with(|(_, proof)| proof.take()) {
+                    Some(SafeFailure::InvalidInput(reason)) if reason == *message => {
+                        return Ok(CheckedToolOutput::Rejected(recoverable_tool_error_value(
+                            &error.to_string(),
+                        )));
+                    }
+                    Some(SafeFailure::ReadFailed(reason)) if reason == *message => {
+                        // The read ran and failed. Journal it as a failed read,
+                        // not a rejection or a successful observation.
+                        return Ok(CheckedToolOutput::Returned(serde_json::json!({
+                            "ok": false, "status": "failed", "recoverable": true,
+                            "error": error.to_string(),
+                            "hint": "This read failed. Check the prerequisites or correct the query. Retry the read if appropriate. Do not replay earlier actions."
+                        })));
+                    }
+                    _ => {}
+                }
+            }
+            result.map(CheckedToolOutput::Returned)
+        })
+        .await
 }
 
 /// The exact filtered registry dispatching the current tool call. A host tool
@@ -118,7 +196,7 @@ async fn invoke_registered_tool(
 ) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(async {
+        await_turn_boundary(with_tool_validation(name, async {
             match context {
                 Some(context) => {
                     registry
@@ -127,7 +205,7 @@ async fn invoke_registered_tool(
                 }
                 None => registry.invoke_tool(name, input).await,
             }
-        }),
+        })),
     )
     .await
 }
@@ -1900,7 +1978,7 @@ impl TurnHost<'_, '_> {
             // A successful explicit finish is terminal even without
             // new prose. Earlier text is already committed by the host;
             // do not ask the model to regenerate it or invent a reply.
-            // message remains a fallback for tool-only responses.
+            // Tool-only replies use the finish message, then its reason.
             let message = maybe_text.clone().unwrap_or(message);
             if let Some(gate) = self.completion_gate.as_ref() {
                 let tools = collect_tool_names(&self.invocations);
@@ -2574,11 +2652,13 @@ fn bounded_metadata_token(value: &str) -> String {
         .collect()
 }
 
-/// Map tool-registry failures into JSON receipts so the model can recover in-loop.
+/// Generic failures carry no proof that the operation was rejected.
 pub fn tool_output_from_invoke(result: Result<Value>) -> Value {
     match result {
         Ok(value) => value,
-        Err(err) => recoverable_tool_error_value(&err.to_string()),
+        Err(err) => serde_json::json!({
+            "ok": false, "status": "outcome_unknown", "error": err.to_string()
+        }),
     }
 }
 
@@ -2762,7 +2842,9 @@ fn tool_round_budget_exhausted_message(
     )
 }
 
-fn recoverable_tool_error_value(message: &str) -> Value {
+/// Only for known pre-effect rejections. Use `reject_tool_input` to report
+/// validation failures from a typed tool that returns an error.
+pub fn recoverable_tool_error_value(message: &str) -> Value {
     let hint = if message.contains("intent is required") {
         "Add intent: a short purpose for this call, then retry the same action."
     } else if message.contains("allowed_binaries") || message.contains("preflight") {
@@ -2774,7 +2856,7 @@ fn recoverable_tool_error_value(message: &str) -> Value {
     } else if message.contains("MCP gateway") || message.contains("failed to execute grapheme") {
         "This capability backend is unavailable. Use an available tool or report the missing dependency; retry only after availability changes."
     } else {
-        "Use this error to correct the arguments or choose an available tool. Retry once after correcting the cause; if it persists, report the blocker."
+        "Use this error to correct the arguments or choose an available tool. Do not repeat the unchanged call or replay successful calls in the same batch."
     };
     serde_json::json!({"ok": false, "error": message, "recoverable": true, "hint": hint})
 }
@@ -3271,12 +3353,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_invoke_failure_becomes_recoverable_receipt() {
+    fn unclassified_failure_is_never_a_retry_hint() {
         let out = tool_output_from_invoke(Err(StasisError::PortFailure(
             "tool not allowed in this turn profile: cognition_mcp_invoke".to_string(),
         )));
         assert_eq!(out["ok"], false);
-        assert_eq!(out["recoverable"], true);
+        assert_eq!(out["status"], "outcome_unknown");
+        assert!(out.get("recoverable").is_none());
         assert!(
             out["error"]
                 .as_str()
@@ -3294,6 +3377,39 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("correct the arguments or choose an available tool")
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_proof_does_not_escape_one_call_or_mask_later_errors() {
+        use super::{reject_tool_input, with_tool_validation};
+        const MESSAGE: &str = "input tool=edit: invalid input for typed tool `edit`";
+        let untrusted = || StasisError::PortFailure(MESSAGE.into());
+        let (rejection, uncertain) = tokio::join!(
+            with_tool_validation("edit", async {
+                let error = reject_tool_input("edit", MESSAGE);
+                tokio::task::yield_now().await;
+                Err(error)
+            }),
+            with_tool_validation("edit", async { Err(untrusted()) })
+        );
+        assert_eq!(rejection.unwrap()["recoverable"], true);
+        assert!(uncertain.is_err());
+        let nested =
+            with_tool_validation("edit", async { Err(reject_tool_input("child", MESSAGE)) }).await;
+        assert!(nested.is_err());
+        let late = with_tool_validation("edit", async {
+            let _ = reject_tool_input("edit", MESSAGE);
+            Err(StasisError::PortFailure(
+                "connection lost after write".into(),
+            ))
+        })
+        .await;
+        assert!(late.is_err());
+        assert!(
+            with_tool_validation("edit", async { Err(untrusted()) })
+                .await
+                .is_err()
         );
     }
 

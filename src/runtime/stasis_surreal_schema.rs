@@ -46,8 +46,29 @@ async fn apply_schema_statements(db: &Surreal<Any>, statements: &[&str]) -> anyh
     Ok(())
 }
 
+// Older NativeSessionWait records used zero for a missing scheduler job.
+// Their deterministic IDs have a single lifetime. Leave actual jobs and all
+// other waits to Stasis' normal reconciliation.
+const UPGRADE_NATIVE_WAITS: &str = r#"
+DEFINE TABLE IF NOT EXISTS durable_wait SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS job SCHEMALESS;
+UPDATE durable_wait SET incarnation = 1
+WHERE (incarnation ?? 0) = 0
+  AND signal_type = 'medousa.delegated_turn'
+  AND string::matches(job_id, '^delegation-job-native-[0-9a-f]{32}$')
+  AND wait_id = string::replace(job_id, 'delegation-job-', 'delegation-turn-')
+  AND id = type::record('durable_wait', wait_id)
+  AND !record::exists(type::record('job', job_id))
+RETURN NONE;
+"#;
+
 pub async fn ensure_stasis_runtime_schema(runtime: &RuntimeComposition) -> anyhow::Result<()> {
     if let RuntimeComposition::Surreal(rt) = runtime {
+        rt.job_store
+            .db()
+            .query(UPGRADE_NATIVE_WAITS)
+            .await?
+            .check()?;
         // Boot recovery reads pending execution receipts even on an empty store.
         rt.job_store.initialize_execution_schema().await?;
         apply_schema_statements(&rt.job_store.db(), STASIS_RUNTIME_TABLES).await?;
@@ -60,6 +81,40 @@ pub async fn ensure_stasis_runtime_schema(runtime: &RuntimeComposition) -> anyho
 mod tests {
     use super::*;
     use stasis::prelude::{RuntimeBackend, RuntimeComposition, RuntimeFactory};
+
+    #[tokio::test]
+    async fn native_session_wait_survives_scheduler_boot_without_a_job() {
+        use crate::delegation::session_results::NativeSessionWait;
+        use stasis::ports::outbound::runtime::durable_wait_store::DurableWaitStore;
+
+        let shell = RuntimeFactory::build(RuntimeBackend::surreal_mem(
+            "native-wait-tests",
+            uuid::Uuid::new_v4().simple().to_string(),
+        ))
+        .await
+        .unwrap();
+        ensure_stasis_runtime_schema(&shell).await.unwrap();
+        let RuntimeComposition::Surreal(rt) = &shell else {
+            unreachable!()
+        };
+        let wait = NativeSessionWait::open(&shell, "scope", "chat", "request", "worker")
+            .await
+            .unwrap();
+        let saved = rt.wait_store.get_wait(&wait.id).await.unwrap().unwrap();
+        assert_eq!(saved.incarnation, 1);
+        rt.job_store
+            .db()
+            .query("UPDATE durable_wait SET incarnation = 0")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        ensure_stasis_runtime_schema(&shell).await.unwrap();
+        ensure_stasis_runtime_schema(&shell).await.unwrap();
+        let restored = rt.wait_store.get_wait(&wait.id).await.unwrap().unwrap();
+        assert_eq!(restored.incarnation, 1);
+        assert_eq!(restored.signal_payload, saved.signal_payload);
+    }
 
     #[tokio::test]
     async fn common_runtime_schema_is_fresh_and_idempotent() {

@@ -4,6 +4,59 @@ use super::store::Message;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, Transaction, params};
 
+/// Only a user-initiated chat can create a retained pair. A local Coder's
+/// live assignment is itself authority for this send, in either direction.
+pub(super) enum Admission {
+    Open,
+    Existing,
+    Assignment,
+}
+
+/// Resolve the actual endpoints before checking the assignment. Always ask
+/// the dispatcher about (origin, Coder), even when the Coder speaks first.
+/// Only mail addressed to the Coder is pinned to its execution. The parent
+/// may have moved to another turn or be idle by the time it gets the reply.
+pub(super) async fn local_route(
+    source: &str,
+    source_turn: &str,
+    target: &str,
+    previous: Option<&Message>,
+    ordinary: Admission,
+    verify: impl AsyncFnOnce(&str, &str) -> Result<String>,
+) -> Result<(Admission, Option<String>)> {
+    let from_coder = source.starts_with("ses_peer_");
+    let to_coder = target.starts_with("ses_peer_");
+    if !from_coder && !to_coder {
+        return Ok((ordinary, None));
+    }
+    if from_coder && to_coder {
+        bail!("a Coder can only message its originating chat");
+    }
+    let (origin, coder) = if from_coder {
+        (target, source)
+    } else {
+        (source, target)
+    };
+    if origin.starts_with("session_peer_") {
+        bail!("remote assignments require their paired workshop route");
+    }
+    let execution = verify(origin, coder).await?;
+    if from_coder && source_turn != execution {
+        bail!("message is not from the active Coder execution");
+    }
+    if let Some(prior) = previous {
+        let addressed = if from_coder {
+            prior.target_execution.as_deref()
+        } else {
+            Some(prior.source_turn.as_str())
+        };
+        if addressed != Some(execution.as_str()) {
+            bail!("reply belongs to a different Coder execution");
+        }
+    }
+    Ok((Admission::Assignment, to_coder.then_some(execution)))
+}
+
 pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
     if connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 1 {
         return Ok(());

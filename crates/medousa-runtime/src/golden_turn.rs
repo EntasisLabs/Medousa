@@ -95,8 +95,7 @@ fn silent_finish_call() -> ToolCall {
         COGNITION_TURN,
         json!({
             "action": "turn.finish",
-            "intent": "Deliver the completed work and close the turn",
-            "reason": "work completed"
+            "intent": "Deliver the completed work and close the turn"
         }),
     )
 }
@@ -260,6 +259,17 @@ impl StasisTool for DataProbeTool {
     }
 
     async fn invoke(&self, input: Value) -> StasisResult<Value> {
+        if input["review_unavailable"] == true {
+            let error = StasisError::PortFailure("no sealed evidence for this undertaking".into());
+            crate::tool_loop::record_read_failure(self.name(), &error);
+            return Err(error);
+        }
+        if input["missing_field"] == true {
+            return Err(crate::tool_loop::reject_tool_input(
+                self.name(),
+                "missing required field: destination",
+            ));
+        }
         Ok(json!({ "ok": true, "echo": input }))
     }
 }
@@ -1444,6 +1454,27 @@ async fn golden_finish_prefers_same_response_prose_over_message_fallback() {
 }
 
 #[tokio::test]
+async fn golden_reason_only_finish_delivers_a_reply_without_another_model_request() {
+    let reply = "All four workers passed their checks.";
+    for stream in [false, true] {
+        let finish = tool_call(
+            COGNITION_TURN,
+            json!({ "action": "turn.finish", "reason": reply }),
+        );
+        let outcome = run_golden(
+            "check the workers",
+            vec![tool_response(vec![finish])],
+            10,
+            stream,
+        )
+        .await;
+        assert_eq!(outcome.termination_reason, "cognition_turn_finish");
+        assert_eq!(outcome.text, reply);
+        assert_eq!(outcome.request_count, 1);
+    }
+}
+
+#[tokio::test]
 async fn golden_silent_finish_is_terminal_without_another_model_request() {
     for stream in [false, true] {
         for call in [
@@ -1848,6 +1879,62 @@ async fn terminal_controls_close_without_draining_or_waiting_for_workers() {
         assert_eq!(client.requests().len(), 2);
         assert_eq!(outcome.termination_reason, expected_reason);
         assert!(format!("{:?}", client.requests()[1].messages).contains("result from C"));
+    }
+}
+
+#[tokio::test]
+async fn failed_observation_keeps_the_turn_open_for_a_different_query() {
+    for streaming in [false, true] {
+        let outcome = run_golden(
+            "inspect the review",
+            vec![
+                tool_response(vec![tool_call(
+                    "data_probe",
+                    json!({"review_unavailable": true}),
+                )]),
+                tool_response(vec![tool_call(
+                    "data_probe",
+                    json!({"query": "check_state"}),
+                )]),
+                tool_response(vec![finish_call("checked")]),
+            ],
+            6,
+            streaming,
+        )
+        .await;
+        assert_eq!(outcome.text, "checked");
+        assert_eq!(outcome.rounds_executed, 3);
+        assert!(outcome.request_messages[1].contains("no sealed evidence"));
+        assert!(outcome.request_messages[1].contains("recoverable"));
+        assert!(outcome.request_messages[2].contains("check_state"));
+    }
+}
+
+#[tokio::test]
+async fn validation_receipt_allows_a_corrected_call_in_the_same_turn() {
+    for streaming in [false, true] {
+        let outcome = run_golden(
+            "probe then finish",
+            vec![
+                tool_response(vec![tool_call(
+                    "data_probe",
+                    json!({"missing_field": true}),
+                )]),
+                tool_response(vec![tool_call(
+                    "data_probe",
+                    json!({"destination": "corrected"}),
+                )]),
+                tool_response(vec![finish_call("done")]),
+            ],
+            6,
+            streaming,
+        )
+        .await;
+        assert_eq!(outcome.rounds_executed, 3);
+        assert_eq!(outcome.text, "done");
+        assert!(outcome.request_messages[1].contains("missing required field"));
+        assert!(outcome.request_messages[1].contains("recoverable"));
+        assert!(outcome.request_messages[2].contains("corrected"));
     }
 }
 

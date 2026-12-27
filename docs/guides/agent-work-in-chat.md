@@ -28,7 +28,11 @@ Delegation receipts appear beside their recorded initiating tool or handoff, bef
 
 ## Follow an exchange
 
+When Medousa starts a Coder on the same workshop, either one can send the first message. The Coder can ask a question or share progress without waiting for you to send another message. This access ends when the assignment finishes.
+
 Select a task in the picker, or its handoff link in the conversation. Both open the same exchange view inside the chat, with a **Medousa ↔ agent** header. The parent chat stays mounted: your draft and reading position are not replaced by a different session.
+
+Medousa checks returned work in the background. Automatic retries and review notes stay out of the main chat. If Medousa needs your answer, it pauses the work and shows the question. You can still respond to approval, sign-in, secret and budget requests.
 
 The original delegation stays a compact, clickable thread row. Follow-ups to the same recorded execution conversation update that entry instead of adding another task card. Exact copies of a linked worker’s returned output are not repeated as full replies in our chat; Medousa’s own summaries, decisions, failures, and unmatched legacy messages remain visible.
 

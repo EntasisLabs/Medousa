@@ -102,6 +102,11 @@ impl ToolError {
     }
 
     pub fn into_stasis(self) -> StasisError {
+        if self.kind == ToolErrorKind::Input
+            && let Some(tool) = self.tool_id()
+        {
+            return medousa_runtime::tool_loop::reject_tool_input(tool, self.to_string());
+        }
         StasisError::PortFailure(self.to_string())
     }
 }

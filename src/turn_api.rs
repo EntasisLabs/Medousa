@@ -91,11 +91,11 @@ pub struct TurnRequestInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TurnFinish {
-    /// Optional final answer for a tool-only response. Omit to finish without adding text.
+    /// Final answer when there is no accompanying prose. Omit both message and reason to finish silently.
     #[serde(default)]
     #[schemars(with = "String")]
     message: Option<String>,
-    /// Optional short note for logs
+    /// User-visible fallback when both prose and message are blank. Keep private notes out of this field.
     #[serde(default)]
     reason: Option<String>,
     /// Worker handback policy. False means this is already the complete answer.

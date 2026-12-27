@@ -409,7 +409,7 @@ fn turn_protocol_slice() -> Result<SttpContentSlice, SttpDocumentBuildError> {
             },
             "t5_finish(.99)": {
                 "f1_preferred(.99)": "use turn.finish only after the full requested outcome is complete and verified, or when a concrete blocker prevents further authorized progress and is clearly reported; a successful finish ends the turn immediately, even without message or new prose",
-                "f2_message(.99)": "omit finish.message when the answer was already delivered or no reply is needed; otherwise use final prose or the optional finish.message fallback, without repeating the answer; progress alone is not completion",
+                "f2_message(.99)": "Use final prose or finish.message for the answer. Without either, finish.reason is visible to the user. Omit both fields when the answer was already delivered or no reply is needed. Progress alone is not completion",
                 "f3_checkpoint(.99)": "turn.checkpoint deliberately ends this agent turn and waits for the principal; use only when their input is needed or work must pause; otherwise use progress prose or turn.update_user and continue"
             },
             "t6_status(.96)": "turn.update_user = ephemeral HUD; it does not end or pause active work"

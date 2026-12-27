@@ -80,6 +80,7 @@ pub enum PersistenceErrorKind {
 pub struct PersistenceError {
     pub kind: PersistenceErrorKind,
     message: String,
+    rejected_before_write: bool,
 }
 
 impl PersistenceError {
@@ -87,7 +88,21 @@ impl PersistenceError {
         Self {
             kind,
             message: message.into(),
+            rejected_before_write: false,
         }
+    }
+
+    /// Only for a failed precondition before any write. A conflict alone
+    /// cannot establish this, especially during recovery of an earlier commit.
+    pub fn precondition_failed(message: impl Into<String>) -> Self {
+        Self {
+            rejected_before_write: true,
+            ..Self::new(PersistenceErrorKind::Conflict, message)
+        }
+    }
+
+    pub fn rejected_before_write(&self) -> bool {
+        self.rejected_before_write
     }
 }
 

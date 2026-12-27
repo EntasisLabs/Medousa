@@ -319,6 +319,12 @@ impl LocalPeerDispatcher {
                 "Do not spawn child workers or use turn.begin_work; their assignment grant is not inherited. ",
                 "Additional parallel work requires separate scoped assignments from the coordinator.",
             ));
+            let origin = request.owner_session.session_id.as_str();
+            if !origin.starts_with("session_peer_") {
+                prompt.push_str(&format!(
+                    " During this assignment you can contact the originating chat directly with cognition_agent_message action=send target={origin:?} for questions or material updates. You may send first."
+                ));
+            }
             let execution_session = request.execution_session.session_id.to_string();
             let mut turn = self
                 .state

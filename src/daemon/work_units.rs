@@ -489,10 +489,14 @@ impl WorkUnitHost {
                         Ok(())
                     })()
                     .map_err(|error| {
-                        medousa_store::PersistenceError::new(
-                            medousa_store::PersistenceErrorKind::PermanentIo,
-                            error.to_string(),
-                        )
+                        error
+                            .downcast::<medousa_store::PersistenceError>()
+                            .unwrap_or_else(|error| {
+                                medousa_store::PersistenceError::new(
+                                    medousa_store::PersistenceErrorKind::PermanentIo,
+                                    error.to_string(),
+                                )
+                            })
                     })
                 },
             )?)?)

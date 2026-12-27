@@ -128,6 +128,7 @@ impl InteractiveTurnDeliveryContext {
 /// Optional session registry + cancel hooks for daemon interactive turns.
 #[derive(Clone, Default)]
 pub struct InteractiveTurnSessionHooks {
+    pub(crate) recovery: Option<crate::agent_messaging::WorkRecovery>,
     pub cancelled_turns: Option<Arc<RwLock<BoundedDedupSet>>>,
     pub turn_ticket_registry: Option<TurnTicketRegistry>,
     /// When set, mirror terminal/interim outcomes into ask job store + workspace cards.
@@ -367,11 +368,19 @@ impl InteractiveTurnStreamSink {
         &self,
         assistant_turn: crate::session::ConversationTurn,
         event: super::turn_event::TurnEvent,
-    ) -> Result<crate::session_store::CommitReceipt, crate::session_store::StoreError> {
+    ) -> Result<(), crate::session_store::StoreError> {
+        // The turn journal retains recovery activity. Only an explicit question
+        // belongs in the human transcript, without intermediate tools or prose.
+        if self.session_hooks.recovery.is_some() {
+            if assistant_turn.answer_state.as_deref() != Some("needs_input") {
+                return Ok(());
+            }
+            return self.persist_turn(assistant_turn).await.map(|_| ());
+        }
         let mut projected = super::turn_event_log::project_turn_to_history(&event)
             .unwrap_or(assistant_turn.clone());
         projected.reactions = assistant_turn.reactions.clone();
-        self.persist_turn(projected).await
+        self.persist_turn(projected).await.map(|_| ())
     }
 
     async fn persist_or_publish_error(
@@ -978,31 +987,44 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
             return;
         }
 
-        let body = self.terminal_body(&text).await;
+        let body = if self.session_hooks.recovery.is_some() {
+            text
+        } else {
+            self.terminal_body(&text).await
+        };
 
-        let assistant_turn = self
-            .parts
-            .lock()
-            .map(|mut parts| {
-                parts.finalize_chronological_turn(
-                    body.clone(),
-                    tool_names.clone(),
-                    Some("needs_input".to_string()),
-                )
-            })
-            .unwrap_or_else(|_| {
-                crate::turn_parts::conversation_turn_from_parts(
-                    "assistant",
-                    body.clone(),
-                    tool_names.clone(),
-                    Some("needs_input".to_string()),
-                    vec![crate::turn_parts::TurnPart::Text {
-                        markdown: body.clone(),
-                        segment_id: None,
-                        model_round: None,
-                    }],
-                )
-            });
+        let assistant_turn = if self.session_hooks.recovery.is_some() {
+            crate::session::ConversationTurn::plain(
+                "assistant",
+                body.clone(),
+                Utc::now(),
+                vec![],
+                Some("needs_input".into()),
+            )
+        } else {
+            self.parts
+                .lock()
+                .map(|mut parts| {
+                    parts.finalize_chronological_turn(
+                        body.clone(),
+                        tool_names.clone(),
+                        Some("needs_input".to_string()),
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    crate::turn_parts::conversation_turn_from_parts(
+                        "assistant",
+                        body.clone(),
+                        tool_names.clone(),
+                        Some("needs_input".to_string()),
+                        vec![crate::turn_parts::TurnPart::Text {
+                            markdown: body.clone(),
+                            segment_id: None,
+                            model_round: None,
+                        }],
+                    )
+                })
+        };
 
         let needs_input_event = TurnStreamEventV3::TurnCompleted {
             outcome: TurnCompletionOutcomeV3::NeedsInput,
@@ -1017,6 +1039,18 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
             .await
         {
             return;
+        }
+        if let Some(recovery) = &self.session_hooks.recovery
+            && let Some(host) = crate::daemon::coordination::local_coordination_host()
+            && let Err(error) = host
+                .flag_assistant_work(
+                    recovery.domain.clone(),
+                    recovery.unit_id.clone(),
+                    crate::text_budget::truncate_text_for_budget(&body, 1024),
+                )
+                .await
+        {
+            tracing::warn!(%error, "could not pause work for the user's answer");
         }
         self.publish_tracked_with_journal(needs_input_event, Some(event))
             .await;
@@ -1410,10 +1444,14 @@ pub async fn run_daemon_interactive_turn(
             turn_id,
             0,
             daemon_turn_pipeline_budget(),
-            Arc::new(TurnJournalOutput::new(
-                Arc::clone(&stream.channel),
-                Arc::clone(&stream.log),
-            )),
+            Arc::new(
+                TurnJournalOutput::new(Arc::clone(&stream.channel), Arc::clone(&stream.log))
+                    .with_work_recovery(
+                        session_hooks
+                            .as_ref()
+                            .is_some_and(|hooks| hooks.recovery.is_some()),
+                    ),
+            ),
         );
         if let Err(error) = pipeline
             .emit_v3(TurnStreamEventV3::Status {

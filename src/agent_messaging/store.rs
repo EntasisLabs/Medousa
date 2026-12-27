@@ -1,5 +1,6 @@
-//! Transactional local inbox. Retries use caller keys; admission is recorded
+//! Transactional local inbox. Retries use stable keys. Admission is recorded
 //! before model execution, and interrupted admission never silently replays.
+use super::channels::Admission;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -9,6 +10,32 @@ use std::path::PathBuf;
 
 pub(super) const TURN_PREFIX: &str = "agent_message_";
 const MAX_PENDING: usize = 64;
+
+/// The message ID already scopes this key to the sender and turn. A corrected
+/// model call can have a new invocation ID while still being the same send.
+pub(super) fn request_key(
+    supplied: Option<String>,
+    target: &str,
+    workshop: Option<&str>,
+    reply_to: Option<&str>,
+    body: &str,
+) -> String {
+    if let Some(key) = supplied.filter(|key| !key.trim().is_empty()) {
+        return key;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"medousa/agent-message/auto-key/v1\0");
+    for part in [
+        target.trim(),
+        workshop.unwrap_or_default(),
+        reply_to.unwrap_or_default(),
+        body,
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("auto_{:x}", hash.finalize())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -195,15 +222,15 @@ impl MessageStore {
     }
     #[cfg(test)]
     pub fn enqueue(&self, message: Message, request_key: &str) -> Result<Message> {
-        self.enqueue_agent(message, request_key, true)
+        self.enqueue_agent(message, request_key, Admission::Open)
     }
     pub fn enqueue_agent(
         &self,
         message: Message,
         request_key: &str,
-        may_open_channel: bool,
+        admission: Admission,
     ) -> Result<Message> {
-        self.enqueue_inner(message, request_key, Some(may_open_channel))
+        self.enqueue_inner(message, request_key, Some(admission))
     }
     /// A lost ticket starts a fresh reconciliation against durable work state.
     /// Never replay the prior model turn or claim another worker execution.
@@ -276,7 +303,7 @@ impl MessageStore {
         &self,
         mut message: Message,
         request_key: &str,
-        channel_admission: Option<bool>,
+        channel_admission: Option<Admission>,
     ) -> Result<Message> {
         let mut connection = self.connection()?;
         let transaction =
@@ -361,12 +388,11 @@ impl MessageStore {
             .map(|previous| previous.root_id)
             .unwrap_or_else(|| message.id.clone());
         Self::check_capacity(&transaction)?;
-        if let Some(may_open) = channel_admission {
-            if may_open {
-                super::channels::remember(&transaction, &message)?;
-            } else {
-                super::channels::require(&transaction, &message)?;
-            }
+        match channel_admission {
+            Some(Admission::Open) => super::channels::remember(&transaction, &message)?,
+            Some(Admission::Existing) => super::channels::require(&transaction, &message)?,
+            // Neither a live assignment nor a runtime event grants future access.
+            Some(Admission::Assignment) | None => {}
         }
         message.status = MessageStatus::Queued;
         Self::write(&transaction, &message)?;
@@ -587,14 +613,14 @@ impl MessageStore {
             "error" => {
                 message.status = MessageStatus::Failed;
                 message.error = Some(
-                    "recipient turn ended with an error. Allowed path: resend with a new request_key."
+                    "recipient turn ended with an error. Check what the recipient already did before considering another send."
                         .into(),
                 );
             }
             "cancelled" => {
                 message.status = MessageStatus::Failed;
                 message.error = Some(
-                    "recipient turn was cancelled. Allowed path: resend with a new request_key."
+                    "recipient turn was cancelled. Check what the recipient already did before considering another send."
                         .into(),
                 );
             }
@@ -618,7 +644,7 @@ impl MessageStore {
         if message.attempts > 8 {
             message.status = MessageStatus::Failed;
             message.error = Some(
-                "delivery exhausted 8 retries because the recipient turn never became visible. Allowed path: resend with a new request_key."
+                "delivery exhausted 8 retries because the recipient turn never became visible. Check what the recipient already did before considering another send."
                     .into(),
             );
         } else {
@@ -725,6 +751,47 @@ mod tests {
             wake_source: None,
         }
     }
+    #[test]
+    fn omitted_message_keys_deduplicate_retries_and_keep_distinct_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.sqlite3");
+        let key = request_key(None, "b", None, None, "hello");
+        let retry = request_key(Some("  ".into()), "b", None, None, "hello");
+        let store = MessageStore::new(path.clone());
+        let first = store.enqueue(message("a", "b", "t"), &key).unwrap();
+        let reopened = MessageStore::new(path);
+        assert_eq!(
+            reopened.enqueue(message("a", "b", "t"), &retry).unwrap().id,
+            first.id
+        );
+        assert_eq!(reopened.inbox("user:alice", "b", "busy").unwrap().len(), 1);
+        assert_ne!(
+            reopened
+                .enqueue(message("a", "b", "next"), &key)
+                .unwrap()
+                .id,
+            first.id
+        );
+        assert_eq!(
+            request_key(Some("mine".into()), "b", None, None, "hello"),
+            "mine"
+        );
+        for distinct in [
+            request_key(None, "c", None, None, "hello"),
+            request_key(None, "b", Some("remote"), None, "hello"),
+            request_key(None, "b", None, Some("original"), "hello"),
+            request_key(None, "b", None, None, "second"),
+        ] {
+            assert_ne!(key, distinct);
+        }
+        let reply_key = request_key(None, "a", None, Some(&first.id), "reply");
+        let mut reply = message("b", "a", "busy");
+        reply.body = "reply".into();
+        reply.in_reply_to = Some(first.id);
+        let sent = reopened.enqueue(reply.clone(), &reply_key).unwrap();
+        assert_eq!(reopened.enqueue(reply, &reply_key).unwrap().id, sent.id);
+    }
+
     #[test]
     fn work_decisions_wait_for_owner_admission_and_retry_changed_evidence_immediately() {
         let dir = tempfile::tempdir().unwrap();
@@ -849,7 +916,7 @@ mod tests {
         let mut clarification = message("ses_a", "ses_peer_b", "turn_a");
         clarification.target_execution = Some("medousa_coder_assignment_b".into());
         let sent = store
-            .enqueue_agent(clarification.clone(), "clarify", true)
+            .enqueue_agent(clarification.clone(), "clarify", Admission::Assignment)
             .unwrap();
         drop(store);
         let store = MessageStore::new(path);
@@ -874,6 +941,103 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn active_assignment_allows_either_side_to_start_without_a_retained_pair() {
+        use super::super::channels::local_route;
+        const OWNER: &str = "ses_owner";
+        const CODER: &str = "ses_peer_coder";
+        const RUN: &str = "medousa_coder_current";
+        for (coder_first, parent_turn) in [
+            (true, "automated_followup"),
+            (false, "automated_followup"),
+            (false, "user_turn"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("inbox.sqlite3");
+            let mut previous: Option<Message> = None;
+            for (index, from_coder) in [coder_first, !coder_first].into_iter().enumerate() {
+                let (source, turn, target) = if from_coder {
+                    (CODER, RUN, OWNER)
+                } else {
+                    (OWNER, parent_turn, CODER)
+                };
+                let (admission, pin) = local_route(
+                    source,
+                    turn,
+                    target,
+                    previous.as_ref(),
+                    if turn == "user_turn" {
+                        Admission::Open
+                    } else {
+                        Admission::Existing
+                    },
+                    async |origin, coder| {
+                        assert_eq!((origin, coder), (OWNER, CODER));
+                        Ok(RUN.into())
+                    },
+                )
+                .await
+                .unwrap();
+                let mut msg = message(source, target, turn);
+                msg.target_execution = pin;
+                msg.in_reply_to = previous.as_ref().map(|m| m.id.clone());
+                let store = MessageStore::new(path.clone());
+                let sent = store
+                    .enqueue_agent(msg, &format!("send-{index}"), admission)
+                    .unwrap();
+                if !from_coder {
+                    assert!(
+                        store
+                            .inbox("user:alice", CODER, "different_run")
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                let recipient = if from_coder { parent_turn } else { RUN };
+                let got = store.inbox("user:alice", target, recipient).unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].id, sent.id);
+                previous = Some(sent);
+            }
+            let store = MessageStore::new(path);
+            assert!(
+                store
+                    .enqueue_agent(message(CODER, OWNER, "later"), "reuse", Admission::Existing)
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_mail_rejects_unrelated_chats_and_stale_executions() {
+        use super::super::channels::local_route;
+        async fn verify(origin: &str, coder: &str) -> Result<String> {
+            anyhow::ensure!(
+                (origin, coder) == ("ses_owner", "ses_peer_coder"),
+                "no active assignment"
+            );
+            Ok("new_run".into())
+        }
+        let old = message("ses_peer_coder", "ses_owner", "old_run");
+        let mut old_parent = message("ses_owner", "ses_peer_coder", "parent");
+        old_parent.target_execution = Some("old_run".into());
+        for (source, turn, target, prior) in [
+            ("ses_peer_coder", "new_run", "ses_other", None),
+            ("ses_other", "parent", "ses_peer_coder", None),
+            ("ses_peer_coder", "new_run", "ses_peer_sibling", None),
+            ("ses_owner", "parent", "ses_peer_finished", None),
+            ("ses_peer_coder", "old_run", "ses_owner", None),
+            ("ses_peer_coder", "new_run", "ses_owner", Some(&old_parent)),
+            ("ses_owner", "parent", "ses_peer_coder", Some(&old)),
+        ] {
+            assert!(
+                local_route(source, turn, target, prior, Admission::Open, verify)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -977,7 +1141,9 @@ mod tests {
                 .unwrap();
             let mut reply = message(&previous.target_session, &previous.source_session, &turn);
             reply.in_reply_to = Some(previous.id.clone());
-            let next = store.enqueue_agent(reply, "reply", false).unwrap();
+            let next = store
+                .enqueue_agent(reply, "reply", Admission::Existing)
+                .unwrap();
             assert_eq!(next.root_id, previous.root_id);
             assert_eq!(next.hop, index);
             previous = next;
@@ -1003,23 +1169,31 @@ mod tests {
         let path = dir.path().join("messages.sqlite3");
         let store = MessageStore::new(path.clone());
         store
-            .enqueue_agent(message("a", "b", "human"), "one", true)
+            .enqueue_agent(message("a", "b", "human"), "one", Admission::Open)
             .unwrap();
         let store = MessageStore::new(path);
         store
-            .enqueue_agent(message("b", "a", "peer"), "two", false)
+            .enqueue_agent(message("b", "a", "peer"), "two", Admission::Existing)
             .unwrap();
         assert!(
             store
-                .enqueue_agent(message("b", "c", "peer"), "three", false)
+                .enqueue_agent(message("b", "c", "peer"), "three", Admission::Existing)
                 .is_err()
         );
         let mut other_owner = message("a", "b", "peer");
         other_owner.profile_id = "user:bob".into();
-        assert!(store.enqueue_agent(other_owner, "other", false).is_err());
+        assert!(
+            store
+                .enqueue_agent(other_owner, "other", Admission::Existing)
+                .is_err()
+        );
         let mut other_workshop = message("a", "b", "peer");
         other_workshop.target_workshop = Some("unapproved-workshop".into());
-        assert!(store.enqueue_agent(other_workshop, "other", false).is_err());
+        assert!(
+            store
+                .enqueue_agent(other_workshop, "other", Admission::Existing)
+                .is_err()
+        );
     }
     #[test]
     fn terminal_receipts_are_idempotent_across_restart_and_not_drained_inline() {
@@ -1066,7 +1240,7 @@ mod tests {
                 .enqueue_agent(
                     message("ses_owner", "ses_other", "receipt-turn"),
                     "no-new-channel",
-                    false
+                    Admission::Existing
                 )
                 .is_err()
         );
@@ -1111,7 +1285,7 @@ mod tests {
         store.enqueue_event(event, "event").unwrap();
         assert!(
             store
-                .enqueue_agent(message("b", "a", "peer"), "reply", false)
+                .enqueue_agent(message("b", "a", "peer"), "reply", Admission::Existing)
                 .is_err()
         );
     }
@@ -1127,7 +1301,7 @@ mod tests {
             .unwrap();
         let store = MessageStore::new(path);
         store
-            .enqueue_agent(message("b", "a", "peer"), "two", false)
+            .enqueue_agent(message("b", "a", "peer"), "two", Admission::Existing)
             .unwrap();
         // Removing a permission is not undone by opening another connection.
         connection
@@ -1135,7 +1309,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .enqueue_agent(message("a", "b", "peer"), "three", false)
+                .enqueue_agent(message("a", "b", "peer"), "three", Admission::Existing)
                 .is_err()
         );
     }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -35,6 +35,7 @@ pub struct SessionActiveTurnsResponse {
 
 pub struct TurnTicketRegistryInner {
     by_id: HashMap<String, TurnTicket>,
+    quiet: HashSet<String>,
     interactive_by_session: HashMap<String, String>,
 }
 
@@ -43,6 +44,7 @@ pub type TurnTicketRegistry = Arc<RwLock<TurnTicketRegistryInner>>;
 pub fn new_registry() -> TurnTicketRegistry {
     Arc::new(RwLock::new(TurnTicketRegistryInner {
         by_id: HashMap::new(),
+        quiet: HashSet::new(),
         interactive_by_session: HashMap::new(),
     }))
 }
@@ -96,6 +98,16 @@ pub async fn register_turn(
     registry: &TurnTicketRegistry,
     ticket: TurnTicket,
 ) -> Result<(), TurnTicketConflict> {
+    register_with_visibility(registry, ticket, false).await
+}
+
+/// Recovery owns the session lock but clients must not attach to its internal
+/// activity stream unless it reaches an operator interaction.
+pub(crate) async fn register_with_visibility(
+    registry: &TurnTicketRegistry,
+    ticket: TurnTicket,
+    quiet: bool,
+) -> Result<(), TurnTicketConflict> {
     let mut guard = registry.write().await;
     if ticket.mode == TurnTicketMode::Interactive {
         if let Some(existing_id) = guard.interactive_by_session.get(&ticket.session_id) {
@@ -112,6 +124,9 @@ pub async fn register_turn(
         guard
             .interactive_by_session
             .insert(ticket.session_id.clone(), ticket.turn_id.clone());
+    }
+    if quiet {
+        guard.quiet.insert(ticket.turn_id.clone());
     }
     guard.by_id.insert(ticket.turn_id.clone(), ticket);
     Ok(())
@@ -141,6 +156,14 @@ pub async fn note_stream_event(
         {
             guard.interactive_by_session.remove(&session_id);
         }
+    }
+    if terminal
+        || matches!(
+            event_type,
+            "permission_request" | "secret_request" | "budget_approval" | "browser_challenge"
+        )
+    {
+        guard.quiet.remove(turn_id);
     }
     drop(guard);
     #[cfg(feature = "full-daemon")]
@@ -172,6 +195,7 @@ pub async fn mark_cancelled(registry: &TurnTicketRegistry, turn_id: &str) {
 pub async fn clear_turn(registry: &TurnTicketRegistry, turn_id: &str) {
     let phase = {
         let mut guard = registry.write().await;
+        guard.quiet.remove(turn_id);
         let phase = guard.by_id.get(turn_id).map(|ticket| ticket.phase);
         if let Some(ticket) = guard.by_id.remove(turn_id)
             && ticket.mode == TurnTicketMode::Interactive
@@ -223,12 +247,15 @@ pub async fn list_active_for_session(
     registry: &TurnTicketRegistry,
     session_id: &str,
 ) -> Vec<TurnTicket> {
-    registry
-        .read()
-        .await
+    let guard = registry.read().await;
+    guard
         .by_id
         .values()
-        .filter(|ticket| ticket.session_id == session_id && !ticket.phase.terminal())
+        .filter(|ticket| {
+            ticket.session_id == session_id
+                && !ticket.phase.terminal()
+                && !guard.quiet.contains(&ticket.turn_id)
+        })
         .cloned()
         .collect()
 }
@@ -241,7 +268,7 @@ pub(crate) async fn sidebar_phases(
     guard
         .by_id
         .values()
-        .filter(|t| !t.phase.terminal())
+        .filter(|t| !t.phase.terminal() && !guard.quiet.contains(&t.turn_id))
         .map(|t| (t.session_id.clone(), t.phase))
         .collect()
 }
@@ -250,8 +277,27 @@ pub async fn get_active_interactive_turn(
     registry: &TurnTicketRegistry,
     session_id: &str,
 ) -> ActiveSessionTurnResponse {
+    interactive_turn(registry, session_id, false).await
+}
+
+#[cfg(any(test, feature = "full-daemon"))]
+pub(crate) async fn visible_interactive_turn(
+    registry: &TurnTicketRegistry,
+    session_id: &str,
+) -> ActiveSessionTurnResponse {
+    interactive_turn(registry, session_id, true).await
+}
+
+async fn interactive_turn(
+    registry: &TurnTicketRegistry,
+    session_id: &str,
+    visible_only: bool,
+) -> ActiveSessionTurnResponse {
     let guard = registry.read().await;
-    let turn_id = guard.interactive_by_session.get(session_id);
+    let turn_id = guard
+        .interactive_by_session
+        .get(session_id)
+        .filter(|id| !visible_only || !guard.quiet.contains(*id));
     let Some(turn_id) = turn_id else {
         return ActiveSessionTurnResponse {
             active: false,
@@ -341,6 +387,47 @@ pub async fn get_active_turn(
     session_id: &str,
 ) -> ActiveSessionTurnResponse {
     get_active_interactive_turn(registry, session_id).await
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quiet_turn_keeps_session_lock_and_surfaces_only_for_input() {
+        for action in [
+            "permission_request",
+            "browser_challenge",
+            "budget_approval",
+            "secret_request",
+        ] {
+            let registry = new_registry();
+            let ticket = TurnTicket {
+                turn_id: "recovery".into(),
+                session_id: "s".into(),
+                mode: TurnTicketMode::Interactive,
+                phase: TurnTicketPhase::Streaming,
+                stream_url: "/stream".into(),
+                prompt_preview: String::new(),
+                workspace_card_id: None,
+                started_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            register_with_visibility(&registry, ticket.clone(), true)
+                .await
+                .unwrap();
+            note_stream_event(&registry, "recovery", "tool_started", "tool_loop", false).await;
+            assert!(get_active_interactive_turn(&registry, "s").await.active);
+            assert!(register_turn(&registry, ticket).await.is_err());
+            assert!(!visible_interactive_turn(&registry, "s").await.active);
+            assert!(list_active_for_session(&registry, "s").await.is_empty());
+            note_stream_event(&registry, "recovery", action, "awaiting_operator", false).await;
+            assert!(visible_interactive_turn(&registry, "s").await.active);
+            assert_eq!(list_active_for_session(&registry, "s").await.len(), 1);
+            note_stream_event(&registry, "recovery", "turn_completed", "complete", true).await;
+            assert!(!get_active_interactive_turn(&registry, "s").await.active);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "full-daemon"))]

@@ -133,11 +133,8 @@ impl ToolRegistry for Projection {
         context.check_cancelled()?;
         // Once leaf admission is attempted an error is not proof of rejection.
         // Preserve uncertainty rather than giving the model a retryable failure.
-        match self
-            .host
-            .dispatch(&self.turn, &grant, tool, input, context)
-            .await
-        {
+        let dispatch = self.host.dispatch(&self.turn, &grant, tool, input, context);
+        match medousa_runtime::tool_loop::with_tool_validation(name, dispatch).await {
             Ok(receipt) => Ok(receipt),
             Err(error) => Ok(
                 serde_json::json!({"ok": false, "status": "outcome_unknown", "error": error.to_string()}),

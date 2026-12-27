@@ -381,13 +381,10 @@ impl WorkGraphStore {
             false
         };
         if snapshot.revision != command.expected_revision && !unchanged_owner_decision {
-            return Err(error(
-                PersistenceErrorKind::Conflict,
-                format!(
-                    "expected revision {}, current revision {}",
-                    command.expected_revision, snapshot.revision
-                ),
-            ));
+            return Err(PersistenceError::precondition_failed(format!(
+                "expected revision {}, current revision {}",
+                command.expected_revision, snapshot.revision
+            )));
         }
         check(&command.mutation)?;
         self.prepare_database(&mut snapshot)?;

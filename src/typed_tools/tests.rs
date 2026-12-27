@@ -163,6 +163,19 @@ fn schema_normalizer_preserves_provider_singular_example_shape() {
 }
 
 #[tokio::test]
+async fn malformed_input_is_correctable_in_the_tool_loop_without_invoking_the_leaf() {
+    let tool = StatefulEchoTool::new("unused:");
+    let result = medousa_runtime::tool_loop::with_tool_validation(
+        STATEFUL_ECHO_ID.as_str(),
+        StasisTool::invoke(&tool, json!({"value": 42})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["recoverable"], true);
+    assert_eq!(tool.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn boundary_errors_include_the_typed_tool_id() {
     let error = StasisTool::invoke(&StatefulEchoTool::new("unused:"), json!({"value": 42}))
         .await
@@ -170,6 +183,112 @@ async fn boundary_errors_include_the_typed_tool_id() {
     let message = error.to_string();
     assert!(message.contains(STATEFUL_ECHO_ID.as_str()));
     assert!(message.contains("invalid input for typed tool"));
+}
+
+struct ReviewProbe {
+    calls: std::sync::Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl StasisTool for ReviewProbe {
+    fn name(&self) -> &str {
+        "cognition_runtime_query"
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Test review query")
+    }
+
+    fn input_schema(&self) -> Option<serde_json::Value> {
+        Some(json!({"type":"object","required":["work_id"]}))
+    }
+
+    async fn invoke(&self, input: serde_json::Value) -> stasis::prelude::Result<serde_json::Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if input["work_id"] == "sealed" {
+            return Ok(json!({"ok":true}));
+        }
+        Err(stasis::prelude::StasisError::PortFailure(
+            "no sealed evidence for this undertaking/attempt; prepare merge first".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn only_registered_observations_can_recover_from_a_failed_leaf() {
+    use medousa_runtime::tool_loop::with_tool_validation;
+    use stasis::application::orchestration::tool_context::{ToolCancellation, ToolContext};
+
+    let id = ToolId::new("cognition_runtime_query");
+    let name = id.as_str();
+    for effect in [
+        ToolEffect::Observe,
+        ToolEffect::Mutate,
+        ToolEffect::Execute,
+        ToolEffect::Coordinate,
+        ToolEffect::Present,
+        ToolEffect::LegacyUnclassified,
+    ] {
+        let mut placements = ToolPlacementIndex::default();
+        placements.set_effect(id, effect);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut registrar = ToolRegistrar::new(placements);
+        registrar
+            .register_tool(
+                id,
+                ReviewProbe {
+                    calls: calls.clone(),
+                },
+            )
+            .unwrap();
+        let (registry, _) = registrar.finish();
+
+        let malformed = with_tool_validation(name, registry.invoke_tool(name, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(malformed["error"]["code"], "invalid_arguments");
+        let (cancel, receiver) = ToolCancellation::new();
+        cancel.cancel();
+        let cancelled = registry.invoke_tool_with_context(
+            name,
+            json!({"work_id":"sealed"}),
+            ToolContext::new("cancel").with_cancellation(receiver),
+        );
+        assert!(
+            with_tool_validation(name, cancelled)
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let failed = registry.invoke_tool_with_context(
+            name,
+            json!({"work_id":"open"}),
+            ToolContext::new("read"),
+        );
+        let result = with_tool_validation(name, failed).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if effect != ToolEffect::Observe {
+            assert!(result.is_err());
+            continue;
+        }
+        let receipt = result.unwrap();
+        assert_eq!(receipt["recoverable"], true);
+        assert_eq!(receipt["ok"], false);
+        assert!(
+            receipt["error"]
+                .as_str()
+                .unwrap()
+                .contains("no sealed evidence")
+        );
+        let corrected = registry.invoke_tool(name, json!({"work_id":"sealed"}));
+        assert_eq!(
+            with_tool_validation(name, corrected).await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[test]
