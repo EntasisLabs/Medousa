@@ -1,5 +1,6 @@
 //! Transactional local inbox. Retries use stable keys. Admission is recorded
 //! before model execution, and interrupted admission never silently replays.
+mod worker_reports;
 use super::channels::Admission;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -7,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+pub(crate) use worker_reports::WorkerReport;
 
 pub(super) const TURN_PREFIX: &str = "agent_message_";
 const MAX_PENDING: usize = 64;
@@ -196,7 +198,13 @@ impl MessageStore {
             CREATE INDEX IF NOT EXISTS agent_messages_pending ON agent_messages(status);
             CREATE INDEX IF NOT EXISTS agent_messages_source ON agent_messages(profile_id, source_turn);
             CREATE INDEX IF NOT EXISTS agent_messages_root ON agent_messages(root_id);
-            CREATE INDEX IF NOT EXISTS agent_messages_delivery ON agent_messages(delivery_turn);")?;
+            CREATE INDEX IF NOT EXISTS agent_messages_delivery ON agent_messages(delivery_turn);
+            CREATE TABLE IF NOT EXISTS worker_reports (
+                profile TEXT NOT NULL, session TEXT NOT NULL, parent TEXT NOT NULL,
+                work_id TEXT NOT NULL, outcome TEXT NOT NULL, arrived INTEGER,
+                PRIMARY KEY(profile, session, parent, work_id));
+            CREATE INDEX IF NOT EXISTS worker_reports_due ON worker_reports(arrived)
+                WHERE arrived IS NOT NULL;")?;
         super::channels::initialize(&mut connection)?;
         Ok(connection)
     }
@@ -316,13 +324,24 @@ impl MessageStore {
     }
     fn enqueue_inner(
         &self,
-        mut message: Message,
+        message: Message,
         request_key: &str,
         channel_admission: Option<Admission>,
     ) -> Result<Message> {
         let mut connection = self.connection()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = Self::enqueue_in(&transaction, message, request_key, channel_admission)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn enqueue_in(
+        transaction: &Transaction<'_>,
+        mut message: Message,
+        request_key: &str,
+        channel_admission: Option<Admission>,
+    ) -> Result<Message> {
         let mut digest = Sha256::new();
         if let Some(workshop) = &message.source_workshop {
             digest.update(b"medousa/agent-message/workshop/v1\0");
@@ -339,7 +358,7 @@ impl MessageStore {
             digest.update(value.as_bytes());
         }
         message.id = format!("msg_{:x}", digest.finalize());
-        if let Some(existing) = Self::find(&transaction, &message.id)? {
+        if let Some(existing) = Self::find(transaction, &message.id)? {
             if existing.target_execution != message.target_execution
                 || existing.target_session != message.target_session
                 || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
@@ -371,7 +390,7 @@ impl MessageStore {
             bail!("request_key must contain 1–160 bytes");
         }
         let previous = if let Some(id) = &message.in_reply_to {
-            let previous = Self::find(&transaction, id)?
+            let previous = Self::find(transaction, id)?
                 .ok_or_else(|| anyhow::anyhow!("reply message is unavailable"))?;
             if previous.profile_id != message.profile_id
                 || previous.target_session != message.source_session
@@ -402,16 +421,15 @@ impl MessageStore {
         message.root_id = previous
             .map(|previous| previous.root_id)
             .unwrap_or_else(|| message.id.clone());
-        Self::check_capacity(&transaction)?;
+        Self::check_capacity(transaction)?;
         match channel_admission {
-            Some(Admission::Open) => super::channels::remember(&transaction, &message)?,
-            Some(Admission::Existing) => super::channels::require(&transaction, &message)?,
+            Some(Admission::Open) => super::channels::remember(transaction, &message)?,
+            Some(Admission::Existing) => super::channels::require(transaction, &message)?,
             // Neither a live assignment nor a runtime event grants future access.
             Some(Admission::Assignment) | None => {}
         }
         message.status = MessageStatus::Queued;
-        Self::write(&transaction, &message)?;
-        transaction.commit()?;
+        Self::write(transaction, &message)?;
         Ok(message)
     }
     fn check_capacity(transaction: &Transaction<'_>) -> Result<()> {

@@ -523,10 +523,19 @@ state, and expiry; it does not silently refresh native content.
 `budget_usage` reports the aggregate's reserved/settled cost, total admitted
 execution count, and outstanding execution count from that same snapshot.
 
-Parallel workshop workers from the same owner, chat and parent turn keep
-individual reports in chat history. The last return queues one combined wake
-with outcome counts and worker IDs. While workers are returning, the coordinator
-defers quiet recovery for that request.
+Local parallel workshop workers keep individual reports in chat history.
+For each owner, chat and parent turn, the daemon reports five newly settled
+workers at a time or flushes the pending results 60 seconds after the first
+unreported result, whichever comes first. Failures and cancellations count.
+The timer survives restarts and stays off when there is nothing to report.
+This governs reporting only. Workers can all start together.
+
+The active orchestrator can read partial reports as session events. Otherwise
+the inbox queues a quiet review that can surface a question or approval.
+The final return immediately sends the remaining worker IDs and outcomes
+with totals for the whole group. Only this final delivery registers completion
+evidence. Quiet recovery of unfinished work stays deferred while workers
+are returning. Legacy workers without a parent turn ID retain final-only delivery.
 
 When exactly one active Assistant unit matches the request and all workers
 succeeded, `work.get` also returns `worker_evidence` (a native `job` reference)

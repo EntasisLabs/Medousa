@@ -1040,12 +1040,13 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
         {
             return;
         }
-        if let Some(recovery) = &self.session_hooks.recovery
+        if let Some(crate::agent_messaging::WorkRecovery::WorkUnit { domain, unit_id }) =
+            &self.session_hooks.recovery
             && let Some(host) = crate::daemon::coordination::local_coordination_host()
             && let Err(error) = host
                 .flag_assistant_work(
-                    recovery.domain.clone(),
-                    recovery.unit_id.clone(),
+                    domain.clone(),
+                    unit_id.clone(),
                     crate::text_budget::truncate_text_for_budget(&body, 1024),
                 )
                 .await
