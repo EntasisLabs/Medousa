@@ -284,6 +284,14 @@ pub struct TurnWorkRecord {
 }
 
 impl TurnWorkRecord {
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn report_owner(&self) -> Option<&str> {
+        self.handoff_capsule
+            .as_ref()
+            .and_then(|h| h.owner_request_turn.as_deref())
+            .or(self.parent_turn_correlation_id.as_deref())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn delegated(
         work_id: String,
@@ -902,6 +910,37 @@ impl TurnWorkerStore {
         records
     }
 
+    /// A recovery turn can spawn children for the same human request. Keep
+    /// cancellation and direct messaging scoped to the immediate parent.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn request_workers(
+        &self,
+        session: &str,
+        owner: &str,
+        turn: &str,
+    ) -> Vec<TurnWorkRecord> {
+        let mut rows = self
+            .records
+            .lock()
+            .expect("turn worker records")
+            .values()
+            .filter(|r| {
+                !r.archived
+                    && r.disposition == TurnWorkDisposition::Parallel
+                    && r.session_id == session
+                    && r.identity_user_id.as_deref() == Some(owner)
+                    && r.report_owner() == Some(turn)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.work_id.cmp(&b.work_id))
+        });
+        rows
+    }
+
     /// Called under the terminal delivery mutex, after this worker's transcript
     /// and wait have settled. The final unacknowledged worker owns the wake.
     #[cfg(feature = "full-daemon")]
@@ -909,12 +948,18 @@ impl TurnWorkerStore {
         &self,
         record: &TurnWorkRecord,
     ) -> Option<Vec<TurnWorkRecord>> {
-        let mut cohort = self.parallel_cohort(
-            &record.session_id,
-            record.parent_stream_turn_id,
-            record.parent_turn_correlation_id.as_deref(),
-        );
-        cohort.retain(|r| r.identity_user_id == record.identity_user_id);
+        let cohort = match (record.identity_user_id.as_deref(), record.report_owner()) {
+            (Some(owner), Some(turn)) => self.request_workers(&record.session_id, owner, turn),
+            _ => {
+                let mut rows = self.parallel_cohort(
+                    &record.session_id,
+                    record.parent_stream_turn_id,
+                    record.parent_turn_correlation_id.as_deref(),
+                );
+                rows.retain(|r| r.identity_user_id == record.identity_user_id);
+                rows
+            }
+        };
         if !cohort
             .iter()
             .any(|r| r.work_id == record.work_id && !r.synthesis_delivered)
@@ -2155,6 +2200,21 @@ mod tests {
                 TurnWorkStatus::Completed,
             );
             r.parent_turn_correlation_id = Some("request".into());
+            if i == 23 {
+                r.parent_turn_correlation_id = Some("quiet-callback".into());
+                let mut handoff = WorkerHandoffCapsule::from_host_context(
+                    "session",
+                    i,
+                    r.parent_turn_correlation_id.clone(),
+                    "",
+                    &Default::default(),
+                    None,
+                    None,
+                    None,
+                );
+                handoff.owner_request_turn = Some("request".into());
+                r.handoff_capsule = Some(handoff);
+            }
             r.identity_user_id = Some("owner".into());
             r
         };

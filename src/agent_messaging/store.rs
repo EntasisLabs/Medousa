@@ -58,6 +58,8 @@ pub(crate) enum WorkDecisionQueue {
     Pending,
     /// The Assistant saw this exact state repeatedly without changing it.
     Stalled,
+    /// An interrupted recipient may already have performed an action.
+    Interrupted,
 }
 impl Message {
     pub(super) fn session_event(
@@ -289,6 +291,16 @@ impl MessageStore {
                 .iter()
                 .take_while(|prior| prior.body == message.body)
                 .collect();
+            // Do not silently resubmit a decision after a failed or interrupted
+            // recipient turn. Its tools may already have acted.
+            if !unchanged.is_empty()
+                && matches!(
+                    last.status,
+                    MessageStatus::Failed | MessageStatus::Uncertain
+                )
+            {
+                return Ok(WorkDecisionQueue::Interrupted);
+            }
             // Assistant turns ran on this exact state and changed nothing.
             if unchanged
                 .iter()
@@ -736,6 +748,7 @@ impl MessageStore {
         messages.truncate(8);
         for message in &mut messages {
             message.status = MessageStatus::Delivered;
+            message.error = None;
             message.receipt_acknowledged = false;
             message.delivery_turn = Some(turn.to_string());
             Self::write(&transaction, message)?;
@@ -881,7 +894,10 @@ mod tests {
                 Some("unavailable".into()),
             )
             .unwrap();
-        store.enqueue_work_decision(event.clone()).unwrap();
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Interrupted
+        );
         assert!(store.pending().unwrap().is_empty());
         event.body.push_str("new receipt");
         store.enqueue_work_decision(event).unwrap();

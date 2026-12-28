@@ -509,7 +509,12 @@ impl WorkshopExecution for WorkshopExecutionRouter {
     }
 
     async fn spawn(&self, input: WorkshopSpawn) -> stasis::prelude::Result<Value> {
-        let placement = self.capture_placement(&input).await?;
+        let placement = self.capture_placement(&input).await.map_err(|error| {
+            medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                error.to_string(),
+            )
+        })?;
         for target in &self.targets {
             if let Some(result) = target
                 .enqueue_spawn(input.clone(), placement.clone())
@@ -518,7 +523,12 @@ impl WorkshopExecution for WorkshopExecutionRouter {
                 return Ok(result);
             }
         }
-        let (target, resolution) = self.resolve_spawn(&placement).await?;
+        let (target, resolution) = self.resolve_spawn(&placement).await.map_err(|error| {
+            medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                error.to_string(),
+            )
+        })?;
         target
             .spawn_resolved(input, &placement.parent_runtime_id, resolution)
             .await
@@ -610,37 +620,52 @@ impl WorkshopExecutionTarget for LocalWorkshopExecution {
             ));
         }
         input.execution_target = Some(resolution.requested);
-        let output = CognitionSpawnTurnWorkerTool::new(self.scheduler.clone())
-            .invoke_typed(SpawnTurnWorkerInput {
-                intent: CompatOption::from(input.intent),
-                task: CompatOption::from(Some(input.task)),
-                user_ack: CompatOption::from(Some(input.user_ack)),
-                manuscript_id: CompatOption::from(input.manuscript_id),
-                stage_role: CompatOption::from(input.stage_role),
-                model_hint: CompatOption::from(input.model_hint),
-                execution_target: CompatOption::from(input.execution_target),
-                world_ids: input.world_ids,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionSpawnTurnWorkerTool::tool_id().as_str(),
+            CognitionSpawnTurnWorkerTool::new(self.scheduler.clone()).invoke_typed(
+                SpawnTurnWorkerInput {
+                    intent: CompatOption::from(input.intent),
+                    task: CompatOption::from(Some(input.task)),
+                    user_ack: CompatOption::from(Some(input.user_ack)),
+                    manuscript_id: CompatOption::from(input.manuscript_id),
+                    stage_role: CompatOption::from(input.stage_role),
+                    model_hint: CompatOption::from(input.model_hint),
+                    execution_target: CompatOption::from(input.execution_target),
+                    world_ids: input.world_ids,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionSpawnTurnWorkerTool::tool_id(), output)
     }
 
     async fn cancel(&self, input: WorkshopCancel) -> stasis::prelude::Result<Value> {
-        let output = CognitionTurnWorkerCancelTool::new(self.scheduler.clone())
-            .invoke_typed(TurnWorkerCancelInput {
-                work_id: input.work_id,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionTurnWorkerCancelTool::tool_id().as_str(),
+            CognitionTurnWorkerCancelTool::new(self.scheduler.clone()).invoke_typed(
+                TurnWorkerCancelInput {
+                    work_id: input.work_id,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionTurnWorkerCancelTool::tool_id(), output)
     }
 
     async fn steer(&self, input: WorkshopSteer) -> stasis::prelude::Result<Value> {
-        let output = CognitionWorkshopSteerTool::new(self.scheduler.clone())
-            .invoke_typed(WorkshopSteerInput {
-                work_id: input.work_id,
-                message: input.message,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionWorkshopSteerTool::tool_id().as_str(),
+            CognitionWorkshopSteerTool::new(self.scheduler.clone()).invoke_typed(
+                WorkshopSteerInput {
+                    work_id: input.work_id,
+                    message: input.message,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionWorkshopSteerTool::tool_id(), output)
     }
 }
@@ -676,7 +701,7 @@ impl CognitionWorkshopQueryTool {
 
 #[medousa_tool(id = WORKSHOP_MUTATE_ID)]
 impl CognitionWorkshopMutateTool {
-    /// Write workshop/worker control: spawn, cancel, or steer. action is a typed name (workshop.spawn, workshop.cancel, workshop.steer). Fetch fields with cognition_schema types=[...].
+    /// Write workshop/worker control: spawn, cancel, or steer. action is a typed name (workshop.spawn, workshop.cancel, workshop.steer). For workshop.spawn supply task, user_ack and intent (e.g. general or research) unless a manuscript supplies intent. Fetch fields with cognition_schema types=[...].
     async fn invoke_typed(
         &self,
         action: WorkshopMutateAction,

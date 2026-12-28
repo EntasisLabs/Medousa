@@ -183,6 +183,16 @@ fn project(
     bail!("native graph observation conflicted with concurrent registry changes; retry resolution")
 }
 
+/// Only root selection precedes all owner initialization and journal replay.
+#[derive(Debug)]
+pub(crate) struct InvalidVaultRoot(String);
+impl std::fmt::Display for InvalidVaultRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for InvalidVaultRoot {}
+
 impl WorkUnitHost {
     pub async fn resolve_native(
         &self,
@@ -191,13 +201,19 @@ impl WorkUnitHost {
     ) -> Result<serde_json::Value> {
         let domain = admitted_domain(turn, true)?;
         if input.root_id.is_empty() || input.root_id.len() > 256 {
-            bail!("explicit vault root ID is required");
+            return Err(InvalidVaultRoot("explicit vault root ID is required".into()).into());
         }
         let store = self.store.clone();
         self.execution
             .run(ExecutionClass::Observation, 8 * 1024 * 1024, move || {
                 Ok((|| {
-                    let path = crate::vault::roots::vault_root_by_id(&input.root_id)?;
+                    let path = crate::vault::roots::vault_root_by_id(&input.root_id).map_err(|error| {
+                        let roots = crate::vault::roots::list_vault_root_views();
+                        let ids: Vec<_> = roots.roots.iter().map(|root| root.id.as_str()).collect();
+                        InvalidVaultRoot(format!(
+                            "{error}. Use the existing resource's vault root ID from {ids:?}. Correct work.resolve only, do not repeat the write."
+                        ))
+                    })?;
                     let owner = crate::vault::owner::ensure_owner_for_root(path)?;
                     resolve(&store, &domain, &owner, input.target)
                 })())

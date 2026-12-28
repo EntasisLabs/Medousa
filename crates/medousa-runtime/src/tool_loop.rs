@@ -1,5 +1,6 @@
 //! Portable Medousa tool loop with policy-coherent parallel tool-call batches.
 
+mod recovery;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -110,6 +111,27 @@ pub fn reject_tool_input(tool: &str, reason: impl Into<String>) -> StasisError {
     StasisError::PortFailure(reason)
 }
 
+/// Forward only an explicit rejection from a single delegated operation.
+/// Use only on a direct adapter with no preceding side effects.
+pub async fn delegate_tool_input<T>(
+    outer: &str,
+    child: &str,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let (result, proof) = CALL_FAILURE
+        .scope((child.to_owned(), Default::default()), async {
+            (call.await, CALL_FAILURE.with(|(_, proof)| proof.take()))
+        })
+        .await;
+    if let (Err(StasisError::PortFailure(message)), Some(SafeFailure::InvalidInput(reason))) =
+        (&result, proof)
+        && *message == reason
+    {
+        return Err(reject_tool_input(outer, reason));
+    }
+    result
+}
+
 /// Called at the registered read-only implementation, never on the result of
 /// a whole registry or an outer wrapper that might also have performed writes.
 pub fn record_read_failure(tool: &str, error: &StasisError) {
@@ -193,10 +215,10 @@ async fn invoke_registered_tool(
     name: &str,
     input: Value,
     context: Option<ToolContext>,
-) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
+) -> std::result::Result<Result<CheckedToolOutput>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(with_tool_validation(name, async {
+        await_turn_boundary(checked_tool_call(name, async {
             match context {
                 Some(context) => {
                     registry
@@ -671,7 +693,8 @@ impl MedousaToolLoopPipeline {
         let registry = Arc::new(TurnRegistry {
             inner: self.tool_registry.clone(),
             scoped: self.execution_scope.is_some(),
-            ports,
+            ports: ports.clone(),
+            recovery: (ports.native_tool_recovery && !ports.is_prepared()).then(Default::default),
             runs: Default::default(),
         });
         let pipeline = ToolLoopPipeline::new(
@@ -713,7 +736,7 @@ impl MedousaToolLoopPipeline {
             &[],
         )?;
         // A controlled run owns all ordinary continuations. Resume only when the
-        // absolute limit changed or inference failed before producing any calls.
+        // absolute limit changed, dispatch is locked to inspection, or inference failed before producing any calls.
         loop {
             let limit = if enforce_tool_round_limit {
                 host.effective_max_tool_rounds
@@ -734,6 +757,14 @@ impl MedousaToolLoopPipeline {
             .await;
             if let Some(result) = host.result.take() {
                 return result;
+            }
+            // Stasis stops serial dispatch on uncertainty. Only re-enter
+            // after settle has recorded every receipt and locked out writes.
+            if host.registry.inspection_start().is_some() {
+                if matches!(stop, Ok(ToolLoopStop::Uncertain)) && counters.rounds < limit {
+                    continue;
+                }
+                return Ok(host.inspection_pause(None));
             }
             match stop {
                 Ok(ToolLoopStop::RoundLimit) if host.effective_max_tool_rounds > limit => continue,
@@ -846,7 +877,13 @@ struct TurnRegistry {
     inner: Arc<dyn ToolRegistry>,
     scoped: bool,
     ports: crate::ports::RuntimePorts,
+    recovery: Option<std::sync::Mutex<recovery::Recovery>>,
     runs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+impl TurnRegistry {
+    fn inspection_start(&self) -> Option<usize> {
+        self.recovery.as_ref()?.lock().unwrap().inspection_start()
+    }
 }
 #[async_trait::async_trait]
 impl ToolRegistry for TurnRegistry {
@@ -873,6 +910,15 @@ impl ToolRegistry for TurnRegistry {
             .and_then(|p| p.split_once(":seq:"))
             .and_then(|(r, _)| r.parse().ok())
             .ok_or_else(|| StasisError::PortFailure("invalid tool round".into()))?;
+        let key = self
+            .recovery
+            .as_ref()
+            .and_then(|_| recovery::Recovery::key(name, &input));
+        if let Some(state) = &self.recovery
+            && let Some(receipt) = state.lock().unwrap().guard(key)
+        {
+            return Ok(receipt);
+        }
         self.ports.observe_route_effect(false);
         if let Some(events) = self.ports.tool_run_events() {
             let run = events
@@ -893,6 +939,13 @@ impl ToolRegistry for TurnRegistry {
         )
         .await
         .map_err(|error| turn_boundary_failure("tool invocation", error))??;
+        let value = match value {
+            CheckedToolOutput::Rejected(receipt) => return Ok(receipt),
+            CheckedToolOutput::Returned(value) => value,
+        };
+        if let Some(state) = &self.recovery {
+            state.lock().unwrap().dispatched(key);
+        }
         if unresolved_effect(&value, self.ports.is_prepared()) {
             return Err(StasisError::PortFailure(UNKNOWN_TOOL_OUTCOME.into()));
         }
@@ -1371,6 +1424,7 @@ impl ToolLoopHost for TurnHost<'_, '_> {
                     response.termination_reason.as_str(),
                     "cognition_turn_checkpoint"
                         | "cognition_turn_request_input"
+                        | "tool_outcome_unknown"
                         | "workshop_entered"
                         | "repeated_tool_failure"
                 );
@@ -1398,6 +1452,10 @@ impl TurnHost<'_, '_> {
         tools: &[String],
         ids: &[String],
     ) -> Result<bool> {
+        if self.registry.inspection_start().is_some() {
+            // Inspection never establishes a safe automatic resume point.
+            return Ok(false);
+        }
         let saved = persist_loop_checkpoint(
             self.completion_gate.as_deref(),
             boundary,
@@ -1441,6 +1499,23 @@ impl TurnHost<'_, '_> {
         }
     }
 
+    fn inspection_pause(&mut self, detail: Option<String>) -> ToolLoopExecutionResponse {
+        let name = self
+            .invocations
+            .iter()
+            .find(|i| i.tool_output["status"] == "outcome_unknown")
+            .map(|i| i.tool_name.as_str())
+            .unwrap_or("a tool");
+        let mut text = format!(
+            "I couldn't confirm the outcome of {name}. I stopped further actions to avoid repeating work. Please verify the result before continuing."
+        );
+        if let Some(detail) = detail.filter(|text| !text.trim().is_empty()) {
+            text.push_str("\n\n");
+            text.push_str(&detail);
+        }
+        self.response(text, "tool_outcome_unknown")
+    }
+
     async fn settle(
         &mut self,
         response: ChatResponse,
@@ -1456,6 +1531,9 @@ impl TurnHost<'_, '_> {
             &response,
         );
         let maybe_text = response_text(&response);
+        if outcomes.is_empty() && self.registry.inspection_start().is_some() {
+            return Ok(Some(self.inspection_pause(maybe_text)));
+        }
         if outcomes.is_empty() {
             if self.invocations.is_empty() && self.has_selected_tool {
                 if self.shared_inputs.tool_call_mode == ToolCallMode::Strict {
@@ -1615,7 +1693,9 @@ impl TurnHost<'_, '_> {
                     uncertain = true;
                     serde_json::json!({"ok":false,"status":"outcome_unknown","error":error.to_string()})
                 }
-                ToolOutcome::Skipped => serde_json::json!({"ok":false,"status":"skipped"}),
+                ToolOutcome::Skipped => {
+                    serde_json::json!({"ok":false,"status":"skipped","dispatched":false})
+                }
             };
             let tool_output = apply_wake_tool_policy(
                 self.completion_gate.as_deref(),
@@ -1694,7 +1774,18 @@ impl TurnHost<'_, '_> {
         }
 
         let round_invocations = &self.invocations[invocations_before..];
-        if uncertain {
+        let correction = round_invocations
+            .iter()
+            .any(|i| i.tool_output["ok"] == false);
+        if let Some(recovery) = &self.registry.recovery {
+            let mut state = recovery.lock().unwrap();
+            if uncertain {
+                state.inspect(rounds_executed);
+            }
+            if correction {
+                state.correct();
+            }
+        } else if uncertain {
             return Err(StasisError::PortFailure(UNKNOWN_TOOL_OUTCOME.into()));
         }
         record_round_digest_from_invocations(&mut self.turn_ctx.scratchpad, round_invocations);
@@ -1764,6 +1855,16 @@ impl TurnHost<'_, '_> {
             );
         }
 
+        if let Some(start) = self.registry.inspection_start() {
+            if rounds_executed >= start.saturating_add(3) {
+                return Ok(Some(self.inspection_pause(None)));
+            }
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                "A tool outcome is unknown. No further actions are allowed. Use only existing receipt, history, runtime, workshop or store queries to inspect what happened. Do not replay calls. Reply in plain text with the evidence and what the owner must verify.",
+            );
+            return Ok(None);
+        }
         let repeated_failure_count = self.repeated_tool_failures.observe_batch(round_invocations);
         if repeated_failure_count == REPEATED_TOOL_FAILURE_WARNING_AT {
             push_turn_control_message(
@@ -2061,7 +2162,9 @@ impl TurnHost<'_, '_> {
             );
         }
 
-        if let Some((work_id, ack)) = workshop_entered_from_invocations(round_invocations) {
+        if !correction
+            && let Some((work_id, ack)) = workshop_entered_from_invocations(round_invocations)
+        {
             if receive_session_events(
                 self.completion_gate.as_deref(),
                 &mut self.turn_ctx.tool_lane.messages,
@@ -2256,7 +2359,11 @@ impl TurnHost<'_, '_> {
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;
         let tool_output = match tool_result {
-            Ok(value) if !unresolved_effect(&value, self.registry.ports.is_prepared()) => value,
+            Ok(CheckedToolOutput::Rejected(value) | CheckedToolOutput::Returned(value))
+                if !unresolved_effect(&value, self.registry.ports.is_prepared()) =>
+            {
+                value
+            }
             Err(error)
                 if rejected_before_dispatch(self.shared_inputs.selected_tool_name(), &error) =>
             {
@@ -3398,6 +3505,21 @@ mod tests {
         let nested =
             with_tool_validation("edit", async { Err(reject_tool_input("child", MESSAGE)) }).await;
         assert!(nested.is_err());
+        let forwarded = with_tool_validation(
+            "edit",
+            super::delegate_tool_input("edit", "child", async {
+                Err(reject_tool_input("child", MESSAGE))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forwarded["recoverable"], true);
+        let lost = with_tool_validation(
+            "edit",
+            super::delegate_tool_input("edit", "child", async { Err(untrusted()) }),
+        )
+        .await;
+        assert!(lost.is_err());
         let late = with_tool_validation("edit", async {
             let _ = reject_tool_input("edit", MESSAGE);
             Err(StasisError::PortFailure(

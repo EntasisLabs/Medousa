@@ -31,6 +31,13 @@ impl Message {
                 .as_deref()
                 .is_some_and(|id| id == execution || id == owner_turn);
         }
+        // A quiet recovery reading its inbox must not consume the final
+        // visible handoff. Leave that receipt queued for a foreground callback.
+        if self.wake_source.as_deref() == Some("worker_result")
+            && let Some(origin) = &self.origin_turn
+        {
+            return !ordinary_only && origin == execution && execution == owner_turn;
+        }
         !ordinary_only || self.wake_source.is_none()
     }
 
@@ -240,6 +247,8 @@ mod tests {
                 assert!(!message.accepts_in_turn("other", "other", false));
                 assert!(message.accepts_in_turn("callback", "turn", true));
             } else {
+                assert!(!message.accepts_in_turn("callback", "turn", false));
+                assert!(message.accepts_in_turn("turn", "turn", false));
                 assert_eq!(batch["batch"]["total"], 50);
                 assert!(message_prompt(&message).contains("worker_evidence"));
             }

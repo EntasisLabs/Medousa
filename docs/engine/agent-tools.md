@@ -21,8 +21,20 @@ example, a project review can report that no sealed evidence exists yet.
 The runtime never retries the call automatically.
 
 Use `ToolError::input` or `reject_tool_input` only for validation that happens
-before any effect. If a write loses its connection or a tool with unknown
-effects fails during execution, the runtime stops for reconciliation.
+before any effect. A direct wrapper with no prior effects can use
+`delegate_tool_input` to forward a child's explicit validation failure.
+A matching error string from a backend cannot establish that proof.
+
+In a native turn, after a failed batch the runtime withholds identical
+previously dispatched actions even if the provider changes their call IDs.
+Correct the rejected calls and use the receipts for successful siblings.
+A serial call skipped after an uncertain outcome has `dispatched: false`.
+
+When the runtime cannot confirm an action's outcome, it blocks further
+actions and allows up to three model rounds to inspect history, schema,
+runtime, workshop or store queries within the existing permissions. It then
+asks the owner to verify the result. Prepared routes retain their stricter
+checkpoint boundaries. No automatic fallback may restart an uncertain batch.
 
 ## Lanes
 

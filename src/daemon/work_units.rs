@@ -32,6 +32,7 @@ mod provider_dispatch;
 mod provider_events;
 pub use native_content::WorkContentResolveInput;
 pub use native_project::{WorkProjectCreateInput, WorkProjectResolveInput};
+pub(crate) use native_vault::InvalidVaultRoot;
 pub use native_vault::{WorkNativeReconcileInput, WorkNativeResolveInput};
 pub use project_lifecycle::ProjectLifecycleMutation;
 

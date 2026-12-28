@@ -831,6 +831,23 @@ pub(crate) fn ssh_mutation_error(error: anyhow::Error) -> stasis::prelude::Stasi
 }
 
 #[cfg(feature = "full-daemon")]
+fn work_precondition_error(error: anyhow::Error) -> stasis::prelude::StasisError {
+    if error
+        .downcast_ref::<medousa_store::PersistenceError>()
+        .is_some_and(|e| e.rejected_before_write())
+    {
+        medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_RUNTIME_MUTATE,
+            format!(
+                "{error}. Read the current work graph and recheck your change before resubmitting."
+            ),
+        )
+    } else {
+        runtime_error(error)
+    }
+}
+
+#[cfg(feature = "full-daemon")]
 fn runtime_error(error: impl std::fmt::Display) -> stasis::prelude::StasisError {
     stasis::prelude::StasisError::PortFailure(error.to_string())
 }
@@ -1063,25 +1080,23 @@ async fn dispatch_mutate(
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkRecord(params) => {
             let (host, turn) = admitted_work_access()?;
-            host.record(&turn, params).await.map_err(|error| {
-                if error.downcast_ref::<medousa_store::PersistenceError>()
-                    .is_some_and(|e| e.rejected_before_write())
-                {
+            host.record(&turn, params)
+                .await
+                .map_err(work_precondition_error)
+        }
+        #[cfg(feature = "full-daemon")]
+        RuntimeMutateAction::WorkResolve(params) => {
+            let (host, turn) = admitted_work_access()?;
+            host.resolve_native(&turn, params).await.map_err(|error| {
+                if error.is::<crate::daemon::work_units::InvalidVaultRoot>() {
                     medousa_runtime::tool_loop::reject_tool_input(
                         COGNITION_RUNTIME_MUTATE,
-                        format!("{error}. Read the current work graph and recheck your change before resubmitting."),
+                        error.to_string(),
                     )
                 } else {
                     runtime_error(error)
                 }
             })
-        }
-        #[cfg(feature = "full-daemon")]
-        RuntimeMutateAction::WorkResolve(params) => {
-            let (host, turn) = admitted_work_access()?;
-            host.resolve_native(&turn, params)
-                .await
-                .map_err(runtime_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkReconcile(params) => {

@@ -136,10 +136,14 @@ pub async fn note_stream_event(
     registry: &TurnTicketRegistry,
     turn_id: &str,
     event_type: &str,
-    _phase: &str,
+    phase: &str,
     terminal: bool,
 ) {
-    let next = phase_from_stream_event(event_type, terminal);
+    let next = match (event_type, phase, terminal) {
+        ("turn_completed", "failed", true) => TurnTicketPhase::Error,
+        ("turn_completed", "cancelled", true) => TurnTicketPhase::Cancelled,
+        _ => phase_from_stream_event(event_type, terminal),
+    };
     let mut guard = registry.write().await;
     let Some(ticket) = guard.by_id.get_mut(turn_id) else {
         return;
@@ -393,6 +397,36 @@ pub async fn get_active_turn(
 mod recovery_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn completed_stream_retains_actual_terminal_outcome() {
+        for (phase, expected) in [
+            ("failed", TurnTicketPhase::Error),
+            ("cancelled", TurnTicketPhase::Cancelled),
+            ("done", TurnTicketPhase::Done),
+        ] {
+            let registry = new_registry();
+            let ticket = TurnTicket {
+                turn_id: "recovery".into(),
+                session_id: "s".into(),
+                mode: TurnTicketMode::Interactive,
+                phase: TurnTicketPhase::Streaming,
+                stream_url: "/stream".into(),
+                prompt_preview: String::new(),
+                workspace_card_id: None,
+                started_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            register_with_visibility(&registry, ticket, true)
+                .await
+                .unwrap();
+            note_stream_event(&registry, "recovery", "turn_completed", phase, true).await;
+            assert_eq!(
+                get_turn(&registry, "recovery").await.unwrap().phase,
+                expected
+            );
+            assert!(!get_active_interactive_turn(&registry, "s").await.active);
+        }
+    }
     #[tokio::test]
     async fn quiet_turn_keeps_session_lock_and_surfaces_only_for_input() {
         for action in [

@@ -130,7 +130,13 @@ pub async fn project_turn_worker(record: &TurnWorkRecord) -> Result<()> {
         status,
         actor_id: format!("runtime:{}", record.parent_runtime_id),
         correlation_id: correlation,
-        causation_id: record.stasis_job_id.clone(),
+        // Enqueue fills the job ID after the pending event is first persisted.
+        // Its immutable sequence-zero identity cannot acquire a new cause.
+        causation_id: if record.status == TurnWorkStatus::Pending {
+            None
+        } else {
+            record.stasis_job_id.clone()
+        },
         detail: record
             .error
             .clone()

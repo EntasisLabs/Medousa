@@ -712,9 +712,9 @@ fn stream_tracking(event: &TurnStreamEventV3) -> (&str, &str, bool) {
             TurnCompletionOutcomeV3::Completed => ("turn_completed", "complete", true),
             TurnCompletionOutcomeV3::NeedsInput => ("turn_completed", "awaiting_operator", true),
             TurnCompletionOutcomeV3::Checkpointed => ("turn_completed", "handoff", true),
+            TurnCompletionOutcomeV3::Cancelled => ("turn_completed", "cancelled", true),
             TurnCompletionOutcomeV3::Fatal
             | TurnCompletionOutcomeV3::Failed
-            | TurnCompletionOutcomeV3::Cancelled
             | TurnCompletionOutcomeV3::FuseExhausted => ("turn_completed", "failed", true),
         },
     }

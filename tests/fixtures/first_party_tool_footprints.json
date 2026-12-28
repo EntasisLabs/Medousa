@@ -4,8 +4,8 @@
     {
       "id": "general",
       "tool_count": 94,
-      "total_chars": 77890,
-      "tokens_estimate": 19473,
+      "total_chars": 78420,
+      "tokens_estimate": 19605,
       "tools_over_1000_chars": 23,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -16,8 +16,8 @@
         },
         {
           "name": "cognition_peer_handoff",
-          "chars": 4043,
-          "tokens_estimate": 1011
+          "chars": 4125,
+          "tokens_estimate": 1032
         },
         {
           "name": "cognition_assistant_placement",
@@ -54,15 +54,15 @@
     {
       "id": "host_bus_home",
       "tool_count": 53,
-      "total_chars": 50758,
-      "tokens_estimate": 12690,
+      "total_chars": 51288,
+      "tokens_estimate": 12822,
       "tools_over_1000_chars": 16,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 4043,
-          "tokens_estimate": 1011
+          "chars": 4125,
+          "tokens_estimate": 1032
         },
         {
           "name": "cognition_assistant_placement",
@@ -104,15 +104,15 @@
     {
       "id": "host_bus_thin",
       "tool_count": 50,
-      "total_chars": 46829,
-      "tokens_estimate": 11708,
+      "total_chars": 47359,
+      "tokens_estimate": 11840,
       "tools_over_1000_chars": 15,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 4043,
-          "tokens_estimate": 1011
+          "chars": 4125,
+          "tokens_estimate": 1032
         },
         {
           "name": "cognition_assistant_placement",
@@ -154,8 +154,8 @@
     {
       "id": "workshop_general_bound",
       "tool_count": 60,
-      "total_chars": 46277,
-      "tokens_estimate": 11570,
+      "total_chars": 46663,
+      "tokens_estimate": 11666,
       "tools_over_1000_chars": 13,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -204,8 +204,8 @@
     {
       "id": "worker_general",
       "tool_count": 54,
-      "total_chars": 35635,
-      "tokens_estimate": 8909,
+      "total_chars": 36021,
+      "tokens_estimate": 9006,
       "tools_over_1000_chars": 10,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -241,8 +241,8 @@
         },
         {
           "name": "cognition_agent_message",
-          "chars": 1277,
-          "tokens_estimate": 320
+          "chars": 1547,
+          "tokens_estimate": 387
         },
         {
           "name": "cognition_shell_session_run",
@@ -254,8 +254,8 @@
     {
       "id": "worker_research",
       "tool_count": 59,
-      "total_chars": 38660,
-      "tokens_estimate": 9665,
+      "total_chars": 39046,
+      "tokens_estimate": 9762,
       "tools_over_1000_chars": 11,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -291,8 +291,8 @@
         },
         {
           "name": "cognition_agent_message",
-          "chars": 1277,
-          "tokens_estimate": 320
+          "chars": 1547,
+          "tokens_estimate": 387
         },
         {
           "name": "cognition_openshell_sandbox_run",
@@ -304,8 +304,8 @@
     {
       "id": "worker_memory",
       "tool_count": 22,
-      "total_chars": 15584,
-      "tokens_estimate": 3896,
+      "total_chars": 15970,
+      "tokens_estimate": 3993,
       "tools_over_1000_chars": 4,
       "largest_tools_share_bps": 0,
       "largest_tools": [
@@ -321,8 +321,8 @@
         },
         {
           "name": "cognition_agent_message",
-          "chars": 1277,
-          "tokens_estimate": 320
+          "chars": 1547,
+          "tokens_estimate": 387
         },
         {
           "name": "cognition_store_write",
@@ -384,15 +384,15 @@
     {
       "id": "coder_work",
       "tool_count": 58,
-      "total_chars": 50784,
-      "tokens_estimate": 12696,
+      "total_chars": 51198,
+      "tokens_estimate": 12800,
       "tools_over_1000_chars": 14,
       "largest_tools_share_bps": 0,
       "largest_tools": [
         {
           "name": "cognition_peer_handoff",
-          "chars": 4139,
-          "tokens_estimate": 1035
+          "chars": 4221,
+          "tokens_estimate": 1056
         },
         {
           "name": "cognition_browser_act",
@@ -421,8 +421,8 @@
         },
         {
           "name": "cognition_agent_message",
-          "chars": 1373,
-          "tokens_estimate": 344
+          "chars": 1643,
+          "tokens_estimate": 411
         },
         {
           "name": "cognition_coder_read_batch",

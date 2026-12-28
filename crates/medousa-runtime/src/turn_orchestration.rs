@@ -528,6 +528,7 @@ fn terminal_without_continuation(reason: &str) -> bool {
             | "cognition_turn_checkpoint"
             | "context_window_checkpoint"
             | "cognition_turn_request_input"
+            | "tool_outcome_unknown"
             | "max_rounds_fuse"
             | "stuck_text_only_continue"
             | "repeated_tool_failure"
@@ -647,7 +648,9 @@ impl TurnOrchestration {
         }
         // Hosted followups have no checkpoint. A recovery attempt may itself
         // run a tool before failing, so guard the entire retry loop.
-        let followup_fence = prepared_routes.then(|| Arc::new(RouteReplayFence::default()));
+        let followup_fence = (prepared_routes
+            || turn.followup_gate.runtime_ports.native_tool_recovery)
+            .then(|| Arc::new(RouteReplayFence::new(prepared_routes)));
         let outcome = match first {
             Some(Ok(mut response)) => {
                 turn.sink
@@ -771,7 +774,8 @@ impl TurnOrchestration {
                 first = Some(Err(StasisError::PortFailure("turn cancelled".into())));
                 break;
             }
-            let fence = prepared.then(|| Arc::new(RouteReplayFence::default()));
+            let fence = (prepared || route.gate.runtime_ports.native_tool_recovery)
+                .then(|| Arc::new(RouteReplayFence::new(prepared)));
             if let Some(fence) = &fence {
                 route.gate.runtime_ports = route
                     .gate
@@ -790,7 +794,7 @@ impl TurnOrchestration {
                 tracing::warn!(%error, "failed to update turn checkpoint model route");
             }
             turn.sink.notice(route_notice(index, "attempt")).await;
-            let has_checkpoint = turn.checkpoint.is_some();
+            let has_checkpoint = prepared && turn.checkpoint.is_some();
             let outcome = self
                 .run_target(
                     TargetAttempt {

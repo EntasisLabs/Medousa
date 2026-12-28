@@ -1462,6 +1462,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 .min(super::turn_loop_settings::DEFAULT_CODER_MAX_TOOL_ROUNDS)
         });
     let runtime_ports = medousa_runtime::RuntimePorts::new()
+        .with_native_tool_recovery()
         .with_optional_ledger_sink(super::turn_ledger::session_turn_ledger_sink(
             ledger_session_id.as_deref(),
         ))
@@ -1823,7 +1824,10 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 emit_orchestration_summary(&sink, &orchestration_state).await;
                 return;
             }
-            if response.termination_reason == "cognition_turn_request_input" {
+            if matches!(
+                response.termination_reason.as_str(),
+                "cognition_turn_request_input" | "tool_outcome_unknown"
+            ) {
                 // A return may include private review notes in the same model
                 // round. Deliver only the explicit question to the owner.
                 if matches!(

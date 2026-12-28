@@ -224,7 +224,9 @@ or bypass its independently required reviewer verdict.
 
 `work.resolve` is a mutation: it writes identity metadata and the admitted owner's
 graph projection, so it requires the mutation permissions above. Supply an exact
-configured `root_id`; it never falls back to the currently selected vault. The
+configured `root_id`. An unknown ID is rejected before owner initialization
+or journal recovery. Correct only the resolution call using the resource's
+existing root. Never repeat a preceding note write to correct a root ID. The
 target is a public user-vault note path, folder path, or previously issued exact
 reference. For example:
 

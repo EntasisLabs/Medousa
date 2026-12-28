@@ -195,10 +195,17 @@ pub trait ToolObservationHydrationPort: Send + Sync {
 // Internal replay observations, independent of optional presentation ports.
 #[derive(Default)]
 pub(crate) struct RouteReplayFence {
+    pub(crate) prepared: bool,
     effect: std::sync::atomic::AtomicBool,
     visible: std::sync::atomic::AtomicBool,
 }
 impl RouteReplayFence {
+    pub(crate) fn new(prepared: bool) -> Self {
+        Self {
+            prepared,
+            ..Default::default()
+        }
+    }
     pub(crate) fn blocks_replay(&self, has_checkpoint: bool) -> bool {
         self.visible() || (!has_checkpoint && self.effect())
     }
@@ -225,6 +232,7 @@ impl RouteReplayFence {
 /// an absent adapter cannot create a second runtime capability source of truth.
 #[derive(Clone, Default)]
 pub struct RuntimePorts {
+    pub(crate) native_tool_recovery: bool,
     route_replay_fence: Option<Arc<RouteReplayFence>>,
     pub session_events: Option<Arc<dyn SessionEventsPort>>,
     ledger_sink: Option<Arc<dyn TurnLedgerSink>>,
@@ -239,13 +247,20 @@ pub struct RuntimePorts {
 }
 
 impl RuntimePorts {
+    /// Allow a native turn to inspect receipts after an uncertain call.
+    /// Prepared routes retain their existing checkpoint contract.
+    pub fn with_native_tool_recovery(mut self) -> Self {
+        self.native_tool_recovery = true;
+        self
+    }
+
     pub(crate) fn with_route_replay_fence(mut self, fence: Arc<RouteReplayFence>) -> Self {
         self.route_replay_fence = Some(fence);
         self
     }
 
     pub(crate) fn is_prepared(&self) -> bool {
-        self.route_replay_fence.is_some()
+        self.route_replay_fence.as_ref().is_some_and(|f| f.prepared)
     }
 
     pub(crate) fn observe_route_effect(&self, visible: bool) {

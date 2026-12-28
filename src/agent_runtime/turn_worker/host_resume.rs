@@ -122,7 +122,7 @@ async fn return_worker_result(runtime: &RuntimeComposition, record: &TurnWorkRec
     if record.disposition == TurnWorkDisposition::Parallel {
         if let Some(batch) = turn_worker_store().ready_worker_batch(record) {
             enqueue_batch(record, &batch, &payload).await?;
-        } else if let Some(parent) = record.parent_turn_correlation_id.as_deref() {
+        } else if let Some(parent) = record.report_owner() {
             report_worker(record, parent, None).await?;
         }
     } else {
@@ -160,7 +160,7 @@ async fn enqueue_batch(
         }
     }
     let revision = format!("worker-batch:{:x}", digest.finalize());
-    if let Some(turn) = record.parent_turn_correlation_id.as_deref()
+    if let Some(turn) = record.report_owner()
         && let Some(host) = crate::daemon::work_units::local_work_unit_host()
     {
         host.register_worker_results(
@@ -187,7 +187,7 @@ async fn enqueue_batch(
         "unsuccessful": batch.iter().filter(|r| r.status != TurnWorkStatus::Completed || r.stop_request_id.is_some())
             .map(|r| &r.work_id).collect::<Vec<_>>(),
     });
-    if let Some(parent) = record.parent_turn_correlation_id.as_deref() {
+    if let Some(parent) = record.report_owner() {
         summary["final"] = true.into();
         report_worker(record, parent, Some((revision, summary))).await
     } else {
@@ -238,7 +238,7 @@ async fn enqueue_result(
         &record.session_id,
         &record.session_id,
         receipt,
-        record.parent_turn_correlation_id.as_deref(),
+        record.report_owner(),
         &payload.to_string(),
         medousa_types::wake::WakeSource::WorkerResult,
     )

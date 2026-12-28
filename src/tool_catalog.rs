@@ -170,6 +170,7 @@ fn add_effects_and_capabilities(index: &mut ToolPlacementIndex) {
         #[cfg(feature = "full-daemon")]
         crate::agent_runtime::coder_read_batch::TOOL_NAME,
         crate::public_api::COGNITION_RUNTIME_QUERY,
+        crate::public_api::COGNITION_WORKSHOP_QUERY,
         "cognition_tool_history_summary",
         "cognition_tool_history_detail",
         crate::public_api::COGNITION_SCHEMA,

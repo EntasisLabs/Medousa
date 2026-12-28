@@ -418,7 +418,7 @@ impl WorkUnitHost {
         // A pending worker owns its return. Don't spend the owner's quiet
         // recovery attempts while a local wave is still settling.
         if crate::agent_runtime::turn_worker::turn_worker_store()
-            .parallel_cohort(origin.session_id.as_str(), 0, Some(turn))
+            .request_workers(origin.session_id.as_str(), &domain.user_id, turn)
             .iter()
             .any(|worker| {
                 worker.identity_user_id.as_deref() == Some(&domain.user_id)
@@ -883,7 +883,10 @@ mod loop_tests {
         publish("human", "worker-batch:complete", true);
         assert_eq!(evidence(), Some((reference.clone(), revision)));
         assert_eq!(store.work_unit(&o.domain, UNIT).unwrap().state, unit.state);
-        assert_eq!(o.wake().unwrap()["worker_evidence"], serde_json::json!(reference));
+        assert_eq!(
+            o.wake().unwrap()["worker_evidence"],
+            serde_json::json!(reference)
+        );
     }
 
     #[test]

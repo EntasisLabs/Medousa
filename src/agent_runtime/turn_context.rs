@@ -29,6 +29,9 @@ pub struct WorkerHandoffCapsule {
     pub parent_stream_turn_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn_correlation_id: Option<String>,
+    /// Stable request for evidence and final delivery. Live messages still target the spawning ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_request_turn: Option<String>,
     pub intent: String,
     pub task_prompt: String,
     pub parent_user_prompt: String,
@@ -84,6 +87,7 @@ impl WorkerHandoffCapsule {
             session_id: session_id.to_string(),
             parent_stream_turn_id,
             parent_turn_correlation_id,
+            owner_request_turn: None,
             intent: String::new(),
             task_prompt: String::new(),
             parent_user_prompt: truncate_field(parent_user_prompt, 2000),

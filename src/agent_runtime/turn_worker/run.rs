@@ -757,11 +757,10 @@ impl TurnWorkerScheduler {
         execution_target: Option<ExecutionTargetSelection>,
         requested_world_ids: &[String],
     ) -> stasis::prelude::Result<SpawnTurnWorkerOutput> {
-        let parent = self.active_parent().map_err(|error| {
-            stasis::domain::errors::StasisError::PortFailure(format!(
-                "cognition_workshop_mutate: {error}"
-            ))
-        })?;
+        use crate::agent_runtime::turn_worker_tools::invalid_spawn_input;
+        let parent = self
+            .active_parent()
+            .map_err(|error| invalid_spawn_input(format!("cognition_workshop_mutate: {error}")))?;
         let bus = &parent.bus;
         let runtime_ctx = &parent.runtime;
 
@@ -787,17 +786,13 @@ impl TurnWorkerScheduler {
                 agent_selectable: true,
             }],
         )
-        .map_err(|error| stasis::domain::errors::StasisError::PortFailure(error.to_string()))?;
+        .map_err(|error| invalid_spawn_input(error.to_string()))?;
         let world_ids = crate::turn_scope::resolve_requested_world_ids(
             requested_world_ids,
             &bus.selected_worlds,
             &execution_placement.resolved_runtime_id,
         )
-        .map_err(|error| {
-            stasis::domain::errors::StasisError::PortFailure(format!(
-                "cognition_workshop_mutate: {error}"
-            ))
-        })?;
+        .map_err(|error| invalid_spawn_input(format!("cognition_workshop_mutate: {error}")))?;
         let mut handoff = bus
             .host_handoff_slot
             .write()
@@ -817,6 +812,13 @@ impl TurnWorkerScheduler {
                     bus.host_continuity_bundle.clone(),
                 )
             });
+        handoff.owner_request_turn =
+            super::super::execution_context::active_turn_execution_context()
+                .filter(|turn| {
+                    turn.session_id().as_str() == bus.session_id
+                        && Some(turn.turn_id()) == parent_turn_correlation_id.as_deref()
+                })
+                .map(|turn| turn.owner_request_turn().to_owned());
         if handoff.host_continuity.is_none() {
             handoff.host_continuity = bus.host_continuity_bundle.clone();
         }
@@ -924,7 +926,7 @@ impl TurnWorkerScheduler {
         let code_project = if intent == TurnWorkerIntent::Coder {
             let binding = crate::agent_mode_state::get_session_code_binding(&bus.session_id)
                 .map_err(|error| {
-                    stasis::domain::errors::StasisError::PortFailure(format!(
+                    invalid_spawn_input(format!(
                         "cognition_workshop_mutate: cannot load Coder project binding: {error}"
                     ))
                 })?;
@@ -932,7 +934,7 @@ impl TurnWorkerScheduler {
                 .work_id
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| {
-                    stasis::domain::errors::StasisError::PortFailure(
+                    invalid_spawn_input(
                         "cognition_workshop_mutate: Coder worker requires a bound undertaking. Allowed path: bind the session to an undertaking, or use a proposal."
                             .to_string(),
                     )
@@ -941,7 +943,7 @@ impl TurnWorkerScheduler {
                 .repo_id
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| {
-                    stasis::domain::errors::StasisError::PortFailure(
+                    invalid_spawn_input(
                         "cognition_workshop_mutate: Coder worker requires a bound repository identity"
                             .to_string(),
                     )
@@ -1876,7 +1878,7 @@ async fn run_worker_turn_inner(
 
     let mut worker_scratch: Option<crate::agent_runtime::turn_context::TurnScratchpad> = None;
     let delegation_control: Arc<dyn medousa_runtime::DelegationControlPort> = store.clone();
-    let runtime_ports = medousa_runtime::RuntimePorts::new()
+    let runtime_ports = medousa_runtime::RuntimePorts::new().with_native_tool_recovery()
         .with_optional_ledger_sink(super::super::turn_ledger::session_turn_ledger_sink(Some(
             &record.session_id,
         )))
@@ -1987,7 +1989,10 @@ async fn run_worker_turn_inner(
     // callers can retain its checkpoint. It must still follow the worker's
     // failure delivery path, never publish a successful work completion.
     let result = result.and_then(|response| {
-        if response.termination_reason != "repeated_tool_failure" {
+        if !matches!(
+            response.termination_reason.as_str(),
+            "repeated_tool_failure" | "tool_outcome_unknown"
+        ) {
             return Ok(response);
         }
         store.update(&work_id, |worker| {

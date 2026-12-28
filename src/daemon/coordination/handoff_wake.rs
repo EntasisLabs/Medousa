@@ -223,13 +223,24 @@ impl LocalPeerDispatcher {
                 .await
                 .turn
                 .is_none()
-            && crate::agent_messaging::enqueue_work_decision(owner, session, turn, id.clone(), body)
-                .await?
-                == crate::agent_messaging::WorkDecisionQueue::Stalled
         {
-            // Stop waking instead of spending turns on a state nobody changes.
-            self.flag_assistant_work(domain, id, NO_PROGRESS_REASON.into())
-                .await?;
+            use crate::agent_messaging::WorkDecisionQueue;
+            let reason = match crate::agent_messaging::enqueue_work_decision(
+                owner,
+                session,
+                turn,
+                id.clone(),
+                body,
+            )
+            .await?
+            {
+                WorkDecisionQueue::Queued | WorkDecisionQueue::Pending => return Ok(()),
+                WorkDecisionQueue::Stalled => NO_PROGRESS_REASON,
+                WorkDecisionQueue::Interrupted => {
+                    "The last recovery turn ended before it could confirm its work. Check the latest receipts before continuing."
+                }
+            };
+            self.flag_assistant_work(domain, id, reason.into()).await?;
         }
         Ok(())
     }

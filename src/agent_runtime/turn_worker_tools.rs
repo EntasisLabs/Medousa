@@ -136,7 +136,7 @@ struct SpawnTurnWorkerCommand {
     world_ids: Vec<String>,
 }
 
-fn invalid_spawn_input(reason: impl Into<String>) -> StasisError {
+pub(crate) fn invalid_spawn_input(reason: impl Into<String>) -> StasisError {
     medousa_runtime::tool_loop::reject_tool_input(COGNITION_SPAWN_TURN_WORKER, reason)
 }
 
@@ -197,7 +197,7 @@ impl CognitionSpawnTurnWorkerTool {
             .as_deref()
             .map(crate::identity_manuscript::build_manuscript_context)
             .transpose()
-            .map_err(|err| StasisError::PortFailure(err.to_string()))?;
+            .map_err(|err| invalid_spawn_input(err.to_string()))?;
 
         let intent = match (
             command.explicit_intent,
@@ -300,10 +300,7 @@ impl TurnWorkerSummary {
     fn from_record(record: TurnWorkRecord, offset: usize) -> Self {
         fn bounded(value: &str) -> String {
             let mut chars = value.chars();
-            let mut text: String = chars
-                .by_ref()
-                .take(RESULT_PAGE_CHARS)
-                .collect();
+            let mut text: String = chars.by_ref().take(RESULT_PAGE_CHARS).collect();
             if chars.next().is_some() {
                 text.push('…');
             }
@@ -448,14 +445,16 @@ impl CognitionTurnWorkerCancelTool {
     ) -> stasis::prelude::Result<TurnWorkerCancelOutput> {
         let work_id = input.work_id.trim();
         if work_id.is_empty() {
-            return Err(StasisError::PortFailure(
+            return Err(medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_TURN_WORKER_CANCEL,
                 "cognition_turn_worker_cancel: work_id required".to_string(),
             ));
         }
         let session_id = active_control_session(&self.scheduler)
             .await
             .ok_or_else(|| {
-                StasisError::PortFailure(
+                medousa_runtime::tool_loop::reject_tool_input(
+                    COGNITION_TURN_WORKER_CANCEL,
                     "cognition_turn_worker_cancel: no active host turn session".to_string(),
                 )
             })?;
@@ -471,10 +470,12 @@ impl CognitionTurnWorkerCancelTool {
                     format!("session is being deleted: {session_id}")
                 }
                 TurnWorkerMutationError::Persistence(message) => {
-                    format!("worker cancellation could not be persisted: {message}")
+                    return StasisError::PortFailure(format!(
+                        "worker cancellation could not be persisted: {message}"
+                    ));
                 }
             };
-            StasisError::PortFailure(message)
+            medousa_runtime::tool_loop::reject_tool_input(COGNITION_TURN_WORKER_CANCEL, message)
         })?;
         Ok(TurnWorkerCancelOutput {
             ok: true,
@@ -531,14 +532,16 @@ impl CognitionWorkshopSteerTool {
     ) -> stasis::prelude::Result<WorkshopSteerOutput> {
         let message = input.message.trim();
         if message.is_empty() {
-            return Err(StasisError::PortFailure(
+            return Err(medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_STEER,
                 "cognition_workshop_steer: message required".to_string(),
             ));
         }
         let session_id = active_control_session(&self.scheduler)
             .await
             .ok_or_else(|| {
-                StasisError::PortFailure(
+                medousa_runtime::tool_loop::reject_tool_input(
+                    COGNITION_WORKSHOP_STEER,
                     "cognition_workshop_steer: no active host turn session".to_string(),
                 )
             })?;
