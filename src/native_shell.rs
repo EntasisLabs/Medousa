@@ -313,7 +313,14 @@ async fn observe_owned(
 }
 
 pub(crate) async fn interrupt(id: &str) -> Result<Value> {
-    let session = owned_session(id).await?;
+    // Lookup and ownership validation precede execution. A failure in the
+    // execution service itself cannot prove the signal wasn't delivered.
+    let session = owned_session(id).await.map_err(|err| {
+        medousa_runtime::tool_loop::reject_tool_input(
+            crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT,
+            format!("No interrupt was sent. {err}. Use a terminal owned by this turn. Do not restart earlier work."),
+        )
+    })?;
     let terminal = session.terminal.clone();
     EXECUTION
         .run(ExecutionClass::WorkEnvironment, 0, move || {

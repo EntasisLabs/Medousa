@@ -304,7 +304,9 @@ pub(super) fn validate_owner_state(
     }
     anyhow::ensure!(
         session.is_some() && unit.origin.as_ref().map(|s| s.session_id.as_str()) == session,
-        "only the assigning Assistant session can change the work unit state"
+        PersistenceError::precondition_failed(
+            "only the assigning Assistant session can change the work unit state"
+        )
     );
     if state == WorkUnitState::Satisfied {
         let native = native.ok_or_else(|| anyhow::anyhow!("assignment registry unavailable"))?;
@@ -738,6 +740,8 @@ mod loop_tests {
                 execution_grant_id: format!("grant-{id}"),
                 forge_work_id: "work-1".into(),
                 existing_agent_session_id: None,
+                model: None,
+                reasoning_effort: None,
             };
             let mut proposal = PeerAssignmentProposal {
                 proposal_id: String::new(),

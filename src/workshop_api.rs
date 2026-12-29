@@ -631,6 +631,7 @@ impl WorkshopExecutionTarget for LocalWorkshopExecution {
                     manuscript_id: CompatOption::from(input.manuscript_id),
                     stage_role: CompatOption::from(input.stage_role),
                     model_hint: CompatOption::from(input.model_hint),
+                    reasoning_effort: CompatOption::from(input.reasoning_effort),
                     execution_target: CompatOption::from(input.execution_target),
                     world_ids: input.world_ids,
                 },
@@ -757,8 +758,47 @@ fn review_note_for_spawn(session_id: &str) -> Option<String> {
     }
 }
 
+fn worker_model_hint(model: String, provider: Option<&str>) -> String {
+    match provider {
+        Some(provider) if !model.contains(':') => format!("{provider}:{model}"),
+        _ => model,
+    }
+}
+
 impl WorkshopSpawn {
-    async fn execute(self, tool: &CognitionWorkshopMutateTool) -> stasis::prelude::Result<Value> {
+    async fn execute(
+        mut self,
+        tool: &CognitionWorkshopMutateTool,
+    ) -> stasis::prelude::Result<Value> {
+        if let Some(model) = self.model.take() {
+            if self.model_hint.is_some()
+                || model.trim().is_empty()
+                || model.len() > 512
+                || model.chars().any(char::is_control)
+            {
+                return Err(medousa_runtime::tool_loop::reject_tool_input(
+                    COGNITION_WORKSHOP_MUTATE,
+                    "Use one non-empty model or model_hint".to_string(),
+                ));
+            }
+            // Preserve the current account for bare model IDs (in particular
+            // openai-codex vs openai). Legacy model_hint keeps its inference rules.
+            let turn = crate::execution_context::active_turn_execution_context();
+            self.model_hint = Some(worker_model_hint(
+                model,
+                turn.as_ref().map(|t| t.route().provider()),
+            ));
+        }
+        if self
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.len() > 64 || v.chars().any(char::is_control))
+        {
+            return Err(medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                "Use a supported reasoning_effort or omit it".to_string(),
+            ));
+        }
         // The local wake ledger exists only in the full daemon; spawning is shared.
         #[cfg(feature = "full-daemon")]
         let mentions_review = format!(
@@ -899,6 +939,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explicit_worker_model_respects_the_parent_account_and_qualified_routes() {
+        let parent = Some("openai-codex");
+        assert_eq!(
+            worker_model_hint("gpt-6.2-sol".into(), parent),
+            "openai-codex:gpt-6.2-sol"
+        );
+        assert_eq!(
+            worker_model_hint("openai:gpt-6.2-sol".into(), parent),
+            "openai:gpt-6.2-sol"
+        );
+        let spawn: WorkshopSpawn = serde_json::from_value(serde_json::json!({
+            "task":"review", "user_ack":"starting", "model":"worker", "reasoning_effort":"low"
+        }))
+        .unwrap();
+        assert_eq!(spawn.model.as_deref(), Some("worker"));
+        assert_eq!(spawn.reasoning_effort.as_deref(), Some("low"));
+        assert!(spawn.model_hint.is_none());
+    }
+
     fn spawn_for(target: Option<ExecutionTargetSelection>) -> WorkshopSpawn {
         WorkshopSpawn {
             intent: Some("research".to_string()),
@@ -907,6 +967,8 @@ mod tests {
             manuscript_id: None,
             stage_role: None,
             model_hint: None,
+            model: None,
+            reasoning_effort: None,
             execution_target: target,
             world_ids: Vec::new(),
             code_project_setup: None,

@@ -118,7 +118,18 @@ fn error(kind: PersistenceErrorKind, message: impl Into<String>) -> PersistenceE
 }
 
 fn invalid(message: impl Into<String>) -> PersistenceError {
-    error(PersistenceErrorKind::PermanentIo, message)
+    error(PersistenceErrorKind::InvalidInput, message)
+}
+
+// Only use for command validation and staging a new mutation. Staging can
+// also read journal rows, so propagate storage failures unchanged.
+fn reject_invalid_command(error: PersistenceError) -> PersistenceError {
+    match error.kind {
+        PersistenceErrorKind::InvalidInput | PersistenceErrorKind::Conflict => {
+            error.into_precondition_failure()
+        }
+        _ => error,
+    }
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -302,13 +313,13 @@ impl WorkGraphStore {
         turn: Option<&str>,
         check: impl FnOnce(&WorkGraphMutation) -> Result<()>,
     ) -> Result<WorkGraphReceipt> {
-        identifier(&command.command_id)?;
-        identifier(&provenance.actor_id)?;
+        identifier(&command.command_id).map_err(reject_invalid_command)?;
+        identifier(&provenance.actor_id).map_err(reject_invalid_command)?;
         if provenance.evidence.len() > MAX_SCOPE_MEMBERS {
-            return Err(invalid("too many provenance references"));
+            return Err(invalid("too many provenance references").into_precondition_failure());
         }
         for reference in &provenance.evidence {
-            reference_key(reference)?;
+            reference_key(reference).map_err(reject_invalid_command)?;
         }
         let command_bytes = serde_json::to_vec(&(&command, &provenance))
             .map_err(|e| error(PersistenceErrorKind::Serialization, e.to_string()))?;
@@ -316,7 +327,8 @@ impl WorkGraphStore {
             return Err(error(
                 PersistenceErrorKind::Overloaded,
                 "work graph command exceeds byte budget",
-            ));
+            )
+            .into_precondition_failure());
         }
         let request_digest = format!("{:x}", Sha256::digest(&command_bytes));
         let lock = self
@@ -336,7 +348,9 @@ impl WorkGraphStore {
         // A resource observation only depends on the previous value of that
         // identity. Full graph mutations use a consistent view of current rows.
         let observation = match &command.mutation {
-            WorkGraphMutation::RecordResource { reference, .. } => Some(reference_key(reference)?),
+            WorkGraphMutation::RecordResource { reference, .. } => {
+                Some(reference_key(reference).map_err(reject_invalid_command)?)
+            }
             _ => None,
         };
         let mut snapshot = self.read_state(domain, observation.is_none())?;
@@ -399,7 +413,11 @@ impl WorkGraphStore {
                 "work graph revision exhausted",
             )
         })?;
-        snapshot.mutate(command.mutation.clone(), provenance.clone(), turn)?;
+        // Replay and command identity checks are complete. Only this staged
+        // mutation is correctable. Never extend the mapping over commit_record.
+        snapshot
+            .mutate(command.mutation.clone(), provenance.clone(), turn)
+            .map_err(reject_invalid_command)?;
         let receipt = WorkGraphReceipt {
             command_id: command.command_id.clone(),
             revision: snapshot.revision,
@@ -705,7 +723,12 @@ impl Snapshot {
         let record = self
             .resources
             .get(&reference_key(reference)?)
-            .ok_or_else(|| invalid("resource reference is not recorded in this domain"))?;
+            .ok_or_else(|| match reference.kind {
+                ResourceKind::ForgeWork => invalid(
+                    r#"Forge work reference is not recorded in this domain. Call work.resolve_project with the owned work_id and target {"kind":"forge_work"}. Copy resource.reference unchanged into the scope and use graph_revision as expected_revision. Do not construct a reference from the raw work_id."#,
+                ),
+                _ => invalid("resource reference is not recorded in this domain"),
+            })?;
         if &record.reference != reference
             || (live && record.resolution == ResourceResolution::Tombstoned)
         {
@@ -1149,13 +1172,8 @@ impl Snapshot {
                 if evidence.len() > MAX_SCOPE_MEMBERS {
                     return Err(invalid("too many state evidence references"));
                 }
-                // These checks run against the in-memory snapshot after replay
-                // detection, before any command is committed. Keep storage and
-                // commit errors outside this input-rejection boundary.
                 for reference in &evidence {
-                    self.require_resource(reference, true).map_err(|error| {
-                        PersistenceError::precondition_failed(error.to_string())
-                    })?;
+                    self.require_resource(reference, true)?;
                 }
                 let current = self
                     .work_units
@@ -1529,7 +1547,9 @@ impl Snapshot {
             }
         }
         if visited != self.work_units.len() {
-            return Err(invalid("work composition or dependency cycle"));
+            return Err(PersistenceError::precondition_failed(
+                "work composition or dependency cycle",
+            ));
         }
         for (id, command) in &self.commands {
             let expected = command.command.expected_revision;

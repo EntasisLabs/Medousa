@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use medousa_forge::forge::Forge;
-use medousa_forge::model::{AttemptId, EnvironmentKind, WorkId, WorkState};
+use medousa_forge::model::{AttemptId, EnvironmentKind, GovernedEnv, WorkId, WorkItem, WorkState};
 use serde_json::json;
 
 use crate::daemon_api::CodeIntentContext;
@@ -37,6 +37,7 @@ pub struct CoderEntryContext {
     pub baseline_oid: String,
     pub head_oid: String,
     pub changed_paths: Vec<String>,
+    pub changed_paths_truncated: bool,
     pub allowed_paths: Vec<String>,
     pub denied_paths: Vec<String>,
     pub project_markers: Vec<String>,
@@ -98,6 +99,75 @@ pub fn compile_coder_entry_for_attempt(
     compile_coder_entry_inner(forge, advisory, Some(attempt_id))
 }
 
+struct WorkspacePreview {
+    worktree: PathBuf,
+    branch: String,
+    head_oid: String,
+    changed_paths: Vec<String>,
+    changed_paths_truncated: bool,
+}
+
+// An attached checkout already exists at admission. An isolated attempt may
+// still need provisioning. Always check again at turn entry to catch drift.
+pub(crate) fn preflight_attached_workspace(
+    forge: &Forge,
+    item: &WorkItem,
+) -> Result<(), CoderEntryError> {
+    if let Some(environment) = item.workspace_environment()
+        && environment.kind == EnvironmentKind::AttachedCheckout
+    {
+        inspect_workspace(forge, item, environment)?;
+    }
+    Ok(())
+}
+
+fn inspect_workspace(
+    forge: &Forge,
+    item: &WorkItem,
+    environment: &GovernedEnv,
+) -> Result<WorkspacePreview, CoderEntryError> {
+    let worktree = std::fs::canonicalize(&environment.worktree).map_err(|err| {
+        CoderEntryError(format!(
+            "cannot resolve governed worktree '{}': {err}",
+            environment.worktree.display()
+        ))
+    })?;
+    let git_root = forge
+        .git()
+        .worktree_root(&worktree)
+        .and_then(|path| std::fs::canonicalize(path).map_err(medousa_forge::ForgeError::Io))
+        .map_err(|err| CoderEntryError(format!("cannot verify governed worktree: {err}")))?;
+    if git_root != worktree {
+        return Err(CoderEntryError(
+            "Forge worktree authority does not match the repository root".into(),
+        ));
+    }
+    let branch = forge
+        .git()
+        .current_branch(&worktree)
+        .map_err(|err| CoderEntryError(format!("cannot resolve Coder branch: {err}")))?
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    let head_oid = forge
+        .git()
+        .head_oid(&worktree)
+        .map_err(|err| CoderEntryError(format!("cannot resolve Coder HEAD: {err}")))?;
+    let (paths, changed_paths_truncated) = forge
+        .workspace_changed_paths_preview(item, environment, MAX_CHANGED_PATHS)
+        .map_err(|err| CoderEntryError(format!("cannot inspect Coder workspace: {err}")))?;
+    let changed_paths = paths
+        .iter()
+        .map(|path| truncate(path, MAX_PATH_CHARS))
+        .collect();
+    Ok(WorkspacePreview {
+        worktree,
+        branch,
+        head_oid: head_oid.to_string(),
+        changed_paths,
+        changed_paths_truncated,
+    })
+}
+
 fn compile_coder_entry_inner(
     forge: &Forge,
     advisory: &CodeIntentContext,
@@ -141,39 +211,13 @@ fn compile_coder_entry_inner(
                 item.id
             ))
         })?;
-    let worktree = std::fs::canonicalize(&environment.worktree).map_err(|err| {
-        CoderEntryError(format!(
-            "cannot resolve governed worktree '{}': {err}",
-            environment.worktree.display()
-        ))
-    })?;
-    let git_root = forge
-        .git()
-        .worktree_root(&worktree)
-        .and_then(|path| std::fs::canonicalize(path).map_err(medousa_forge::ForgeError::Io))
-        .map_err(|err| CoderEntryError(format!("cannot verify governed worktree: {err}")))?;
-    if git_root != worktree {
-        return Err(CoderEntryError(
-            "Forge worktree authority does not match the repository root".into(),
-        ));
-    }
-    let branch = forge
-        .git()
-        .current_branch(&worktree)
-        .map_err(|err| CoderEntryError(format!("cannot resolve Coder branch: {err}")))?
-        .unwrap_or_else(|| "HEAD".to_string());
-
-    let head_oid = forge
-        .git()
-        .head_oid(&worktree)
-        .map_err(|err| CoderEntryError(format!("cannot resolve Coder HEAD: {err}")))?;
-    let changed_paths = forge
-        .workspace_changed_files(&item, environment)
-        .map_err(|err| CoderEntryError(format!("cannot inspect Coder workspace: {err}")))?
-        .into_iter()
-        .map(|file| truncate(&file.path, MAX_PATH_CHARS))
-        .take(MAX_CHANGED_PATHS)
-        .collect();
+    let WorkspacePreview {
+        worktree,
+        branch,
+        head_oid,
+        changed_paths,
+        changed_paths_truncated,
+    } = inspect_workspace(forge, &item, environment)?;
     let editor = compile_editor_context(advisory);
     let memory_parent = environment
         .derived_from
@@ -223,8 +267,9 @@ fn compile_coder_entry_inner(
         environment_generation: environment.generation,
         memory_parent,
         baseline_oid: environment.baseline_oid.to_string(),
-        head_oid: head_oid.to_string(),
+        head_oid,
         changed_paths,
+        changed_paths_truncated,
         allowed_paths: bounded_paths(&item.policy.allowed_paths, MAX_POLICY_PATHS),
         denied_paths: bounded_paths(&item.policy.denied_paths, MAX_POLICY_PATHS),
         project_markers: discover_project_markers(&worktree),
@@ -270,6 +315,7 @@ impl CoderEntryContext {
             "title": self.title,
             "brief": self.brief,
             "changed_paths": self.changed_paths,
+            "changed_paths_truncated": self.changed_paths_truncated,
             "allowed_paths": self.allowed_paths,
             "denied_paths": self.denied_paths,
             "project_markers": self.project_markers,
@@ -629,6 +675,12 @@ mod tests {
         assert_eq!(entry.worktree, std::fs::canonicalize(repo.path()).unwrap());
         assert_eq!(entry.branch, "main");
         assert_eq!(entry.changed_paths, vec!["coder-change.txt"]);
+        let git_dir = repo.path().join(".git");
+        let hidden = repo.path().join("git-offline");
+        std::fs::rename(&git_dir, &hidden).unwrap();
+        assert!(preflight_attached_workspace(&forge, &item).is_err());
+        std::fs::rename(&hidden, &git_dir).unwrap();
+        preflight_attached_workspace(&forge, &item).unwrap();
         let appendix = entry.prompt_appendix();
         assert!(appendix.contains("attached_checkout"));
         assert!(appendix.contains("Reconcile the target branch"));

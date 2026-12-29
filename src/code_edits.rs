@@ -3,6 +3,16 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+/// Only for code.write validation before any publication, staging or commit.
+pub(crate) fn rejected(reason: impl std::fmt::Display) -> stasis::prelude::StasisError {
+    medousa_runtime::tool_loop::reject_tool_input(
+        crate::public_api::COGNITION_STORE_WRITE,
+        format!(
+            "No file was written. {reason}. Read the current revision and submit only corrected, nonoverlapping edits."
+        ),
+    )
+}
+
 pub const MAX_CODE_EDITS: usize = 128;
 
 #[derive(Debug, Deserialize, JsonSchema)]

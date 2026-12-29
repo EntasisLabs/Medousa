@@ -430,6 +430,12 @@ with a terminal tool, invoke the native tool with its path:
 {"path":"screenshots/result.png"}
 ```
 
+An active local Coder can pass `share_with_owner: true` to save a bounded PNG
+in the owning chat as well. Send the returned `owner_artifact_id` to the
+owner, who can use that exact `art:` ID as `path` without a `root`. The daemon
+checks the assignment and permissions and chooses the recipient. Only snapshots
+from this tool in the current session can be reopened by ID.
+
 In Coder, paths default to the admitted checkout. In an Assistant turn, supply
 `root` for an existing authorized coding root (the default is the scripts
 library). The same root checks as `code.read` apply: this does not grant arbitrary

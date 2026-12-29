@@ -1761,6 +1761,7 @@ fn work_dag_rejects_cycles_and_parent_cancellation_keeps_shared_child_active() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("cycle"));
+    assert!(err.rejected_before_write());
     assert_eq!(
         store
             .query(&domain("user:a"), query(WorkGraphCollection::WorkUnits))
@@ -1800,6 +1801,106 @@ fn work_dag_rejects_cycles_and_parent_cancellation_keeps_shared_child_active() {
     let parent = store.work_unit(&domain("user:a"), "parent-b").unwrap();
     assert_eq!(parent.state, WorkUnitState::Accepted);
     assert_eq!(parent.contact, WorkContactPreference::Silent);
+}
+
+#[test]
+fn forge_scope_can_be_corrected_once_without_replaying_work() {
+    let dir = tempdir();
+    let store = WorkGraphStore::open(dir.path()).unwrap();
+    let owner = domain("user:a");
+    let registered = resource(ResourceKind::ForgeWork, "forge:studio:work:work-1");
+    apply(
+        &store,
+        0,
+        record(registered.clone(), "studio", ResourceResolution::Available),
+    );
+    let request = |reference| {
+        command(
+            "go",
+            1,
+            accept(
+                "studio",
+                WorkScope {
+                    resources: vec![reference],
+                    ..Default::default()
+                },
+            ),
+        )
+    };
+    let wrong = request(resource(ResourceKind::ForgeWork, "work-1"));
+    let rejected = store
+        .apply(&owner, wrong.clone(), provenance())
+        .unwrap_err();
+    assert!(rejected.rejected_before_write());
+    assert!(rejected.to_string().contains("work.resolve_project"));
+    assert!(rejected.to_string().contains("resource.reference"));
+    assert_eq!(
+        store
+            .query(&owner, query(WorkGraphCollection::WorkUnits))
+            .unwrap()
+            .revision,
+        1
+    );
+    assert!(store.work_unit(&owner, "studio").is_err());
+
+    let corrected = request(registered);
+    let receipt = store
+        .apply(&owner, corrected.clone(), provenance())
+        .unwrap();
+    assert_eq!(receipt.revision, 2);
+    assert!(!receipt.replayed);
+    assert!(
+        store
+            .apply(&owner, corrected, provenance())
+            .unwrap()
+            .replayed
+    );
+    let reused = store.apply(&owner, wrong, provenance()).unwrap_err();
+    assert!(!reused.rejected_before_write());
+    let page = store
+        .query(&owner, query(WorkGraphCollection::WorkUnits))
+        .unwrap();
+    assert_eq!((page.revision, page.items.len()), (2, 1));
+}
+
+#[test]
+fn malformed_commands_and_scope_changes_are_correctable_but_io_is_not() {
+    let dir = tempdir();
+    let store = WorkGraphStore::open(dir.path()).unwrap();
+    let owner = domain("user:a");
+    apply(&store, 0, accept("studio", WorkScope::default()));
+    for invalid in [
+        command("", 1, accept("other", WorkScope::default())),
+        command("duplicate", 1, accept("studio", WorkScope::default())),
+        command(
+            "scope",
+            1,
+            WorkGraphMutation::SetScope {
+                work_unit_id: "studio".into(),
+                scope: WorkScope {
+                    children: vec!["missing".into()],
+                    ..Default::default()
+                },
+            },
+        ),
+    ] {
+        assert!(
+            store
+                .apply(&owner, invalid, provenance())
+                .unwrap_err()
+                .rejected_before_write()
+        );
+    }
+    for kind in [
+        PersistenceErrorKind::PermanentIo,
+        PersistenceErrorKind::RetryableIo,
+        PersistenceErrorKind::Corruption,
+        PersistenceErrorKind::Serialization,
+        PersistenceErrorKind::Overloaded,
+    ] {
+        let failure = super::reject_invalid_command(PersistenceError::new(kind, "invalid scope"));
+        assert!(!failure.rejected_before_write());
+    }
 }
 
 #[test]
@@ -2174,11 +2275,10 @@ fn publication_failure_never_splits_intent_effects_from_receipt() {
         )
         .unwrap();
         let request = command("faulted", 0, accept("work", WorkScope::default()));
-        assert!(
-            store
-                .apply(&domain("user:a"), request.clone(), provenance())
-                .is_err()
-        );
+        let failure = store
+            .apply(&domain("user:a"), request.clone(), provenance())
+            .unwrap_err();
+        assert!(!failure.rejected_before_write());
         let restarted = WorkGraphStore::open(dir.path()).unwrap();
         let page = restarted
             .query(&domain("user:a"), query(WorkGraphCollection::WorkUnits))
@@ -2231,7 +2331,7 @@ fn replay_does_not_readmit_effects_after_the_origin_becomes_unavailable() {
             ))
         },
     );
-    assert!(rejected.is_err());
+    assert!(!rejected.unwrap_err().rejected_before_write());
     assert_eq!(
         store
             .query(&domain("user:a"), query(WorkGraphCollection::Events))

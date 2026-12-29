@@ -594,7 +594,7 @@ fn handle_payload(record: &ProcessRecord) -> Value {
         "wake": "process_completed",
         "deadline_at": record.deadline_at,
         "wait_id": record.wait.wait_id,
-        "guidance": "The turn can finish. A wakeup is registered; process_completed or timed_out will resume this session.",
+        "guidance": "This is a background process. Use cognition_process_status with this handle for status. Never pass the handle or PID to terminal controls. The turn can finish. A wakeup is registered for process_completed or timed_out.",
     })
 }
 

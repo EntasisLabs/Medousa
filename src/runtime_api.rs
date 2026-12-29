@@ -706,7 +706,7 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<WorkGraphMutateInput>(
                 MUTATE_ID,
                 "work.record",
-                "Record intent, explicit scope, relationships, or contact preference; this does not launch, schedule, cancel, or contact native executors",
+                "Record intent, explicit scope, relationships, or contact preference without contacting executors. For Forge work, copy resource.reference from work.resolve_project with target kind forge_work and use graph_revision as expected_revision. Never use a bare work_id as a resource reference",
             ),
             typed_action_schema::<WorkNativeResolveInput>(
                 MUTATE_ID,
@@ -839,7 +839,7 @@ fn work_precondition_error(error: anyhow::Error) -> stasis::prelude::StasisError
         medousa_runtime::tool_loop::reject_tool_input(
             COGNITION_RUNTIME_MUTATE,
             format!(
-                "{error}. Read the current work graph and recheck your change before resubmitting."
+                "Work change rejected before commit. {error} Recheck the current work graph before submitting a correction."
             ),
         )
     } else {
@@ -1481,6 +1481,33 @@ fn present(value: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "full-daemon")]
+    #[tokio::test]
+    async fn only_proven_work_rejections_return_to_the_model_for_correction() {
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        use medousa_store::{PersistenceError, PersistenceErrorKind};
+        let call = |failure: PersistenceError| {
+            checked_tool_call(COGNITION_RUNTIME_MUTATE, async move {
+                Err(work_precondition_error(failure.into()))
+            })
+        };
+        let reason = "resource reference is not recorded in this domain";
+        let Ok(CheckedToolOutput::Rejected(value)) =
+            call(PersistenceError::precondition_failed(reason)).await
+        else {
+            panic!("expected a recoverable work rejection")
+        };
+        assert_eq!(value["recoverable"], true);
+        assert!(value["error"].as_str().unwrap().contains(reason));
+        for kind in [
+            PersistenceErrorKind::Conflict,
+            PersistenceErrorKind::PermanentIo,
+            PersistenceErrorKind::InvalidInput,
+        ] {
+            assert!(call(PersistenceError::new(kind, reason)).await.is_err());
+        }
+    }
 
     #[cfg(feature = "full-daemon")]
     #[test]

@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use medousa_forge::execution::{ExecutionClass, ForgeExecutionService};
+use medousa_store::{PersistenceError, PersistenceErrorKind};
 use medousa_types::work_unit::*;
 use medousa_work::{MAX_SNAPSHOT_BYTES, WorkGraphStore};
 
@@ -155,7 +156,10 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
             | WorkGraphMutation::CompleteCoordinatorWake { .. }
             | WorkGraphMutation::BlockCoordinatorWake { .. }
     ) {
-        bail!("native custody and provider evidence require an authenticated native adapter");
+        return Err(PersistenceError::precondition_failed(
+            "native custody and provider evidence require an authenticated native adapter",
+        )
+        .into());
     }
     if let WorkGraphMutation::RecordResource {
         reference,
@@ -170,11 +174,15 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
             ).into());
         }
         if reference.kind == ResourceKind::Session {
-            let id = medousa_types::SessionId::parse(&reference.id)?;
+            let id = medousa_types::SessionId::parse(&reference.id)
+                .map_err(|_| PersistenceError::precondition_failed("invalid session reference"))?;
             if reference.authority_id != domain.authority_id
                 || !crate::session_catalog::session_visible_to_profile(id.as_str(), &domain.user_id)
             {
-                bail!("session resource is not visible to this owner");
+                return Err(PersistenceError::precondition_failed(
+                    "session resource is not visible to this owner",
+                )
+                .into());
             }
         }
     }
@@ -190,7 +198,10 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
                 &domain.user_id,
             ))
     {
-        bail!("work conversation is not visible to this owner");
+        return Err(PersistenceError::precondition_failed(
+            "work conversation is not visible to this owner",
+        )
+        .into());
     }
     Ok(())
 }
@@ -218,7 +229,9 @@ fn validate_peer_qualification(
     if let Some(pin) = store.provider_completion_review(domain, work_unit_id, evidence)? {
         anyhow::ensure!(
             session.is_some() && provider_events::review_revision(forge, &domain.user_id, &pin)?,
-            "Assistant closure requires the current reviewed provider revision"
+            PersistenceError::precondition_failed(
+                "Assistant closure requires the current reviewed provider revision"
+            )
         );
     }
     if !native.work_is_controlled(domain, work_unit_id)? {
@@ -227,11 +240,15 @@ fn validate_peer_qualification(
     let unit = store.work_unit(domain, work_unit_id)?;
     let root = native
         .plan_for_work_generation(domain, work_unit_id, unit.scope_revision)?
-        .ok_or_else(|| anyhow::anyhow!("current work scope needs a fresh review"))?;
+        .ok_or_else(|| {
+            PersistenceError::precondition_failed("current work scope needs a fresh review")
+        })?;
     let proposal = native.proposal(&root.input.channel, &root.input.executor_proposal_id)?;
     anyhow::ensure!(
         Some(proposal.request.owner_session.session_id.as_str()) == session,
-        "only the assigning Assistant may close reviewed work"
+        PersistenceError::precondition_failed(
+            "only the assigning Assistant may close reviewed work"
+        )
     );
     for index in 0..=root.input.fix_review_rounds.len() {
         let round = root
@@ -250,7 +267,10 @@ fn validate_peer_qualification(
             return Ok(());
         }
     }
-    bail!("Assistant closure requires evidence of an approved review of the current revision")
+    Err(PersistenceError::precondition_failed(
+        "Assistant closure requires evidence of an approved review of the current revision",
+    )
+    .into())
 }
 
 fn bounded_response(value: serde_json::Value) -> Result<serde_json::Value> {
@@ -397,7 +417,7 @@ impl WorkUnitHost {
         {
             anyhow::ensure!(
                 owner_turn.is_none(),
-                "work owner turn is assigned by the daemon"
+                PersistenceError::precondition_failed("work owner turn is assigned by the daemon")
             );
             if *kind == WorkUnitKind::Finite
                 && session.is_some()
@@ -420,7 +440,10 @@ impl WorkUnitHost {
             }
         ) && (turn.owner_request_turn() != turn.turn_id() || turn.wake_source().is_some())
         {
-            bail!("pausing requires a request in the user’s turn");
+            return Err(PersistenceError::precondition_failed(
+                "pausing requires a request in the user’s turn",
+            )
+            .into());
         }
         self.record_in_domain(
             domain,
@@ -466,7 +489,7 @@ impl WorkUnitHost {
                                 session.is_some()
                                     && origin.as_ref().map(|s| s.session_id.as_str())
                                         == session.as_deref(),
-                                "only the admitted Assistant can establish its owner return route"
+                                PersistenceError::precondition_failed("only the admitted Assistant can establish its owner return route")
                             );
                         }
                         validate_model_mutation(&domain, mutation)?;
@@ -477,7 +500,13 @@ impl WorkUnitHost {
                             ..
                         } = mutation
                         {
-                            let unit = store.work_unit(&domain, work_unit_id)?;
+                            let unit = store.work_unit(&domain, work_unit_id).map_err(|error| {
+                                if error.kind == PersistenceErrorKind::InvalidInput {
+                                    error.into_precondition_failure()
+                                } else {
+                                    error
+                                }
+                            })?;
                             for reference in evidence {
                                 if reference.kind == ResourceKind::Job
                                     && reference.id.starts_with("worker-results:")

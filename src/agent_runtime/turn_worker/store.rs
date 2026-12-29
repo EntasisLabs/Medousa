@@ -284,6 +284,12 @@ pub struct TurnWorkRecord {
 }
 
 impl TurnWorkRecord {
+    pub(crate) fn reasoning_effort(&self) -> Option<&str> {
+        self.worker_spawn_spec
+            .as_ref()
+            .and_then(|s| s.reasoning_effort.as_deref())
+    }
+
     #[cfg(feature = "full-daemon")]
     pub(crate) fn report_owner(&self) -> Option<&str> {
         self.handoff_capsule
@@ -1753,6 +1759,7 @@ mod tests {
             external_agent: None,
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: crate::delegated_task::WorkerParentSpec {
                 stream_turn_id: 1,
                 turn_correlation_id: "turn-parent".to_string(),

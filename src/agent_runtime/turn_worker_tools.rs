@@ -65,13 +65,19 @@ pub struct SpawnTurnWorkerInput {
         skip_serializing_if = "crate::typed_tools::CompatOption::is_none"
     )]
     pub(crate) stage_role: CompatOption<String>,
-    /// Optional. Prefer omit or 'auto' to use user stage-routing / host prefs. Only set provider:model when explicitly requested (e.g. deepseek:deepseek-v4-flash).
+    /// Optional provider:model. Omit to follow stage routing and host preferences.
     #[serde(default)]
     #[schemars(
         with = "String",
         skip_serializing_if = "crate::typed_tools::CompatOption::is_none"
     )]
     pub(crate) model_hint: CompatOption<String>,
+    #[serde(default)]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "crate::typed_tools::CompatOption::is_none"
+    )]
+    pub(crate) reasoning_effort: CompatOption<String>,
     /// Optional execution placement. Omitted keeps work on the parent runtime.
     #[serde(default)]
     #[schemars(
@@ -105,6 +111,8 @@ impl<'de> Deserialize<'de> for SpawnTurnWorkerInput {
             #[serde(default)]
             model_hint: CompatOption<String>,
             #[serde(default)]
+            reasoning_effort: CompatOption<String>,
+            #[serde(default)]
             execution_target: CompatOption<ExecutionTargetSelection>,
             #[serde(default)]
             world_ids: Vec<String>,
@@ -118,6 +126,7 @@ impl<'de> Deserialize<'de> for SpawnTurnWorkerInput {
             manuscript_id: input.manuscript_id,
             stage_role: input.stage_role,
             model_hint: input.model_hint,
+            reasoning_effort: input.reasoning_effort,
             execution_target: input.execution_target,
             world_ids: input.world_ids,
         })
@@ -132,6 +141,7 @@ struct SpawnTurnWorkerCommand {
     manuscript_id: Option<String>,
     stage_role: Option<String>,
     model_hint: Option<String>,
+    reasoning_effort: Option<String>,
     execution_target: Option<ExecutionTargetSelection>,
     world_ids: Vec<String>,
 }
@@ -166,6 +176,7 @@ impl TryFrom<SpawnTurnWorkerInput> for SpawnTurnWorkerCommand {
             manuscript_id: optional_worker_text(input.manuscript_id.into_option()),
             stage_role: optional_worker_text(input.stage_role.into_option()),
             model_hint: optional_worker_text(input.model_hint.into_option()),
+            reasoning_effort: optional_worker_text(input.reasoning_effort.into_option()),
             execution_target: input.execution_target.into_option(),
             world_ids: input.world_ids,
         })
@@ -186,7 +197,7 @@ fn optional_worker_text(value: Option<String>) -> Option<String> {
 
 #[medousa_tool(id = COGNITION_SPAWN_TURN_WORKER_ID)]
 impl CognitionSpawnTurnWorkerTool {
-    /// Delegate heavy work to a background turn worker (web/Grapheme execution, memory rituals). Returns immediately with user_ack; the worker runs tools with a focused policy, then results return to the host so it can answer. Intents: memory.avec_calibrate | memory.context | research | general. Optional manuscript_id loads a YAML specialty (voice, tool allowlist, identity pins, OpenShell/skill tools). Manuscript spec.worker.stage_role selects a StageRoutingMatrix route (extractor, verifier, …); spec.worker.model_hint overrides provider/model. Spawn-time stage_role/model_hint win over manuscript defaults. Prefer omitting model_hint (or set model_hint=auto) so workshop StageRoutingMatrix / host preferences choose provider+model. Only pass provider:model when the user explicitly asked for that combo. Bare model ids infer the provider when unambiguous; otherwise they inherit the host turn provider — never the process default. Use manuscript_id=echo-skill or openshell-researcher for sandbox script execution. Put resolved capability/module/op and any host evidence into task — workers do not see parent chat.
+    /// Delegate heavy work to a background turn worker (web/Grapheme execution, memory rituals). Returns immediately with user_ack; the worker runs tools with a focused policy, then results return to the host so it can answer. Intents: memory.avec_calibrate | memory.context | research | general. Optional manuscript_id loads a YAML specialty (voice, tool allowlist, identity pins, OpenShell/skill tools). Manuscript spec.worker.stage_role selects a StageRoutingMatrix route (extractor, verifier, …); spec.worker.model_hint overrides provider/model. Spawn-time stage_role/model_hint win over manuscript defaults. Prefer omitting model_hint (or set model_hint=auto) so workshop StageRoutingMatrix / host preferences choose provider+model. Use provider:model and reasoning_effort to select a supported worker configuration within the user’s preferences. Bare model ids infer the provider when unambiguous; otherwise they inherit the host turn provider — never the process default. Use manuscript_id=echo-skill or openshell-researcher for sandbox script execution. Put resolved capability/module/op and any host evidence into task — workers do not see parent chat.
     pub(crate) async fn invoke_typed(
         &self,
         input: SpawnTurnWorkerInput,
@@ -227,6 +238,7 @@ impl CognitionSpawnTurnWorkerTool {
                 manuscript,
                 command.stage_role.as_deref(),
                 command.model_hint.as_deref(),
+                command.reasoning_effort.as_deref(),
                 command.execution_target,
                 &command.world_ids,
             )
@@ -275,6 +287,9 @@ pub struct TurnWorkerStatusInput {
 /// Model-facing control receipt. Full records remain available through workspace cards.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TurnWorkerSummary {
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
     pub work_id: String,
     pub session_id: String,
     pub intent: String,
@@ -321,6 +336,11 @@ impl TurnWorkerSummary {
                 .collect()
         });
         Self {
+            reasoning_effort: record
+                .reasoning_effort()
+                .and_then(crate::reasoning_effort::normalize_reasoning_effort),
+            provider: record.provider,
+            model: record.model,
             work_id: record.work_id,
             session_id: record.session_id,
             intent: record.intent,
@@ -716,6 +736,7 @@ mod tests {
             manuscript_id: Some("  research-specialist  ".to_string()).into(),
             stage_role: Some("  verifier  ".to_string()).into(),
             model_hint: Some("  auto  ".to_string()).into(),
+            reasoning_effort: Some("  medium ".to_owned()).into(),
             execution_target: Some(ExecutionTargetSelection::SameAsParent).into(),
             world_ids: vec!["world:browser:test".to_string()],
         })
@@ -730,6 +751,7 @@ mod tests {
         );
         assert_eq!(command.stage_role.as_deref(), Some("verifier"));
         assert_eq!(command.model_hint.as_deref(), Some("auto"));
+        assert_eq!(command.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(command.world_ids, ["world:browser:test"]);
     }
 
@@ -742,6 +764,7 @@ mod tests {
             manuscript_id: None.into(),
             stage_role: None.into(),
             model_hint: None.into(),
+            reasoning_effort: None.into(),
             execution_target: None.into(),
             world_ids: Vec::new(),
         })
@@ -755,6 +778,7 @@ mod tests {
             manuscript_id: None.into(),
             stage_role: None.into(),
             model_hint: None.into(),
+            reasoning_effort: None.into(),
             execution_target: None.into(),
             world_ids: Vec::new(),
         })

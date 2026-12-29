@@ -34,7 +34,7 @@ struct PeerProposeTool;
 
 #[medousa_tool(id = PEER_DISCOVER_ID)]
 impl PeerDiscoverTool {
-    /// Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.
+    /// Discover model IDs and reasoning levels for coding agents. Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.
     async fn invoke_typed(&self, _input: PeerDiscoverInput) -> Result<serde_json::Value> {
         let turn = admitted()?;
         let host = local_coordination_host()
@@ -61,7 +61,16 @@ impl PeerProposeTool {
                 input,
             )
             .await
-            .map_err(error)?;
+            .map_err(|err| {
+                if err.is::<crate::daemon::coordination::LaunchRejected>() {
+                    medousa_runtime::tool_loop::reject_tool_input(
+                        COGNITION_PEER_PROPOSE,
+                        err.to_string(),
+                    )
+                } else {
+                    error(err)
+                }
+            })?;
         host.proposal_tool_result(turn.principal(), proposal)
             .await
             .map_err(error)
@@ -82,10 +91,15 @@ mod tests {
             serde_json::from_value(input.clone()).unwrap();
         assert!(fresh.existing_agent_session_id.is_none());
         assert!(fresh.session_title.is_none());
+        assert!(fresh.model.is_none() && fresh.reasoning_effort.is_none());
+        input["model"] = "worker".into();
+        input["reasoning_effort"] = "low".into();
         input["existing_agent_session_id"] = "medousa_coder_assignment-1".into();
         input["session_title"] = "rndr-ui-correction".into();
         let followup: medousa_types::work_handoff::PeerHandoffIntent =
             serde_json::from_value(input).unwrap();
+        assert_eq!(followup.model.as_deref(), Some("worker"));
+        assert_eq!(followup.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(
             followup.existing_agent_session_id.as_deref(),
             Some("medousa_coder_assignment-1")
@@ -147,7 +161,7 @@ mod tests {
 
 const PEER_HANDOFF_ID: ToolId = ToolId::new("cognition_peer_handoff");
 const PEER_REVIEW_ID: ToolId = ToolId::new("cognition_peer_review");
-fn handoff_error(err: anyhow::Error) -> StasisError {
+pub(crate) fn handoff_error(err: anyhow::Error) -> StasisError {
     if err.is::<crate::daemon::coordination::LaunchRejected>() {
         medousa_runtime::tool_loop::reject_tool_input("cognition_peer_handoff", err.to_string())
     } else {
@@ -159,6 +173,8 @@ struct PeerHandoffTool;
 struct PeerReviewTool;
 #[medousa_tool(id = PEER_HANDOFF_ID)]
 impl PeerHandoffTool {
+    /// Check handoff_admissions from cognition_peer_discover for this turn. If delegate is absent, defer direct assignments to an authorized turn. Never substitute a proposal for an already authorized follow-up.
+    /// Choose model and reasoning_effort per assignment from cognition_peer_discover when appropriate for the task and user preferences. Omit both to inherit native settings or use external defaults. Use the returned inference to verify the selection. Never substitute an explicitly requested model.
     /// Delegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.
     async fn invoke_typed(
         &self,

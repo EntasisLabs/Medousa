@@ -13,6 +13,8 @@ fn inspection_read(name: &str) -> bool {
     matches!(
         name,
         "cognition_schema"
+            | "cognition_chat_history_read"
+            | "cognition_chat_history_search"
             | "cognition_tool_history_summary"
             | "cognition_tool_history_detail"
             | "cognition_runtime_query"

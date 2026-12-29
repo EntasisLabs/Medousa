@@ -220,6 +220,7 @@ impl DelegatedTaskTransport for RetryAfterCheckpointTransport {
                 response_depth_mode: worker.parent.response_depth_mode.clone(),
                 stage_role: worker.stage_role.clone(),
                 model_hint: worker.model_hint.clone(),
+                reasoning_effort: worker.reasoning_effort.clone(),
             };
             observation.worker_spec_digest = Some(digest.clone());
             observation.worker_route = Some(route.clone());
@@ -548,6 +549,7 @@ fn pending_worker() -> PendingRemoteWorker {
         manuscript: None,
         stage_role: None,
         model_hint: None,
+        reasoning_effort: None,
         parent: WorkerParentSpec {
             stream_turn_id: 0,
             turn_correlation_id: "source-turn-correlation".into(),

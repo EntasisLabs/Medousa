@@ -2361,6 +2361,29 @@ impl Forge {
         Ok(self.changed_files_from_porcelain(&env.worktree, entries))
     }
 
+    /// Bounded advisory names for Coder. Full policy, sealing and review paths
+    /// must continue to use workspace_changed_files.
+    pub fn workspace_changed_paths_preview(
+        &self,
+        item: &WorkItem,
+        env: &GovernedEnv,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool)> {
+        if env.kind != crate::model::EnvironmentKind::AttachedCheckout {
+            return self.git.changed_paths_preview(&env.worktree, None, limit);
+        }
+        if !item.uses_attached_checkout() {
+            return Err(ForgeError::EnvironmentDrift(
+                "attached environment is not authorized by the work item".into(),
+            ));
+        }
+        self.git.changed_paths_preview(
+            &env.worktree,
+            Some((&env.baseline_oid, &self.attached_index_path(&item.id))),
+            limit,
+        )
+    }
+
     /// Files changed inside this project's authority boundary. For an attached
     /// checkout, the boundary begins at the immutable filesystem snapshot made
     /// when the user attached Coder, so pre-existing dirty files stay out of

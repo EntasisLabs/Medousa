@@ -8,7 +8,6 @@ use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
-use stasis::application::orchestration::prompt_pipeline::PromptExecutionContext;
 use stasis::application::orchestration::tool_loop_pipeline::ToolLoopExecutionRequest;
 use tokio::sync::RwLock;
 
@@ -596,6 +595,9 @@ where
 pub struct SpawnTurnWorkerOutput {
     pub ok: bool,
     pub worker_spawned: bool,
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
     pub work_id: String,
     pub stasis_job_id: String,
     pub intent: String,
@@ -754,6 +756,7 @@ impl TurnWorkerScheduler {
         manuscript: Option<crate::identity_manuscript::ManuscriptContext>,
         stage_role: Option<&str>,
         model_hint: Option<&str>,
+        reasoning_effort: Option<&str>,
         execution_target: Option<ExecutionTargetSelection>,
         requested_world_ids: &[String],
     ) -> stasis::prelude::Result<SpawnTurnWorkerOutput> {
@@ -884,6 +887,15 @@ impl TurnWorkerScheduler {
             resolved_stage_role.as_deref(),
             resolved_model_hint.as_deref(),
         );
+        if let Some(effort) = reasoning_effort
+            && !crate::model_capability_registry::registry()
+                .reasoning(&provider, &model)
+                .accepts(effort)
+        {
+            return Err(invalid_spawn_input(format!(
+                "Unsupported reasoning_effort for {provider}:{model}"
+            )));
+        }
         let manuscript_id = manuscript.as_ref().map(|ctx| ctx.id.clone());
         let manuscript_spec =
             manuscript
@@ -966,6 +978,7 @@ impl TurnWorkerScheduler {
             external_agent: None,
             stage_role: resolved_stage_role.clone(),
             model_hint: resolved_model_hint.clone(),
+            reasoning_effort: reasoning_effort.map(str::to_owned),
             parent: crate::delegated_task::WorkerParentSpec {
                 stream_turn_id: bus.stream_turn_id,
                 turn_correlation_id: parent_turn_correlation_id
@@ -1023,8 +1036,8 @@ impl TurnWorkerScheduler {
             needs_synthesis: None,
             error: None,
             user_ack: user_ack.trim().to_string(),
-            provider,
-            model,
+            provider: provider.clone(),
+            model: model.clone(),
             response_depth_mode: bus.response_depth_mode.clone(),
             max_tool_rounds,
             delivery_target,
@@ -1142,6 +1155,9 @@ impl TurnWorkerScheduler {
         Ok(SpawnTurnWorkerOutput {
             ok: true,
             worker_spawned: true,
+            provider,
+            model,
+            reasoning_effort: reasoning_effort.and_then(crate::reasoning_effort::normalize_reasoning_effort),
             work_id: work_id.clone(),
             stasis_job_id: work_id,
             intent: intent.as_str().to_string(),
@@ -1642,6 +1658,12 @@ pub async fn run_worker_turn(
             crate::agent_runtime::execution_context::ProviderRoute::new(
                 record.provider.clone(),
                 record.model.clone(),
+            )
+            .with_settings(
+                StageRoutingMatrix::default_for(&record.provider, &record.model),
+                record
+                    .reasoning_effort()
+                    .unwrap_or(crate::reasoning_effort::REASONING_EFFORT_DEFAULT),
             ),
             crate::agent_runtime::execution_context::SurfaceCapabilities {
                 ui_artifacts: record.supports_ui_artifacts,
@@ -1870,7 +1892,10 @@ async fn run_worker_turn_inner(
     let request = ToolLoopExecutionRequest {
         user_prompt,
         system_prompt: Some(worker_system_prompt),
-        context: PromptExecutionContext::default(),
+        context: crate::reasoning_effort::prompt_execution_context(
+            &record.model,
+            record.reasoning_effort(),
+        ),
         tool_name: String::new(),
         tool_input: Value::Null,
         tool_call_mode,
@@ -2117,7 +2142,10 @@ fn worker_settings_from_record(record: &TurnWorkRecord) -> RuntimeSettings {
         worker_execution_target: None,
         persist_user_turn: false,
         response_depth_mode: record.response_depth_mode.clone(),
-        reasoning_effort: crate::reasoning_effort::REASONING_EFFORT_DEFAULT.to_string(),
+        reasoning_effort: record
+            .reasoning_effort()
+            .map(crate::reasoning_effort::normalize_reasoning_effort_value)
+            .unwrap_or_else(|| crate::reasoning_effort::REASONING_EFFORT_DEFAULT.to_string()),
         provider: record.provider.clone(),
         model: record.model.clone(),
         stage_routing: StageRoutingMatrix::default_for(&record.provider, &record.model),

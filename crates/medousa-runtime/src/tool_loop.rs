@@ -687,6 +687,7 @@ impl MedousaToolLoopPipeline {
             .unwrap_or_default();
         let model = Arc::new(TurnModel {
             inner: self.client.clone(),
+            retried_overload: Default::default(),
             ports: ports.clone(),
             pending: Default::default(),
         });
@@ -776,6 +777,9 @@ impl MedousaToolLoopPipeline {
                 }
                 Err(error) if host.counters.rounds < counters.rounds => {
                     host.counters = counters;
+                    if provider_rejection(&error.to_string()).is_some() {
+                        return Err(error);
+                    }
                     if !is_serde_json_completion_error(&error) {
                         return recover_text_only_provider_error(
                             error,
@@ -810,11 +814,78 @@ impl MedousaToolLoopPipeline {
 // Publish the response before tool admission, including for non-streaming
 // clients. A bounded SDK sink can cancel the turn at this exact boundary.
 struct TurnModel {
+    retried_overload: std::sync::atomic::AtomicBool,
     inner: Arc<dyn AiChatClient>,
     ports: crate::ports::RuntimePorts,
     pending: std::sync::Mutex<Option<(usize, crate::inference_usage::InferenceObservation)>>,
 }
+/// The Responses adapter can wrap stream error events in HTTP 400.
+/// Only recognize structured provider errors, never arbitrary tool prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRejection {
+    InvalidPrompt,
+    Overloaded { retry_after_secs: u64 },
+}
+
+pub fn provider_rejection(raw: &str) -> Option<ProviderRejection> {
+    let body = raw.trim();
+    let json = if body.starts_with('{') {
+        body
+    } else {
+        let (prefix, json) = body.split_at(body.find('{')?);
+        if !prefix.contains("Responses failed (HTTP ") {
+            return None;
+        }
+        json
+    };
+    let envelope: Value = serde_json::from_str(json).ok()?;
+    let error = envelope.get("error")?;
+    match error.get("code")?.as_str()? {
+        "invalid_prompt" => Some(ProviderRejection::InvalidPrompt),
+        "server_is_overloaded" => {
+            let delay = |name: &str| {
+                let v = error.get("headers")?.get(name)?;
+                v.as_u64().or_else(|| v.as_str()?.parse().ok())
+            };
+            let secs = delay("retry-after")
+                .unwrap_or(0)
+                .max(delay("retry-after-ms").unwrap_or(0).div_ceil(1000));
+            Some(ProviderRejection::Overloaded {
+                retry_after_secs: if secs == 0 { 5 } else { secs },
+            })
+        }
+        _ => None,
+    }
+}
+
 impl TurnModel {
+    // Stay inside a single inference call. No tools, route selection, earlier
+    // rounds or completed output are replayed, even after a long tool batch.
+    async fn retry_overload(&self, result: &Result<ChatResponse>, emitted: bool) -> bool {
+        if emitted {
+            return false;
+        }
+        let Err(error) = result else { return false };
+        let Some(ProviderRejection::Overloaded { retry_after_secs }) =
+            provider_rejection(&error.to_string())
+        else {
+            return false;
+        };
+        if retry_after_secs > 600
+            || self
+                .retried_overload
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        tracing::info!(
+            retry_after_secs,
+            "provider overloaded before output; waiting to retry only this inference"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+        true
+    }
+
     async fn observed(&self, result: Result<ChatResponse>) -> Result<ChatResponse> {
         let (model_round, mut observation) = self
             .pending
@@ -857,8 +928,11 @@ impl AiChatClient for TurnModel {
         request: ChatRequest,
         options: Option<&ChatOptions>,
     ) -> Result<ChatResponse> {
-        self.observed(self.inner.complete(request, options).await)
-            .await
+        let mut result = self.inner.complete(request.clone(), options).await;
+        if self.retry_overload(&result, false).await {
+            result = self.inner.complete(request, options).await;
+        }
+        self.observed(result).await
     }
     async fn complete_stream(
         &self,
@@ -866,8 +940,44 @@ impl AiChatClient for TurnModel {
         options: Option<&ChatOptions>,
         tx: Option<&mpsc::Sender<StreamDelta>>,
     ) -> Result<ChatResponse> {
-        self.observed(self.inner.complete_stream(request, options, tx).await)
-            .await
+        let mut emitted = false;
+        let mut result = if let Some(out) = tx {
+            let (send, mut recv) = mpsc::channel(32);
+            let attempt = self
+                .inner
+                .complete_stream(request.clone(), options, Some(&send));
+            tokio::pin!(attempt);
+            let response = loop {
+                tokio::select! {
+                    result = &mut attempt => break result,
+                    Some(delta) = recv.recv() => {
+                        emitted = true;
+                        if out.send(delta).await.is_err() {
+                            return Err(StasisError::PortFailure("stream cancelled".into()));
+                        }
+                    }
+                }
+            };
+            recv.close();
+            while let Some(delta) = recv.recv().await {
+                emitted = true;
+                if out.send(delta).await.is_err() {
+                    return Err(StasisError::PortFailure("stream cancelled".into()));
+                }
+            }
+            response
+        } else {
+            self.inner
+                .complete_stream(request.clone(), options, None)
+                .await
+        };
+        if let Some(out) = tx {
+            emitted |= out.is_closed();
+        }
+        if self.retry_overload(&result, emitted).await && !tx.is_some_and(|out| out.is_closed()) {
+            result = self.inner.complete_stream(request, options, tx).await;
+        }
+        self.observed(result).await
     }
 }
 

@@ -16,6 +16,7 @@ The workspace projector surfaces agent work as **cards** on a kanban-style board
 | POST | `/v1/workspace/cards/{card_id}/archive` | Archive |
 | POST | `/v1/workspace/cards/{card_id}/retry` | Retry failed job |
 | POST | `/v1/workspace/cards/{card_id}/link-vault` | Attach vault note |
+| GET | `/v1/workspace/message-board` | Profile-scoped channel list and read-only group messages |
 | GET | `/v1/workspace/feed` | Activity feed entries |
 | GET | `/v1/workspace/snapshot` | Full board snapshot |
 | POST | `/v1/workspace/rebuild` | Rebuild projector from ledger |
@@ -88,3 +89,20 @@ configuration knobs or archival guarantees.
 Mobile notifications and share targets use `medousa://work/{card_id}`.
 
 App doc: [medousa-home.md](../apps/medousa-home.md)
+
+## Message board
+
+`GET /v1/workspace/message-board` is a native-only workshop read for the
+authenticated profile. The response has `channels`, `selected`, `members`,
+`messages`, and `older`. Each channel ID is an immutable roster version.
+Replacing or closing a group archives the previous version. The board lists
+up to 128 rosters, open first, and checks visibility of the originating
+conversation and member sessions. Membership notices, ordinary chats and
+unrelated inbox events are excluded.
+
+Omit `channel` for the first available channel. Pass `?channel=<id>` for
+a specific version. The latest 100 messages are returned in chronological
+order. For older messages, repeat with the same channel and `before` set
+to the returned `older` cursor until it is null. Use each message’s `parent`
+ID to build reply threads. Reading the board never consumes, acknowledges
+or dispatches a message.

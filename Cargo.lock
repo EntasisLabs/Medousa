@@ -12861,7 +12861,7 @@ dependencies = [
 [[package]]
 name = "stasis-rs"
 version = "0.19.0"
-source = "git+https://github.com/EntasisLabs/stasis.git?rev=b5bb8fba42fc0135b13de6e591118728a004f296#b5bb8fba42fc0135b13de6e591118728a004f296"
+source = "git+https://github.com/EntasisLabs/stasis.git?rev=501c9181c6b662b2b2d30ad18b5cc44ecf12dd25#501c9181c6b662b2b2d30ad18b5cc44ecf12dd25"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -12917,7 +12917,7 @@ dependencies = [
 [[package]]
 name = "stasis-rs-macros"
 version = "0.19.0"
-source = "git+https://github.com/EntasisLabs/stasis.git?rev=b5bb8fba42fc0135b13de6e591118728a004f296#b5bb8fba42fc0135b13de6e591118728a004f296"
+source = "git+https://github.com/EntasisLabs/stasis.git?rev=501c9181c6b662b2b2d30ad18b5cc44ecf12dd25#501c9181c6b662b2b2d30ad18b5cc44ecf12dd25"
 dependencies = [
  "proc-macro2",
  "quote",

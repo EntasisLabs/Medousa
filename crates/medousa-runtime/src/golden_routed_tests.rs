@@ -11,6 +11,7 @@ enum Step {
     Reply(Box<ChatResponse>),
     Error,
     VisibleError,
+    Rejected(&'static str, bool),
     Cancel(CancellationToken),
 }
 
@@ -59,6 +60,18 @@ impl AiChatClient for Model {
                 Ok(*response)
             }
             Step::Error => Err(StasisError::PortFailure("transport unavailable".into())),
+            Step::Rejected(code, visible) => {
+                if visible {
+                    tx.unwrap()
+                        .send(StreamDelta::Content("partial".into()))
+                        .await
+                        .unwrap();
+                }
+                Err(StasisError::PortFailure(format!(
+                    "ChatGPT Responses failed (HTTP 400, request unknown): {}",
+                    json!({"error":{"code":code,"headers":{"retry-after":"360"}}})
+                )))
+            }
             Step::VisibleError => {
                 tx.unwrap()
                     .send(StreamDelta::Content("partial".into()))
@@ -1102,4 +1115,63 @@ async fn native_provider_failure_does_not_restart_an_acted_turn() {
             .count(),
         1
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_overload_retries_only_unanswered_inference_after_a_tool() {
+    let start = tokio::time::Instant::now();
+    let model = Model::new(vec![
+        probe(),
+        Step::Rejected("server_is_overloaded", false),
+        end("done"),
+    ]);
+    let r = run_with_mode(
+        Mode::PreparedHosted,
+        &[model.clone(), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(r.outcome, RoutedTurnOutcome::Primary(_)));
+    assert_eq!(model.count(), 3);
+    assert!(start.elapsed() >= std::time::Duration::from_secs(360));
+    let events = r.ports.snapshot();
+    let started = events
+        .iter()
+        .filter_map(|event| match event {
+            Ev::ToolStarted { tool, .. } => Some(tool.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started, ["data_probe", "cognition_turn"]);
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        format!("{:?}", requests[1].messages),
+        format!("{:?}", requests[2].messages)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_rejection_never_restarts_a_route_or_a_visible_response() {
+    for (code, visible) in [("invalid_prompt", false), ("server_is_overloaded", true)] {
+        let model = Model::new(vec![Step::Rejected(code, visible)]);
+        let r = run_with_mode(
+            Mode::PreparedHosted,
+            &[model.clone(), empty()],
+            empty(),
+            None,
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(r.outcome, RoutedTurnOutcome::Failed(_)));
+        assert_eq!(model.count(), 1);
+        assert_eq!(r.prepared, [0]);
+    }
 }

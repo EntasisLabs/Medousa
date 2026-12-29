@@ -28,6 +28,7 @@ pub mod assignments;
 mod conversational;
 mod host;
 pub(crate) use host::wake_work_coordinator;
+pub(super) mod inference;
 pub(crate) mod native_coder;
 pub(crate) mod work;
 pub use conversational::PeerProposalIntent;
@@ -731,6 +732,7 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
                 resume_provider_token: None,
                 code_context: None,
             },
+            request,
         )
         .await?;
         // Startup can await a provider handshake. Recheck approval before any
@@ -745,6 +747,11 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
         };
         let start = async {
             self.host.hydrate(&self.principal, request, true).await?;
+            let inference = inference::external_snapshot(&response.config_options);
+            let saved = request.clone();
+            self.host
+                .stored(move |store| store.record_peer_inference(&saved, &inference))
+                .await?;
             // Bind custody durably before a fast peer can publish completion.
             self.record(&binding).await?;
             super::agents::attach_peer_receipt_sink(

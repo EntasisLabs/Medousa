@@ -258,17 +258,20 @@ fn verify_expected_digest(path: &Path, expected: &str) -> StasisResult<Option<Ve
 }
 
 async fn daemon_post(path: &str, body: Value) -> StasisResult<Value> {
+    decode_daemon_response(post_session_request(path, body).await?).await
+}
+
+async fn post_session_request(path: &str, body: Value) -> StasisResult<reqwest::Response> {
     let client = crate::daemon_self_url::authenticated_http_client().map_err(|error| {
         StasisError::PortFailure(format!("daemon session authorization: {error}"))
     })?;
     let url = format!("{}{path}", daemon_base().trim_end_matches('/'));
-    let resp = client
+    client
         .post(&url)
         .json(&body)
         .send()
         .await
-        .map_err(|e| StasisError::PortFailure(format!("daemon session proxy: {e}")))?;
-    decode_daemon_response(resp).await
+        .map_err(|e| StasisError::PortFailure(format!("daemon session proxy: {e}")))
 }
 
 async fn daemon_get(path: &str) -> StasisResult<Value> {
@@ -1466,24 +1469,24 @@ impl CognitionCodeApplyPatchTool {
             find.as_deref(),
             replace.as_deref(),
         )
-        .map_err(StasisError::PortFailure)?;
+        .map_err(crate::code_edits::rejected)?;
         let (root, path) = root_and_path(&input.path, requested_root.as_deref())?;
         let expected_digest = input.expected_sha256.into_option().unwrap_or_default();
         let expected_digest = expected_digest.trim();
         if expected_digest.is_empty() {
-            return Err(StasisError::PortFailure(
-                "expected_sha256 must be the digest returned by code_read, or 'missing' for a new file; read the file and retry".into(),
+            return Err(crate::code_edits::rejected(
+                "expected_sha256 must be the digest returned by code_read, or 'missing' for a new file; read the file and retry",
             ));
         }
-        let existing = verify_expected_digest(&path, expected_digest)?;
+        let existing =
+            verify_expected_digest(&path, expected_digest).map_err(crate::code_edits::rejected)?;
         if let Some(edits) = input.edits {
-            let existing = existing.ok_or_else(|| {
-                StasisError::PortFailure("cannot batch edit a missing file".into())
-            })?;
+            let existing = existing
+                .ok_or_else(|| crate::code_edits::rejected("cannot batch edit a missing file"))?;
             let original = std::str::from_utf8(&existing)
-                .map_err(|_| StasisError::PortFailure("patch target is not UTF-8 text".into()))?;
+                .map_err(|_| crate::code_edits::rejected("patch target is not UTF-8 text"))?;
             let next = crate::code_edits::apply_edits(original, &edits, MAX_CODE_WRITE_BYTES)
-                .map_err(StasisError::PortFailure)?;
+                .map_err(crate::code_edits::rejected)?;
             atomic_batch_write(&path, &existing, &next).await?;
             return Ok(CodeApplyPatchOutput {
                 ok: true,
@@ -1497,7 +1500,7 @@ impl CognitionCodeApplyPatchTool {
         }
         if let Some(content) = content {
             if content.len() > MAX_CODE_WRITE_BYTES {
-                return Err(StasisError::PortFailure(format!(
+                return Err(crate::code_edits::rejected(format!(
                     "content exceeds code_apply_patch limit of {MAX_CODE_WRITE_BYTES} bytes"
                 )));
             }
@@ -1522,24 +1525,24 @@ impl CognitionCodeApplyPatchTool {
         let (find, replace) = match (find, replace) {
             (Some(find), Some(replace)) => (find, replace),
             _ => {
-                return Err(StasisError::PortFailure(
-                    "provide `content` (write) or `find` + `replace` (patch)".into(),
+                return Err(crate::code_edits::rejected(
+                    "provide `content` (write) or `find` + `replace` (patch)",
                 ));
             }
         };
         let existing = existing.ok_or_else(|| {
-            StasisError::PortFailure("cannot replace a snippet in a missing file".into())
+            crate::code_edits::rejected("cannot replace a snippet in a missing file")
         })?;
         let existing = String::from_utf8(existing)
-            .map_err(|_| StasisError::PortFailure("patch target is not UTF-8 text".into()))?;
+            .map_err(|_| crate::code_edits::rejected("patch target is not UTF-8 text"))?;
         if !existing.contains(&find) {
-            return Err(StasisError::PortFailure(
-                "find snippet not present in file".into(),
+            return Err(crate::code_edits::rejected(
+                "find snippet not present in file",
             ));
         }
         let next = existing.replacen(&find, &replace, 1);
         if next.len() > MAX_CODE_WRITE_BYTES {
-            return Err(StasisError::PortFailure(format!(
+            return Err(crate::code_edits::rejected(format!(
                 "patched content exceeds code_apply_patch limit of {MAX_CODE_WRITE_BYTES} bytes"
             )));
         }
@@ -1731,6 +1734,9 @@ impl CognitionShellSessionRunTool {
             return Err(crate::work_environment_tools::pty_unavailable());
         }
         let session_id_input = input.session_id.into_option();
+        if let Some(id) = session_id_input.as_deref() {
+            reject_process_target(COGNITION_SHELL_SESSION_RUN, id.trim())?;
+        }
         let work_id = input.work_id.into_option();
         let lease_id = input.lease_id.into_option();
         let lease_generation = input.lease_generation.into_option();
@@ -2078,9 +2084,42 @@ struct ShellSessionInterruptInput {
     session_id: String,
 }
 
+fn reject_process_target(tool: &str, id: &str) -> StasisResult<()> {
+    if id.starts_with("proc_")
+        || (!id.is_empty() && id.len() <= 10 && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(medousa_runtime::tool_loop::reject_tool_input(
+            tool,
+            "No terminal action was sent. A background process handle or PID is not a terminal session_id. Use cognition_process_status with the original proc_ handle. If still running, finish the turn and wait for the completion wake. Do not restart the command or signal a PID.",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_interrupt_response(
+    session_id: &str,
+    status: reqwest::StatusCode,
+    bytes: &[u8],
+) -> StasisResult<Value> {
+    if status == reqwest::StatusCode::NOT_FOUND
+        && let Ok(error) = serde_json::from_slice::<medousa_types::ApiErrorEnvelope>(bytes)
+        && error.schema_version == medousa_types::API_ERROR_SCHEMA_VERSION
+        && error.code == medousa_types::ERROR_NOT_FOUND
+        && error.details["signal_sent"] == false
+        && error.details["signal"] == "interrupt"
+        && error.details["session_id"] == session_id
+    {
+        return Err(medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_SHELL_SESSION_INTERRUPT,
+            "No interrupt was sent. The terminal was not found. This does not confirm process exit. Check cognition_shell_session_status for terminals or cognition_process_status with the original proc_ handle for background work. Do not repeat the command.",
+        ));
+    }
+    decode_daemon_response_bytes(status, bytes)
+}
+
 #[medousa_tool(id = COGNITION_SHELL_SESSION_INTERRUPT_ID)]
 impl CognitionShellSessionInterruptTool {
-    /// Send SIGINT to a workshop shell session.
+    /// Send SIGINT only to a terminal session_id. For background proc_ handles use cognition_process_status and await completion.
     async fn invoke_typed(
         &self,
         input: ShellSessionInterruptInput,
@@ -2093,8 +2132,16 @@ impl CognitionShellSessionInterruptTool {
             return Err(crate::work_environment_tools::pty_unavailable());
         }
         let session_id = input.session_id.trim();
-        if session_id.is_empty() {
-            return Err(StasisError::PortFailure("session_id is required".into()));
+        reject_process_target(COGNITION_SHELL_SESSION_INTERRUPT, session_id)?;
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_SHELL_SESSION_INTERRUPT,
+                "No interrupt was sent. Provide the exact terminal session_id.",
+            ));
         }
         if crate::native_shell::is_native_session(session_id) {
             return crate::native_shell::interrupt(session_id)
@@ -2102,11 +2149,16 @@ impl CognitionShellSessionInterruptTool {
                 .map(ExternalJson::new);
         }
         ensure_shared_shell_authority()?;
-        let response = daemon_post(
+        let response = post_session_request(
             &format!("/v1/sessions/shell/{session_id}/signal"),
             json!({ "signal": "interrupt" }),
         )
         .await?;
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(|error| {
+            StasisError::PortFailure(format!("daemon response read failed: {error}"))
+        })?;
+        let response = decode_interrupt_response(session_id, status, &bytes)?;
         if let Ok(state) = CODER_SHELL_STATE.try_with(Clone::clone) {
             let slot = state.lock().await.commands.get(session_id).cloned();
             if let Some(slot) = slot
@@ -2579,17 +2631,29 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        let tool = crate::public_api::COGNITION_STORE_WRITE;
+        for invalid in ["absent", "irst"] {
+            let result =
+                checked_tool_call(tool, super::invoke_code_apply_patch(input(invalid))).await;
+            assert!(matches!(result, Ok(CheckedToolOutput::Rejected(_))));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
         let output = super::invoke_code_apply_patch(input("second"))
             .await
             .unwrap();
         assert_eq!(output["mode"], "batch");
         assert_eq!(output["applied_edits"], 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "FIRST\nSECOND\n");
-        assert!(
-            super::invoke_code_apply_patch(input("second"))
-                .await
-                .is_err()
-        );
+        let stale = checked_tool_call(tool, super::invoke_code_apply_patch(input("second"))).await;
+        assert!(matches!(stale, Ok(CheckedToolOutput::Rejected(_))));
+        let uncertain = checked_tool_call(tool, async {
+            Err(stasis::prelude::StasisError::PortFailure(
+                "batch edit commit failed".into(),
+            ))
+        })
+        .await;
+        assert!(uncertain.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "FIRST\nSECOND\n");
     }
 
@@ -2655,6 +2719,82 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_control_rejects_process_handles_before_dispatch() {
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        for id in ["proc_123456", "56103", " proc_123456 "] {
+            let result = checked_tool_call(COGNITION_SHELL_SESSION_INTERRUPT, async {
+                CognitionShellSessionInterruptTool
+                    .invoke_typed(ShellSessionInterruptInput {
+                        session_id: id.into(),
+                    })
+                    .await?;
+                panic!("process handle reached terminal dispatch")
+            })
+            .await
+            .unwrap();
+            let CheckedToolOutput::Rejected(value) = result else {
+                panic!("expected a proven pre-dispatch rejection")
+            };
+            assert_eq!(value["recoverable"], true);
+            assert!(
+                value["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cognition_process_status")
+            );
+            let input = serde_json::from_value(json!({"session_id": id, "poll": true})).unwrap();
+            let result = checked_tool_call(COGNITION_SHELL_SESSION_RUN, async {
+                CognitionShellSessionRunTool.invoke_typed(input).await?;
+                panic!("process handle reached a terminal poll")
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, CheckedToolOutput::Rejected(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_control_only_recovers_confirmed_missing_interrupt_target() {
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        use reqwest::StatusCode;
+        let check = |status, bytes: Vec<u8>| {
+            checked_tool_call(COGNITION_SHELL_SESSION_INTERRUPT, async move {
+                decode_interrupt_response("shell-a", status, &bytes)
+            })
+        };
+        let failure = |id, interrupt, status| {
+            let error = crate::daemon::shell_session_host::signal_failure(
+                id,
+                interrupt,
+                &Default::default(),
+                (status, "session not found".to_string()),
+            );
+            serde_json::to_vec(&error.envelope).unwrap()
+        };
+        let missing = StatusCode::NOT_FOUND;
+        let proof = failure("shell-a", true, missing);
+        assert!(matches!(
+            check(missing, proof.clone()).await.unwrap(),
+            CheckedToolOutput::Rejected(_)
+        ));
+        for (status, bytes) in [
+            (missing, failure("shell-b", true, missing)),
+            (missing, failure("shell-a", false, missing)),
+            (missing, b"session not found".to_vec()),
+            (StatusCode::BAD_GATEWAY, proof),
+            (StatusCode::OK, b"lost reply".to_vec()),
+        ] {
+            assert!(check(status, bytes).await.is_err());
+        }
+        assert!(matches!(
+            check(StatusCode::OK, br#"{"ok":true}"#.to_vec())
+                .await
+                .unwrap(),
+            CheckedToolOutput::Returned(_)
+        ));
+    }
 
     #[test]
     fn shell_websocket_request_carries_sensitive_authorization() {

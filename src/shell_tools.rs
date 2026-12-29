@@ -57,7 +57,7 @@ pub struct ProcessStatusInput {
 
 #[medousa_tool(id = COGNITION_PROCESS_STATUS_ID)]
 impl CognitionProcessStatusTool {
-    /// Read one supervised background process. The first check returns status. Further checks are refused while a completion wake is already registered; finish the turn and wait for process_completed or timed_out.
+    /// Read one supervised background process using its proc_ handle. If a completion wake is registered, finish the turn and wait for process_completed or timed_out instead of polling repeatedly.
     async fn invoke_typed(
         &self,
         input: ProcessStatusInput,
@@ -82,6 +82,23 @@ fn background_grace_ms(input: &ShellRunInput) -> Option<u64> {
             .and_then(|value| value.parse().ok())
             .filter(|value| *value > 0)
     })
+}
+
+fn background_owner(
+    principal: &crate::request_principal::RequestPrincipal,
+    admitted_owner: Option<&str>,
+) -> StasisResult<String> {
+    // Local app credentials have no profile of their own. Use the identity
+    // frozen at admission, just as the owner-turn binding does on return.
+    principal
+        .profile_id()
+        .or(admitted_owner)
+        .filter(|owner| !owner.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_SHELL_RUN,
+            "No process started. Background work requires an admitted owner. Use foreground execution in this turn.",
+        ))
 }
 
 async fn maybe_background(input: &ShellRunInput) -> stasis::prelude::Result<Option<Value>> {
@@ -117,7 +134,10 @@ async fn maybe_background(input: &ShellRunInput) -> stasis::prelude::Result<Opti
     let value =
         crate::process_supervisor::launch_detached(crate::process_supervisor::LaunchRequest {
             session_id: turn.session_id().as_str().to_string(),
-            profile_id: turn.principal().profile_id().unwrap_or("user").to_string(),
+            profile_id: background_owner(
+                turn.principal(),
+                turn.legacy_scope().identity_user_id.as_deref(),
+            )?,
             home_session: input.home_session.clone(),
             argv,
             cwd: input.cwd.as_deref().map(std::path::PathBuf::from),
@@ -207,7 +227,7 @@ pub struct ShellRunInput {
     readonly_roots: Option<Vec<String>>,
     #[schemars(skip)]
     max_output_bytes: Option<u64>,
-    /// Return a handle immediately and wake this session when the process exits.
+    /// Return a proc_ handle for cognition_process_status and wake this session on exit. Background processes have no interruptible terminal session_id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool", skip_serializing_if = "Option::is_none")]
     background: Option<bool>,
@@ -450,6 +470,27 @@ impl CognitionShellRunTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_owner_preserves_the_admitted_profile_for_completion() {
+        use crate::request_principal::{RequestPrincipal, TransportClass};
+        let local = RequestPrincipal::local_app(Arc::from("desktop"), TransportClass::Loopback);
+        assert_eq!(
+            background_owner(&local, Some("user:default")).unwrap(),
+            "user:default"
+        );
+        assert_eq!(
+            background_owner(&local, Some("user:other")).unwrap(),
+            "user:other"
+        );
+        assert!(background_owner(&local, None).is_err());
+        assert!(background_owner(&local, Some(" ")).is_err());
+        let bound = RequestPrincipal::continuation("user:bound");
+        assert_eq!(
+            background_owner(&bound, Some("user:default")).unwrap(),
+            "user:bound"
+        );
+    }
 
     #[test]
     fn agent_tools_gate_rejects_when_disabled() {

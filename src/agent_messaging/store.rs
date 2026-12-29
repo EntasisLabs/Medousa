@@ -1,5 +1,7 @@
 //! Transactional local inbox. Retries use stable keys. Admission is recorded
 //! before model execution, and interrupted admission never silently replays.
+pub(crate) mod board;
+mod groups;
 mod worker_reports;
 use super::channels::Admission;
 use anyhow::{Result, bail};
@@ -62,6 +64,50 @@ pub(crate) enum WorkDecisionQueue {
     Interrupted,
 }
 impl Message {
+    pub(super) fn local(
+        profile_id: &str,
+        source_session: &str,
+        source_turn: &str,
+        target_session: &str,
+        body: String,
+    ) -> Self {
+        Self {
+            id: String::new(),
+            profile_id: profile_id.into(),
+            source_session: source_session.into(),
+            source_turn: source_turn.into(),
+            source_name: source_session.into(),
+            target_session: target_session.into(),
+            target_name: target_session.into(),
+            body,
+            root_id: String::new(),
+            in_reply_to: None,
+            created_at: Utc::now(),
+            status: MessageStatus::Queued,
+            delivery_turn: None,
+            error: None,
+            source_workshop: None,
+            target_workshop: None,
+            hop: 0,
+            remote_inbound: false,
+            receipt_acknowledged: false,
+            transport_route: None,
+            attempts: 0,
+            next_attempt_at: None,
+            observed_phase: None,
+            group: None,
+            target_execution: None,
+            origin_turn: None,
+            wake_source: None,
+        }
+    }
+
+    pub(super) fn group_endpoint(&self, session: &str, execution: &str) -> bool {
+        (self.source_session == session && self.source_turn == execution)
+            || (self.target_session == session
+                && self.target_execution.as_deref() == Some(execution))
+    }
+
     pub(super) fn session_event(
         &self,
         execution: &str,
@@ -79,9 +125,20 @@ impl Message {
             job_id: None,
             correlation_id: self.root_id.clone(),
             causation_id: self.source_turn.clone(),
-            participant_id: Some(self.source_session.clone()),
+            participant_id: Some(
+                self.group
+                    .as_ref()
+                    .map_or_else(|| self.source_session.clone(), |g| g.sender.clone()),
+            ),
             occurred_at: self.created_at,
-            payload: serde_json::json!({"message":self.body,"source_workshop":self.source_workshop}),
+            payload: match &self.group {
+                Some(g) => {
+                    serde_json::json!({"message":self.body,"message_id":self.id,"group_id":g.group_id,"sender":g.sender,"name":self.source_name,"membership_notice":g.notice})
+                }
+                None => {
+                    serde_json::json!({"message":self.body,"source_workshop":self.source_workshop})
+                }
+            },
         }
     }
 
@@ -155,6 +212,8 @@ pub(super) struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<super::groups::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_execution: Option<String>,
 }
 
@@ -201,6 +260,16 @@ impl MessageStore {
             CREATE INDEX IF NOT EXISTS agent_messages_source ON agent_messages(profile_id, source_turn);
             CREATE INDEX IF NOT EXISTS agent_messages_root ON agent_messages(root_id);
             CREATE INDEX IF NOT EXISTS agent_messages_delivery ON agent_messages(delivery_turn);
+            CREATE TABLE IF NOT EXISTS agent_message_groups (
+                profile TEXT NOT NULL, owner TEXT NOT NULL, group_id TEXT NOT NULL,
+                version TEXT NOT NULL UNIQUE, roster TEXT NOT NULL,
+                PRIMARY KEY(profile,owner,group_id));
+            CREATE TABLE IF NOT EXISTS agent_message_group_history (
+                version TEXT PRIMARY KEY, profile TEXT NOT NULL, roster TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS group_history_profile ON agent_message_group_history(profile);
+            CREATE INDEX IF NOT EXISTS agent_messages_group ON agent_messages(
+                profile_id, json_extract(payload,'$.group.version'))
+                WHERE json_extract(payload,'$.group.notice')=0;
             CREATE TABLE IF NOT EXISTS worker_reports (
                 profile TEXT NOT NULL, session TEXT NOT NULL, parent TEXT NOT NULL,
                 work_id TEXT NOT NULL, outcome TEXT NOT NULL, arrived INTEGER,
@@ -371,7 +440,8 @@ impl MessageStore {
         }
         message.id = format!("msg_{:x}", digest.finalize());
         if let Some(existing) = Self::find(transaction, &message.id)? {
-            if existing.target_execution != message.target_execution
+            if existing.group != message.group
+                || existing.target_execution != message.target_execution
                 || existing.target_session != message.target_session
                 || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
@@ -433,6 +503,7 @@ impl MessageStore {
         message.root_id = previous
             .map(|previous| previous.root_id)
             .unwrap_or_else(|| message.id.clone());
+        groups::check_version(transaction, &message)?;
         Self::check_capacity(transaction)?;
         match channel_admission {
             Some(Admission::Open) => super::channels::remember(transaction, &message)?,
@@ -792,6 +863,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             observed_phase: None,
+            group: None,
             target_execution: None,
             origin_turn: None,
             wake_source: None,

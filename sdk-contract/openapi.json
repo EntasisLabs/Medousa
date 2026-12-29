@@ -6419,11 +6419,25 @@
           "instructions": {
             "type": "string"
           },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "owner_principal_id": {
             "type": "string"
           },
           "owner_session": {
             "$ref": "#/components/schemas/SessionRef"
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "$ref": "#/components/schemas/ExternalPeerTarget"
@@ -9477,6 +9491,20 @@
           },
           "instructions": {
             "type": "string"
+          },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request_key": {
             "description": "Stable request key; reuse for exact retries.",
@@ -50200,6 +50228,57 @@
               }
             },
             "description": "workspace.feed.get"
+          }
+        },
+        "x-medousa-policy": {
+          "body_limit": 1024,
+          "bootstrap_public": false,
+          "browser_policy": "native_only",
+          "capabilities": [
+            "workshop.read"
+          ],
+          "credential_scheme": "bearer",
+          "feature_profile": "core",
+          "rate_limit_class": "read",
+          "trust_group": "portal"
+        }
+      }
+    },
+    "/v1/workspace/message-board": {
+      "get": {
+        "operationId": "workspace.message_board.get",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "WORKSPACE_MESSAGE_BOARD_GETResponse",
+                  "x-medousa-opaque": true
+                }
+              }
+            },
+            "description": "workspace.message_board.get"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "workspace.message_board.get"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "workspace.message_board.get"
           }
         },
         "x-medousa-policy": {

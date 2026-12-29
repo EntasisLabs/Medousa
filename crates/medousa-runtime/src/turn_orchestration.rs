@@ -228,7 +228,9 @@ impl TurnOrchestration {
                 Ok(response) => return TargetAttemptOutcome::Complete(Box::new(Ok(response))),
                 Err(err) => err,
             };
-            if unresolved_tool(&err) {
+            if unresolved_tool(&err)
+                || crate::tool_loop::provider_rejection(&err.to_string()).is_some()
+            {
                 // Neither target failover nor hosted recovery may repeat this effect.
                 *target.replay_blocked = true;
                 return TargetAttemptOutcome::Complete(Box::new(Err(err)));
@@ -285,6 +287,9 @@ impl TurnOrchestration {
 }
 
 pub fn retryable_runtime_reason(err_text: &str) -> Option<&'static str> {
+    if crate::tool_loop::provider_rejection(err_text).is_some() {
+        return None;
+    }
     let text = err_text.to_ascii_lowercase();
     if text.contains(crate::checkpoint::TOOL_ROUND_BUDGET_EXHAUSTED_REASON)
         || text.contains("tool loop exceeded max rounds")

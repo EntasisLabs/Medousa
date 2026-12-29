@@ -3824,6 +3824,13 @@ pub const WORKSPACE_FEED_GET: Operation = Operation {
     streaming: false,
 };
 
+pub const WORKSPACE_MESSAGE_BOARD_GET: Operation = Operation {
+    id: "workspace.message_board.get",
+    method: "GET",
+    path: "/v1/workspace/message-board",
+    streaming: false,
+};
+
 pub const WORKSPACE_REBUILD_POST: Operation = Operation {
     id: "workspace.rebuild.post",
     method: "POST",
@@ -4489,6 +4496,7 @@ pub static ALL: &[Operation] = &[
     WORKSPACE_CARDS_BY_CARD_ID_RETRY_POST,
     WORKSPACE_CARDS_GET,
     WORKSPACE_FEED_GET,
+    WORKSPACE_MESSAGE_BOARD_GET,
     WORKSPACE_REBUILD_POST,
     WORKSPACE_SNAPSHOT_GET,
     WORKSPACE_STREAM_GET,

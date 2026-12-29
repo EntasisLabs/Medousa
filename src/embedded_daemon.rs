@@ -1912,12 +1912,9 @@ impl EmbeddedDaemon {
         let backend = RuntimeBackend::surreal_kv(surreal_path, "medousa", "runtime");
         crate::surreal_startup::ensure_runtime_backend_prerequisites(&backend)
             .context("prepare embedded SurrealKV runtime")?;
-        let runtime = RuntimeFactory::build(backend)
+        let runtime = crate::stasis_surreal_schema::open_surreal_runtime(&backend)
             .await
             .context("boot embedded Stasis persistence shell")?;
-        crate::stasis_surreal_schema::ensure_stasis_runtime_schema(&runtime)
-            .await
-            .context("initialize embedded Stasis schema")?;
         crate::session_store::init_session_store_with_runtime(&runtime)
             .await
             .context("initialize embedded session schema")?;

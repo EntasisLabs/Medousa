@@ -30,7 +30,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Native workspace: focused views and mixed desktops](guides/native-workspace.md) | Device-local workspace wallpaper, effects and shell materials, optional daemon-backed bot avatar shortcuts, + navigation customization, bot profiles, a live collaboration panel for delegated assignments, tool activity with intent and results, copyable chat tables and code blocks with wrapping, and mixed-content Workspace desktops with retained panes, split groups, tab transfer, zoom, and saved layouts; usable first-send chat, saved workshop defaults, Enter-to-send, provider-first model selection, nested chat history with workshop, activity time and turn counts, vault note lifecycle/search/roots, and project editing, language results, changes, tasks with ownership- and version-checked saves, a dedicated tabbed Terminal with a session sidebar, evidence-bound Forge Reviews, Calendar, and trusted-peer text messaging |
 | [Open a plain folder in native Code](guides/native-workspace.md#open-a-plain-folder-no-undertaking) | Edit and save workshop text files without creating an undertaking |
 | [Data Workbench preview](guides/data-workbench.md) | Browse SQLite files, SQL Server, or PostgreSQL in Native, and let a Bot query one |
-| [Models and agent sources](guides/models-and-agent-sources.md) | Choose runtimes, models, ChatGPT provider sign-in in both desktop apps, Teacher learning actions, and reply narration in chat |
+| [Models and agent sources](guides/models-and-agent-sources.md) | Choose runtimes and models for chats and delegated agents, set up ChatGPT sign-in, and control reply narration |
 | [Bots](guides/bots.md) | Create Bots, continue their memory, and exchange messages between native agent chats across paired workshops |
 | [Spotlight Activity](guides/spotlight-activity.md) | Follow workshop tasks, agents, code commands, and scheduled runs |
 | [Spotlight conversations](guides/spotlight-conversations.md) | Address conversations, attach screenshots and resources, and make wireframes without leaving Spotlight |
@@ -52,7 +52,7 @@ Assistant runtime: [Batch-stop workers, jobs and follow-ups](engine/agent-tools.
 | [Files](guides/files.md) | Open and edit files; preview images, PDFs, and spreadsheets |
 | [Context](guides/context.md) | Browse saved session memory and see how long runs continue under context pressure |
 | [Chat sticky notes](guides/chat-sticky-notes.md) | Keep corrections, exact details, and follow-ups hot across turns |
-| [Agent work in chat](guides/agent-work-in-chat.md) | Follow agent exchanges from the composer or inline handoffs, with explicit approval boundaries |
+| [Agent work in chat](guides/agent-work-in-chat.md) | Follow handoffs, organize messaging groups, and watch channels in Native |
 | [Channels](guides/channels.md) | Telegram, Discord, Slack, WhatsApp |
 | [External agent conversations](guides/provider-conversations.md) | Find and connect named agents from Sessions or Spotlight through WhatsApp, Slack, or a webhook |
 | [Instinct Agent](guides/instinct-agent.md) | WhatsApp conversations and scoped HTTPS API access |

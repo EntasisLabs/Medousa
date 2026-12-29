@@ -559,7 +559,19 @@ For example, inspect accepted work through the existing query tool:
 
 `work.record` accepts a `command` containing `command_id`, `expected_revision`,
 and a typed `mutation`. Fetch the full parameter schema with `cognition_schema`
-for `work.record`. Supported mutation operations are:
+for `work.record`.
+
+For a Forge work item, call `work.resolve_project` with the owned `work_id`
+and `target: {"kind":"forge_work"}`. Copy the returned `resource.reference`
+unchanged into `scope.resources` and use `graph_revision` as the expected
+revision. The native work ID alone cannot identify a resource in the graph.
+
+When the runtime confirms that validation rejected a change before commit,
+the model can inspect the graph and submit a correction. A conflicting reuse
+of a committed command ID, a storage failure, or a lost receipt does not
+establish rejection. Inspect the existing work before taking further action.
+
+Supported mutation operations are:
 
 | Operation | Purpose |
 |---|---|

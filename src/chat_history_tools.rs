@@ -755,6 +755,21 @@ impl medousa_runtime::ToolObservationHydrationPort for ChatHistoryMediaHydration
     }
 }
 
+// Tool-only and silent turns have a real position but no visible message.
+// Never fabricate text from their private parts, or satisfy a stale cursor.
+fn requested_message_text(
+    turn: &ConversationTurn,
+    offset: usize,
+    digest: Option<&str>,
+) -> StasisResult<Option<String>> {
+    match visible_turn_text(turn) {
+        None if offset != 0 || digest.is_some() => Err(StasisError::PortFailure(
+            "The requested message has no visible text to continue. Read the visible history window again.".into(),
+        )),
+        text => Ok(text),
+    }
+}
+
 fn history_text_page(
     content: &str,
     offset: usize,
@@ -831,10 +846,13 @@ impl CognitionChatHistoryReadTool {
             let turn = turns.get(index).ok_or_else(|| {
                 StasisError::PortFailure("history message_turn is unavailable".into())
             })?;
-            let content = visible_turn_text(turn).ok_or_else(|| {
-                StasisError::PortFailure("history message_turn has no visible content".into())
-            })?;
-            (vec![(index, turn, content)], false)
+            let text = requested_message_text(turn, char_offset, expected_digest.as_deref())?;
+            (
+                text.map(|content| (index, turn, content))
+                    .into_iter()
+                    .collect(),
+                false,
+            )
         } else {
             visible_turn_window(&turns, before_turn.unwrap_or(usize::MAX).max(1), last_k)
         };
@@ -983,6 +1001,12 @@ mod tests {
             ]),
         );
         assert_eq!(visible_turn_text(&only_private), None);
+        assert_eq!(
+            requested_message_text(&only_private, 0, None).unwrap(),
+            None
+        );
+        assert!(requested_message_text(&only_private, 0, Some("old")).is_err());
+        assert!(requested_message_text(&only_private, 1, None).is_err());
 
         let mixed = turn(
             "assistant",

@@ -232,6 +232,12 @@ pub struct ExternalPeerAssignmentRequest {
     /// session. Absence means this assignment creates new work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_agent_session_id: Option<String>,
+    /// Exact model ID from peer discovery. Omit to inherit the native route or external default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional level advertised for this model. Omit for the model default when switching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Destination-owned approval for one exact assignment, never an ambient tool grant.

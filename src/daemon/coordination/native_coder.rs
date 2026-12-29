@@ -11,6 +11,9 @@ struct NativeCoderGuard {
 }
 
 impl CoderExecutionGuard for NativeCoderGuard {
+    fn pins_inference_target(&self) -> bool {
+        self.request.model.is_some() || self.request.reasoning_effort.is_some()
+    }
     fn allows_worker_spawns(&self) -> bool {
         false
     }
@@ -126,6 +129,37 @@ impl LocalPeerDispatcher {
         } else {
             self.store.require_assignment_grant(request, Utc::now())
         }
+    }
+
+    /// Resolve an explicit image export through the same authority as an
+    /// assignment message. The model never chooses the destination.
+    pub(crate) async fn image_recipient(
+        &self,
+        owner: &str,
+        session: &str,
+        execution: &str,
+    ) -> Result<String> {
+        let authority = crate::workshop_authority::current()
+            .map_err(anyhow::Error::msg)?
+            .clone();
+        let id = execution.to_owned();
+        let parent = self
+            .stored(move |store| {
+                let request = store.native_coder_request(&authority, &id)?;
+                if request.owner_session.authority_id != authority
+                    || !crate::session_catalog::session_visible_to_profile(
+                        request.owner_session.session_id.as_str(),
+                        &request.owner_principal_id,
+                    )
+                {
+                    bail!("Image recipient is unavailable");
+                }
+                Ok(request.owner_session.session_id.to_string())
+            })
+            .await?;
+        self.verify_coder_message(owner, &parent, session, execution, None)
+            .await?;
+        Ok(parent)
     }
 
     pub(crate) async fn verify_coder_message(
@@ -245,13 +279,56 @@ impl LocalPeerDispatcher {
         request: &ExternalPeerAssignmentRequest,
         mut prompt: String,
     ) -> Result<ExternalPeerAssignmentBinding> {
+        // Standalone proposals lack a captured parent turn. Resolve before custody
+        // so unsupported choices never produce a running native assignment.
+        let channel = request.channel.clone();
+        let id = request.assignment_id.clone();
+        let captured = self
+            .stored(move |store| {
+                Ok(store
+                    .handoff_with_route(&channel, &id)?
+                    .and_then(|(_, route)| route))
+            })
+            .await?;
+        let route = if let Some(route) = captured {
+            route
+        } else {
+            let config = super::super::ingest::resolve_session_runtime_config(
+                &self.state,
+                request.owner_session.session_id.as_str(),
+            )
+            .await?;
+            inference::validate_native(
+                &config.draft_provider,
+                &config.draft_model,
+                request.model.as_deref(),
+                request.reasoning_effort.as_deref(),
+            )?;
+            let mut route = medousa_acp_client::coordination::store::handoff::NativeCoderRoute {
+                stage_routing: medousa_types::StageRoutingMatrix::default_for(
+                    &config.draft_provider,
+                    &config.draft_model,
+                ),
+                provider: config.draft_provider,
+                model: config.draft_model,
+                reasoning_effort: config.reasoning_effort,
+                response_depth_mode: config.response_depth_mode,
+            };
+            inference::apply_native(
+                &mut route,
+                request.model.as_deref(),
+                request.reasoning_effort.as_deref(),
+            );
+            route
+        };
+        let inference = inference::native_snapshot(&route);
         let binding = native_binding(request);
         let store = self.store.clone();
         let saved = request.clone();
         let saved_binding = binding.clone();
         let forge = self.state.forge.clone();
         let turn_id = binding.agent_session_id.clone();
-        let (lease, route) = self
+        let lease = self
             .state
             .forge_execution
             .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
@@ -268,10 +345,9 @@ impl LocalPeerDispatcher {
                         .context("native Coder execution is already held")?;
                     store.record_native_coder(&turn_id, &saved)?;
                     // Native custody is committed before a fast turn can finish.
+                    store.record_peer_inference(&saved, &inference)?;
                     store.record_peer(&saved_binding)?;
-                    let (handoff, route) = store
-                        .handoff_with_route(&saved.channel, &saved.assignment_id)?
-                        .unzip();
+                    let handoff = store.handoff(&saved.channel, &saved.assignment_id)?;
                     crate::session_catalog::ensure_named_session_for_profile(
                         saved.execution_session.session_id.as_str(),
                         Some(
@@ -287,7 +363,7 @@ impl LocalPeerDispatcher {
                         &saved.owner_principal_id,
                     )
                     .map_err(anyhow::Error::msg)?;
-                    Ok((lease, route.flatten()))
+                    Ok(lease)
                 })())
             })
             .await??;
@@ -296,24 +372,6 @@ impl LocalPeerDispatcher {
             .unwrap_or_else(|e| e.into_inner())
             .insert(binding.agent_session_id.clone(), lease);
         let launch = async {
-            let (config, stages) = match route {
-                Some(route) => (
-                    crate::session_mapping::IngestSessionRuntimeConfig {
-                        draft_provider: route.provider,
-                        draft_model: route.model,
-                        response_depth_mode: route.response_depth_mode,
-                        reasoning_effort: route.reasoning_effort,
-                    },
-                    Some(route.stage_routing),
-                ),
-                None => (
-                    super::super::ingest::resolve_session_runtime_config(
-                        &self.state,
-                        request.owner_session.session_id.as_str(),
-                    ).await?,
-                    None,
-                ),
-            };
             prompt.push_str(concat!(
                 "\n\nNative assignment execution policy: complete this work in the current admitted Coder turn. ",
                 "Do not spawn child workers or use turn.begin_work; their assignment grant is not inherited. ",
@@ -334,10 +392,10 @@ impl LocalPeerDispatcher {
                         crate::session_mapping::build_interactive_turn_request_for_ingest(
                             &execution_session,
                             prompt,
-                            &config.draft_provider,
-                            &config.draft_model,
-                            &config.response_depth_mode,
-                            &config.reasoning_effort,
+                            &route.provider,
+                            &route.model,
+                            &route.response_depth_mode,
+                            &route.reasoning_effort,
                             None,
                             None,
                             None,
@@ -346,9 +404,7 @@ impl LocalPeerDispatcher {
                     )
                 })
                 .await?;
-            if let Some(stages) = stages {
-                turn.stage_routing = stages;
-            }
+            turn.stage_routing = route.stage_routing;
             turn.persist_user_turn = false;
             turn.identity_user_id = Some(request.owner_principal_id.clone());
             turn.agent_mode = Some(medousa_types::AgentModeId::Coder);
@@ -461,7 +517,7 @@ pub(crate) fn terminal_result(
             .filter(|message| !message.trim().is_empty())
             .unwrap_or(&fallback.operator_message);
         return format!(
-            "{message}\nFailure reference: turn_id={turn_id} session_id={session_id}. Inspect this turn's error details or the matching daemon diagnostic before retrying."
+            "{message}\nFailure reference: turn_id={turn_id} session_id={session_id}. Inspect this assignment's recorded activity and current worktree before continuing. Do not replay actions that may have completed."
         );
     }
     operator_message.unwrap_or(aggregate_text).to_string()
@@ -552,6 +608,7 @@ mod tests {
             assert!(result.contains("Medousa couldn't complete"));
             assert!(result.contains("turn_id=turn-test session_id=session-test"));
             assert!(!result.contains("partial work"));
+            assert!(result.contains("Do not replay"));
         }
         assert_eq!(
             terminal_result(

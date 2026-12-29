@@ -205,6 +205,14 @@ fn validate_session_health(
     HealthProbe::Compatible
 }
 
+async fn shell_address_available(bind: &str) -> std::io::Result<bool> {
+    match tokio::net::TcpListener::bind(bind).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn ensure_shell_session_host(host: &ShellSessionHost) -> ShellSessionInfo {
     let bind = session_bind();
     let base = session_http_base(&bind);
@@ -269,6 +277,26 @@ pub async fn ensure_shell_session_host(host: &ShellSessionHost) -> ShellSessionI
             }
         }
         if guard.is_none() {
+            // A slow health response is not proof that the listener died.
+            // Reserve only a vacant local address before spawning. Never trust
+            // the existing listener until it passes the compatibility probe.
+            match shell_address_available(&bind).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    drop(guard);
+                    return match probe_health(&health_url, &required_roots, &forge_root, &ssh_root)
+                        .await
+                    {
+                        HealthProbe::Compatible => info(true, "session host reachable".into()),
+                        HealthProbe::Incompatible(reason) => info(false, reason),
+                        HealthProbe::Unreachable => info(
+                            false,
+                            "Shell host is busy. Wait for the existing listener to respond.".into(),
+                        ),
+                    };
+                }
+                Err(e) => return info(false, format!("Cannot bind shell session address: {e}")),
+            }
             let mut cmd = Command::new(&bin);
             cmd.arg("--bind")
                 .arg(&bind)
@@ -661,8 +689,10 @@ pub async fn signal_project_task_session(
 async fn signal_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, super::http::DeclaredApiError> {
+    let interrupt = body["signal"] == "interrupt";
     proxy_http(
         &state,
         "POST",
@@ -670,6 +700,28 @@ async fn signal_session(
         Some(body),
     )
     .await
+    .map_err(|failure| signal_failure(&id, interrupt, &headers, failure))
+}
+
+pub(crate) fn signal_failure(
+    id: &str,
+    interrupt: bool,
+    headers: &axum::http::HeaderMap,
+    (status, message): (axum::http::StatusCode, String),
+) -> super::http::DeclaredApiError {
+    let mut error = super::http::DeclaredApiError::from_status(
+        status,
+        message,
+        super::http::request_id_from(headers),
+    );
+    // The session host looks up the PTY before sending SIGINT. Only
+    // this endpoint's missing target establishes that no signal ran.
+    if interrupt && status == axum::http::StatusCode::NOT_FOUND {
+        error.envelope.details = serde_json::json!({
+            "session_id": id, "signal": "interrupt", "signal_sent": false
+        });
+    }
+    error
 }
 
 async fn proxy_http(
@@ -860,8 +912,20 @@ pub fn parse_bind(bind: &str) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionAttachQuery, proxy_upstream_status, session_attach_query_suffix};
+    use super::{
+        SessionAttachQuery, proxy_upstream_status, session_attach_query_suffix,
+        shell_address_available,
+    };
     use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn a_stalled_listener_prevents_a_second_spawn() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(!shell_address_available(&address).await.unwrap());
+        drop(listener);
+        assert!(shell_address_available(&address).await.unwrap());
+    }
 
     #[test]
     fn session_host_health_requires_separate_ssh_authority() {

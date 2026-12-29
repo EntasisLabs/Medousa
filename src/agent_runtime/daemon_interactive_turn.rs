@@ -151,6 +151,7 @@ pub struct InteractiveTurnStreamSink {
     pending_slice_scratch: std::sync::Mutex<Option<TurnScratchpad>>,
     reactions: std::sync::Mutex<Vec<MessageReaction>>,
     // Cancellation settles after the runtime returns its final tool receipts.
+    terminal_started: std::sync::atomic::AtomicBool,
     defer_cancellation_settlement: std::sync::atomic::AtomicBool,
 }
 
@@ -298,6 +299,19 @@ impl InteractiveTurnStreamSink {
 
     async fn terminal_body(&self, fallback: &str) -> String {
         self.commit_active_segment(false).await;
+        // The inspection response includes the model's final segment for
+        // non-streaming consumers. The stream may already have committed it.
+        let fallback = self
+            .text
+            .lock()
+            .ok()
+            .and_then(|state| {
+                let last = state.committed_markdown.last()?.trim();
+                let (warning, detail) = fallback.split_once("\n\n")?;
+                (warning.starts_with("I couldn't confirm the outcome of ") && detail.trim() == last)
+                    .then_some(warning)
+            })
+            .unwrap_or(fallback);
         let terminal_text_is_new = self
             .text
             .lock()
@@ -584,6 +598,21 @@ impl InteractiveTurnStreamSink {
         event: TurnStreamEventV3,
         journal_override: Option<super::turn_event::TurnEvent>,
     ) {
+        // A trailing orchestration notice cannot reopen a finished ticket.
+        // Gate it before the ticket registry and journal, not just the SSE sink.
+        if matches!(&event, TurnStreamEventV3::TurnCompleted { .. }) {
+            if self
+                .terminal_started
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return;
+            }
+        } else if self
+            .terminal_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if let Some(sink) = &self.session_hooks.peer_receipt_sink
             && let TurnStreamEventV3::TurnCompleted {
                 outcome,
@@ -1482,6 +1511,7 @@ pub async fn run_daemon_interactive_turn(
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            terminal_started: Default::default(),
             defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         });
         let sink: SharedAgentStreamSink = interactive_sink.clone();
@@ -2091,7 +2121,13 @@ async fn run_agent_turn_inner(
     } else {
         crate::inference_profiles::InferenceProfileKind::Main
     };
-    let mut inference_targets = if has_vision_media {
+    let pinned = context_telemetry
+        .as_ref()
+        .and_then(|sink| sink.session_hooks.native_coder_guard.as_ref())
+        .is_some_and(|guard| guard.pins_inference_target());
+    let mut inference_targets = if pinned {
+        vec![selected_target]
+    } else if has_vision_media {
         crate::inference_router::vision_targets_for_turn(selected_target, &saved_defaults)
     } else {
         crate::inference_router::main_targets_for_turn(selected_target, &saved_defaults)
@@ -3278,6 +3314,7 @@ mod chronological_sink_tests {
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            terminal_started: Default::default(),
             defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -3434,6 +3471,7 @@ mod chronological_sink_tests {
             None,
         )
         .await;
+        sink.notice("late route status".into()).await;
         let events = output.events.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], TurnPipelineEnvelope::V3(envelope)
@@ -3548,6 +3586,19 @@ mod chronological_sink_tests {
         )));
         drop(events);
         sink.pipeline.cancel();
+    }
+
+    #[tokio::test]
+    async fn inspection_pause_keeps_model_detail_once() {
+        let output = Arc::new(RecordingOutput::default());
+        let sink = sink(output);
+        sink.model_response_completed_with_text(1, 1, Some("Saved test result".into()))
+            .await;
+        let body = sink
+            .terminal_body("I couldn't confirm the outcome of send.\n\nSaved test result")
+            .await;
+        assert_eq!(body.matches("Saved test result").count(), 1);
+        assert!(body.contains("confirm"));
     }
 
     #[tokio::test]

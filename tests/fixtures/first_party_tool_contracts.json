@@ -4,13 +4,16 @@
     {
       "registry": "coder_bound",
       "name": "cognition_agent_message",
-      "description": "A local workshop worker may send a progress message to its own session ID while its assigning turn is active. Use turn.finish for the final result.\nSend a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. An active local Coder and its originating chat may message each other immediately using their session IDs. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.",
+      "description": "Prefer reply to a current inbound message. For a new send, discover the current roster first. An earlier assignment for the same role may have finished.\nFor direct teammate messaging, the originating orchestrator uses group_set with group_id and members after spawning local workers or native Coders. Repeat with a full replacement roster or group_close. Members use groups to find peers, send with group_id and exact target, or reply with message_id. No broadcast.\nA local workshop worker may send a progress message to its own session ID while its assigning turn is active. Use turn.finish for the final result.\nSend a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. An active local Coder and its originating chat may message each other immediately using their session IDs. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "action": {
             "enum": [
               "discover",
+              "group_close",
+              "group_set",
+              "groups",
               "inbox",
               "reply",
               "send",
@@ -18,10 +21,47 @@
             ],
             "type": "string"
           },
+          "group_id": {
+            "default": null,
+            "description": "Orchestrator-chosen local group name. Required for group_set, group_close and sending to teammates. Replies infer it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "intent": {
             "description": "Purpose, usually 4-8 words.",
             "maxLength": 320,
             "type": "string"
+          },
+          "members": {
+            "default": null,
+            "description": "group_set replaces the full roster with 2-64 active local assignments owned by this chat. Use [{target: work_id or Coder session_id, name: role}].",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "default": null,
+                  "description": "Short role or display name, never used for routing.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "description": "Local work_id or native Coder execution session_id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "message": {
             "default": null,
@@ -1812,7 +1852,7 @@
     {
       "registry": "coder_bound",
       "name": "cognition_image_view",
-      "description": "View a PNG, JPEG, WebP, or GIF file produced or found through terminal tools. Sends actual pixels to vision-capable models, not just metadata. Paths are on the workshop daemon, confined to authorized coding roots; Coder uses its admitted checkout. No URLs or arbitrary host paths. Large images use a bounded PNG rendition; originals are unchanged. Invoke this tool directly: generic parallel wrappers may return metadata without forwarding image attachments. A receipt alone is not visual verification. Native Chat automatically groups inspected images from the same reply in one inline gallery.",
+      "description": "For cross-chat visual review, ask the assigned Coder to set share_with_owner=true and send you the returned owner_artifact_id. Reopen that exact art: ID as path in the owning chat without a root. Never broaden filesystem access.\nView a PNG, JPEG, WebP, or GIF file produced or found through terminal tools. Sends actual pixels to vision-capable models, not just metadata. Paths are on the workshop daemon, confined to authorized coding roots; Coder uses its admitted checkout. No URLs or arbitrary host paths. Large images use a bounded PNG rendition; originals are unchanged. Invoke this tool directly: generic parallel wrappers may return metadata without forwarding image attachments. A receipt alone is not visual verification. Native Chat automatically groups inspected images from the same reply in one inline gallery.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -1822,12 +1862,16 @@
             "type": "string"
           },
           "path": {
-            "description": "Image path on the workshop daemon's disk, not the UI device. Relative to root.",
+            "description": "Image path relative to the workshop root, or an exact art: image ID from this session.",
             "type": "string"
           },
           "root": {
             "description": "Existing authorized workshop root. Defaults to the admitted Coder checkout or scripts library.",
             "type": "string"
+          },
+          "share_with_owner": {
+            "description": "Assigned local Coders may explicitly export this rendered snapshot to their owning chat.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1915,7 +1959,7 @@
     {
       "registry": "coder_bound",
       "name": "cognition_peer_discover",
-      "description": "Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.",
+      "description": "Discover model IDs and reasoning levels for coding agents. Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -1938,7 +1982,7 @@
     {
       "registry": "coder_bound",
       "name": "cognition_peer_handoff",
-      "description": "Delegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.",
+      "description": "Check handoff_admissions from cognition_peer_discover for this turn. If delegate is absent, defer direct assignments to an authorized turn. Never substitute a proposal for an already authorized follow-up.\nChoose model and reasoning_effort per assignment from cognition_peer_discover when appropriate for the task and user preferences. Omit both to inherit native settings or use external defaults. Use the returned inference to verify the selection. Never substitute an explicitly requested model.\nDelegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Model supplies intent. The native host captures source identity and issues scoped authority.",
@@ -2155,6 +2199,20 @@
             "maxLength": 320,
             "type": "string"
           },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_key": {
             "type": "string"
           },
@@ -2254,6 +2312,20 @@
             "description": "Purpose, usually 4-8 words.",
             "maxLength": 320,
             "type": "string"
+          },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request_key": {
             "description": "Stable request key; reuse for exact retries.",
@@ -2635,7 +2707,7 @@
     {
       "registry": "coder_bound",
       "name": "cognition_shell_session_interrupt",
-      "description": "Send SIGINT to a workshop shell session.",
+      "description": "Send SIGINT only to a terminal session_id. For background proc_ handles use cognition_process_status and await completion.",
       "input_schema": {
         "properties": {
           "intent": {
@@ -3163,19 +3235,59 @@
     {
       "registry": "general_runtime",
       "name": "cognition_agent_message",
-      "description": "A local workshop worker may send a progress message to its own session ID while its assigning turn is active. Use turn.finish for the final result.\nSend a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. An active local Coder and its originating chat may message each other immediately using their session IDs. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.",
+      "description": "Prefer reply to a current inbound message. For a new send, discover the current roster first. An earlier assignment for the same role may have finished.\nFor direct teammate messaging, the originating orchestrator uses group_set with group_id and members after spawning local workers or native Coders. Repeat with a full replacement roster or group_close. Members use groups to find peers, send with group_id and exact target, or reply with message_id. No broadcast.\nA local workshop worker may send a progress message to its own session ID while its assigning turn is active. Use turn.finish for the final result.\nSend a message to a Bot or session, reply to a received message, discover participants, read the inbox, or check delivery status. An active local Coder and its originating chat may message each other immediately using their session IDs. A running recipient reads messages in its current turn. Messages retain their sender and grant no tools.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "action": {
             "enum": [
               "discover",
+              "group_close",
+              "group_set",
+              "groups",
               "inbox",
               "reply",
               "send",
               "status"
             ],
             "type": "string"
+          },
+          "group_id": {
+            "default": null,
+            "description": "Orchestrator-chosen local group name. Required for group_set, group_close and sending to teammates. Replies infer it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "members": {
+            "default": null,
+            "description": "group_set replaces the full roster with 2-64 active local assignments owned by this chat. Use [{target: work_id or Coder session_id, name: role}].",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "default": null,
+                  "description": "Short role or display name, never used for routing.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "description": "Local work_id or native Coder execution session_id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "message": {
             "default": null,
@@ -5597,17 +5709,21 @@
     {
       "registry": "general_runtime",
       "name": "cognition_image_view",
-      "description": "View a PNG, JPEG, WebP, or GIF file produced or found through terminal tools. Sends actual pixels to vision-capable models, not just metadata. Paths are on the workshop daemon, confined to authorized coding roots; Coder uses its admitted checkout. No URLs or arbitrary host paths. Large images use a bounded PNG rendition; originals are unchanged. Invoke this tool directly: generic parallel wrappers may return metadata without forwarding image attachments. A receipt alone is not visual verification. Native Chat automatically groups inspected images from the same reply in one inline gallery.",
+      "description": "For cross-chat visual review, ask the assigned Coder to set share_with_owner=true and send you the returned owner_artifact_id. Reopen that exact art: ID as path in the owning chat without a root. Never broaden filesystem access.\nView a PNG, JPEG, WebP, or GIF file produced or found through terminal tools. Sends actual pixels to vision-capable models, not just metadata. Paths are on the workshop daemon, confined to authorized coding roots; Coder uses its admitted checkout. No URLs or arbitrary host paths. Large images use a bounded PNG rendition; originals are unchanged. Invoke this tool directly: generic parallel wrappers may return metadata without forwarding image attachments. A receipt alone is not visual verification. Native Chat automatically groups inspected images from the same reply in one inline gallery.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "path": {
-            "description": "Image path on the workshop daemon's disk, not the UI device. Relative to root.",
+            "description": "Image path relative to the workshop root, or an exact art: image ID from this session.",
             "type": "string"
           },
           "root": {
             "description": "Existing authorized workshop root. Defaults to the admitted Coder checkout or scripts library.",
             "type": "string"
+          },
+          "share_with_owner": {
+            "description": "Assigned local Coders may explicitly export this rendered snapshot to their owning chat.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -6157,7 +6273,7 @@
     {
       "registry": "general_runtime",
       "name": "cognition_peer_discover",
-      "description": "Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.",
+      "description": "Discover model IDs and reasoning levels for coding agents. Discover local Medousa Coder/Codex/Cursor/Hermes peers and saved coding runtime preferences, exact adoptable agent sessions, durable reusable native Coder chats (including titles), and this chat's bound project/context range. Continue a terminal reusable chat with peer_handoff existing_agent_session_id; no new chat is needed. Unavailable explicit targets must not be substituted; omitted runtime follows the saved fallback order. Use peer_handoff for work authorized by the current human request, or peer_propose for recommendations and adoption.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
@@ -6172,7 +6288,7 @@
     {
       "registry": "general_runtime",
       "name": "cognition_peer_handoff",
-      "description": "Delegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.",
+      "description": "Check handoff_admissions from cognition_peer_discover for this turn. If delegate is absent, defer direct assignments to an authorized turn. Never substitute a proposal for an already authorized follow-up.\nChoose model and reasoning_effort per assignment from cognition_peer_discover when appropriate for the task and user preferences. Omit both to inherit native settings or use external defaults. Use the returned inference to verify the selection. Never substitute an explicitly requested model.\nDelegate user-requested work in an owned Forge project. External launches require ready or executing Forge work. Accepted work is closed. Direct handoffs return work_unit_id and share the outcome of the originating request. Provide an existing work_unit_id to continue that outcome across turns or repositories. The tool returns the admitted request ID and execution session. Send clarifications to that session with cognition_agent_message. The worker's terminal result returns to the originating session automatically. To continue a finished Coder assignment, pass the existing_agent_session_id from peer discovery. Use admission=propose for recommendations needing approval, or admission=stage for a user-requested sequence managed by work.coordinate.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Model supplies intent. The native host captures source identity and issues scoped authority.",
@@ -6384,6 +6500,20 @@
           "instructions": {
             "type": "string"
           },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_key": {
             "type": "string"
           },
@@ -6478,6 +6608,20 @@
           },
           "instructions": {
             "type": "string"
+          },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request_key": {
             "description": "Stable request key; reuse for exact retries.",
@@ -6584,7 +6728,7 @@
     {
       "registry": "general_runtime",
       "name": "cognition_process_status",
-      "description": "Read one supervised background process. The first check returns status. Further checks are refused while a completion wake is already registered; finish the turn and wait for process_completed or timed_out.",
+      "description": "Read one supervised background process using its proc_ handle. If a completion wake is registered, finish the turn and wait for process_completed or timed_out instead of polling repeatedly.",
       "input_schema": {
         "properties": {
           "handle": {
@@ -6906,7 +7050,7 @@
             "type": "array"
           },
           "background": {
-            "description": "Return a handle immediately and wake this session when the process exits.",
+            "description": "Return a proc_ handle for cognition_process_status and wake this session on exit. Background processes have no interruptible terminal session_id.",
             "type": "boolean"
           },
           "background_after_ms": {
@@ -6965,7 +7109,7 @@
     {
       "registry": "general_runtime",
       "name": "cognition_shell_session_interrupt",
-      "description": "Send SIGINT to a workshop shell session.",
+      "description": "Send SIGINT only to a terminal session_id. For background proc_ handles use cognition_process_status and await completion.",
       "input_schema": {
         "properties": {
           "session_id": {
@@ -7493,7 +7637,7 @@
     {
       "registry": "general_runtime",
       "name": "cognition_turn",
-      "description": "Record nonterminal progress with turn.update_user and continue, deliberately hand back with turn.checkpoint only when principal input is needed or work must pause, or end with turn.finish after the full requested outcome is complete and verified or a concrete blocker prevents further authorized progress. Fetch fields with cognition_schema types=[...].",
+      "description": "Record nonterminal progress with turn.update_user and continue, pause with turn.checkpoint only when principal input is needed or work must pause (required message explains saved work and next steps, reason alone is insufficient), or end with turn.finish after the full requested outcome is complete and verified or a concrete blocker prevents further authorized progress. Fetch fields with cognition_schema types=[...].",
       "input_schema": {
         "additionalProperties": true,
         "properties": {

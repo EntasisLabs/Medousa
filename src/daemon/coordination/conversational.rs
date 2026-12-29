@@ -171,7 +171,8 @@ impl LocalPeerDispatcher {
                     let binding = store.peer_if_recorded(&proposal.request.channel, &proposal.request.assignment_id)?;
                 let status = proposal_status(decision.as_ref().map(|decision| decision.approved), binding.is_some());
                 let handoff = store.handoff_view(&proposal.request.channel, &proposal.request.assignment_id)?;
-                Ok(serde_json::json!({"status": status, "proposal": proposal, "decision": decision, "binding": binding, "started": binding.is_some(), "handoff": handoff}))
+                let inference = store.peer_inference(&proposal.request.channel, &proposal.request.assignment_id)?;
+                Ok(serde_json::json!({"status": status, "inference": inference, "proposal": proposal, "decision": decision, "binding": binding, "started": binding.is_some(), "handoff": handoff}))
             })())
         }).await?
     }
@@ -212,6 +213,31 @@ impl LocalPeerDispatcher {
         let authority = crate::workshop_authority::current()
             .map_err(anyhow::Error::msg)?
             .clone();
+        let external = super::super::agents::peer_catalogs(&owner).await;
+        let native = if let Some(turn) =
+            crate::agent_runtime::execution_context::active_turn_execution_context()
+                .filter(|turn| turn.session_id().as_str() == discovery_session.as_str())
+        {
+            inference::native_models(turn.route().provider(), turn.route().model())
+        } else {
+            let config = super::super::ingest::resolve_session_runtime_config(
+                &self.state,
+                discovery_session.as_str(),
+            )
+            .await?;
+            inference::native_models(&config.draft_provider, &config.draft_model)
+        };
+        // The ChatGPT account catalog is only a hint before the first Codex session.
+        // Its app-server still has to advertise and confirm the exact selection.
+        let codex_candidates = if !external.contains_key("codex")
+            && peers.iter().any(|peer| {
+                peer.target.runtime == ExternalPeerRuntime::Codex
+                    && peer.availability == PeerAvailability::Ready
+            }) {
+            Some(inference::native_models("openai-codex", "")["models"].clone())
+        } else {
+            None
+        };
         let reusable_sessions = self.stored(move |store| {
             let mut rows = Vec::new();
             let mut sessions = std::collections::HashSet::new();
@@ -229,13 +255,16 @@ impl LocalPeerDispatcher {
                     "title": crate::session_history::display_name(request.execution_session.session_id.as_str()),
                     "forge_work_id": request.forge_work_id,
                     "runtime": "medousa", "terminal": terminal,
+                    "inference":store.peer_inference(&request.channel, &request.assignment_id)?,
                     "continuation_route": "peer_handoff.existing_agent_session_id"
                 }));
             }
             Ok(rows)
         }).await?;
         Ok(
-            serde_json::json!({"peers": peers, "adoptable_sessions": adoptable, "reusable_sessions": reusable_sessions, "scope": scope, "coding_runtime_preferences": self.coding_preferences().await?, "policy": "Local workshop only. Propose may name an owned Forge project independently of the source chat. Omit runtime to use saved preferences; set it only for an explicit runtime request. Proposal is not approval or execution. Adopt only an exact agent_session_id returned here."}),
+            serde_json::json!({"peers": peers, "handoff_admissions": super::handoff::handoff_admissions(principal),
+                "model_choices":{"medousa":native,"external_session_examples":external,"unverified_codex_candidates":codex_candidates,
+                "policy":"Use exact model IDs. Native choices stay on the parent provider. External menus are session-specific and rechecked before prompting. Omit settings for defaults. Never change an adopted external session."}, "adoptable_sessions": adoptable, "reusable_sessions": reusable_sessions, "scope": scope, "coding_runtime_preferences": self.coding_preferences().await?, "policy": "Local workshop only. Propose may name an owned Forge project independently of the source chat. Omit runtime to use saved preferences; set it only for an explicit runtime request. Proposal is not approval or execution. Adopt only an exact agent_session_id returned here."}),
         )
     }
 
@@ -251,6 +280,7 @@ impl LocalPeerDispatcher {
             intent,
             chrono::Duration::hours(1),
             None,
+            None,
         )
         .await
     }
@@ -262,6 +292,7 @@ impl LocalPeerDispatcher {
         intent: PeerProposalIntent,
         ttl: chrono::Duration,
         admission: Option<medousa_types::work_handoff::PeerHandoffAdmission>,
+        parent: Option<&crate::agent_runtime::execution_context::ProviderRoute>,
     ) -> Result<PeerAssignmentProposal> {
         let owner = actor(principal)?;
         if intent.request_key.trim().is_empty()
@@ -468,7 +499,33 @@ impl LocalPeerDispatcher {
             execution_grant_id: format!("peer_grant_{id}"),
             forge_work_id: work_id,
             existing_agent_session_id: intent.existing_agent_session_id,
+            model: intent.model,
+            reasoning_effort: intent.reasoning_effort,
         };
+        // Validate before publishing a proposal, issuing a grant or claiming work.
+        // An exact replay is bound to its original route even after a catalog change.
+        if previous.is_none() && (request.model.is_some() || request.reasoning_effort.is_some()) {
+            validate_assignment_request(&request).map_err(|e| LaunchRejected(e.to_string()))?;
+            if selected_runtime == ExternalPeerRuntime::Medousa {
+                let config;
+                let (provider, model) = if let Some(route) = parent {
+                    (route.provider(), route.model())
+                } else {
+                    config = super::super::ingest::resolve_session_runtime_config(
+                        &self.state,
+                        request.owner_session.session_id.as_str(),
+                    )
+                    .await?;
+                    (config.draft_provider.as_str(), config.draft_model.as_str())
+                };
+                inference::validate_native(
+                    provider,
+                    model,
+                    request.model.as_deref(),
+                    request.reasoning_effort.as_deref(),
+                )?;
+            }
+        }
         if request.target.runtime == ExternalPeerRuntime::Medousa
             && let Some(previous_turn) = request.existing_agent_session_id.clone()
         {

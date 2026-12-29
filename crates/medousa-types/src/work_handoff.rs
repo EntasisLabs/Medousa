@@ -84,6 +84,12 @@ pub struct PeerHandoffIntent {
     pub session_title: Option<String>,
     #[serde(default)]
     pub runtime: Option<ExternalPeerRuntime>,
+    /// Exact model ID from peer discovery. Omit to inherit the native route or external default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional level advertised for this model. Omit for the model default when switching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub admission: PeerHandoffAdmission,
     #[serde(default)]

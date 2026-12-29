@@ -557,6 +557,7 @@ OPERATIONS: dict[str, Operation] = {
     "workspace.cards.by_card_id.retry.post": Operation("workspace.cards.by_card_id.retry.post", "POST", "/v1/workspace/cards/{card_id}/retry", False),
     "workspace.cards.get": Operation("workspace.cards.get", "GET", "/v1/workspace/cards", False),
     "workspace.feed.get": Operation("workspace.feed.get", "GET", "/v1/workspace/feed", False),
+    "workspace.message_board.get": Operation("workspace.message_board.get", "GET", "/v1/workspace/message-board", False),
     "workspace.rebuild.post": Operation("workspace.rebuild.post", "POST", "/v1/workspace/rebuild", False),
     "workspace.snapshot.get": Operation("workspace.snapshot.get", "GET", "/v1/workspace/snapshot", False),
     "workspace.stream.get": Operation("workspace.stream.get", "GET", "/v1/workspace/stream", True),

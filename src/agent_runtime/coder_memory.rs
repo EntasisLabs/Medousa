@@ -1822,6 +1822,7 @@ mod tests {
             baseline_oid: "a".repeat(40),
             head_oid: "b".repeat(40),
             changed_paths: Vec::new(),
+            changed_paths_truncated: false,
             allowed_paths: Vec::new(),
             denied_paths: Vec::new(),
             project_markers: Vec::new(),

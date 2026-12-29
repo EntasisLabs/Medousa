@@ -1590,6 +1590,7 @@ impl DelegationService {
             external_agent: Some(external.clone()),
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: crate::delegated_task::WorkerParentSpec {
                 stream_turn_id: 0,
                 turn_correlation_id: format!("bot-ask-{identity}"),

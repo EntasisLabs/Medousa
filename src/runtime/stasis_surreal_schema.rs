@@ -1,12 +1,62 @@
 //! Bootstrap Stasis runtime Surreal tables required by the dashboard and scheduler.
 //!
-//! `RuntimeFactory::connect_surreal_any` only ensures identity-memory schema today.
-//! Dashboard panels that list recurring definitions or load workflow builder state query
-//! tables before any row exists, so we define them up front.
+//! Upgrade Medousa's jobless waits before Stasis reconciles scheduler jobs.
+//! Dashboard queries also need their tables before the first row exists.
 
 use stasis::prelude::RuntimeComposition;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+
+/// Stasis' default factory now reconciles waits as soon as it connects. Open
+/// the same backend once and use from_db so our legacy waits are upgraded first.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn open_surreal_runtime(
+    backend: &stasis::prelude::RuntimeBackend,
+) -> anyhow::Result<RuntimeComposition> {
+    use stasis::infrastructure::memory::surreal_identity_memory_store::SurrealIdentityMemoryStore;
+    use stasis::prelude::{RuntimeBackend, RuntimeFactory};
+    use surrealdb::opt::auth::Root;
+
+    let (endpoint, namespace, database, auth) = match backend {
+        RuntimeBackend::SurrealMem {
+            namespace,
+            database,
+            auth,
+        } => ("mem://".to_owned(), namespace, database, auth),
+        RuntimeBackend::SurrealWs {
+            endpoint,
+            namespace,
+            database,
+            auth,
+        } => (endpoint.clone(), namespace, database, auth),
+        RuntimeBackend::SurrealKv {
+            path,
+            namespace,
+            database,
+            auth,
+        } => {
+            let path = path.strip_prefix("surrealkv://").unwrap_or(path);
+            (format!("surrealkv://{path}"), namespace, database, auth)
+        }
+        _ => anyhow::bail!("expected a Surreal runtime backend"),
+    };
+    let db = Surreal::<Any>::init();
+    db.connect(endpoint.as_str()).await?;
+    if let Some(auth) = auth {
+        db.signin(Root {
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+        })
+        .await?;
+    }
+    db.use_ns(namespace.as_str())
+        .use_db(database.as_str())
+        .await?;
+    SurrealIdentityMemoryStore::ensure_schema_for_db(&db).await?;
+    let runtime = RuntimeFactory::from_db(db);
+    ensure_stasis_runtime_schema(&runtime).await?;
+    Ok(runtime)
+}
 
 pub const DAEMON_PERSISTENCE_SCHEMA_REVISION: u32 = 1;
 
@@ -70,7 +120,7 @@ pub async fn ensure_stasis_runtime_schema(runtime: &RuntimeComposition) -> anyho
             .await?
             .check()?;
         // Boot recovery reads pending execution receipts even on an empty store.
-        rt.job_store.initialize_execution_schema().await?;
+        rt.ensure_initialized().await?;
         apply_schema_statements(&rt.job_store.db(), STASIS_RUNTIME_TABLES).await?;
         eprintln!("Stasis runtime Surreal tables ensured (dashboard + scheduler)");
     }
@@ -87,13 +137,12 @@ mod tests {
         use crate::delegation::session_results::NativeSessionWait;
         use stasis::ports::outbound::runtime::durable_wait_store::DurableWaitStore;
 
-        let shell = RuntimeFactory::build(RuntimeBackend::surreal_mem(
+        let shell = open_surreal_runtime(&RuntimeBackend::surreal_mem(
             "native-wait-tests",
             uuid::Uuid::new_v4().simple().to_string(),
         ))
         .await
         .unwrap();
-        ensure_stasis_runtime_schema(&shell).await.unwrap();
         let RuntimeComposition::Surreal(rt) = &shell else {
             unreachable!()
         };
@@ -109,25 +158,27 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        ensure_stasis_runtime_schema(&shell).await.unwrap();
-        ensure_stasis_runtime_schema(&shell).await.unwrap();
-        let restored = rt.wait_store.get_wait(&wait.id).await.unwrap().unwrap();
+        // A fresh store over the same DB must migrate the wait before its
+        // first reconciliation. Reusing the warm store would skip that check.
+        let reopened = RuntimeFactory::from_db(rt.job_store.db());
+        ensure_stasis_runtime_schema(&reopened).await.unwrap();
+        ensure_stasis_runtime_schema(&reopened).await.unwrap();
+        let RuntimeComposition::Surreal(fresh) = reopened else {
+            unreachable!()
+        };
+        let restored = fresh.wait_store.get_wait(&wait.id).await.unwrap().unwrap();
         assert_eq!(restored.incarnation, 1);
         assert_eq!(restored.signal_payload, saved.signal_payload);
     }
 
     #[tokio::test]
     async fn common_runtime_schema_is_fresh_and_idempotent() {
-        let runtime = RuntimeFactory::build(RuntimeBackend::surreal_mem(
+        let runtime = open_surreal_runtime(&RuntimeBackend::surreal_mem(
             "medousa-schema-tests",
             uuid::Uuid::new_v4().simple().to_string(),
         ))
         .await
-        .expect("runtime");
-
-        ensure_stasis_runtime_schema(&runtime)
-            .await
-            .expect("fresh schema");
+        .expect("fresh schema");
         ensure_stasis_runtime_schema(&runtime)
             .await
             .expect("idempotent schema");

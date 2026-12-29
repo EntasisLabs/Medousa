@@ -21,6 +21,46 @@ pub struct NativeCoderRoute {
     pub stage_routing: medousa_types::StageRoutingMatrix,
 }
 
+/// The settings used at dispatch, separate from the immutable requested preferences.
+/// Adapters without introspection leave unknown fields unset.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerInference {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl CoordinationStore {
+    pub fn record_peer_inference(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+        settings: &PeerInference,
+    ) -> Result<()> {
+        self.require_owner(&request.channel, &request.owner_principal_id)?;
+        if self.assignment(&request.channel, &request.assignment_id)? != *request {
+            bail!("peer inference does not match the claimed assignment");
+        }
+        self.create(
+            &object_path(&request.channel, "inference", &request.assignment_id)?,
+            settings,
+        )?;
+        Ok(())
+    }
+
+    pub fn peer_inference(
+        &self,
+        channel: &CoordinationChannelRef,
+        assignment_id: &str,
+    ) -> Result<Option<PeerInference>> {
+        let path = object_path(channel, "inference", assignment_id)?;
+        match self.root.metadata(&path) {
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(Some(self.read(&path)?)),
+        }
+    }
+}
+
 const PENDING_REVIEWS: &str = "pending-review-projections";
 
 fn projection_path(channel: &CoordinationChannelRef, id: &str) -> Result<StorePath> {

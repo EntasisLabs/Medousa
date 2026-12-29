@@ -474,7 +474,13 @@ pub struct WorkshopSpawn {
     /// Optional StageRoutingMatrix role
     #[serde(default)]
     pub(crate) stage_role: Option<String>,
-    /// Prefer omit or auto; only set provider:model when explicitly requested
+    /// Optional model ID or provider:model for this worker. Omit for stage routing.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// Optional reasoning level supported by the resolved provider and model.
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<String>,
+    /// Legacy model selector. Do not combine with model.
     #[serde(default)]
     pub(crate) model_hint: Option<String>,
     /// Optional execution placement. Omitted means same as the parent turn.

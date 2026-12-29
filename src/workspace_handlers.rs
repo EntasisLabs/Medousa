@@ -32,6 +32,10 @@ pub struct WorkspaceHandlerState {
 pub fn workspace_surface() -> DeclaredRouter<WorkspaceHandlerState> {
     DeclaredRouter::default()
         .route(
+            workspace_read_policy("/v1/workspace/message-board"),
+            get(crate::agent_messaging::board::read),
+        )
+        .route(
             workspace_read_policy("/v1/workspace/cards"),
             get(list_workspace_cards),
         )

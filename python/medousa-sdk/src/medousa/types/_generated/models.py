@@ -3704,6 +3704,14 @@ class PeerProposalIntent(MedousaModel):
         None, description='An explicit owned project; omission preserves legacy chat binding.'
     )
     instructions: str
+    model: str | None = Field(
+        None,
+        description='Exact model ID from peer discovery. Omit to inherit the native route or external default.',
+    )
+    reasoning_effort: str | None = Field(
+        None,
+        description='Optional level advertised for this model. Omit for the model default when switching.',
+    )
     request_key: str = Field(..., description='Stable request key; reuse for exact retries.')
     runtime: ExternalPeerRuntime | None = Field(
         None, description="Omit to use the workshop's saved preference and available fallbacks."
@@ -6542,8 +6550,16 @@ class ExternalPeerAssignmentRequest(MedousaModel):
     )
     idempotency_key: str
     instructions: str
+    model: str | None = Field(
+        None,
+        description='Exact model ID from peer discovery. Omit to inherit the native route or external default.',
+    )
     owner_principal_id: str
     owner_session: SessionRef
+    reasoning_effort: str | None = Field(
+        None,
+        description='Optional level advertised for this model. Omit for the model default when switching.',
+    )
     target: ExternalPeerTarget
 
 
@@ -7345,6 +7361,14 @@ class PeerHandoffIntent(MedousaModel):
         validate_default=True,
     )
     instructions: str
+    model: str | None = Field(
+        None,
+        description='Exact model ID from peer discovery. Omit to inherit the native route or external default.',
+    )
+    reasoning_effort: str | None = Field(
+        None,
+        description='Optional level advertised for this model. Omit for the model default when switching.',
+    )
     request_key: str
     runtime: ExternalPeerRuntime | None = None
     session_title: str | None = Field(

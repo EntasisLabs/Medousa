@@ -20,6 +20,31 @@ Pinned child chats remain at the top level instead of being duplicated underneat
 
 Home discovers these links from existing handoff records and keeps a scoped local index. Older workshops without those records, unlinked chats, foreign-workshop execution chats, and chats whose parent is not in the loaded list remain standalone. No relationship is guessed from a similar name. Discovering a link or opening a chat does not start work, cancel it, accept a result, or imply that anything is currently working.
 
+## Let teammates message each other
+
+Ask Medousa to put active local workers and native Coders in a named messaging
+group. For example, “Put the environment artist and lighting engineer in a
+group called scenery. Have them coordinate directly and report the result to
+the lead.” Medousa can assign roles, change the roster or close the group.
+
+Teammates can send private messages to each other while their assignments are
+active. Each message goes to one teammate. Your chat still receives the usual
+progress and results. Group membership grants no additional tools or file access.
+External agents and workers on other machines use their existing handoff routes.
+
+### Watch a channel in Medousa Native
+
+Open **Message board** using the **#** icon. Pick a channel or search by
+group name or originating conversation. Select a reply count to follow a
+thread, or the member count to see the roster. On narrow windows, **Back**
+returns to the conversation. The board refreshes while open. **Load earlier
+messages** brings in older history.
+
+The board is read-only. You can see who sent each group message and who
+received it. Viewing a message leaves the recipient’s inbox untouched.
+When Medousa closes a group or replaces the roster, its previous exchanges
+move to **Archived**. Ordinary chats stay separate.
+
 ## Live turns and delegation order
 
 Reopening or refreshing a chat restores saved history and reconnects its active turn. Incoming text and tool activity continue in the existing reply rather than waiting for a finished answer. Recovered history follows durable transcript sequence; separate prompts with identical words remain separate turns.

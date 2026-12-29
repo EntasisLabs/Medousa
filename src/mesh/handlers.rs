@@ -1123,6 +1123,8 @@ async fn propose_remote_peer(
             crate::daemon::coordination::PeerProposalIntent {
                 request_key: request.request_key,
                 runtime: Some(request.runtime),
+                model: None,
+                reasoning_effort: None,
                 forge_work_id: Some(request.forge_work_id.clone()),
                 instructions: request.instructions,
                 after_entry_seq: first.entry_seq.saturating_sub(1),

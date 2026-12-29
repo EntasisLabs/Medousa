@@ -1094,6 +1094,8 @@ pub enum DaemonOperation {
     WorkspaceCardsGet,
     #[serde(rename = "workspace.feed.get")]
     WorkspaceFeedGet,
+    #[serde(rename = "workspace.message_board.get")]
+    WorkspaceMessageBoardGet,
     #[serde(rename = "workspace.rebuild.post")]
     WorkspaceRebuildPost,
     #[serde(rename = "workspace.snapshot.get")]
@@ -1678,6 +1680,7 @@ impl DaemonOperation {
             Self::WorkspaceCardsByCardIdRetryPost => "workspace.cards.by_card_id.retry.post",
             Self::WorkspaceCardsGet => "workspace.cards.get",
             Self::WorkspaceFeedGet => "workspace.feed.get",
+            Self::WorkspaceMessageBoardGet => "workspace.message_board.get",
             Self::WorkspaceRebuildPost => "workspace.rebuild.post",
             Self::WorkspaceSnapshotGet => "workspace.snapshot.get",
             Self::WorkspaceStreamGet => "workspace.stream.get",

@@ -716,6 +716,10 @@ pub trait CoderExecutionGuard: Send + Sync {
     fn verify_tool(&self, _tool: &str) -> Result<()> {
         self.verify()
     }
+    /// A pinned assignment must never switch to a saved profile fallback.
+    fn pins_inference_target(&self) -> bool {
+        false
+    }
     /// A scoped assignment cannot create workers without carrying its grant.
     fn allows_worker_spawns(&self) -> bool {
         true
@@ -1385,18 +1389,14 @@ impl CoderBoundToolRegistry {
                     "cannot refresh Coder repository observation: no governed workspace".into(),
                 )
             })?;
-        let changed_paths = authority
+        let (changed_paths, partial) = authority
             .forge
-            .workspace_changed_files(&item, environment)
+            .workspace_changed_paths_preview(&item, environment, 80)
             .map_err(|err| {
                 StasisError::PortFailure(format!(
                     "cannot refresh Coder repository observation: {err}"
                 ))
-            })?
-            .into_iter()
-            .map(|file| file.path)
-            .take(80)
-            .collect::<Vec<_>>();
+            })?;
         let head_oid = authority
             .forge
             .git()
@@ -1406,7 +1406,8 @@ impl CoderBoundToolRegistry {
             "head_oid": head_oid.to_string(),
             "baseline_oid": self.entry.baseline_oid,
             "branch": self.entry.branch,
-            "dirty": !changed_paths.is_empty(),
+            "dirty": partial || !changed_paths.is_empty(),
+            "changed_paths_truncated": partial,
             "changed_path_count": changed_paths.len(),
             "changed_paths": changed_paths,
             "editor_focus": {
@@ -5251,7 +5252,9 @@ mod tests {
                 ),
             ]
         );
-        let first = provenance.source(sealed.hunks[0].attribution.source.unwrap()).unwrap();
+        let first = provenance
+            .source(sealed.hunks[0].attribution.source.unwrap())
+            .unwrap();
         assert_eq!(first.attempt_id, turn_one_attempt.to_string());
         assert_eq!(first.author.tool, crate::public_api::COGNITION_STORE_WRITE);
         // The tool call id joins the Coder tool receipt in the attempt's log.
@@ -6338,7 +6341,7 @@ mod tests {
             .store()
             .snapshot_path(&authority.lease().work_id);
         let before = std::fs::read(&snapshot).unwrap();
-        let activity_path = fixture._forge_root.path().join("coder-activity.json");
+        let activity_path = fixture.activity.work_path_for_test(&fixture.entry.work_id);
         let activity_before = std::fs::read(&activity_path).unwrap();
         let interrupt = crate::coding_tools::COGNITION_SHELL_SESSION_INTERRUPT;
         registry

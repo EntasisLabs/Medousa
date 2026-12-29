@@ -40,16 +40,32 @@ fn source_for_admission<'a>(
         && entry.entry_seq <= through && (!direct || entry.caused_by.as_ref() == Some(execution)))
         .ok_or_else(|| anyhow::anyhow!("direct delegation requires this admitted human request in its committed context; use a proposal for recommendations"))
 }
+/// Advertise the same turn-level gate that runs before proposal creation.
+/// Source, project and assignment checks still apply to every request.
+pub(super) fn handoff_admissions(principal: &RequestPrincipal) -> &'static [PeerHandoffAdmission] {
+    use PeerHandoffAdmission::{Delegate, Propose, Stage};
+    if principal.capabilities().contains(Capability::AdminExecute) {
+        &[Delegate, Stage, Propose]
+    } else {
+        &[Propose]
+    }
+}
+
 fn require_handoff_admission(
     principal: &RequestPrincipal,
     admission: PeerHandoffAdmission,
 ) -> Result<()> {
-    if admission.requires_human_admission()
-        && !principal.capabilities().contains(Capability::AdminExecute)
-    {
-        bail!("delegation requires the owning Assistant; executors must use a proposal");
+    if handoff_admissions(principal).contains(&admission) {
+        return Ok(());
     }
-    Ok(())
+    // No proposal, grant or dispatch has been attempted by this call. Never
+    // extend this classification to errors after admission or to prior calls.
+    let guidance = if principal.kind() == PrincipalKind::Continuation {
+        "This callback cannot delegate or stage work. Leave running agents alone. Defer any follow-up to a verified work-unit callback or the next authorized user turn. Do not retry in this turn or ask the user to verify this rejection."
+    } else {
+        "This turn cannot delegate or stage work. Use admission=propose only for a recommendation that needs approval."
+    };
+    Err(LaunchRejected(format!("This call admitted no assignment. {guidance}")).into())
 }
 
 impl LocalPeerDispatcher {
@@ -71,6 +87,7 @@ impl LocalPeerDispatcher {
         if turn.cancellation().is_cancelled() {
             bail!("cancelled owner turn cannot delegate");
         }
+        require_handoff_admission(turn.principal(), input.admission)?;
         let session_title = input
             .session_title
             .take()
@@ -86,7 +103,6 @@ impl LocalPeerDispatcher {
         input.handoff.responsibility = HandoffResponsibility::Retain;
         let direct = input.admission.requires_human_admission();
         let dispatch_now = input.admission.dispatches_immediately();
-        require_handoff_admission(turn.principal(), input.admission)?;
         let owner = turn
             .principal()
             .profile_id()
@@ -160,6 +176,8 @@ impl LocalPeerDispatcher {
                 PeerProposalIntent {
                     request_key: input.request_key,
                     runtime: input.runtime,
+                    model: input.model,
+                    reasoning_effort: input.reasoning_effort,
                     forge_work_id: Some(input.forge_work_id),
                     instructions: input.instructions,
                     after_entry_seq: after,
@@ -169,6 +187,7 @@ impl LocalPeerDispatcher {
                 },
                 chrono::Duration::hours(24),
                 Some(input.admission),
+                Some(turn.route()),
             )
             .await?;
         let work_unit_id = if dispatch_now && requested_unit.is_none() {
@@ -201,16 +220,30 @@ impl LocalPeerDispatcher {
         let route = (record.request.target.runtime == ExternalPeerRuntime::Medousa
             && record.request.target.execution_runtime_id == self.local_runtime_id)
             .then(|| {
-                turn.route()
-                    .native_coder_route(&turn.legacy_scope().response_depth_mode)
+                let mut route = turn
+                    .route()
+                    .native_coder_route(&turn.legacy_scope().response_depth_mode);
+                inference::apply_native(
+                    &mut route,
+                    record.request.model.as_deref(),
+                    record.request.reasoning_effort.as_deref(),
+                );
+                route
             });
         let saved = record.clone();
         let store = self.store.clone();
         let explicit_unit = requested_unit.clone();
+        let forge = self.state.forge.clone();
+        let preflight = dispatch_now && route.is_some();
+        let execution_class = if preflight {
+            ExecutionClass::RepositoryMetadata
+        } else {
+            ExecutionClass::StoreIo
+        };
         record = self
             .state
             .forge_execution
-            .run(ExecutionClass::StoreIo, MAX_CONTEXT_BYTES, move || {
+            .run(execution_class, MAX_CONTEXT_BYTES, move || {
                 Ok((|| -> Result<_> {
                     let mut saved = saved;
                     if let Some(previous) =
@@ -232,6 +265,15 @@ impl LocalPeerDispatcher {
                             bail!("handoff retry changed its immutable policy or sender")
                         }
                         return Ok(previous);
+                    }
+                    // Reject before binding an assignment or scheduling a callback.
+                    // Existing handoffs above must remain retrievable even after drift.
+                    if preflight {
+                        let item = forge.load(&medousa_forge::model::WorkId::from(saved.request.forge_work_id.clone()))?;
+                        crate::agent_runtime::coder_mode::preflight_attached_workspace(&forge, &item)
+                            .map_err(|error| LaunchRejected(format!(
+                                "Attached Coder workspace is unavailable. No assignment started. Repair the checkout before dispatching another Coder for this work. {error}"
+                            )))?;
                     }
                     store.record_handoff_snapshot(&saved, direct, route)?;
                     Ok(saved)
@@ -279,7 +321,7 @@ impl LocalPeerDispatcher {
                 self.handoff_wait(&record.request).await?;
                 if let Err(error) = self.dispatch(&principal, &record.request).await {
                     if error.is::<LaunchRejected>() {
-                        // The adapter proved it did not attempt a provider call.
+                        // The adapter proved no assignment prompt was sent.
                         // Retain the claim and settle the wait before allowing correction.
                         let request = record.request.clone();
                         self.stored(move |store| store.record_rejected_launch(&request))
@@ -296,8 +338,13 @@ impl LocalPeerDispatcher {
             }
         }
         if dispatch_now {
+            let channel = record.request.channel.clone();
+            let id = record.request.assignment_id.clone();
+            let inference = self
+                .stored(move |store| store.peer_inference(&channel, &id))
+                .await?;
             return Ok(
-                serde_json::json!({"status": "accepted", "work_unit_id": record.work_unit_id, "request_id": record.request.assignment_id,
+                serde_json::json!({"status": "accepted", "runtime": record.request.target.runtime, "inference": inference, "work_unit_id": record.work_unit_id, "request_id": record.request.assignment_id,
                 "channel": record.request.channel, "session_id": record.request.execution_session.session_id,
                 "session": record.request.execution_session, "proposal_id": proposal.proposal_id}),
             );
@@ -504,6 +551,58 @@ mod tests {
             crate::request_principal::TransportClass::Loopback,
         );
         assert!(require_handoff_admission(&operator, PeerHandoffAdmission::Stage).is_ok());
+    }
+
+    #[tokio::test]
+    async fn inbox_handoff_defers_without_replaying_or_granting_authority() {
+        use crate::coordination_tools::handoff_error;
+        use PeerHandoffAdmission::{Delegate, Propose, Stage};
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+
+        let inbox = RequestPrincipal::continuation("owner");
+        assert_eq!(handoff_admissions(&inbox), &[Propose]);
+        assert!(require_handoff_admission(&inbox, Propose).is_ok());
+        for admission in [Delegate, Stage] {
+            let outcome = checked_tool_call("cognition_peer_handoff", async {
+                require_handoff_admission(&inbox, admission).map_err(handoff_error)?;
+                panic!("an ordinary inbox message reached dispatch")
+            })
+            .await
+            .unwrap();
+            let CheckedToolOutput::Rejected(value) = outcome else {
+                panic!("the model must receive a proven pre-dispatch rejection")
+            };
+            assert_eq!(value["recoverable"], true);
+            let message = value["error"].as_str().unwrap();
+            assert!(message.contains("admitted no assignment"));
+            assert!(message.contains("Defer"));
+            assert!(message.contains("Do not retry in this turn"));
+        }
+
+        // Losing a receipt after dispatch is still uncertain, even with the
+        // exact same text. Only the typed admission error carries proof.
+        let text = require_handoff_admission(&inbox, Delegate)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            checked_tool_call("cognition_peer_handoff", async {
+                Err(handoff_error(anyhow::Error::msg(text)))
+            })
+            .await
+            .is_err()
+        );
+        assert!(!inbox.capabilities().contains(Capability::AdminExecute));
+        let owner = RequestPrincipal::local_app(
+            std::sync::Arc::from("test-operator"),
+            crate::request_principal::TransportClass::Loopback,
+        );
+        for admission in [Delegate, Stage] {
+            assert!(handoff_admissions(&owner).contains(&admission));
+            assert!(require_handoff_admission(&owner, admission).is_ok());
+            assert!(
+                require_handoff_admission(&RequestPrincipal::worker("owner"), admission).is_err()
+            );
+        }
     }
 
     #[test]

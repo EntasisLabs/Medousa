@@ -86,6 +86,9 @@ pub struct CheckpointForgeState {
     pub environment_generation: u32,
     pub head_oid: String,
     pub dirty: bool,
+    /// Incomplete observations retain receipts but cannot prove an exact resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
     pub dirty_digest: String,
     pub changed_paths: Vec<String>,
 }
@@ -600,9 +603,11 @@ impl CoderRecoveryPlan {
                 checkpoint.counters.model_rounds_executed,
             )),
             Self::Semantic { checkpoint, reason } => Some(format!(
-                "[MEDOUSA_CODER_RECOVERY]\nmode=semantic\nsource_turn={}\nsource_attempt={}\nreason={}\ninstruction=The exact provider boundary could not be proven. Preserve the governed worktree, inspect current Forge/activity/Locus evidence, and never replay a possibly completed side effect.",
+                "[MEDOUSA_CODER_RECOVERY]\nmode=semantic\nsource_turn={}\nsource_attempt={}\nboundary={:?}\ncompleted_batches={}\nreason={}\ninstruction=The exact provider boundary could not be proven. Preserve the governed worktree, inspect current Forge/activity/Locus evidence, and never replay a possibly completed side effect.",
                 checkpoint.daemon_turn_id,
                 checkpoint.forge.attempt_id,
+                checkpoint.safe_boundary,
+                checkpoint.counters.tool_batches_completed,
                 truncate(reason, 800),
             )),
         }
@@ -623,6 +628,9 @@ pub fn plan_coder_recovery(
         checkpoint: checkpoint.clone(),
         reason,
     };
+    if let Some(reason) = &checkpoint.forge.incomplete_reason {
+        return Ok(semantic(reason.clone()));
+    }
     let item = match forge.load(work_id) {
         Ok(item) => item,
         Err(err) => return Ok(semantic(format!("Forge undertaking is unavailable: {err}"))),
@@ -720,10 +728,7 @@ pub struct CoderTurnCheckpointControllerParams {
 impl CoderTurnCheckpointController {
     pub fn new(params: CoderTurnCheckpointControllerParams) -> Result<Arc<Self>, String> {
         let now = Utc::now();
-        let resume_state = params
-            .resume_from
-            .clone()
-            .map(ActiveTurnCheckpoint::into_resume_state);
+        let resume_state = Self::initial_resume_state(params.resume_from.clone());
         let forge_state = observe_entry_environment(
             &params.forge,
             &params.entry,
@@ -824,7 +829,9 @@ impl CoderTurnCheckpointController {
     pub fn initial_resume_state(
         checkpoint: Option<ActiveTurnCheckpoint>,
     ) -> Option<ActiveTurnResumeState> {
-        checkpoint.map(ActiveTurnCheckpoint::into_resume_state)
+        checkpoint
+            .filter(|source| source.forge.incomplete_reason.is_none())
+            .map(ActiveTurnCheckpoint::into_resume_state)
     }
 
     fn current_turn_id(&self) -> Result<String, String> {
@@ -906,7 +913,8 @@ impl CoderTurnCheckpointController {
 
     fn persist_current(&self) -> Result<(), String> {
         let mut checkpoint = self.checkpoint.lock().map_err(|err| err.to_string())?;
-        self.refresh_runtime_metadata(&mut checkpoint)?;
+        // new() has just captured both workspace and registry metadata.
+        // A second scan here can exhaust the budget again before the first tool.
         self.publish_logical_checkpoint(&mut checkpoint)
     }
 }
@@ -963,6 +971,9 @@ impl ActiveTurnCheckpointSink for CoderTurnCheckpointController {
             .clone();
         if !checkpoint.status.is_resume_candidate() {
             return Ok(None);
+        }
+        if let Some(reason) = &checkpoint.forge.incomplete_reason {
+            return Err(format!("unsafe checkpoint divergence: {reason}"));
         }
         let mut observed = checkpoint.clone();
         self.refresh_runtime_metadata(&mut observed)?;
@@ -1059,19 +1070,31 @@ fn observe_environment(
         .observer()
         .observe_exact(forge.git(), work_id, &worktree, &capture_source, true)
         .map_err(|err| format!("cannot observe checkpoint worktree: {err}"))?;
-    if observation.completeness != ObservationCompleteness::Exact {
-        return Err(format!(
-            "workspace observation is {:?}: {}",
-            observation.completeness,
-            observation.limits_hit.join(", ")
-        ));
-    }
-    let branch = observation
-        .branch
-        .ok_or_else(|| "checkpoint worktree is detached".to_string())?;
-    let head_oid = observation
-        .head_oid
-        .ok_or_else(|| "cannot read checkpoint HEAD".to_string())?;
+    let (branch, head_oid, incomplete_reason) = match observation.completeness {
+        ObservationCompleteness::Exact => (
+            observation
+                .branch
+                .ok_or_else(|| "checkpoint worktree is detached".to_string())?,
+            observation
+                .head_oid
+                .ok_or_else(|| "cannot read checkpoint HEAD".to_string())?,
+            None,
+        ),
+        ObservationCompleteness::Incomplete => (
+            String::new(),
+            String::new(),
+            Some(format!(
+                "incomplete workspace scan: {}",
+                observation.limits_hit.join(", ")
+            )),
+        ),
+        other => {
+            return Err(format!(
+                "workspace observation is {other:?}: {}",
+                observation.limits_hit.join(", ")
+            ));
+        }
+    };
     Ok(CheckpointForgeState {
         work_id: work_id.to_string(),
         attempt_id: attempt_id.to_string(),
@@ -1080,8 +1103,13 @@ fn observe_environment(
         branch,
         environment_generation: environment.generation,
         head_oid,
-        dirty: !observation.changed_paths.is_empty(),
-        dirty_digest: observation.dirty_digest,
+        dirty: incomplete_reason.is_some() || !observation.changed_paths.is_empty(),
+        dirty_digest: if incomplete_reason.is_some() {
+            String::new()
+        } else {
+            observation.dirty_digest
+        },
+        incomplete_reason,
         changed_paths: observation
             .changed_paths
             .into_iter()
@@ -1095,6 +1123,13 @@ fn forge_drift_reason(
     expected: &CheckpointForgeState,
     observed: &CheckpointForgeState,
 ) -> Option<String> {
+    if let Some(reason) = expected
+        .incomplete_reason
+        .as_ref()
+        .or(observed.incomplete_reason.as_ref())
+    {
+        return Some(reason.clone());
+    }
     let comparisons = [
         (
             "worktree",
@@ -1528,6 +1563,7 @@ mod tests {
                 environment_generation: 1,
                 head_oid: "abc".into(),
                 dirty: true,
+                incomplete_reason: None,
                 dirty_digest: "digest".into(),
                 changed_paths: vec!["src/lib.rs".into()],
             },
@@ -1616,6 +1652,28 @@ mod tests {
             )
             .expect("interrupt attempt");
         (repo, forge_root, forge, work_id, checkpoint)
+    }
+
+    #[test]
+    fn incomplete_scans_keep_progress_but_never_authorize_exact_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CoderTurnCheckpointStore::open(dir.path());
+        let mut source = checkpoint("session", "turn", "work");
+        let exact = source.forge.clone();
+        source.forge.incomplete_reason = Some("incomplete workspace scan: wall_time".into());
+        store.save(&source).unwrap();
+        let saved = store
+            .load_latest_resume_candidate("session", "work")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.counters.model_rounds_executed,
+            source.counters.model_rounds_executed
+        );
+        assert!(forge_drift_reason(&saved.forge, &saved.forge).is_some());
+        assert!(forge_drift_reason(&saved.forge, &exact).is_some());
+        assert!(forge_drift_reason(&exact, &saved.forge).is_some());
+        assert!(CoderTurnCheckpointController::initial_resume_state(Some(saved)).is_none());
     }
 
     #[test]

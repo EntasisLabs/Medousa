@@ -241,6 +241,19 @@ impl CoordinationStore {
             &object_path(&proposal.request.channel, "proposal", &proposal.proposal_id)?,
             proposal,
         )?;
+        let hint = object_path(
+            &proposal.request.channel,
+            "proposal-index",
+            &proposal.proposal_id,
+        )?;
+        self.index_proposal_session(
+            &proposal.request.owner_session.session_id,
+            &proposal.proposal_id,
+            hint.file_name(),
+        )?;
+        for source in projected_source_session_ids {
+            self.index_proposal_session(source, &proposal.proposal_id, hint.file_name())?;
+        }
         self.create(
             &object_path(
                 &proposal.request.channel,
@@ -285,6 +298,86 @@ impl CoordinationStore {
         }
     }
 
+    // Immutable lookup hints only. Read and authorize the original index and
+    // assignment on every page. Publish the hint before the durable index.
+    fn index_proposal_session(
+        &self,
+        session: &medousa_types::SessionId,
+        id: &str,
+        name: &str,
+    ) -> Result<()> {
+        self.publish_index_marker(
+            "by-session-v1",
+            &format!("{:x}", Sha256::digest(session.as_str().as_bytes())),
+            &format!("{id}.{name}"),
+        )
+    }
+
+    fn session_proposals<'a>(
+        &'a self,
+        session: &medousa_types::SessionId,
+        after: Option<&str>,
+    ) -> Result<impl Iterator<Item = Result<ProposalIndex>> + use<'a>> {
+        use medousa_store::StorePath;
+        let ready = StorePath::parse("by-session-v1/ready")?;
+        if !self.root.is_file(&ready)? {
+            for name in self.record_names(&["p1-"])? {
+                let name = name?;
+                let item: ProposalIndex = self.read(&StorePath::parse(&name)?)?;
+                self.index_proposal_session(
+                    &item.owner_session.session_id,
+                    &item.proposal_id,
+                    &name,
+                )?;
+                for source in &item.projected_source_session_ids {
+                    self.index_proposal_session(source, &item.proposal_id, &name)?;
+                }
+            }
+            let dir = StorePath::parse("by-session-v1")?;
+            self.root.open_or_create_subroot(&dir)?;
+            self.root.atomic_write(&ready, b"1")?;
+            self.root.sync_parent_of(&ready)?;
+        }
+        let dir = StorePath::parse(&format!(
+            "by-session-v1/{:x}",
+            Sha256::digest(session.as_str().as_bytes())
+        ))?;
+        // Sort the small marker names, opening canonical records lazily only
+        // until the authorized page is full. Earlier pages need no file reads.
+        let mut names = match self.root.open_subroot(&dir) {
+            Ok(bucket) => bucket.root_names()?.collect::<Result<Vec<_>, _>>()?,
+            Err(e) if e.is_not_found() => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        names.retain(|leaf| {
+            leaf.split_once('.').is_some_and(|(id, name)| {
+                id.starts_with("peer_proposal_")
+                    && after.is_none_or(|cursor| id > cursor)
+                    && name.starts_with("p1-")
+                    && name.ends_with(".json")
+            })
+        });
+        names.sort_unstable();
+        Ok(names.into_iter().filter_map(move |leaf| {
+            let (id, name) = leaf.split_once('.')?;
+            let read = || -> Result<Option<ProposalIndex>> {
+                let path = StorePath::parse(name)?;
+                // An interrupted publication may have left only the hint.
+                if !self.root.is_file(&path)? {
+                    return Ok(None);
+                }
+                let item: ProposalIndex = self.read(&path)?;
+                if item.proposal_id != id
+                    || object_path(&item.channel, "proposal-index", id)? != path
+                {
+                    bail!("proposal index identity mismatch");
+                }
+                Ok(Some(item))
+            };
+            read().transpose()
+        }))
+    }
+
     /// Operator inbox only. Indexed snapshots do not confer execution authority.
     pub fn proposal_inbox(
         &self,
@@ -293,19 +386,10 @@ impl CoordinationStore {
         after: Option<&str>,
     ) -> Result<Vec<PeerProposalReviewRecord>> {
         let mut page = std::collections::BTreeMap::new();
-        for name in self.record_names(&["p1-"])? {
-            let name = name?;
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
-            if index.owner != owner
-                || index.owner_session != *session
-                || after.is_some_and(|id| index.proposal_id.as_str() <= id)
-            {
+        for index in self.session_proposals(&session.session_id, after)? {
+            let index = index?;
+            if index.owner != owner || index.owner_session != *session {
                 continue;
-            }
-            if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                != name
-            {
-                bail!("proposal index identity mismatch");
             }
             self.require_owner(&index.channel, owner)?;
             let proposal = self.proposal(&index.channel, &index.proposal_id)?;
@@ -343,8 +427,8 @@ impl CoordinationStore {
                     progress: None,
                 },
             );
-            if page.len() > 8 {
-                page.pop_last();
+            if page.len() == 8 {
+                break;
             }
         }
         let rows: Vec<_> = page.into_values().collect();
@@ -364,16 +448,10 @@ impl CoordinationStore {
         after: Option<&str>,
     ) -> Result<Vec<PeerProposalReviewRecord>> {
         let mut page = std::collections::BTreeMap::new();
-        for name in self.record_names(&["p1-"])? {
-            let name = name?;
-            let index: ProposalIndex = self.read(&medousa_store::StorePath::parse(&name)?)?;
-            if index.owner != owner || after.is_some_and(|id| index.proposal_id.as_str() <= id) {
+        for index in self.session_proposals(source_session_id, after)? {
+            let index = index?;
+            if index.owner != owner {
                 continue;
-            }
-            if object_path(&index.channel, "proposal-index", &index.proposal_id)?.file_name()
-                != name
-            {
-                bail!("proposal index identity mismatch");
             }
             self.require_owner(&index.channel, owner)?;
             if !index
@@ -415,8 +493,8 @@ impl CoordinationStore {
                     progress: None,
                 },
             );
-            if page.len() > 8 {
-                page.pop_last();
+            if page.len() == 8 {
+                break;
             }
         }
         let rows: Vec<_> = page.into_values().collect();

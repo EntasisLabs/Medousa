@@ -131,6 +131,7 @@ impl DaemonDelegatedTaskExecutor {
             response_depth_mode: record.response_depth_mode.clone(),
             stage_role: record.stage_role.clone(),
             model_hint: record.model_hint.clone(),
+            reasoning_effort: record.reasoning_effort().map(str::to_owned),
         }
     }
 
@@ -488,6 +489,18 @@ impl DelegatedTaskExecutor for DaemonDelegatedTaskExecutor {
             stage_role.as_deref(),
             model_hint.as_deref(),
         );
+        if let Some(effort) = request
+            .worker
+            .as_ref()
+            .and_then(|w| w.reasoning_effort.as_deref())
+            && !crate::model_capability_registry::registry()
+                .reasoning(&provider, &model)
+                .accepts(effort)
+        {
+            return Err(DelegatedTaskError::invalid(
+                "unsupported reasoning_effort on the destination model",
+            ));
+        }
         let response_depth_mode = request
             .worker
             .as_ref()

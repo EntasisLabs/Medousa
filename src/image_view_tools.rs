@@ -29,12 +29,16 @@ pub fn register_image_view_tool(
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageViewInput {
-    /// Image path on the workshop daemon's disk, not the UI device. Relative to root.
+    /// Image path relative to the workshop root, or an exact art: image ID from this session.
     path: String,
     /// Existing authorized workshop root. Defaults to the admitted Coder checkout or scripts library.
     #[serde(default)]
     #[schemars(with = "String", skip_serializing_if = "CompatOption::is_none")]
     root: CompatOption<String>,
+    /// Assigned local Coders may explicitly export this rendered snapshot to their owning chat.
+    #[serde(default)]
+    #[schemars(with = "bool", skip_serializing_if = "CompatOption::is_none")]
+    share_with_owner: CompatOption<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -56,12 +60,16 @@ pub struct ImageViewOutput {
     vision_available: bool,
     /// A bounded PNG rendition is saved; the source file is never modified.
     image: ImageViewReceipt,
+    /// Send this ID to the owner to view with path set to the ID.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    owner_artifact_id: Option<String>,
 }
 
 pub struct CognitionImageViewTool;
 
 #[medousa_tool(id = IMAGE_VIEW_ID)]
 impl CognitionImageViewTool {
+    /// For cross-chat visual review, ask the assigned Coder to set share_with_owner=true and send you the returned owner_artifact_id. Reopen that exact art: ID as path in the owning chat without a root. Never broaden filesystem access.
     /// View a PNG, JPEG, WebP, or GIF file produced or found through terminal tools. Sends actual pixels to vision-capable models, not just metadata. Paths are on the workshop daemon, confined to authorized coding roots; Coder uses its admitted checkout. No URLs or arbitrary host paths. Large images use a bounded PNG rendition; originals are unchanged. Invoke this tool directly: generic parallel wrappers may return metadata without forwarding image attachments. A receipt alone is not visual verification. Native Chat automatically groups inspected images from the same reply in one inline gallery.
     async fn invoke_typed(&self, input: ImageViewInput) -> Result<ImageViewOutput, StasisError> {
         let context = crate::agent_runtime::execution_context::active_turn_execution_context()
@@ -83,27 +91,63 @@ impl CognitionImageViewTool {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
         });
+        let recipient = if input.share_with_owner.into_option() == Some(true) {
+            use crate::request_principal::Capability;
+            let principal = context.principal();
+            if !principal.capabilities().contains(Capability::PeerExchange)
+                || !principal
+                    .capabilities()
+                    .contains(Capability::WorkshopInteract)
+            {
+                return Err(StasisError::PortFailure(
+                    "Image sharing requires peer exchange permission".into(),
+                ));
+            }
+            let owner = principal.profile_id().ok_or_else(|| {
+                StasisError::PortFailure("Image sharing requires a bound owner".into())
+            })?;
+            let host = crate::daemon::coordination::local_coordination_host()
+                .ok_or_else(|| StasisError::PortFailure("Assignment host unavailable".into()))?;
+            Some(
+                host.image_recipient(owner, &session_id, context.turn_id())
+                    .await
+                    .map_err(|e| StasisError::PortFailure(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let output_session = session_id.clone();
-        let receipt =
-            // Admission accounts for the retained JSON receipt, not the source file.
-            // Source and decoder allocations have separate hard bounds below.
-            crate::media_vision::run_image_operation(4096, move || {
+        // Only the retained JSON receipt is admitted here. Source and decoder
+        // allocations are independently bounded below.
+        let (receipt, owner_artifact_id) = crate::media_vision::run_image_operation(4096, move || {
+            use medousa_forge::ForgeError::Store;
+            let bytes = if input.path.starts_with("art:") {
+                session_image(&output_session, &input.path).map_err(Store)?
+            } else {
                 let root = crate::coding_tools::resolve_read_root(root.as_deref(), coder_root)
-                    .map_err(|error| medousa_forge::ForgeError::Store(error.to_string()))?;
-                let bytes = read_image_file(&root, &input.path)
-                    .map_err(medousa_forge::ForgeError::Store)?;
-                let (bytes, width, height) =
-                    render_image(bytes).map_err(medousa_forge::ForgeError::Store)?;
-                snapshot_image(&output_session, &bytes, width, height)
-                    .map_err(medousa_forge::ForgeError::Store)
-            })
-            .await
-            .map_err(|error| StasisError::PortFailure(format!("image view failed: {error}")))?;
+                    .map_err(|error| {
+                        Store(format!(
+                            "{error}. For a worker image, request a shared owner_artifact_id and open that ID."
+                        ))
+                    })?;
+                read_image_file(&root, &input.path).map_err(Store)?
+            };
+            let (bytes, width, height) = render_image(bytes).map_err(Store)?;
+            let local = snapshot_image(&output_session, &bytes, width, height).map_err(Store)?;
+            let shared = recipient
+                .map(|parent| snapshot_image(&parent, &bytes, width, height))
+                .transpose()
+                .map_err(Store)?;
+            Ok((local, shared.map(|record| record.artifact_id)))
+        })
+        .await
+        .map_err(|error| StasisError::PortFailure(format!("image view failed: {error}")))?;
         Ok(ImageViewOutput {
             ok: true,
             session_id,
             vision_available,
             image: receipt,
+            owner_artifact_id,
         })
     }
 }
@@ -213,6 +257,22 @@ fn render_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), String> {
     }
 }
 
+fn session_image(session: &str, id: &str) -> Result<Vec<u8>, String> {
+    let stored = crate::artifact_store::fetch_binary_artifact(session, id)
+        .ok_or("Image artifact unavailable in this session. For a worker image, ask the assigned Coder to share_with_owner and reopen the returned owner_artifact_id.")?;
+    if stored.record.session_id != session
+        || stored.record.tool_name != COGNITION_IMAGE_VIEW
+        || stored.record.direction != "output"
+        || stored.mime != "image/png"
+        || stored.bytes.len() != stored.record.byte_size
+        || stored.record.byte_size as u64 > crate::media_vision::MAX_MODEL_IMAGE_BYTES
+        || format!("{:x}", Sha256::digest(&stored.bytes)) != stored.record.hash64
+    {
+        return Err("Invalid workshop image snapshot".into());
+    }
+    Ok(stored.bytes)
+}
+
 fn snapshot_image(
     session_id: &str,
     bytes: &[u8],
@@ -277,6 +337,15 @@ pub(crate) fn hydrate(
 ) -> RuntimePortFuture<Result<Option<HydratedToolObservation>, String>> {
     let context = crate::agent_runtime::execution_context::active_turn_execution_context();
     Box::pin(async move {
+        // A failed read carries a tool error, not a receipt to hydrate.
+        if request
+            .tool_output
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        {
+            return Ok(None);
+        }
         let context = context.ok_or("image view hydration requires an active turn")?;
         let session_id = context.session_id().to_string();
         if request

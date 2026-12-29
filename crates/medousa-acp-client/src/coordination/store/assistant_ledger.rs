@@ -197,7 +197,7 @@ impl CoordinationStore {
         }
     }
 
-    /// Only the launching adapter with proof of pre-provider failure (or an
+    /// Only the launching adapter with proof no assignment prompt was sent (or an
     /// offline operator with equivalent evidence) may close a claim this way.
     /// Absence of a binding alone never establishes that the launch failed.
     pub fn record_rejected_launch(&self, request: &ExternalPeerAssignmentRequest) -> Result<()> {
@@ -253,7 +253,7 @@ impl CoordinationStore {
                 actor_id: "adapter:handoff".into(),
                 correlation_id: request.idempotency_key.clone(),
                 causation_id: None,
-                detail: Some("Launch rejected before provider startup. No worker ran.".into()),
+                detail: Some("Launch rejected before the assignment prompt. No worker ran.".into()),
                 next_action: None,
                 references: AssistantAssignmentReferencePatch::default(),
                 observed_at: chrono::Utc::now(),

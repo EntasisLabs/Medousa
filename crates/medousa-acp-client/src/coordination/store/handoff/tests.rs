@@ -85,6 +85,8 @@ fn fixture_with_route(
         execution_grant_id: "grant".into(),
         forge_work_id: "work-1".into(),
         existing_agent_session_id: None,
+        model: None,
+        reasoning_effort: None,
     };
     let mut proposal = PeerAssignmentProposal {
         proposal_id: String::new(),
@@ -877,4 +879,54 @@ fn inbox_metadata_stays_compact_even_when_a_worker_returns_a_large_result() {
             .unwrap(),
         Some(summary)
     );
+}
+
+#[test]
+fn inference_is_immutable_survives_restart_and_requires_the_original_assignment() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, record, _) = fixture(root.path(), PeerHandoffPolicy::default());
+    let r = &record.request;
+    let json = serde_json::to_value(r).unwrap();
+    assert!(json.get("model").is_none() && json.get("reasoning_effort").is_none());
+    let settings = PeerInference {
+        provider: Some("openai-codex".into()),
+        model: Some("worker".into()),
+        reasoning_effort: Some("medium".into()),
+    };
+    store.record_peer_inference(r, &settings).unwrap();
+    store.record_peer_inference(r, &settings).unwrap();
+    let mut changed = r.clone();
+    changed.model = Some("another".into());
+    assert!(store.record_peer_inference(&changed, &settings).is_err());
+    assert!(store.claim_assignment(&changed).is_err());
+    let mut other = settings.clone();
+    other.reasoning_effort = Some("low".into());
+    assert!(store.record_peer_inference(r, &other).is_err());
+    drop(store);
+    let reopened = CoordinationStore::open(root.path()).unwrap();
+    assert_eq!(
+        reopened
+            .peer_inference(&r.channel, &r.assignment_id)
+            .unwrap(),
+        Some(settings)
+    );
+}
+
+#[test]
+fn adoption_cannot_change_an_existing_external_model_or_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, record, _) = fixture(root.path(), PeerHandoffPolicy::default());
+    let mut request = record.request;
+    request.target.runtime = ExternalPeerRuntime::Codex;
+    request.existing_agent_session_id = Some("active".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_ok());
+    request.model = Some("other".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
+    request.model = None;
+    request.reasoning_effort = Some("high".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
+    request.existing_agent_session_id = None;
+    assert!(crate::coordination::validate_assignment_request(&request).is_ok());
+    request.model = Some("bad\nvalue".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
 }

@@ -853,6 +853,7 @@ See [ADR-008](../architecture/decisions/adr-008-hot-swappable-agent-runtime.md) 
 | POST | `/v1/workspace/cards/{card_id}/archive` | Archive |
 | POST | `/v1/workspace/cards/{card_id}/retry` | Retry |
 | POST | `/v1/workspace/cards/{card_id}/link-vault` | Link vault note |
+| GET | `/v1/workspace/message-board` | Profile-scoped channel list and read-only group messages |
 | GET | `/v1/workspace/feed` | Activity feed |
 | GET | `/v1/workspace/snapshot` | Board snapshot |
 | POST | `/v1/workspace/rebuild` | Rebuild projector |

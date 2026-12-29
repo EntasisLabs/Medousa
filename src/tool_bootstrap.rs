@@ -342,7 +342,7 @@ pub fn worker_tool_domain_catalog() -> &'static [ToolDomainCatalogEntry] {
             #[cfg(feature = "full-daemon")]
             ToolDomainCatalogEntry {
                 domain: "messages",
-                summary: "Exchange attributed messages with existing native agent chats and Bots",
+                summary: "Manage named messaging groups of active workers and Coders, or exchange messages with native chats and Bots",
                 tools: &["cognition_agent_message"],
             },
             ToolDomainCatalogEntry {

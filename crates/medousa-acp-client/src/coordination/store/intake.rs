@@ -8,6 +8,17 @@ use medousa_store::StorePath;
 use medousa_types::coordination::*;
 use std::fs::File;
 
+/// An immutable grant that cannot authorize future intake. Storage errors
+/// and temporary visibility failures must never be treated as final.
+#[derive(Debug)]
+pub struct InvalidContinuationGrant(&'static str);
+impl std::fmt::Display for InvalidContinuationGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for InvalidContinuationGrant {}
+
 pub const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 const MAX_INTAKE_ATTEMPTS: u32 = 8;
 
@@ -311,14 +322,22 @@ impl CoordinationStore {
             &request.assignment_id,
         )?)?;
         if grant.request != request || grant.expires_at <= now {
-            bail!("owner continuation approval is stale or does not match assignment");
+            return Err(InvalidContinuationGrant(
+                "owner continuation approval is stale or does not match assignment",
+            )
+            .into());
         }
         match self.root.metadata(&object_path(
             &request.channel,
             "revocation",
             &request.execution_grant_id,
         )?) {
-            Ok(_) => bail!("owner continuation execution authority was revoked"),
+            Ok(_) => {
+                return Err(InvalidContinuationGrant(
+                    "owner continuation execution authority was revoked",
+                )
+                .into());
+            }
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(error.into()),
         }

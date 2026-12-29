@@ -19,6 +19,15 @@ use crate::{
     user_profiles::UserProfileRegistry,
 };
 
+#[derive(Debug)]
+struct MissingSource;
+impl std::fmt::Display for MissingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("completion source chat is no longer visible to its owner")
+    }
+}
+impl std::error::Error for MissingSource {}
+
 const PAGE_SIZE: usize = 4;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -37,6 +46,7 @@ pub(crate) struct CompletionPuller {
     authority: AuthorityId,
     profiles: Arc<std::sync::RwLock<UserProfileRegistry>>,
     retry_after: HashMap<String, (Instant, u32)>,
+    missing: HashMap<String, u8>,
 }
 
 impl CompletionPuller {
@@ -54,6 +64,7 @@ impl CompletionPuller {
             authority,
             profiles,
             retry_after: HashMap::new(),
+            missing: HashMap::new(),
         }
     }
 
@@ -90,7 +101,7 @@ impl CompletionPuller {
             )
             .await?;
         if !visible {
-            bail!("completion source chat is no longer visible to its owner");
+            return Err(MissingSource.into());
         }
         let response =
             tokio::time::timeout(QUERY_TIMEOUT, self.pairing.query_peer_completion(&origin))
@@ -152,6 +163,9 @@ impl CompletionPuller {
         // Four bounded queries run independently: one offline workshop cannot
         // hold the other nodes behind its network deadline.
         for (key, outcome) in futures_util::future::join_all(queries).await {
+            if !matches!(&outcome, Err(e) if e.is::<MissingSource>()) {
+                self.missing.remove(&key);
+            }
             match outcome {
                 Ok(Some(appended)) => {
                     self.retry_after.remove(&key);
@@ -160,6 +174,21 @@ impl CompletionPuller {
                 Ok(None) => {
                     self.defer(key, false);
                     report.pending += 1;
+                }
+                Err(error) if error.is::<MissingSource>() => {
+                    report.unavailable += 1;
+                    let misses = self.missing.entry(key.clone()).or_default();
+                    *misses = misses.saturating_add(1);
+                    if *misses >= 3 {
+                        crate::peer_coordination_mesh::park_missing_origin(key.clone()).await?;
+                        self.missing.remove(&key);
+                        self.retry_after.remove(&key);
+                        tracing::info!(
+                            "parked remote completion after repeated unavailable source checks"
+                        );
+                    } else {
+                        self.defer(key, true);
+                    }
                 }
                 Err(error) => {
                     self.defer(key, true);
