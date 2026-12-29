@@ -336,7 +336,10 @@ impl GitEngine {
     }
 
     fn refresh_index(&self, cwd: &Path, index: &Path) -> Result<()> {
-        let args = ["update-index", "--refresh"];
+        self.refresh_index_with_args(cwd, index, &["update-index", "--refresh"])
+    }
+
+    fn refresh_index_with_args(&self, cwd: &Path, index: &Path, args: &[&str]) -> Result<()> {
         let mut command = self.command();
         command
             .args(args)
@@ -346,10 +349,10 @@ impl GitEngine {
             .env("GIT_INDEX_FILE", index)
             .env("GIT_TERMINAL_PROMPT", "0");
         let (_stdout, stderr, truncated, status) = run_command_bounded(command, MAX_CAPTURE_BYTES)
-            .map_err(|err| ForgeError::Git(format_git_spawn_error(&args, &err.to_string())))?;
+            .map_err(|err| ForgeError::Git(format_git_spawn_error(args, &err.to_string())))?;
         if truncated {
             return Err(ForgeError::Git(format_git_command_error(
-                &args,
+                args,
                 "output exceeded capture budget",
             )));
         }
@@ -359,7 +362,7 @@ impl GitEngine {
             // meant to report.
             Some(0) | Some(1) => Ok(()),
             _ => Err(ForgeError::Git(format_git_command_error(
-                &args,
+                args,
                 String::from_utf8_lossy(&stderr).trim(),
             ))),
         }
@@ -1584,6 +1587,82 @@ impl GitEngine {
         result
     }
 
+    /// Advisory prompt data only. Drain Git output, retaining a bounded prefix
+    /// of complete NUL-delimited names. Never use this for policy or evidence.
+    pub(crate) fn changed_paths_preview(
+        &self,
+        cwd: &Path,
+        attached: Option<(&GitOid, &Path)>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool)> {
+        let mut paths = Vec::new();
+        let mut partial = false;
+        let mut collect = |args: &[&str]| -> Result<()> {
+            let mut command = self.command();
+            command
+                .args(args)
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_TERMINAL_PROMPT", "0");
+            if let Some((_, index)) = attached {
+                command.env("GIT_INDEX_FILE", index);
+            }
+            let (out, err, truncated, status) = run_command_bounded(command, 256 * 1024)?;
+            if !status.success() {
+                return Err(ForgeError::Git(format_git_command_error(
+                    args,
+                    String::from_utf8_lossy(&err).trim().to_string(),
+                )));
+            }
+            partial |= truncated;
+            for record in out.split_inclusive(|b| *b == 0) {
+                let Some(raw) = record.strip_suffix(&[0]) else {
+                    partial = true;
+                    break;
+                };
+                if paths.len() >= limit {
+                    partial = true;
+                    break;
+                }
+                let path = crate::policy::normalize_git_path(&String::from_utf8_lossy(raw));
+                if !path.is_empty() && !crate::policy::is_git_internal(&path) {
+                    paths.push(path);
+                }
+            }
+            Ok(())
+        };
+        let result = (|| {
+            if let Some((baseline, index)) = attached {
+                if let Some(parent) = index.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                clear_temporary_index(index)?;
+                self.run_with_index(cwd, index, &["read-tree", baseline.as_str()])?;
+                // Avoid printing one "needs update" per tracked change.
+                self.refresh_index_with_args(cwd, index, &["update-index", "-q", "--refresh"])?;
+                collect(&[
+                    "diff-index",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    baseline.as_str(),
+                    "--",
+                ])?;
+            } else {
+                collect(&["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"])?;
+            }
+            collect(&["ls-files", "--others", "--exclude-standard", "-z"])
+        })();
+        if let Some((_, index)) = attached {
+            let _ = clear_temporary_index(index);
+        }
+        result?;
+        paths.sort();
+        Ok((paths, partial))
+    }
+
     /// Compare the working tree to an arbitrary tree through a temporary
     /// index. Unlike `git status`, this does not compare that temporary index
     /// to the checkout's real `HEAD`, and unlike `git add`, it does not write
@@ -2425,6 +2504,47 @@ mod tests {
             .unwrap();
         let head = git.head_oid(tmp.path()).unwrap();
         (tmp, git, head)
+    }
+
+    #[test]
+    fn changed_paths_preview_keeps_complete_paths_and_does_not_touch_the_index() {
+        let (tmp, git, head) = init_repo();
+        let scratch = TempDir::new().unwrap();
+        let index = scratch.path().join("preview.index");
+        let root = tmp.path();
+        let before = fs::read(root.join(".git/index")).unwrap();
+        fs::write(root.join("hello.txt"), "updated").unwrap();
+        for n in 0..6 {
+            fs::write(root.join(format!("new-{n}")), "a").unwrap();
+        }
+        let (paths, partial) = git
+            .changed_paths_preview(root, Some((&head, &index)), 3)
+            .unwrap();
+        assert!(partial);
+        assert_eq!(paths, ["hello.txt", "new-0", "new-1"]);
+        assert!(!index.exists());
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+        assert_eq!(
+            git.status_against_tree(root, &head, &index).unwrap().len(),
+            7
+        );
+        let (paths, partial) = git.changed_paths_preview(root, None, 10).unwrap();
+        assert_eq!(paths.len(), 7);
+        assert!(!partial);
+        assert!(git.changed_paths_preview(scratch.path(), None, 3).is_err());
+    }
+
+    #[test]
+    fn changed_paths_preview_discards_incomplete_records_at_the_byte_limit() {
+        let (tmp, git, _) = init_repo();
+        let prefix = "x".repeat(220);
+        for n in 0..1200 {
+            fs::write(tmp.path().join(format!("{prefix}-{n:04}")), b"").unwrap();
+        }
+        let (paths, partial) = git.changed_paths_preview(tmp.path(), None, 1500).unwrap();
+        assert!(partial);
+        assert!(!paths.is_empty() && paths.len() < 1200);
+        assert!(paths.iter().all(|name| tmp.path().join(name).is_file()));
     }
 
     #[test]

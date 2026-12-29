@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use genai::chat::{ContentPart, Tool, ToolCall};
 use serde_json::{Value, json};
 use stasis::application::orchestration::{
-    prompt_pipeline::{PromptExecutionContext, PromptExecutionPipeline},
+    prompt_pipeline::PromptExecutionContext,
     tool_loop_pipeline::{ToolCallMode, ToolLoopExecutionRequest},
     tool_registry::{InMemoryToolRegistry, ToolRegistry},
 };
@@ -202,7 +202,7 @@ async fn assert_native_image_flow(parallel: bool, lookup_schema: bool, live: boo
     let mut registry = InMemoryToolRegistry::default();
     crate::image_view_tools::register_image_view_tool(&mut registry).unwrap();
     let pipeline = medousa_runtime::MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client),
+        client,
         Arc::new(ImageRootRegistry {
             inner: registry,
             root: root.clone(),

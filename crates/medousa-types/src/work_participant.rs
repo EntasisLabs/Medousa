@@ -12,6 +12,12 @@ pub struct PeerProposalIntent {
     /// Omit to use the workshop's saved preference and available fallbacks.
     #[serde(default)]
     pub runtime: Option<ExternalPeerRuntime>,
+    /// Exact model ID from peer discovery. Omit to inherit the native route or external default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional level advertised for this model. Omit for the model default when switching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// An explicit owned project; omission preserves legacy chat binding.
     #[serde(default)]
     pub forge_work_id: Option<String>,

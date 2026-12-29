@@ -41,6 +41,16 @@ older sidecars. Rebuild/update both the daemon and Shell session host together.
 
 ### Turn-owned Coder PTYs (sidecar revision 8)
 
+Use `cognition_shell_session_interrupt` only with a terminal `session_id`.
+A background command returns a `proc_` handle instead. Check it with
+`cognition_process_status` and let the completion wake resume the conversation.
+Sending a PID or a process handle to a terminal tool is rejected locally.
+
+For an interrupt on a missing terminal, the daemon's 404 error includes
+`details.session_id`, `details.signal: "interrupt"` and `details.signal_sent: false`.
+This confirms only that this request sent no signal. A missing terminal
+does not prove process exit. A lost response leaves the outcome unknown.
+
 Interactive Coder and native worker turns reuse their shell during the turn.
 Ctrl-C remains an interrupt, not destruction. At normal finish, cancellation,
 or error the turn releases its **OS-backed owner lease** and requests

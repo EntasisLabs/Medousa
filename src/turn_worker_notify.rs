@@ -14,8 +14,8 @@ use crate::channel_delivery::{
     self, ChannelDeliveryTarget, JobDeliveryRecord, JobDeliveryState, is_external_push_channel,
     is_home_channel,
 };
-use crate::daemon::ingest::publish_interactive_turn_event;
 use crate::daemon::turn_stream_registry::{TurnStreamEntry, TurnStreamRegistry};
+use medousa_types::TurnStreamEventV3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnWorkerSpawnNotifyPayload {
@@ -102,31 +102,34 @@ async fn parent_turn_stream_entry(parent_turn_id: &str) -> Option<TurnStreamEntr
     registry.read().await.get(parent_turn_id).cloned()
 }
 
-/// Push terminal worker synthesis to the parent interactive turn SSE (Home chat bubble).
+// The foreground pipeline owns the sequence, journal and live projections.
+// A late worker still has its durable transcript and inbox receipt.
+async fn publish_worker_event(entry: &TurnStreamEntry, event: TurnStreamEventV3) {
+    if let Some(pipeline) = entry.channel.parent_pipeline()
+        && let Err(error) = pipeline.emit_v3(event).await
+    {
+        tracing::debug!(%error, "worker event could not reach parent stream");
+    }
+}
+
 pub async fn publish_worker_synthesis_to_parent_turn(
     record: &TurnWorkRecord,
     synthesis_text: &str,
     tool_names: &[String],
 ) {
-    let Some(parent_turn_id) = record
-        .parent_turn_correlation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(parent_turn_id) = record.parent_turn_correlation_id.as_deref() else {
         return;
     };
-    let Some(entry) = parent_turn_stream_entry(parent_turn_id).await else {
-        return;
-    };
-    let event = crate::interactive_turn_runtime::worker_synthesis_stream_event_with_tools(
-        parent_turn_id,
-        synthesis_text,
-        tool_names.to_vec(),
-        Some(record.work_id.as_str()),
-    );
-    if let Ok(payload) = event {
-        publish_interactive_turn_event(&entry, Ok(payload));
+    if let Some(entry) = parent_turn_stream_entry(parent_turn_id.trim()).await {
+        publish_worker_event(
+            &entry,
+            TurnStreamEventV3::WorkerSynthesis {
+                text: synthesis_text.to_owned(),
+                tool_names: tool_names.to_vec(),
+                work_id: Some(record.work_id.clone()),
+            },
+        )
+        .await;
     }
 }
 
@@ -157,11 +160,7 @@ pub async fn publish_worker_ui_side_effects_to_parent_turn(
             crate::agent_runtime::tool_stream::scene_ops_from_tool_output(tool_output)
         {
             scene.turn_id = Some(parent_turn_id.to_string());
-            if let Ok(event) =
-                crate::interactive_turn_runtime::scene_ops_stream_event(parent_turn_id, scene)
-            {
-                publish_interactive_turn_event(&entry, Ok(event));
-            }
+            publish_worker_event(&entry, TurnStreamEventV3::UiScene { scene }).await;
         }
         return;
     }
@@ -181,22 +180,24 @@ pub async fn publish_worker_ui_side_effects_to_parent_turn(
                 .and_then(|value| value.as_str())
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
-            if let Ok(event) = crate::interactive_turn_runtime::artifact_updated_stream_event(
-                parent_turn_id,
-                previous,
-                ui_artifact,
-                root,
-            ) {
-                publish_interactive_turn_event(&entry, Ok(event));
-            }
+            publish_worker_event(
+                &entry,
+                TurnStreamEventV3::ArtifactUpdated {
+                    previous_artifact_id: previous.into(),
+                    artifact: ui_artifact,
+                    root_artifact_id: root.map(str::to_owned),
+                },
+            )
+            .await;
             return;
         }
-        if let Ok(event) = crate::interactive_turn_runtime::artifact_presented_stream_event(
-            parent_turn_id,
-            ui_artifact,
-        ) {
-            publish_interactive_turn_event(&entry, Ok(event));
-        }
+        publish_worker_event(
+            &entry,
+            TurnStreamEventV3::ArtifactPresented {
+                artifact: ui_artifact,
+            },
+        )
+        .await;
     }
 }
 
@@ -299,6 +300,90 @@ pub async fn deliver_worker_result_to_ingest_channel(
 mod tests {
     use super::*;
     use crate::turn_continuation::StoredDeliveryTarget;
+
+    #[tokio::test]
+    async fn worker_burst_and_parent_share_one_journal_until_parent_settles() {
+        use crate::turn_pipeline_output::{TurnJournalOutput, daemon_turn_pipeline_budget};
+        use medousa_engine::{Principal, TurnEnvelope, TurnEventLog, TurnPipelineHandle};
+        use medousa_types::turn_stream::TurnCompletionOutcomeV3;
+
+        let root = tempfile::tempdir().unwrap();
+        let entry = TurnStreamEntry {
+            channel: crate::turn_event_channel::TurnEventChannel::new(32),
+            log: Arc::new(
+                TurnEventLog::open_in(
+                    root.path(),
+                    TurnEnvelope::new("parent", Principal::operator()),
+                )
+                .unwrap(),
+            ),
+        };
+        let mut live = entry.channel.try_subscribe().unwrap();
+        let pipeline = Arc::new(TurnPipelineHandle::spawn(
+            "parent",
+            0,
+            daemon_turn_pipeline_budget(),
+            Arc::new(TurnJournalOutput::new(
+                entry.channel.clone(),
+                entry.log.clone(),
+            )),
+        ));
+        assert!(entry.channel.bind_pipeline(&pipeline));
+        assert!(!entry.channel.bind_pipeline(&pipeline));
+        let status = || TurnStreamEventV3::Status {
+            phase: "streaming".into(),
+            operator_message: None,
+            debug_message: None,
+        };
+        pipeline.emit_v3(status()).await.unwrap();
+        let mut children = tokio::task::JoinSet::new();
+        for i in 0..24 {
+            let target = entry.clone();
+            children.spawn(async move {
+                publish_worker_event(
+                    &target,
+                    TurnStreamEventV3::WorkerSynthesis {
+                        text: "ready".into(),
+                        work_id: Some(format!("work-{i}")),
+                        tool_names: vec![],
+                    },
+                )
+                .await;
+            });
+        }
+        children.join_all().await;
+        assert_eq!(pipeline.emit_v3(status()).await.unwrap(), 26);
+        pipeline
+            .emit_v3(TurnStreamEventV3::TurnCompleted {
+                outcome: TurnCompletionOutcomeV3::Completed,
+                aggregate_text: "done".into(),
+                tool_names: vec![],
+                operator_message: None,
+                debug_message: None,
+            })
+            .await
+            .unwrap();
+        drop(pipeline);
+        assert!(entry.channel.parent_pipeline().is_none());
+        publish_worker_event(&entry, status()).await;
+        let replay = entry.log.snapshot_since(0);
+        assert_eq!(replay.len(), 27);
+        for (i, stored) in replay.iter().enumerate() {
+            let event = live.recv().await.unwrap();
+            assert_eq!(event.seq(), i as u64 + 1);
+            assert_eq!(stored.seq(), event.seq());
+            assert_eq!(stored.event.is_terminal(), i == 26);
+            assert_eq!(event.v2.unwrap().event.is_terminal(), i == 26);
+            let v3 = event.v3.unwrap();
+            assert_eq!(v3.event.is_terminal(), i == 26);
+            if (1..=24).contains(&i) {
+                assert!(matches!(
+                    stored.stream_event_v3.as_ref(),
+                    Some(TurnStreamEventV3::WorkerSynthesis { .. })
+                ));
+            }
+        }
+    }
 
     #[test]
     fn compose_spawn_text_uses_user_ack_only() {

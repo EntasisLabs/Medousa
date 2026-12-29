@@ -8,6 +8,34 @@ Deep dive: [turn-runtime-and-lanes.md](../../architecture/turn-runtime-and-lanes
 
 ---
 
+## Correcting rejected tool calls
+
+When the registry schema or typed input validation rejects a call before the operation starts, the
+agent receives a correctable error in the same turn. It can fix that call
+without repeating successful calls in the batch. A stale work graph revision
+requires reading the current state before submitting a corrected command.
+
+If a tool registered as `ToolEffect::Observe` fails during a lookup, the agent
+receives the error and can correct the query or check prerequisites. For
+example, a project review can report that no sealed evidence exists yet.
+The runtime never retries the call automatically.
+
+Use `ToolError::input` or `reject_tool_input` only for validation that happens
+before any effect. A direct wrapper with no prior effects can use
+`delegate_tool_input` to forward a child's explicit validation failure.
+A matching error string from a backend cannot establish that proof.
+
+In a native turn, after a failed batch the runtime withholds identical
+previously dispatched actions even if the provider changes their call IDs.
+Correct the rejected calls and use the receipts for successful siblings.
+A serial call skipped after an uncertain outcome has `dispatched: false`.
+
+When the runtime cannot confirm an action's outcome, it blocks further
+actions and allows up to three model rounds to inspect history, schema,
+runtime, workshop or store queries within the existing permissions. It then
+asks the owner to verify the result. Prepared routes retain their stricter
+checkpoint boundaries. No automatic fallback may restart an uncertain batch.
+
 ## Lanes
 
 | Lane | Typical tools | When |
@@ -114,12 +142,14 @@ Source: `src/tool_bootstrap.rs`
 | Handback | `cognition_turn action=turn.checkpoint` — ends this agent turn and waits for principal input; use only when input is needed or work must pause |
 | Finish | `cognition_turn action=turn.finish` — ends tool loop after the full requested outcome is complete or a concrete blocker is reported |
 
-`turn.finish` ends the turn on its first successful standalone call, including
-when `message` and assistant prose are absent. Earlier prose stays in the
-chronological transcript; the runtime does not request another model response
-to repeat it, including external-channel continuation synthesis. Same-response
-prose takes precedence over the optional `message` fallback. `intent` and
-`reason` are control metadata, not reply text.
+The first successful standalone `turn.finish` ends the turn. Medousa uses the
+first nonblank answer from the same response in this order — assistant prose,
+`message`, then `reason`. Treat `reason` as user-visible. Keep private notes out
+of it. The `intent` field remains internal.
+
+To finish silently after delivering an answer, omit both `message` and `reason`
+and send no new prose. Earlier prose stays in the transcript. Medousa does
+not request another model response to repeat it, even on external channels.
 
 `turn.finish` may also carry a short reaction without assistant prose:
 
@@ -168,12 +198,26 @@ only use saved targets enabled for their frozen turn owner. No Forge undertaking
 is required and no operator credential is borrowed by the model-facing tools.
 
 `ssh.run` returns an execution ID immediately. Poll `ssh.execution` for
-`starting`, `running`, `succeeded`, `failed`, `not_started`, or `unknown`.
+`starting`, `running`, `succeeded`, `failed`, or `not_started`. When a saved
+command or transfer has an uncertain outcome, the read-only tool returns
+`status: observed` with `remote_outcome_unknown: true`. The original `unknown`
+status, exit code and error (when present) are under `remote`. IDs and captured
+output remain at the top level. The agent can inspect diagnostics and check
+remote state without replaying the earlier operation. The stored receipt and
+mutation results keep their original status. The read view also decodes
+consistently NUL-padded ASCII output from Windows commands such as `wsl.exe`.
+
 Reuse the exact `request_key` and parameters for retries: a durable receipt
 prevents replay even after a daemon restart. A conflicting retry is rejected.
 Output is retained up to 64 KiB for each of stdout and stderr; excess is drained.
 SSH exit 255, signal loss, timeout, and unfinished work after restart are
 uncertain remote outcomes, never an automatic invitation to repeat side effects.
+
+The runtime can correct a typed SSH rejection in the same turn when validation
+precedes reservation, cancellation, or sending terminal input. A rejected call
+does not authorize repeating earlier operations in the batch. Receipt storage
+failures, transport failures and uncertain writes never become input rejections
+through error text matching.
 
 `ssh.open_terminal` returns an owned execution and PTY session. Observe or send
 raw input with `ssh.terminal_input`, using `after_sequence` to avoid repeated
@@ -239,11 +283,14 @@ access. Non-off edits and removal require the target's active transfers to settl
 other targets do not block these operations. A transport or persistence error
 requires refreshing the listing before deciding whether to retry.
 
-**Restricted containment and threat model:** new whitelist rules support Linux
-and macOS on either end. Ordinary private home-directory trees are supported:
-every directory from `/` to the final parent must be owned by root or the executing
+**Restricted containment on POSIX systems** applies to Linux and macOS.
+Ordinary private home-directory trees are supported.
+Every directory from `/` to the final parent must be owned by root or the executing
 account and must not be group/world writable. Use absolute, symlink-free paths
-(e.g. `/private/var/...` rather than `/var/...` on macOS). The local store and
+on both endpoints. After matching the supplied path against its grant, a macOS
+workshop maps only the local system prefixes `/tmp` and `/var/folders` to
+`/private/tmp` and `/private/var/folders`. Restricted transfers still reject
+shared writable ancestors. The local store and
 remote helper walk one component at a time with no-follow directory descriptors;
 actual source opens, staging and no-clobber publication use the held parent, not
 an ambient pathname. Dot traversal, directory/leaf symlinks, nonregular sources,
@@ -271,16 +318,30 @@ and hashes remotely, sends bounded size/digest metadata, and the daemon independ
 checks the received bytes before publishing. Poll
 `cognition_runtime_query` with `action: "ssh.transfer_status"` and `transfer_id`.
 `ssh.transfer_cancel` takes the same ID. Reuse the same request key and arguments
-only to retrieve the existing receipt; conflicting requests fail. `unknown`
+only to retrieve the existing receipt; conflicting requests fail. `remote.status: unknown`
 means publication may have happened; inspect before issuing a new request.
 Cancellation is best-effort. Successful receipts include a Stasis-compatible
 content descriptor; bytes transferred are progress, not proof of publication.
 
-This initial SSH transport uses the existing pinned-host-key and credential
-configuration with a fixed Python 3 helper sent over SSH (no model-authored
-command or path interpolation). It requires POSIX regular files, canonical ASCII
-absolute paths without symlinks, existing directories and a filesystem supporting
-atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
+The SSH transport uses the saved host key and credentials. POSIX server paths
+select a fixed Python 3 helper. A remote drive path such as
+`C:/Users/Alex/archive.zip` selects a fixed Windows PowerShell helper. Its
+launcher verifies the embedded C# helper length and SHA-256 before loading it.
+Request paths travel in a separate data frame. The server needs an existing
+directory on a fixed drive, permission to use `Add-Type`, and support for
+handle-based no-replace rename. The launcher reads the entire frame from one
+redirected pipe handle. A 60-second inactivity watchdog covers the helper
+bootstrap, payload and final EOF check. On expiry it exits without a receipt.
+Windows uploads mark the private staging file for deletion on handle close
+until verification succeeds and the helper is ready to rename it.
+Downloads hold a single-link source against replacement and writing during
+hashing and streaming. Both directions reject reparse points and path aliases.
+Windows path rules retain case and drive boundaries and accept either slash.
+A POSIX root rule grants no Windows drives. Restricted Windows transfers check
+ancestor ownership and ACLs. Use private destination trees with trusted parents.
+
+All transfers require canonical ASCII absolute paths, regular files, existing
+directories and atomic no-clobber publication. Each transfer is capped at 512 MiB, streams in
 64 KiB chunks, and has a 30-minute network timeout. Source snapshots ensure the content checked by the source is the content
 verified at the destination. Destination publication is atomic and private;
 there is no overwrite or resume mode. Temporary files are cleaned on normal
@@ -369,6 +430,12 @@ with a terminal tool, invoke the native tool with its path:
 {"path":"screenshots/result.png"}
 ```
 
+An active local Coder can pass `share_with_owner: true` to save a bounded PNG
+in the owning chat as well. Send the returned `owner_artifact_id` to the
+owner, who can use that exact `art:` ID as `path` without a `root`. The daemon
+checks the assignment and permissions and chooses the recipient. Only snapshots
+from this tool in the current session can be reopened by ID.
+
 In Coder, paths default to the admitted checkout. In an Assistant turn, supply
 `root` for an existing authorized coding root (the default is the scripts
 library). The same root checks as `code.read` apply: this does not grant arbitrary
@@ -421,6 +488,20 @@ images. Text-only models receive the receipt, not the pixels. Bound OCI/remote
 work-environment files are currently refused explicitly rather than silently
 opening a same-named host file; this tool currently accepts daemon-local files.
 It is not added to mobile-foreground or remote-delegation authority ceilings.
+
+### Local worker progress
+
+A running local worker can send progress with `cognition_agent_message`
+using `action=send` and its shared session ID as the target. The daemon
+addresses only the active turn that spawned the worker. This creates no
+persistent channel. A sibling or a later turn cannot consume that message.
+If the parent has ended, the worker can continue and return the result with
+`turn.finish`. A rejected self-send queues nothing.
+
+While the parent is streaming, worker results and UI events share its journal
+sequence. A correlated V3 worker result updates the child thread and leaves
+the parent stream open. Legacy clients receive a nonterminal status update.
+The original worker reports remain in history.
 
 ### Workshop execution placement
 

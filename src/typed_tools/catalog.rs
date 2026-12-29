@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use genai::chat::Tool;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+use stasis::application::orchestration::tool_context::ToolContext;
 use stasis::application::orchestration::tool_registry::{InMemoryToolRegistry, StasisTool};
 use stasis::domain::errors::{Result as StasisResult, StasisError};
 
@@ -437,6 +438,45 @@ impl ToolRegistration for InMemoryToolRegistry {
     }
 }
 
+/// Carry the catalog's observation guarantee only as far as the leaf call.
+/// A failure elsewhere in the dispatch chain still has an unknown outcome.
+struct Observation(Box<dyn StasisTool>);
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl StasisTool for Observation {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self) -> Option<&str> {
+        self.0.description()
+    }
+
+    fn input_schema(&self) -> Option<Value> {
+        self.0.input_schema()
+    }
+
+    fn output_schema(&self) -> Option<Value> {
+        self.0.output_schema()
+    }
+
+    async fn invoke(&self, input: Value) -> StasisResult<Value> {
+        self.0.invoke(input).await.inspect_err(|error| {
+            medousa_runtime::tool_loop::record_read_failure(self.name(), error)
+        })
+    }
+
+    async fn invoke_with_context(&self, input: Value, context: ToolContext) -> StasisResult<Value> {
+        self.0
+            .invoke_with_context(input, context)
+            .await
+            .inspect_err(|error| {
+                medousa_runtime::tool_loop::record_read_failure(self.name(), error)
+            })
+    }
+}
+
 pub struct ToolRegistrar {
     registry: InMemoryToolRegistry,
     placements: ToolPlacementIndex,
@@ -532,9 +572,34 @@ impl ToolRegistrar {
         if self.catalog.entries.contains_key(&id) {
             return Err(catalog_stasis_error(ToolCatalogError::DuplicateTool(id)));
         }
-        self.registry.register_tool(tool)?;
+        if self.placements.placement(id).effect == ToolEffect::Observe {
+            self.register_leaf(Observation(Box::new(tool)), &contract)?;
+        } else {
+            self.register_leaf(tool, &contract)?;
+        }
         self.insert_catalog_entry(id, contract)
             .map_err(catalog_stasis_error)
+    }
+
+    fn register_leaf<T: StasisTool + 'static>(
+        &self,
+        tool: T,
+        contract: &RegisteredToolContract,
+    ) -> StasisResult<()> {
+        // Stasis validates the advertised schema before our typed adapter runs.
+        // Its errors_as_results option applies only to this pre-dispatch check.
+        let definition = &contract.definition;
+        if let (Some(description), Some(schema)) = (&definition.description, &definition.schema) {
+            self.registry.register_dynamic_tool(
+                tool.name().to_owned(),
+                description.to_string(),
+                schema.clone(),
+                true,
+                tool,
+            )
+        } else {
+            self.registry.register_tool(tool)
+        }
     }
 }
 

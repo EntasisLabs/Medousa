@@ -96,10 +96,28 @@ or conflicting terminal marker fails closed.
 On a full workshop daemon, `cognition_peer_handoff` delegates work already
 covered by the authenticated human request in the originating session. Its input contains
 `request_key`, `forge_work_id`, `instructions`, `after_entry_seq`,
-`through_entry_seq`, optional `runtime`, optional `admission` (`delegate` by
+`through_entry_seq`, optional `runtime`, `model`, and `reasoning_effort`, optional `admission` (`delegate` by
 default, `stage`, or `propose`), and optional `handoff` policy. Discover the owned project
 and committed context first. Omitted runtime uses saved coding preferences.
 The source chat does not need a project binding.
+
+`cognition_peer_discover` lists the current turn's `handoff_admissions`.
+An ordinary agent inbox message can continue coordination but cannot
+delegate or stage work. A direct attempt on that turn is rejected before
+any assignment is created. Reassess the need on a verified work-unit
+callback or an authorized user turn, checking current assignments and
+receipts first. Deferral does not queue or replay the rejected call.
+The original request and project checks still apply.
+
+A new direct external launch requires Forge work in `ready` or `executing`.
+Select a ready checkout if the previous work is already `accepted`. Medousa
+checks before recording a new proposal. A rejection at this point leaves the
+request key available for correction. If the host later confirms a rejection
+after claiming the assignment but before sending the task prompt, it keeps
+the claim, closes the assignment as failed and reports the handoff as
+`not_started`. Inspect that assignment before using a fresh key. No worker
+report is due. Missing execution records or a failed handshake alone are
+insufficient evidence to retry.
 
 The assigning Assistant keeps responsibility until it reviews the result. The host
 records `responsibility: retain` and `completion: sender_review`. Older clients
@@ -181,8 +199,10 @@ runs only when the user or a registered workflow calls for one.
 A handoff requiring review remains `awaiting_sender_review` until the originating
 sender calls `cognition_peer_review` with the exact `channel`, `assignment_id`,
 `receipt_id`, `verdict` (`accept` or `changes_requested`) and bounded `reason`.
-The executor and other chats cannot supply the sender's verdict. Exact semantic
-retries retain the original attribution. After requesting changes, the sender can
+The executor and other chats cannot supply the sender's verdict. Check
+`assignment.get` before reviewing. Repeated acceptance by the same sender
+for the same receipt preserves the first reason, turn and timestamp even when
+the explanation changes. A changed request for revisions still conflicts. After requesting changes, the sender can
 accept once it has verified the revision. Acceptance is final.
 Neither completion nor handoff acceptance marks an encompassing work unit or
 project satisfied. Work-scoped execute/review controllers retain their existing
@@ -198,7 +218,7 @@ cards. `owner.events` reports receipt delivery or an explicit blocker.
 
 Peer discovery reports Medousa Coder and local ACP availability, saved coding
 runtime preferences, and the current chat's project binding and committed range.
-Proposal input contains only `request_key`, optional `runtime`, optional
+Proposal input contains only `request_key`, optional `runtime`, `model`, `reasoning_effort`, optional
 `forge_work_id`, `instructions`,
 `after_entry_seq`, `through_entry_seq`, `continue_owner`, and the optional exact
 `existing_agent_session_id` returned by discovery; unknown fields are rejected.
@@ -209,6 +229,29 @@ this workshop; the source chat need not be bound to it. When omitted, the legacy
 chat binding must explicitly name the current execution runtime. Omitted
 `runtime` follows saved preferences (default Medousa Coder); explicit selection
 wins. Exact retries retain the original runtime even after preferences change.
+
+For local handoffs and proposals, `cognition_peer_discover` returns `model_choices`.
+Use an exact model ID and a supported reasoning level. Native discovery uses
+the parent provider's catalog. External choices come from visible sessions.
+Before the first Codex session, cached ChatGPT models are unverified candidates.
+Discovery opens no external sessions. The runtime checks its own options at
+startup, applies the model before reasoning, and verifies both values before
+sending the prompt. External adoption rejects overrides.
+
+Native handoffs retain the parent's route by default. An explicit model pins
+all stages and a model change resets inherited effort to the provider default
+unless a level was supplied. Pinned assignments bypass saved profile fallbacks.
+The direct response and `assignment.get` include `inference` when available.
+This is a snapshot of launch settings. Null fields mean the adapter didn't
+report a value or the provider chooses the default. An exact retry cannot
+change the original settings. A failed handshake or unconfirmed cleanup
+remains uncertain.
+
+Background `workshop.spawn` accepts `model` and `reasoning_effort`. A bare
+model keeps the parent provider. A qualified `provider:model` explicitly
+selects a provider. The older `model_hint` keeps its provider inference rules.
+Supply only one of `model` and `model_hint`. Remote workshop workers validate
+effort against the resolved model on the destination.
 
 Medousa Coder uses a dedicated native turn and Forge lease through the same
 immutable assignment, approval, claim, and receipt contracts as external peers.
@@ -452,13 +495,50 @@ insensitive); stable Bot/chat IDs disambiguate names. Visibility and Bot
 archival/executor policy are checked at send and delivery. Replies derive the
 destination from the received message and cannot substitute another return
 route. Internal coordination sessions and external-runtime Bots use their own
-admission paths. A sends to an active native Coder using its exact execution
-session ID. A finished assignment requires a new scoped handoff.
+admission paths.
+
+On the same workshop, a native Coder assignment automatically lets the
+originating chat and the Coder message each other. Either may send first,
+including during an automated follow-up. The Coder receives the originating
+session ID at launch. Each send checks the active assignment and its grant.
+Replies cannot cross into a later execution that reuses the same session.
+The assignment creates no permanent chat pair. Siblings need explicit group
+membership to message each other. A finished assignment requires a new scoped handoff.
+
+### Local messaging groups
+
+During a user turn, the originating orchestrator can use
+`cognition_agent_message` to create a named roster after spawning local workers
+or handing off to native Coders. The group ID is scoped to the profile and
+originating session. Supply the complete list of 2–64 distinct active assignments.
+Use a worker's `work_id` or a native Coder's execution session ID. Names are
+optional display labels. External executors and paired workshops are excluded.
+
+```json
+{"action":"group_set","group_id":"integration","members":[{"target":"work-123","name":"assets"},{"target":"ses_peer_456","name":"renderer"}]}
+```
+
+Each member receives a private notice at its next inbox read. Use
+`{"action":"groups"}` to list assigned rosters. A member can send
+`{"action":"send","group_id":"integration","target":"work-123","message":"Which format?"}`.
+Use `reply` with the received `message_id` and a body in `message`. The runtime
+checks both assignments and pins delivery to the recipient execution. No
+broadcast, tool grant or permanent chat pair is created. Existing communication
+with the orchestrator stays separate.
+
+Repeat `group_set` with the same roster to retry without duplicating notices.
+Changing the roster or calling `group_close` with its `group_id` withdraws queued
+messages and invalidates earlier reply routes. A saved roster records assignments,
+not current availability. Finished assignments lose access even if the same chat
+is reused. Close groups when their work is done.
 
 The workshop's `agent_messages.sqlite3` transactionally stores immutable sender,
 recipient, body, exchange root, retry key identity, and mutable delivery state.
-A message key is bound to owner, source chat, and exact source turn. Reusing a
-key with different content is rejected. Pending queue capacity is 64 and bodies
+A message key is bound to owner, source chat, and exact source turn. When
+`request_key` is omitted or blank, the daemon derives it from the destination,
+workshop, original message ID for a reply, and body. Identical calls in one
+turn share a receipt. Supply distinct keys for intentional repeats. Reusing
+a key with different content is rejected. Pending queue capacity is 64 and bodies
 are limited to 8000 UTF-8 bytes. There is no per-turn send quota, exchange count
 limit, or hop allowance. Hop metadata retains causal correlation and checked
 integer arithmetic; it is not permission to continue. Database I/O is admitted

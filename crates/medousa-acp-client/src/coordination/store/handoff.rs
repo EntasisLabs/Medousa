@@ -21,6 +21,46 @@ pub struct NativeCoderRoute {
     pub stage_routing: medousa_types::StageRoutingMatrix,
 }
 
+/// The settings used at dispatch, separate from the immutable requested preferences.
+/// Adapters without introspection leave unknown fields unset.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerInference {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl CoordinationStore {
+    pub fn record_peer_inference(
+        &self,
+        request: &ExternalPeerAssignmentRequest,
+        settings: &PeerInference,
+    ) -> Result<()> {
+        self.require_owner(&request.channel, &request.owner_principal_id)?;
+        if self.assignment(&request.channel, &request.assignment_id)? != *request {
+            bail!("peer inference does not match the claimed assignment");
+        }
+        self.create(
+            &object_path(&request.channel, "inference", &request.assignment_id)?,
+            settings,
+        )?;
+        Ok(())
+    }
+
+    pub fn peer_inference(
+        &self,
+        channel: &CoordinationChannelRef,
+        assignment_id: &str,
+    ) -> Result<Option<PeerInference>> {
+        let path = object_path(channel, "inference", assignment_id)?;
+        match self.root.metadata(&path) {
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(Some(self.read(&path)?)),
+        }
+    }
+}
+
 const PENDING_REVIEWS: &str = "pending-review-projections";
 
 fn projection_path(channel: &CoordinationChannelRef, id: &str) -> Result<StorePath> {
@@ -144,7 +184,12 @@ impl CoordinationStore {
                 .as_ref()
                 .is_some_and(|r| r.outcome == PeerAssignmentOutcome::Completed);
         let review = self.assignment_reviews(channel, id)?.pop();
-        let state = review_state(receipt.as_ref(), review.as_ref(), accepted);
+        let state =
+            if binding.is_none() && receipt.is_none() && self.launch_rejected(&handoff.request)? {
+                PeerHandoffState::NotStarted
+            } else {
+                review_state(receipt.as_ref(), review.as_ref(), accepted)
+            };
         let responsible_session = handoff.request.owner_session.clone();
         Ok(Some(PeerHandoffView {
             handoff,
@@ -332,10 +377,11 @@ impl CoordinationStore {
                 let saved: PeerHandoffReview = self.read(&path)?;
                 if saved.receipt_id == decision.receipt_id
                     && saved.verdict == decision.verdict
-                    && saved.reason == decision.reason
+                    && (saved.verdict == PeerHandoffVerdict::Accept
+                        || saved.reason == decision.reason)
                     && saved.sender_session == decision.sender_session
                 {
-                    Ok(false) // Preserve the first decision's attributed turn on an exact semantic retry.
+                    Ok(false) // Keep the original approval, including its evidence and attribution.
                 } else if saved.verdict == PeerHandoffVerdict::ChangesRequested
                     && decision.verdict == PeerHandoffVerdict::Accept
                 {
@@ -344,7 +390,7 @@ impl CoordinationStore {
                         Ok(created) => Ok(created),
                         Err(conflict) => {
                             let accepted: PeerHandoffReview = self.read(&cleared)?;
-                            if accepted.reason == decision.reason
+                            if accepted.verdict == PeerHandoffVerdict::Accept
                                 && accepted.receipt_id == decision.receipt_id
                                 && accepted.sender_session == *sender
                             {

@@ -42,22 +42,19 @@ async fn hybrid_window_keeps_selected_baseline_with_streaming_and_reports() {
         let all_observed = Arc::new(Mutex::new(Vec::new()));
         let all_captured = all_observed.clone();
         let policy = window(6000);
-        let pipeline = MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(client.clone()),
-            Arc::new(registry),
-        )
-        .with_window_policy(policy.clone())
-        .with_first_request_context(crate::request_context::FirstRequestContextConfig {
-            inference_observer: Some(Arc::new(move |request| {
-                all_captured.lock().unwrap().push(request);
-                Box::pin(async {})
-            })),
-            assembly: None,
-            observer: Some(Arc::new(move |footprint| {
-                captured.lock().unwrap().push(footprint);
-                Box::pin(async {})
-            })),
-        });
+        let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+            .with_window_policy(policy.clone())
+            .with_first_request_context(crate::request_context::FirstRequestContextConfig {
+                inference_observer: Some(Arc::new(move |request| {
+                    all_captured.lock().unwrap().push(request);
+                    Box::pin(async {})
+                })),
+                assembly: None,
+                observer: Some(Arc::new(move |footprint| {
+                    captured.lock().unwrap().push(footprint);
+                    Box::pin(async {})
+                })),
+            });
         let ledger = Arc::new(CapturingPorts::default());
         let mut gate = ToolLoopCompletionGate::new_for_execution(
             1,
@@ -194,11 +191,8 @@ async fn restored_checkpoint_recompiles_for_smaller_target_and_replaces_stale_st
     let client = Arc::new(ScriptedClient::new(vec![tool_response(vec![finish_call(
         "resumed done",
     )])]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(window(6000));
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(window(6000));
     let checkpoints = CapturingCheckpoints::default();
     let mut gate = ToolLoopCompletionGate::new_for_execution(2, RuntimePorts::new(), 4);
     gate.active_turn_resume = Some(resume);
@@ -291,11 +285,8 @@ async fn hybrid_rollover_continues_productive_tools_with_durable_archives_and_st
             .collect();
         steps.push(tool_response(vec![finish_call("completed after rollover")]));
         let client = Arc::new(ScriptedClient::new(steps));
-        let pipeline = MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(client.clone()),
-            Arc::new(registry),
-        )
-        .with_window_policy(window(20000));
+        let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+            .with_window_policy(window(20000));
         let evidence = Arc::new(RolloverEvidence::default());
         let checkpoints = CapturingCheckpoints::default();
         let mut gate = ToolLoopCompletionGate::new_for_execution(
@@ -408,11 +399,8 @@ async fn signed_codex_round_uses_reported_input_through_final_dispatch() {
         register_golden_turn_tool(&registry);
         let guarded =
             crate::windowed_client::WindowedChatClient::new(client.clone(), policy.clone());
-        let pipeline = MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(Arc::new(guarded)),
-            Arc::new(registry),
-        )
-        .with_window_policy(policy.clone());
+        let pipeline = MedousaToolLoopPipeline::new(Arc::new(guarded), Arc::new(registry))
+            .with_window_policy(policy.clone());
         let (tx, _rx) = mpsc::channel(64);
         let result = with_turn_execution_boundary(
             golden_execution_boundary(),
@@ -507,11 +495,8 @@ async fn hard_pressure_reselects_old_chat_and_finishes_without_replaying_tools()
         )]),
         tool_response(vec![finish_call("done")]),
     ]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(window(6500));
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(window(6500));
     let result = with_turn_execution_boundary(
         golden_execution_boundary(),
         pipeline.execute_with_prior_messages(
@@ -563,11 +548,8 @@ async fn context_exhaustion_saves_checkpoint_without_claiming_completion() {
         "data_probe",
         json!({"exact_argument":"x".repeat(10000)}),
     )])]));
-    let pipeline = MedousaToolLoopPipeline::new(
-        PromptExecutionPipeline::new(client.clone()),
-        Arc::new(registry),
-    )
-    .with_window_policy(window(6000));
+    let pipeline = MedousaToolLoopPipeline::new(client.clone(), Arc::new(registry))
+        .with_window_policy(window(6000));
     let checkpoints = CapturingCheckpoints::default();
     let ledger = Arc::new(CapturingPorts::default());
     let mut gate = ToolLoopCompletionGate::new_for_execution(

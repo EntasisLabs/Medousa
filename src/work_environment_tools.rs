@@ -440,13 +440,11 @@ pub(crate) async fn code_write(
         request.find.as_deref(),
         request.replace.as_deref(),
     )
-    .map_err(StasisError::PortFailure)?;
+    .map_err(crate::code_edits::rejected)?;
     let path = normalized_relative_path(&request.path)?;
     let expected = request.expected_sha256.trim();
     if expected.is_empty() {
-        return Err(StasisError::PortFailure(
-            "expected_sha256 is required".to_string(),
-        ));
+        return Err(crate::code_edits::rejected("expected_sha256 is required"));
     }
     let read = exec(
         invocation,
@@ -469,7 +467,7 @@ pub(crate) async fn code_write(
         Some(0) if !read.output_truncated => Some(read.stdout),
         Some(44) => None,
         Some(0) => {
-            return Err(StasisError::PortFailure(format!(
+            return Err(crate::code_edits::rejected(format!(
                 "code.write target exceeds {MAX_CODE_WRITE_BYTES} bytes"
             )));
         }
@@ -480,7 +478,7 @@ pub(crate) async fn code_write(
         .map(|content| format!("sha256:{:x}", Sha256::digest(content.as_bytes())))
         .unwrap_or_else(|| "missing".to_string());
     if actual != expected {
-        return Err(StasisError::PortFailure(format!(
+        return Err(crate::code_edits::rejected(format!(
             "stale file digest for {path}: expected {expected}, found {actual}"
         )));
     }
@@ -489,32 +487,32 @@ pub(crate) async fn code_write(
     let (mode, next) = if let Some(edits) = request.edits {
         let original = existing
             .as_deref()
-            .ok_or_else(|| StasisError::PortFailure("cannot batch edit a missing file".into()))?;
+            .ok_or_else(|| crate::code_edits::rejected("cannot batch edit a missing file"))?;
         (
             "batch",
             crate::code_edits::apply_edits(original, &edits, MAX_CODE_WRITE_BYTES)
-                .map_err(StasisError::PortFailure)?,
+                .map_err(crate::code_edits::rejected)?,
         )
     } else if let Some(content) = request.content {
         ("write", content)
     } else {
         let find = request.find.ok_or_else(|| {
-            StasisError::PortFailure("provide content or find + replace for code.write".to_string())
+            crate::code_edits::rejected("provide content or find + replace for code.write")
         })?;
         let replace = request.replace.ok_or_else(|| {
-            StasisError::PortFailure("provide content or find + replace for code.write".to_string())
+            crate::code_edits::rejected("provide content or find + replace for code.write")
         })?;
-        let existing = existing
-            .ok_or_else(|| StasisError::PortFailure("cannot patch a missing file".to_string()))?;
+        let existing =
+            existing.ok_or_else(|| crate::code_edits::rejected("cannot patch a missing file"))?;
         if !existing.contains(&find) {
-            return Err(StasisError::PortFailure(
-                "find snippet not present in file".to_string(),
+            return Err(crate::code_edits::rejected(
+                "find snippet not present in file",
             ));
         }
         ("patch", existing.replacen(&find, &replace, 1))
     };
     if next.len() > MAX_CODE_WRITE_BYTES {
-        return Err(StasisError::PortFailure(format!(
+        return Err(crate::code_edits::rejected(format!(
             "code.write content exceeds {MAX_CODE_WRITE_BYTES} bytes"
         )));
     }
@@ -909,8 +907,13 @@ mod tests {
                 None,
                 timeout_ms,
                 1024,
-            ).await.unwrap();
-            assert_eq!(port.requests.lock().unwrap()[0].0.timeout_seconds, timeout_seconds);
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                port.requests.lock().unwrap()[0].0.timeout_seconds,
+                timeout_seconds
+            );
         }
     }
 

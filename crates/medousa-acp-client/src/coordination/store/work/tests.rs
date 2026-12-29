@@ -81,6 +81,8 @@ fn fixture_for_runtime(
             execution_grant_id: format!("grant-{id}"),
             forge_work_id: "forge-work".into(),
             existing_agent_session_id: None,
+            model: None,
+            reasoning_effort: None,
         };
         let mut proposal = PeerAssignmentProposal {
             proposal_id: String::new(),

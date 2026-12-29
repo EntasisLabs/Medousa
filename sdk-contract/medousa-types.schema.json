@@ -34395,6 +34395,20 @@
       "instructions": {
         "type": "string"
       },
+      "model": {
+        "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "reasoning_effort": {
+        "description": "Optional level advertised for this model. Omit for the model default when switching.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "request_key": {
         "type": "string"
       },
@@ -34920,11 +34934,25 @@
           "instructions": {
             "type": "string"
           },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "owner_principal_id": {
             "type": "string"
           },
           "owner_session": {
             "$ref": "#/definitions/SessionRef"
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "$ref": "#/definitions/ExternalPeerTarget"
@@ -35136,6 +35164,7 @@
       "PeerHandoffState": {
         "type": "string",
         "enum": [
+          "not_started",
           "awaiting_acceptance",
           "working",
           "awaiting_sender_review",
@@ -35674,11 +35703,25 @@
           "instructions": {
             "type": "string"
           },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "owner_principal_id": {
             "type": "string"
           },
           "owner_session": {
             "$ref": "#/definitions/SessionRef"
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "$ref": "#/definitions/ExternalPeerTarget"
@@ -35918,6 +35961,7 @@
       "PeerHandoffState": {
         "type": "string",
         "enum": [
+          "not_started",
           "awaiting_acceptance",
           "working",
           "awaiting_sender_review",
@@ -49822,6 +49866,20 @@
           },
           "instructions": {
             "type": "string"
+          },
+          "model": {
+            "description": "Exact model ID from peer discovery. Omit to inherit the native route or external default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "Optional level advertised for this model. Omit for the model default when switching.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request_key": {
             "description": "Stable request key; reuse for exact retries.",

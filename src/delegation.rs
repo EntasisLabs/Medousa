@@ -148,14 +148,17 @@ impl TurnWaitStore for RuntimeDelegationWaitStore {
         }
         let payload = serde_json::to_string(&record)
             .map_err(|error| StasisError::PortFailure(error.to_string()))?;
+        // NativeSessionWait has one deterministic assignment identity and never
+        // enqueues a scheduler job. Zero would request legacy job reconciliation.
+        let incarnation = match self.jobs.get(&record.job_id).await? {
+            Some(job) => job.incarnation,
+            None if record.job_id.starts_with("delegation-job-native-") => 1,
+            None => 0,
+        };
         self.waits
             .insert_wait(DurableWaitRecord {
                 wait_id: record.turn_id.clone(),
-                incarnation: self
-                    .jobs
-                    .get(&record.job_id)
-                    .await?
-                    .map_or(0, |job| job.incarnation),
+                incarnation,
                 job_id: record.job_id,
                 signal_type: DELEGATION_WAIT_SIGNAL_TYPE.to_string(),
                 correlation_key: record.turn_id,
@@ -1587,6 +1590,7 @@ impl DelegationService {
             external_agent: Some(external.clone()),
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: crate::delegated_task::WorkerParentSpec {
                 stream_turn_id: 0,
                 turn_correlation_id: format!("bot-ask-{identity}"),

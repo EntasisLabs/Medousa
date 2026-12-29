@@ -226,14 +226,16 @@ pub struct CoderDeltaQuery {
 
 pub struct CoderActivityStore {
     path: PathBuf,
-    lock: Mutex<()>,
+    locks: [Mutex<()>; 32],
+    migrated: once_cell::sync::OnceCell<()>,
 }
 
 impl CoderActivityStore {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            lock: Mutex::new(()),
+            locks: std::array::from_fn(|_| Mutex::new(())),
+            migrated: Default::default(),
         }
     }
 
@@ -242,7 +244,7 @@ impl CoderActivityStore {
         work_id: &str,
         identity: &CoderAgentIdentity,
     ) -> Result<(), String> {
-        self.mutate(|index, now| {
+        self.mutate(work_id, |index, now| {
             let work = index.work.entry(work_id.to_string()).or_default();
             work.agents.insert(
                 identity.agent_id.clone(),
@@ -282,8 +284,8 @@ impl CoderActivityStore {
     ) -> Result<CoderToolActivityAdmission, String> {
         let intent = validate_intent(intent)?;
         let call_id = format!("call-{}", Uuid::new_v4());
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let mut index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let mut index = self.read_index(work_id)?;
         let now = Utc::now();
         let work = index.work.entry(work_id.to_string()).or_default();
         prune_work(work, now);
@@ -314,7 +316,7 @@ impl CoderActivityStore {
                 conflicts: overlaps,
                 next_decision: "Inspect the conflicting agent intent in the ambient frame, choose a different non-overlapping action, or retry after the claim expires.",
             };
-            self.write_index(&index)?;
+            self.write_index(work_id, &index)?;
             return Err(serde_json::to_string(&conflict).map_err(|err| err.to_string())?);
         }
 
@@ -343,7 +345,7 @@ impl CoderActivityStore {
             event.claims = claims;
             event.detail = Some("active coordination claim capacity reached".into());
             append_event(work, event);
-            self.write_index(&index)?;
+            self.write_index(work_id, &index)?;
             return Err(json!({
                 "ok": false,
                 "code": "coder_claim_capacity",
@@ -406,7 +408,7 @@ impl CoderActivityStore {
         planned.claims = claims.clone();
         planned.overlaps = overlaps.clone();
         append_event(work, planned);
-        self.write_index(&index)?;
+        self.write_index(work_id, &index)?;
         Ok(CoderToolActivityAdmission {
             call_id,
             claims,
@@ -420,7 +422,7 @@ impl CoderActivityStore {
         agent_id: &str,
         _call_id: &str,
     ) -> Result<(), String> {
-        self.mutate(|index, now| {
+        self.mutate(work_id, |index, now| {
             let Some(work) = index.work.get_mut(work_id) else {
                 return;
             };
@@ -444,7 +446,7 @@ impl CoderActivityStore {
         result: Result<&Value, &str>,
     ) -> Result<(), String> {
         let intent = validate_intent(intent)?;
-        self.mutate(|index, now| {
+        self.mutate(work_id, |index, now| {
             let work = index.work.entry(work_id.to_string()).or_default();
             let presence = work
                 .agents
@@ -492,7 +494,7 @@ impl CoderActivityStore {
     }
 
     pub fn leave_agent(&self, work_id: &str, identity: &CoderAgentIdentity) -> Result<(), String> {
-        self.mutate(|index, now| {
+        self.mutate(work_id, |index, now| {
             let work = index.work.entry(work_id.to_string()).or_default();
             if let Some(presence) = work.agents.get_mut(&identity.agent_id) {
                 presence.active = false;
@@ -514,8 +516,8 @@ impl CoderActivityStore {
         work_id: &str,
         self_agent_id: &str,
     ) -> Result<CoderSharedSpaceSnapshot, String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let index = self.read_index(work_id)?;
         Ok(snapshot_from_index(
             &index,
             work_id,
@@ -525,8 +527,8 @@ impl CoderActivityStore {
     }
 
     pub(crate) fn events_for_work(&self, work_id: &str) -> Result<Vec<CoderActivityEvent>, String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let index = self.read_index(work_id)?;
         Ok(index
             .work
             .get(work_id)
@@ -542,8 +544,8 @@ impl CoderActivityStore {
         session_id: &str,
         turn_id: &str,
     ) -> Result<Option<(CoderAgentPresence, Option<CoderActivityEvent>)>, String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let index = self.read_index(work_id)?;
         let Some(work) = index.work.get(work_id) else {
             return Ok(None);
         };
@@ -574,8 +576,8 @@ impl CoderActivityStore {
         work_id: &str,
         self_agent_id: &str,
     ) -> Result<CoderSharedSpaceSnapshot, String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let mut index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let mut index = self.read_index(work_id)?;
         let now = Utc::now();
         prune_work(index.work.entry(work_id.to_string()).or_default(), now);
         let snapshot = snapshot_from_index(&index, work_id, self_agent_id, now);
@@ -586,14 +588,14 @@ impl CoderActivityStore {
         {
             presence.observed_revision = snapshot.revision;
         }
-        self.write_index(&index)?;
+        self.write_index(work_id, &index)?;
         Ok(snapshot)
     }
 
     /// A small current pointer, never an acknowledgement of unseen events.
     pub fn context_pointer(&self, work_id: &str, self_agent_id: &str) -> Result<Value, String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let index = self.read_index(work_id)?;
         let Some(work) = index.work.get(work_id) else {
             return Ok(json!({"status": "snapshot_required", "reason": "activity_unavailable"}));
         };
@@ -626,8 +628,8 @@ impl CoderActivityStore {
         if !(1..=MAX_DELTA_EVENTS).contains(&limit) {
             return Err(format!("limit must be between 1 and {MAX_DELTA_EVENTS}"));
         }
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let index = self.read_index(work_id)?;
         let Some(work) = index.work.get(work_id) else {
             return Ok(
                 json!({"ok": false, "status": "snapshot_required", "reason": "activity_unavailable"}),
@@ -697,27 +699,78 @@ impl CoderActivityStore {
 
     fn mutate(
         &self,
+        work_id: &str,
         apply: impl FnOnce(&mut CoderActivityIndex, DateTime<Utc>),
     ) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|err| err.to_string())?;
-        let mut index = self.read_index();
+        let _guard = self.work_lock(work_id)?;
+        let mut index = self.read_index(work_id)?;
         apply(&mut index, Utc::now());
-        self.write_index(&index)
+        self.write_index(work_id, &index)
     }
 
-    fn read_index(&self) -> CoderActivityIndex {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+    #[cfg(test)]
+    pub(super) fn work_path_for_test(&self, work_id: &str) -> PathBuf {
+        self.work_path(work_id)
     }
 
-    fn write_index(&self, index: &CoderActivityIndex) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    fn work_path(&self, work_id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        self.path
+            .with_extension("by-work-v1")
+            .join(format!("{:x}.json", Sha256::digest(work_id.as_bytes())))
+    }
+
+    fn work_lock(&self, work_id: &str) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        use sha2::{Digest, Sha256};
+        // Migrate once under the same barrier for every reader and writer. Keep the
+        // original intact. Interrupted imports never overwrite a newer work record.
+        self.migrated.get_or_try_init(|| -> Result<(), String> {
+            let ready = self.path.with_extension("by-work-v1").join("ready");
+            if ready.try_exists().map_err(|e| e.to_string())? {
+                return Ok(());
+            }
+            std::fs::create_dir_all(ready.parent().unwrap()).map_err(|e| e.to_string())?;
+            if self.path.try_exists().map_err(|e| e.to_string())? {
+                let legacy: CoderActivityIndex =
+                    serde_json::from_slice(&std::fs::read(&self.path).map_err(|e| e.to_string())?)
+                        .map_err(|e| format!("cannot import Coder activity: {e}"))?;
+                for (id, work) in legacy.work {
+                    if !self
+                        .work_path(&id)
+                        .try_exists()
+                        .map_err(|e| e.to_string())?
+                    {
+                        let index = CoderActivityIndex {
+                            work: HashMap::from([(id.clone(), work)]),
+                        };
+                        self.write_index(&id, &index)?;
+                    }
+                }
+            }
+            crate::session::atomic_write(&ready, b"1").map_err(|e| e.to_string())
+        })?;
+        let slot = Sha256::digest(work_id.as_bytes())[0] as usize % self.locks.len();
+        self.locks[slot].lock().map_err(|err| err.to_string())
+    }
+
+    fn read_index(&self, work_id: &str) -> Result<CoderActivityIndex, String> {
+        match std::fs::read(self.work_path(work_id)) {
+            Ok(bytes) => {
+                let index: CoderActivityIndex = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid Coder activity record: {e}"))?;
+                if index.work.len() != 1 || !index.work.contains_key(work_id) {
+                    return Err("Coder activity record identity mismatch".into());
+                }
+                Ok(index)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e.to_string()),
         }
-        let json = serde_json::to_vec_pretty(index).map_err(|err| err.to_string())?;
-        crate::session::atomic_write(&self.path, &json).map_err(|err| err.to_string())
+    }
+
+    fn write_index(&self, work_id: &str, index: &CoderActivityIndex) -> Result<(), String> {
+        let json = serde_json::to_vec(index).map_err(|err| err.to_string())?;
+        crate::session::atomic_write(&self.work_path(work_id), &json).map_err(|err| err.to_string())
     }
 }
 
@@ -1248,7 +1301,7 @@ mod tests {
         assert_eq!(active.current_intent.as_deref(), Some("Repair package"));
         assert_eq!(previous.unwrap().kind, CoderActivityKind::ToolFailed);
         store.leave_agent("work-1", &a).unwrap();
-        let before = std::fs::read(&store.path).unwrap();
+        let before = std::fs::read(store.work_path("work-1")).unwrap();
         let (presence, event) = store
             .activity_for_turn("work-1", &a.session_id, &a.turn_id)
             .unwrap()
@@ -1267,7 +1320,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(std::fs::read(&store.path).unwrap(), before);
+        assert_eq!(std::fs::read(store.work_path("work-1")).unwrap(), before);
     }
 
     #[test]
@@ -1294,7 +1347,7 @@ mod tests {
         store.register_agent("work-1", &a).expect("register a");
         store.register_agent("work-1", &b).expect("register b");
         store
-            .mutate(|index, now| {
+            .mutate("work-1", |index, now| {
                 index
                     .work
                     .get_mut("work-1")
@@ -1320,7 +1373,7 @@ mod tests {
         activity.register_agent("work-1", &a).unwrap();
         let snapshot = activity.observe_initial("work-1", &a.agent_id).unwrap();
         activity
-            .mutate(|index, _| {
+            .mutate("work-1", |index, _| {
                 for _ in 0..5 {
                     append_event(
                         index.work.get_mut("work-1").unwrap(),
@@ -1388,7 +1441,7 @@ mod tests {
         activity.register_agent("work-1", &a).unwrap();
         let snapshot = activity.observe_initial("work-1", &a.agent_id).unwrap();
         activity
-            .mutate(|index, _| {
+            .mutate("work-1", |index, _| {
                 for _ in 0..=MAX_EVENTS_PER_WORK {
                     append_event(
                         index.work.get_mut("work-1").unwrap(),
@@ -1416,7 +1469,12 @@ mod tests {
             activity.read_delta("work-1", &query).unwrap()["reason"],
             "revision_discontinuity"
         );
-        std::fs::write(&activity.path, "corrupted").unwrap();
+        let path = activity.work_path("work-1");
+        std::fs::write(&path, "corrupted").unwrap();
+        assert!(activity.read_delta("work-1", &query).is_err());
+        assert!(activity.observe_initial("work-1", &a.agent_id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupted");
+        std::fs::remove_file(path).unwrap();
         assert_eq!(
             activity.read_delta("work-1", &query).unwrap()["reason"],
             "activity_unavailable"
@@ -1443,14 +1501,25 @@ mod tests {
         let a = identity("a", 1);
         activity.register_agent("work-1", &a).unwrap();
         let mut legacy: Value =
-            serde_json::from_slice(&std::fs::read(&activity.path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(activity.work_path("work-1")).unwrap()).unwrap();
         legacy["work"]["work-1"]
             .as_object_mut()
             .unwrap()
             .remove("epoch");
         std::fs::write(&activity.path, legacy.to_string()).unwrap();
+        std::fs::remove_dir_all(activity.path.with_extension("by-work-v1")).unwrap();
+        let activity = store(&temp);
         let snapshot = activity.observe_initial("work-1", &a.agent_id).unwrap();
         assert!(!snapshot.epoch.is_empty());
+        let before = std::fs::read(activity.work_path("work-1")).unwrap();
+        activity
+            .register_agent("../other", &identity("b", 1))
+            .unwrap();
+        assert_eq!(std::fs::read(activity.work_path("work-1")).unwrap(), before);
+        assert_eq!(
+            store(&temp).context_pointer("work-1", &a.agent_id).unwrap()["epoch"],
+            snapshot.epoch
+        );
         assert_eq!(
             activity.context_pointer("work-1", &a.agent_id).unwrap()["epoch"],
             snapshot.epoch
@@ -1469,7 +1538,7 @@ mod tests {
         activity.register_agent("work-1", &a).unwrap();
         let snapshot = activity.observe_initial("work-1", &a.agent_id).unwrap();
         activity
-            .mutate(|index, _| {
+            .mutate("work-1", |index, _| {
                 for size in [50_000, 6_000, 6_000, 6_000, 6_000, 6_000] {
                     let mut ev = event("work-1", &a, CoderActivityKind::ToolCompleted);
                     ev.targets = vec!["x".repeat(size)];
@@ -1641,7 +1710,7 @@ mod tests {
             )
             .expect("first admission");
         store
-            .mutate(|index, now| {
+            .mutate("work-1", |index, now| {
                 let work = index.work.get_mut("work-1").expect("work");
                 for active in work
                     .active_claims

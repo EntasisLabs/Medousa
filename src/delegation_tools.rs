@@ -77,6 +77,8 @@ pub(crate) struct PendingRemoteWorker {
     pub(crate) stage_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<String>,
     pub(crate) parent: WorkerParentSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) code_project: Option<WorkerCodeProjectRef>,
@@ -113,6 +115,7 @@ impl PendingRemoteWorker {
             external_agent: None,
             stage_role: self.stage_role.clone(),
             model_hint: self.model_hint.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
             parent: self.parent.clone(),
             code_project: self.code_project.clone(),
             code_project_setup: self.code_project_setup.clone(),
@@ -276,6 +279,7 @@ pub(crate) fn capture_remote_worker_spec(
         manuscript,
         stage_role,
         model_hint,
+        reasoning_effort: spawn.reasoning_effort.clone(),
         parent: WorkerParentSpec {
             stream_turn_id: 0,
             turn_correlation_id: execution.correlation_id().to_string(),
@@ -440,6 +444,7 @@ mod tests {
             manuscript: None,
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: WorkerParentSpec {
                 stream_turn_id: 0,
                 turn_correlation_id: "turn-a".into(),

@@ -284,6 +284,20 @@ pub struct TurnWorkRecord {
 }
 
 impl TurnWorkRecord {
+    pub(crate) fn reasoning_effort(&self) -> Option<&str> {
+        self.worker_spawn_spec
+            .as_ref()
+            .and_then(|s| s.reasoning_effort.as_deref())
+    }
+
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn report_owner(&self) -> Option<&str> {
+        self.handoff_capsule
+            .as_ref()
+            .and_then(|h| h.owner_request_turn.as_deref())
+            .or(self.parent_turn_correlation_id.as_deref())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn delegated(
         work_id: String,
@@ -784,6 +798,32 @@ impl TurnWorkerStore {
         Ok(true)
     }
 
+    /// A local worker shares its parent's chat but has a distinct execution.
+    /// Derive the return address from admitted custody, never the tool input.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn live_worker_parent(
+        &self,
+        work_id: &str,
+        owner: &str,
+        session: &str,
+    ) -> Option<String> {
+        let records = self.records.lock().expect("turn worker records");
+        let worker = records.get(work_id)?;
+        if worker.archived
+            || worker.stop_request_id.is_some()
+            || worker.status != TurnWorkStatus::Running
+            || worker.disposition == TurnWorkDisposition::Delegated
+            || worker.session_id != session
+            || worker.identity_user_id.as_deref() != Some(owner)
+        {
+            return None;
+        }
+        worker
+            .parent_turn_correlation_id
+            .clone()
+            .filter(|id| !id.trim().is_empty() && id != work_id)
+    }
+
     pub fn get(&self, work_id: &str) -> Option<TurnWorkRecord> {
         self.records
             .lock()
@@ -874,6 +914,69 @@ impl TurnWorkerStore {
                 .then(left.work_id.cmp(&right.work_id))
         });
         records
+    }
+
+    /// A recovery turn can spawn children for the same human request. Keep
+    /// cancellation and direct messaging scoped to the immediate parent.
+    #[cfg(feature = "full-daemon")]
+    pub(crate) fn request_workers(
+        &self,
+        session: &str,
+        owner: &str,
+        turn: &str,
+    ) -> Vec<TurnWorkRecord> {
+        let mut rows = self
+            .records
+            .lock()
+            .expect("turn worker records")
+            .values()
+            .filter(|r| {
+                !r.archived
+                    && r.disposition == TurnWorkDisposition::Parallel
+                    && r.session_id == session
+                    && r.identity_user_id.as_deref() == Some(owner)
+                    && r.report_owner() == Some(turn)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.work_id.cmp(&b.work_id))
+        });
+        rows
+    }
+
+    /// Called under the terminal delivery mutex, after this worker's transcript
+    /// and wait have settled. The final unacknowledged worker owns the wake.
+    #[cfg(feature = "full-daemon")]
+    pub(super) fn ready_worker_batch(
+        &self,
+        record: &TurnWorkRecord,
+    ) -> Option<Vec<TurnWorkRecord>> {
+        let cohort = match (record.identity_user_id.as_deref(), record.report_owner()) {
+            (Some(owner), Some(turn)) => self.request_workers(&record.session_id, owner, turn),
+            _ => {
+                let mut rows = self.parallel_cohort(
+                    &record.session_id,
+                    record.parent_stream_turn_id,
+                    record.parent_turn_correlation_id.as_deref(),
+                );
+                rows.retain(|r| r.identity_user_id == record.identity_user_id);
+                rows
+            }
+        };
+        if !cohort
+            .iter()
+            .any(|r| r.work_id == record.work_id && !r.synthesis_delivered)
+            || cohort.iter().any(|r| {
+                matches!(r.status, TurnWorkStatus::Pending | TurnWorkStatus::Running)
+                    || (r.work_id != record.work_id && !r.synthesis_delivered)
+            })
+        {
+            return None;
+        }
+        Some(cohort)
     }
 
     /// Claim only a terminal, undelivered cohort. Success must be acknowledged
@@ -1656,6 +1759,7 @@ mod tests {
             external_agent: None,
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: crate::delegated_task::WorkerParentSpec {
                 stream_turn_id: 1,
                 turn_correlation_id: "turn-parent".to_string(),
@@ -2056,6 +2160,123 @@ mod tests {
         let current = store.get("work-stale").unwrap();
         assert!(!current.synthesis_delivered);
         assert_eq!(current.updated_at, updated_at);
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn worker_parent_requires_live_local_custody_in_the_exact_chat() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let mut worker = test_record("child", "session", 7, TurnWorkStatus::Running);
+        worker.identity_user_id = Some("owner".into());
+        worker.parent_turn_correlation_id = Some("parent".into());
+        seed(&store, worker.clone());
+        let parent = || store.live_worker_parent("child", "owner", "session");
+        assert_eq!(parent().as_deref(), Some("parent"));
+        assert!(
+            store
+                .live_worker_parent("child", "other", "session")
+                .is_none()
+        );
+        assert!(
+            store
+                .live_worker_parent("child", "owner", "other")
+                .is_none()
+        );
+        worker.disposition = TurnWorkDisposition::Delegated;
+        seed(&store, worker.clone());
+        assert!(parent().is_none());
+        worker.disposition = TurnWorkDisposition::Parallel;
+        worker.stop_request_id = Some("stop".into());
+        seed(&store, worker.clone());
+        assert!(parent().is_none());
+        worker.stop_request_id = None;
+        worker.status = TurnWorkStatus::Completed;
+        seed(&store, worker);
+        assert!(parent().is_none());
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn wave_wakes_once_after_all_individual_returns_even_across_streams() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let wave = |i: u64| {
+            let mut r = test_record(
+                &format!("work-{i}"),
+                "session",
+                i,
+                TurnWorkStatus::Completed,
+            );
+            r.parent_turn_correlation_id = Some("request".into());
+            if i == 23 {
+                r.parent_turn_correlation_id = Some("quiet-callback".into());
+                let mut handoff = WorkerHandoffCapsule::from_host_context(
+                    "session",
+                    i,
+                    r.parent_turn_correlation_id.clone(),
+                    "",
+                    &Default::default(),
+                    None,
+                    None,
+                    None,
+                );
+                handoff.owner_request_turn = Some("request".into());
+                r.handoff_capsule = Some(handoff);
+            }
+            r.identity_user_id = Some("owner".into());
+            r
+        };
+        for i in 0..24 {
+            seed(&store, wave(i));
+        }
+        let mut foreign = wave(24);
+        foreign.identity_user_id = Some("other".into());
+        seed(&store, foreign);
+        let mut concurrent = wave(25);
+        concurrent.parent_turn_correlation_id = Some("other".into());
+        seed(&store, concurrent);
+        for i in 0..24 {
+            let mut r = wave(i);
+            let ready = store.ready_worker_batch(&r);
+            if i == 23 {
+                let batch = ready.unwrap();
+                assert_eq!(batch.len(), 24);
+                // Recovery before inbox acknowledgement sees the same ordered batch.
+                let recovered = TurnWorkerStore::empty_for_tests();
+                for worker in batch.iter().rev() {
+                    let bytes = serde_json::to_vec(worker).unwrap();
+                    seed(&recovered, serde_json::from_slice(&bytes).unwrap());
+                }
+                let retry = recovered.ready_worker_batch(&r).unwrap();
+                assert_eq!(
+                    serde_json::to_vec(&retry).unwrap(),
+                    serde_json::to_vec(&batch).unwrap()
+                );
+            } else {
+                assert!(ready.is_none());
+            }
+            r.synthesis_delivered = true;
+            seed(&store, r);
+        }
+        assert!(store.ready_worker_batch(&wave(23)).is_none());
+    }
+
+    #[cfg(feature = "full-daemon")]
+    #[test]
+    fn mixed_wave_waits_for_running_sibling_and_preserves_failures() {
+        let store = TurnWorkerStore::empty_for_tests();
+        let mut failed = test_record("failed", "session", 7, TurnWorkStatus::Failed);
+        let mut last = test_record("last", "session", 7, TurnWorkStatus::Running);
+        seed(&store, failed.clone());
+        seed(&store, last.clone());
+        assert!(store.ready_worker_batch(&failed).is_none());
+        failed.synthesis_delivered = true;
+        seed(&store, failed);
+        last.status = TurnWorkStatus::Cancelled;
+        seed(&store, last.clone());
+        let batch = store.ready_worker_batch(&last).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().any(|r| r.status == TurnWorkStatus::Failed));
+        assert!(batch.iter().any(|r| r.status == TurnWorkStatus::Cancelled));
     }
 
     #[test]

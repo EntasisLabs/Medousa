@@ -188,7 +188,20 @@ impl LocalPeerDispatcher {
                 &principal,
                 crate::session_catalog::session_visible_to_profile,
             )?;
-            bounded_response(serde_json::to_value(view)?)
+            let mut result = serde_json::to_value(&view)?;
+            let source = &view.assignment.source;
+            if let Some(id) = &source.coordination_channel_id {
+                let channel = medousa_types::coordination::CoordinationChannelRef {
+                    authority_id: source.authority_id.clone(),
+                    channel_id: id.clone(),
+                };
+                if let Some(settings) =
+                    store.peer_inference(&channel, &view.assignment.execution.native_id)?
+                {
+                    result["inference"] = serde_json::to_value(settings)?;
+                }
+            }
+            bounded_response(result)
         })
         .await
     }

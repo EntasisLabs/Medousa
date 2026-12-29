@@ -554,6 +554,7 @@ export const OPERATIONS = {
   "workspace.cards.by_card_id.retry.post": { id: "workspace.cards.by_card_id.retry.post", method: "POST", path: "/v1/workspace/cards/{card_id}/retry", streaming: false },
   "workspace.cards.get": { id: "workspace.cards.get", method: "GET", path: "/v1/workspace/cards", streaming: false },
   "workspace.feed.get": { id: "workspace.feed.get", method: "GET", path: "/v1/workspace/feed", streaming: false },
+  "workspace.message_board.get": { id: "workspace.message_board.get", method: "GET", path: "/v1/workspace/message-board", streaming: false },
   "workspace.rebuild.post": { id: "workspace.rebuild.post", method: "POST", path: "/v1/workspace/rebuild", streaming: false },
   "workspace.snapshot.get": { id: "workspace.snapshot.get", method: "GET", path: "/v1/workspace/snapshot", streaming: false },
   "workspace.stream.get": { id: "workspace.stream.get", method: "GET", path: "/v1/workspace/stream", streaming: true },

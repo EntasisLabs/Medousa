@@ -1462,6 +1462,7 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 .min(super::turn_loop_settings::DEFAULT_CODER_MAX_TOOL_ROUNDS)
         });
     let runtime_ports = medousa_runtime::RuntimePorts::new()
+        .with_native_tool_recovery()
         .with_optional_ledger_sink(super::turn_ledger::session_turn_ledger_sink(
             ledger_session_id.as_deref(),
         ))
@@ -1823,7 +1824,26 @@ async fn execute_local_turn_inner(sink: SharedAgentStreamSink, params: LocalTurn
                 emit_orchestration_summary(&sink, &orchestration_state).await;
                 return;
             }
-            if response.termination_reason == "cognition_turn_request_input" {
+            if matches!(
+                response.termination_reason.as_str(),
+                "cognition_turn_request_input" | "tool_outcome_unknown"
+            ) {
+                // A return may include private review notes in the same model
+                // round. Deliver only the explicit question to the owner.
+                if matches!(
+                    super::execution_context::active_turn_execution_context()
+                        .and_then(|turn| turn.wake_source()),
+                    Some(
+                        medousa_types::wake::WakeSource::PeerTerminal
+                            | medousa_types::wake::WakeSource::WorkerResult
+                    )
+                ) && let Some(question) =
+                    medousa_runtime::turn_control::request_input_from_invocations(
+                        &combined_invocations,
+                    )
+                {
+                    final_text = question;
+                }
                 let tool_names = collect_tool_names(&combined_invocations);
                 stream_bridge.drain().await;
                 stage_scratch_for_persist(&sink, &last_tool_scratch).await;

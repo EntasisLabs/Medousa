@@ -145,6 +145,11 @@ fn snapshot_is_session_bound_and_digest_verified() {
     let receipt = snapshot_image(&session, &bytes, 2, 3).unwrap();
     assert_eq!(load_snapshot(&session, &receipt).unwrap(), bytes);
     assert!(load_snapshot("other-session", &receipt).is_err());
+    assert_eq!(
+        session_image(&session, &receipt.artifact_id).unwrap(),
+        bytes
+    );
+    assert!(session_image("other-session", &receipt.artifact_id).is_err());
     let mut tampered = receipt.clone();
     tampered.sha256 = "0".repeat(64);
     assert!(load_snapshot(&session, &tampered).is_err());
@@ -166,6 +171,7 @@ fn snapshot_is_session_bound_and_digest_verified() {
         &bytes,
     )
     .unwrap();
+    assert!(session_image(&session, &foreign.artifact_id).is_err());
     let mut tampered = receipt;
     tampered.artifact_id = foreign.artifact_id;
     assert!(load_snapshot(&session, &tampered).is_err());
@@ -184,6 +190,12 @@ async fn file_to_native_tool_to_hydrated_pixels_survives_source_deletion() {
             register_image_view_tool(&mut registry).unwrap();
             let output = registry.invoke_tool(COGNITION_IMAGE_VIEW, json!({"path":"terminal-output.png"})).await.unwrap();
             assert_eq!(output["image"]["width"], 6);
+            assert!(output.get("owner_artifact_id").is_none());
+            assert!(registry.invoke_tool(COGNITION_IMAGE_VIEW,
+                json!({"path":"terminal-output.png","share_with_owner":true})).await.is_err());
+            let reopened = registry.invoke_tool(COGNITION_IMAGE_VIEW,
+                json!({"path":output["image"]["artifact_id"]})).await.unwrap();
+            assert_eq!(reopened["image"]["sha256"], output["image"]["sha256"]);
             assert_eq!(output["vision_available"], true);
             std::fs::remove_file(root.join("terminal-output.png")).unwrap();
             let hydrated = crate::agent_runtime::tool_observation_hydration::DaemonToolObservationHydrationPort::new(&session)
@@ -192,6 +204,8 @@ async fn file_to_native_tool_to_hydrated_pixels_survives_source_deletion() {
             assert_eq!(hydrated.bytes, render_image(source).unwrap().0);
             assert_eq!(hydrated.source_call_id, "image-call");
             assert!(hydrated.untrusted_content);
+            assert!(hydrate(ToolObservationHydrationRequest { tool_name: COGNITION_IMAGE_VIEW.into(),
+                source_call_id: "failed-call".into(), tool_output: json!({"ok":false,"error":"file unavailable"}) }).await.unwrap().is_none());
             let mut bad = output.clone();
             bad["session_id"] = json!("other-session");
             assert!(hydrate(ToolObservationHydrationRequest { tool_name: COGNITION_IMAGE_VIEW.into(),
@@ -254,6 +268,7 @@ async fn bound_environment_is_rejected_without_host_fallback() {
         let error = CognitionImageViewTool
             .invoke_typed(ImageViewInput {
                 path: "should-not-open.png".into(),
+                share_with_owner: Default::default(),
                 root: CompatOption::default(),
             })
             .await

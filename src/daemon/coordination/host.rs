@@ -47,6 +47,9 @@ pub async fn start_local_coordination_host(
         runtime_id,
         Arc::new(store),
     )?);
+    if let Err(error) = host.recover_launch_waits().await {
+        tracing::warn!(%error, "rejected launch wait recovery deferred");
+    }
     HOST.set(host.clone())
         .map_err(|_| anyhow::anyhow!("coordination host composition race"))?;
     Ok(tokio::spawn(run_host(host, shutdown)))

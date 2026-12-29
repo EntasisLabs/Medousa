@@ -66,6 +66,10 @@ struct PeerCompletionAssociationFile {
     destinations: Vec<RemotePeerCompletionDestination>,
     #[serde(default)]
     origin_sync_cursor: Option<String>,
+    // Preserve the signed request and deduplication binding. A missing chat
+    // is neither a successful delivery nor permission to recreate it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    parked_sources: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +250,35 @@ pub async fn record_remote_peer_origin_response_admitted(
                     &request,
                     &response,
                 ))
+            },
+        )
+        .await?
+}
+
+pub(crate) async fn park_missing_origin(key: String) -> Result<()> {
+    crate::peer_completion_delivery::completion_execution_service()
+        .run(
+            medousa_forge::execution::ExecutionClass::StoreIo,
+            PEER_COMPLETION_STORE_BUDGET,
+            move || {
+                Ok((|| -> Result<()> {
+                    let _guard = PEER_COMPLETION_ASSOCIATIONS_LOCK
+                        .lock()
+                        .expect("peer completion associations lock");
+                    let mut file = peer_completion_associations()?;
+                    if file.origins.iter().any(|o| {
+                        !o.completion_applied
+                            && origin_sync_key(o) == key
+                            && !crate::session_catalog::session_visible_to_profile(
+                                o.request.owner_session_id.as_str(),
+                                &o.owner_profile_id,
+                            )
+                    }) && file.parked_sources.insert(key)
+                    {
+                        save_peer_completion_associations(&file)?;
+                    }
+                    Ok(())
+                })())
             },
         )
         .await?
@@ -644,8 +677,26 @@ pub fn next_remote_peer_origin_sync_page(limit: usize) -> Result<Vec<RemotePeerO
         .lock()
         .expect("peer completion associations lock");
     let mut file = peer_completion_associations()?;
+    let before = file.parked_sources.len();
+    if before > 0 {
+        file.parked_sources = file
+            .origins
+            .iter()
+            .filter(|origin| !origin.completion_applied && origin.request.continue_owner)
+            .filter_map(|origin| {
+                let key = origin_sync_key(origin);
+                (file.parked_sources.contains(&key)
+                    && !crate::session_catalog::session_visible_to_profile(
+                        origin.request.owner_session_id.as_str(),
+                        &origin.owner_profile_id,
+                    ))
+                .then_some(key)
+            })
+            .collect();
+    }
+    let cursor = file.origin_sync_cursor.clone();
     let page = eligible_origin_sync_page(&mut file, limit);
-    if !page.is_empty() {
+    if file.parked_sources.len() != before || file.origin_sync_cursor != cursor {
         save_peer_completion_associations(&file)?;
     }
     Ok(page)
@@ -659,7 +710,10 @@ fn eligible_origin_sync_page(
         .origins
         .iter()
         .filter(|item| {
-            item.schema_version == 1 && !item.completion_applied && item.request.continue_owner
+            item.schema_version == 1
+                && !item.completion_applied
+                && item.request.continue_owner
+                && !file.parked_sources.contains(&origin_sync_key(item))
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1261,6 +1315,8 @@ mod tests {
                 execution_grant_id: "grant-1".into(),
                 forge_work_id: request.forge_work_id.clone(),
                 existing_agent_session_id: request.existing_agent_session_id.clone(),
+                model: None,
+                reasoning_effort: None,
             },
             expires_at: Utc::now(),
             continue_owner: request.continue_owner,
@@ -1821,6 +1877,7 @@ mod tests {
             ],
             destinations: Vec::new(),
             origin_sync_cursor: None,
+            parked_sources: Default::default(),
         };
         let first = eligible_origin_sync_page(&mut file, 1);
         assert_eq!(first[0].target_device_id, "target-a");
@@ -1835,6 +1892,11 @@ mod tests {
         assert_eq!(third[0].target_device_id, "target-d");
         let wrapped = eligible_origin_sync_page(&mut file, 1);
         assert_eq!(wrapped[0].target_device_id, "target-a");
+        file.parked_sources.insert(expected_cursor.clone());
+        let page = eligible_origin_sync_page(&mut file, 8);
+        assert_eq!(page.len(), 2);
+        assert!(page.iter().all(|o| origin_sync_key(o) != expected_cursor));
+        assert!(!file.origins[0].completion_applied);
         assert!(
             first
                 .iter()

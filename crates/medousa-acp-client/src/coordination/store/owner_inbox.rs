@@ -706,6 +706,8 @@ mod tests {
             execution_grant_id: "grant-approval".into(),
             forge_work_id: "work-approval".into(),
             existing_agent_session_id: None,
+            model: None,
+            reasoning_effort: None,
         };
         let mut proposal = PeerAssignmentProposal {
             proposal_id: String::new(),

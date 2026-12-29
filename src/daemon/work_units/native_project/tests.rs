@@ -774,6 +774,54 @@ async fn host_admits_project_observation_and_rejects_read_only_or_foreign_owners
         host.resolve_project(&turn, input()).await.unwrap()["receipt"]["replayed"],
         true
     );
+    // A native work ID is not a resource reference. Recover using the exact
+    // observation response, without minting a second command or launching work.
+    let accept = |reference: serde_json::Value, revision: &serde_json::Value| {
+        serde_json::from_value::<WorkGraphMutateInput>(serde_json::json!({
+            "command": {
+                "command_id": "launch", "expected_revision": revision,
+                "mutation": {
+                    "operation": "accept_work", "work_unit_id": "production",
+                    "intent": "Prepare the release", "kind": "finite",
+                    "scope": {"resources": [reference]},
+                    "completion_condition": "Release verified"
+                }
+            }
+        }))
+        .unwrap()
+    };
+    let wrong = serde_json::json!({
+        "authority_id": observed["resource"]["reference"]["authority_id"],
+        "kind": "forge_work", "id": item.id.to_string()
+    });
+    let rejection = host
+        .record(&turn, accept(wrong, &observed["graph_revision"]))
+        .await
+        .unwrap_err();
+    assert!(
+        rejection
+            .downcast_ref::<PersistenceError>()
+            .unwrap()
+            .rejected_before_write()
+    );
+    let work = host
+        .resolve_project(
+            &turn,
+            WorkProjectResolveInput {
+                work_id: item.id.to_string(),
+                target: ProjectResolveTarget::ForgeWork {},
+            },
+        )
+        .await
+        .unwrap();
+    let corrected = accept(
+        work["resource"]["reference"].clone(),
+        &work["graph_revision"],
+    );
+    assert_eq!(
+        host.record(&turn, corrected).await.unwrap()["replayed"],
+        false
+    );
     let foreign = super::super::tests::turn("user:other", "project-other");
     assert!(host.resolve_project(&foreign, input()).await.is_err());
     let read_only = TurnExecutionContext::from_scope(

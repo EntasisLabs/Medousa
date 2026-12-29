@@ -68,6 +68,12 @@ async fn return_worker_result(runtime: &RuntimeComposition, record: &TurnWorkRec
     // Serialize recovery and live observers of the same terminal record across the append.
     static PRESENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _delivery = PRESENT.lock().await;
+    if turn_worker_store()
+        .get(&record.work_id)
+        .is_some_and(|r| r.archived || r.synthesis_delivered)
+    {
+        return Ok(());
+    }
     let existing = crate::peer_completion_delivery::completion_execution_service()
         .run(
             medousa_forge::execution::ExecutionClass::StoreIo,
@@ -113,6 +119,117 @@ async fn return_worker_result(runtime: &RuntimeComposition, record: &TurnWorkRec
         crate::feed_adapters::publish_workshop_terminal(record, "done", Some(result)).await;
     }
     #[cfg(feature = "full-daemon")]
+    if record.disposition == TurnWorkDisposition::Parallel {
+        if let Some(batch) = turn_worker_store().ready_worker_batch(record) {
+            enqueue_batch(record, &batch, &payload).await?;
+        } else if let Some(parent) = record.report_owner() {
+            report_worker(record, parent, None).await?;
+        }
+    } else {
+        enqueue_result(record, &record.work_id, &payload).await?;
+    }
+    turn_worker_store().mark_result_delivered(&record.work_id)?;
+    Ok(())
+}
+
+#[cfg(feature = "full-daemon")]
+async fn enqueue_batch(
+    record: &TurnWorkRecord,
+    batch: &[TurnWorkRecord],
+    payload: &serde_json::Value,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut completed = 0;
+    let mut failed = 0;
+    for r in batch {
+        serde_json::to_writer(
+            &mut digest,
+            &(
+                &r.work_id,
+                r.status,
+                &r.result_text,
+                &r.error,
+                &r.stop_request_id,
+            ),
+        )?;
+        match r.status {
+            TurnWorkStatus::Completed if r.stop_request_id.is_none() => completed += 1,
+            TurnWorkStatus::Failed => failed += 1,
+            _ => {}
+        }
+    }
+    let revision = format!("worker-batch:{:x}", digest.finalize());
+    if let Some(turn) = record.report_owner()
+        && let Some(host) = crate::daemon::work_units::local_work_unit_host()
+    {
+        host.register_worker_results(
+            record
+                .identity_user_id
+                .as_deref()
+                .context("missing source identity")?,
+            &record.session_id,
+            turn,
+            &revision,
+            batch.len(),
+            completed == batch.len(),
+        )
+        .await?;
+    }
+    if batch.len() == 1 {
+        return enqueue_result(record, &record.work_id, payload).await;
+    }
+    // Keep counts first even if the preview is truncated. Every result already
+    // has its own canonical history entry, including failures and cancellations.
+    let mut summary = serde_json::json!({
+        "batch": {"total": batch.len(), "completed": completed, "failed": failed,
+            "cancelled": batch.len() - completed - failed},
+        "unsuccessful": batch.iter().filter(|r| r.status != TurnWorkStatus::Completed || r.stop_request_id.is_some())
+            .map(|r| &r.work_id).collect::<Vec<_>>(),
+    });
+    if let Some(parent) = record.report_owner() {
+        summary["final"] = true.into();
+        report_worker(record, parent, Some((revision, summary))).await
+    } else {
+        // Legacy stream-only records cannot safely target a quiet continuation.
+        summary["workers"] =
+            serde_json::json!(batch.iter().map(|r| &r.work_id).collect::<Vec<_>>());
+        enqueue_result(record, &revision, &summary).await
+    }
+}
+
+#[cfg(feature = "full-daemon")]
+async fn report_worker(
+    record: &TurnWorkRecord,
+    parent: &str,
+    terminal: Option<(String, serde_json::Value)>,
+) -> Result<()> {
+    let outcome = match record.status {
+        TurnWorkStatus::Completed if record.stop_request_id.is_none() => "completed",
+        TurnWorkStatus::Failed => "failed",
+        TurnWorkStatus::Completed | TurnWorkStatus::Cancelled => "cancelled",
+        TurnWorkStatus::Running | TurnWorkStatus::Pending => anyhow::bail!("worker still active"),
+    };
+    crate::agent_messaging::enqueue_worker_report(crate::agent_messaging::WorkerReport {
+        profile: record
+            .identity_user_id
+            .clone()
+            .context("missing source identity")?,
+        session: record.session_id.clone(),
+        parent: parent.to_owned(),
+        work_id: record.work_id.clone(),
+        outcome,
+        terminal,
+    })
+    .await
+}
+
+#[cfg(feature = "full-daemon")]
+async fn enqueue_result(
+    record: &TurnWorkRecord,
+    receipt: &str,
+    payload: &serde_json::Value,
+) -> Result<()> {
     crate::agent_messaging::enqueue_terminal_event(
         record
             .identity_user_id
@@ -120,12 +237,10 @@ async fn return_worker_result(runtime: &RuntimeComposition, record: &TurnWorkRec
             .context("missing source identity")?,
         &record.session_id,
         &record.session_id,
-        &record.work_id,
-        record.parent_turn_correlation_id.as_deref(),
+        receipt,
+        record.report_owner(),
         &payload.to_string(),
         medousa_types::wake::WakeSource::WorkerResult,
     )
-    .await?;
-    turn_worker_store().mark_result_delivered(&record.work_id)?;
-    Ok(())
+    .await
 }

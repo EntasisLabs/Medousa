@@ -70,6 +70,26 @@ impl TurnFailure {
             message.push_str(" Choose a larger-context model or reduce the input.");
             return Self::validation(message, debug_message);
         }
+        use medousa_runtime::tool_loop::{ProviderRejection, provider_rejection};
+        match provider_rejection(&debug_message) {
+            Some(ProviderRejection::InvalidPrompt) => {
+                return Self::validation(
+                    "The provider flagged this prompt under its usage policy (invalid_prompt). Review the task and prior tool results. Do not resend the rejected request.",
+                    debug_message,
+                );
+            }
+            Some(ProviderRejection::Overloaded { retry_after_secs }) => {
+                return Self {
+                    category: TurnFailureCategory::ProviderDown,
+                    operator_message: format!(
+                        "The provider is overloaded. Wait at least {retry_after_secs} seconds before resuming. Check completed work first."
+                    ),
+                    debug_message,
+                    retryable: true,
+                };
+            }
+            None => {}
+        }
         let category = classify_category(&debug_message);
         Self {
             operator_message: operator_message_for(category, &debug_message),
@@ -462,6 +482,23 @@ mod tests {
         let failure = TurnFailure::cancelled();
         assert_eq!(failure.category, TurnFailureCategory::Cancelled);
         assert!(!failure.retryable);
+    }
+
+    #[test]
+    fn provider_code_precedes_synthetic_http_400() {
+        let f = TurnFailure::from_debug(
+            r#"port failure: ChatGPT Responses failed (HTTP 400, request unknown): {"error":{"code":"server_is_overloaded","headers":{"retry-after":"360","retry-after-ms":"360000"}},"sequence_number":3,"type":"error"}"#,
+        );
+        assert_eq!(f.category, TurnFailureCategory::ProviderDown);
+        assert!(f.retryable && f.operator_message.contains("360"));
+        let denied = TurnFailure::from_debug(
+            r#"ChatGPT Responses failed (HTTP 400, request unknown): {"error":{"code":"invalid_prompt","message":"PRIVATE"}}"#,
+        );
+        assert!(
+            !denied.retryable
+                && denied.operator_message.contains("policy")
+                && !denied.operator_message.contains("PRIVATE")
+        );
     }
 
     #[test]

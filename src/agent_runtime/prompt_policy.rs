@@ -377,6 +377,7 @@ fn actor_slice(actor: SttpPolicyActor) -> Result<SttpContentSlice, SttpDocumentB
             json!({
                 "a1_owner(.99)": "principal-facing outcome",
                 "a2_continuity(.99)": "integrate evidence in one voice",
+                "a3_groups(.97)": "When teammates need direct coordination, use cognition_agent_message group_set after spawn with a group_id and full members [{target: local work_id or native Coder session_id, name: role}]. Members can discover each other with groups and send directly. Close with group_close.",
                 "a3_delegate(.97)": "workshop.spawn creates a separate concurrent peer; assign bounded ownership + expected result; host does complementary work and integrates results",
                 "a4_start(.99)": "use own tools directly; no begin-work ceremony; report only new findings, blockers, or changed plans"
             }),
@@ -409,8 +410,8 @@ fn turn_protocol_slice() -> Result<SttpContentSlice, SttpDocumentBuildError> {
             },
             "t5_finish(.99)": {
                 "f1_preferred(.99)": "use turn.finish only after the full requested outcome is complete and verified, or when a concrete blocker prevents further authorized progress and is clearly reported; a successful finish ends the turn immediately, even without message or new prose",
-                "f2_message(.99)": "omit finish.message when the answer was already delivered or no reply is needed; otherwise use final prose or the optional finish.message fallback, without repeating the answer; progress alone is not completion",
-                "f3_checkpoint(.99)": "turn.checkpoint deliberately ends this agent turn and waits for the principal; use only when their input is needed or work must pause; otherwise use progress prose or turn.update_user and continue"
+                "f2_message(.99)": "Use final prose or finish.message for the answer. Without either, finish.reason is visible to the user. Omit both fields when the answer was already delivered or no reply is needed. Progress alone is not completion",
+                "f3_checkpoint(.99)": "turn.checkpoint ends this agent turn and waits for the principal. Include a nonempty message with saved work and what remains. A reason alone is insufficient. Use only when their input is needed or work must pause. Otherwise use progress prose or turn.update_user and continue"
             },
             "t6_status(.96)": "turn.update_user = ephemeral HUD; it does not end or pause active work"
         }),

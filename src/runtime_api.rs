@@ -606,17 +606,17 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<crate::daemon::ssh::ExecutionQuery>(
                 QUERY_ID,
                 "ssh.execution",
-                "Inspect a durable SSH receipt. Poll starting/running without reissuing commands; unknown means inspect remote state, not retry",
+                "Inspect a durable SSH receipt. Poll starting/running without reissuing commands. For observed with remote_outcome_unknown, inspect output and verify remote state without replaying the command. Use exact WSL distribution names from wsl.exe --list --quiet",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferQuery>(
                 QUERY_ID,
                 "ssh.transfer_status",
-                "Poll a durable file transfer receipt; unknown requires destination inspection, never automatic replay",
+                "Poll a durable file transfer receipt. For observed with remote_outcome_unknown, inspect the destination without repeating the transfer",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferInput>(
                 MUTATE_ID,
                 "ssh.transfer",
-                "Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
+                "Use absolute paths, for example /tmp/work/file on macOS and C:/Users/name/file on a Windows SSH server. Start a binary upload or download using the operator-approved transfer_policy from ssh.targets (full or matching whitelist: omit size_bytes and sha256; legacy exact grants require both); reuse request_key and poll ssh.transfer_status. No file contents are returned",
             ),
             typed_action_schema::<crate::daemon::ssh::TransferQuery>(
                 MUTATE_ID,
@@ -706,7 +706,7 @@ pub fn runtime_type_schemas() -> Vec<TypedActionSchema> {
             typed_action_schema::<WorkGraphMutateInput>(
                 MUTATE_ID,
                 "work.record",
-                "Record intent, explicit scope, relationships, or contact preference; this does not launch, schedule, cancel, or contact native executors",
+                "Record intent, explicit scope, relationships, or contact preference without contacting executors. For Forge work, copy resource.reference from work.resolve_project with target kind forge_work and use graph_revision as expected_revision. Never use a bare work_id as a resource reference",
             ),
             typed_action_schema::<WorkNativeResolveInput>(
                 MUTATE_ID,
@@ -817,6 +817,37 @@ impl CognitionRuntimeMutateTool {
 }
 
 #[cfg(feature = "full-daemon")]
+pub(crate) fn ssh_mutation_error(error: anyhow::Error) -> stasis::prelude::StasisError {
+    if error.is::<crate::daemon::ssh::SshRejection>() {
+        medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_RUNTIME_MUTATE,
+            format!(
+                "SSH request rejected before dispatch: {error}. Check earlier receipts. Do not repeat other operations."
+            ),
+        )
+    } else {
+        runtime_error(error)
+    }
+}
+
+#[cfg(feature = "full-daemon")]
+fn work_precondition_error(error: anyhow::Error) -> stasis::prelude::StasisError {
+    if error
+        .downcast_ref::<medousa_store::PersistenceError>()
+        .is_some_and(|e| e.rejected_before_write())
+    {
+        medousa_runtime::tool_loop::reject_tool_input(
+            COGNITION_RUNTIME_MUTATE,
+            format!(
+                "Work change rejected before commit. {error} Recheck the current work graph before submitting a correction."
+            ),
+        )
+    } else {
+        runtime_error(error)
+    }
+}
+
+#[cfg(feature = "full-daemon")]
 fn runtime_error(error: impl std::fmt::Display) -> stasis::prelude::StasisError {
     stasis::prelude::StasisError::PortFailure(error.to_string())
 }
@@ -865,6 +896,7 @@ async fn dispatch_query(
                 .map_err(runtime_error)?
                 .transfer_status(&owner, &input.transfer_id, false)
                 .await
+                .map(crate::daemon::ssh::observe_receipt)
                 .map_err(runtime_error)
         }
         #[cfg(feature = "full-daemon")]
@@ -874,6 +906,7 @@ async fn dispatch_query(
                 .map_err(runtime_error)?
                 .status(&owner, &input.execution_id)
                 .await
+                .map(crate::daemon::ssh::observe_receipt)
                 .map_err(runtime_error)
         }
 
@@ -963,7 +996,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .transfer(&owner, input)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshTransferCancel(input) => {
@@ -972,7 +1005,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .transfer_status(&owner, &input.transfer_id, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshRun(input) => {
@@ -981,7 +1014,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .run(&owner, input, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshOpenTerminal(input) => {
@@ -990,7 +1023,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .open_terminal(&owner, input, true)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::SshTerminalInput(input) => {
@@ -999,7 +1032,7 @@ async fn dispatch_mutate(
                 .map_err(runtime_error)?
                 .terminal_input(&owner, input)
                 .await
-                .map_err(runtime_error)
+                .map_err(ssh_mutation_error)
         }
 
         #[cfg(feature = "full-daemon")]
@@ -1047,14 +1080,23 @@ async fn dispatch_mutate(
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkRecord(params) => {
             let (host, turn) = admitted_work_access()?;
-            host.record(&turn, params).await.map_err(runtime_error)
+            host.record(&turn, params)
+                .await
+                .map_err(work_precondition_error)
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkResolve(params) => {
             let (host, turn) = admitted_work_access()?;
-            host.resolve_native(&turn, params)
-                .await
-                .map_err(runtime_error)
+            host.resolve_native(&turn, params).await.map_err(|error| {
+                if error.is::<crate::daemon::work_units::InvalidVaultRoot>() {
+                    medousa_runtime::tool_loop::reject_tool_input(
+                        COGNITION_RUNTIME_MUTATE,
+                        error.to_string(),
+                    )
+                } else {
+                    runtime_error(error)
+                }
+            })
         }
         #[cfg(feature = "full-daemon")]
         RuntimeMutateAction::WorkReconcile(params) => {
@@ -1439,6 +1481,33 @@ fn present(value: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "full-daemon")]
+    #[tokio::test]
+    async fn only_proven_work_rejections_return_to_the_model_for_correction() {
+        use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+        use medousa_store::{PersistenceError, PersistenceErrorKind};
+        let call = |failure: PersistenceError| {
+            checked_tool_call(COGNITION_RUNTIME_MUTATE, async move {
+                Err(work_precondition_error(failure.into()))
+            })
+        };
+        let reason = "resource reference is not recorded in this domain";
+        let Ok(CheckedToolOutput::Rejected(value)) =
+            call(PersistenceError::precondition_failed(reason)).await
+        else {
+            panic!("expected a recoverable work rejection")
+        };
+        assert_eq!(value["recoverable"], true);
+        assert!(value["error"].as_str().unwrap().contains(reason));
+        for kind in [
+            PersistenceErrorKind::Conflict,
+            PersistenceErrorKind::PermanentIo,
+            PersistenceErrorKind::InvalidInput,
+        ] {
+            assert!(call(PersistenceError::new(kind, reason)).await.is_err());
+        }
+    }
 
     #[cfg(feature = "full-daemon")]
     #[test]

@@ -72,8 +72,7 @@ pub fn update_user_message_from_invocations(invocations: &[ToolInvocation]) -> O
         {
             return None;
         }
-        message_from_payload(&invocation.tool_input)
-            .or_else(|| message_from_payload(&invocation.tool_output))
+        invocation_text(invocation, "message")
     })
 }
 
@@ -89,8 +88,7 @@ pub fn begin_work_message_from_invocations(invocations: &[ToolInvocation]) -> Op
         {
             return None;
         }
-        message_from_payload(&invocation.tool_input)
-            .or_else(|| message_from_payload(&invocation.tool_output))
+        invocation_text(invocation, "message")
     })
 }
 
@@ -101,8 +99,7 @@ pub fn begin_work_note_from_invocations(invocations: &[ToolInvocation]) -> Optio
         {
             return None;
         }
-        note_from_payload(&invocation.tool_input)
-            .or_else(|| note_from_payload(&invocation.tool_output))
+        invocation_text(invocation, "note")
     })
 }
 
@@ -114,8 +111,8 @@ pub fn finish_turn_from_invocations(invocations: &[ToolInvocation]) -> Option<St
             return None;
         }
         Some(
-            message_from_payload(&invocation.tool_input)
-                .or_else(|| message_from_payload(&invocation.tool_output))
+            invocation_text(invocation, "message")
+                .or_else(|| invocation_text(invocation, "reason"))
                 .unwrap_or_default(),
         )
     })
@@ -191,8 +188,7 @@ fn terminal_message_from_invocations(
         {
             return None;
         }
-        message_from_payload(&invocation.tool_input)
-            .or_else(|| message_from_payload(&invocation.tool_output))
+        invocation_text(invocation, "message")
     })
 }
 
@@ -333,22 +329,17 @@ pub fn worker_spawn_from_invocations(invocations: &[ToolInvocation]) -> Option<(
     worker_spawn_control_from_invocations(invocations).map(|control| (control.work_id, control.ack))
 }
 
-fn message_from_payload(payload: &Value) -> Option<String> {
-    payload
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn note_from_payload(payload: &Value) -> Option<String> {
-    payload
-        .get("note")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+fn invocation_text(invocation: &ToolInvocation, field: &str) -> Option<String> {
+    [&invocation.tool_input, &invocation.tool_output]
+        .into_iter()
+        .find_map(|payload| {
+            payload
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 #[cfg(test)]
@@ -372,6 +363,67 @@ mod tests {
             tool_input: json!({ "action": "workshop.spawn", "intent": "general" }),
             tool_output: output,
         }
+    }
+
+    #[test]
+    fn finish_prefers_either_message_before_using_a_nonblank_reason() {
+        for (input, output, expected) in [
+            (
+                json!({"message": "answer", "reason": "other"}),
+                json!({"ok": true}),
+                "answer",
+            ),
+            (
+                json!({"reason": "other"}),
+                json!({"ok": true, "message": "answer"}),
+                "answer",
+            ),
+            (
+                json!({"message": "  ", "reason": " done "}),
+                json!({"ok": true, "message": ""}),
+                "done",
+            ),
+            (
+                json!({"message": null}),
+                json!({"ok": true, "reason": " done "}),
+                "done",
+            ),
+            (
+                json!({"reason": "  ", "intent": "internal"}),
+                json!({"ok": true}),
+                "",
+            ),
+        ] {
+            let finish = invocation("turn.finish", input, output);
+            assert_eq!(
+                finish_turn_from_invocations(&[finish]).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn finish_reason_is_scoped_to_the_latest_successful_finish() {
+        let earlier = invocation("turn.finish", json!({"reason": "old"}), json!({"ok": true}));
+        let silent = invocation("turn.finish", json!({}), json!({"ok": true}));
+        let failed = invocation(
+            "turn.finish",
+            json!({"reason": "failed"}),
+            json!({"ok": false}),
+        );
+        let checkpoint = invocation(
+            "turn.checkpoint",
+            json!({"reason": "private"}),
+            json!({"ok": true}),
+        );
+        assert_eq!(
+            checkpoint_turn_from_invocations(std::slice::from_ref(&checkpoint)),
+            None
+        );
+        assert_eq!(
+            finish_turn_from_invocations(&[earlier, silent, failed, checkpoint]).as_deref(),
+            Some("")
+        );
     }
 
     #[test]

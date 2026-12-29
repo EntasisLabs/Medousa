@@ -170,6 +170,11 @@ fn add_effects_and_capabilities(index: &mut ToolPlacementIndex) {
         #[cfg(feature = "full-daemon")]
         crate::agent_runtime::coder_read_batch::TOOL_NAME,
         crate::public_api::COGNITION_RUNTIME_QUERY,
+        crate::public_api::COGNITION_WORKSHOP_QUERY,
+        "cognition_chat_history_read",
+        "cognition_chat_history_search",
+        "cognition_tool_history_summary",
+        "cognition_tool_history_detail",
         crate::public_api::COGNITION_SCHEMA,
         crate::public_api::COGNITION_MEMORY_QUERY,
         "cognition_sticky_query",
@@ -437,6 +442,27 @@ const PRESENTATION_OVERRIDES: &[(&str, &str)] = &[
 #[cfg(all(test, feature = "full-daemon"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_lookup_failures_are_observations_not_uncertain_effects() {
+        let index = first_party_placement_index();
+        for tool in [
+            "cognition_chat_history_search",
+            "cognition_chat_history_read",
+            "cognition_image_view",
+        ] {
+            assert_eq!(
+                index.placement(ToolId::new(tool)).effect,
+                ToolEffect::Observe
+            );
+        }
+        assert_ne!(
+            index
+                .placement(ToolId::new("cognition_agent_message"))
+                .effect,
+            ToolEffect::Observe
+        );
+    }
 
     #[test]
     #[cfg(feature = "full-daemon")]

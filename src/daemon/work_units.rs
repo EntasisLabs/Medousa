@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use medousa_forge::execution::{ExecutionClass, ForgeExecutionService};
+use medousa_store::{PersistenceError, PersistenceErrorKind};
 use medousa_types::work_unit::*;
 use medousa_work::{MAX_SNAPSHOT_BYTES, WorkGraphStore};
 
@@ -32,6 +33,7 @@ mod provider_dispatch;
 mod provider_events;
 pub use native_content::WorkContentResolveInput;
 pub use native_project::{WorkProjectCreateInput, WorkProjectResolveInput};
+pub(crate) use native_vault::InvalidVaultRoot;
 pub use native_vault::{WorkNativeReconcileInput, WorkNativeResolveInput};
 pub use project_lifecycle::ProjectLifecycleMutation;
 
@@ -154,7 +156,10 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
             | WorkGraphMutation::CompleteCoordinatorWake { .. }
             | WorkGraphMutation::BlockCoordinatorWake { .. }
     ) {
-        bail!("native custody and provider evidence require an authenticated native adapter");
+        return Err(PersistenceError::precondition_failed(
+            "native custody and provider evidence require an authenticated native adapter",
+        )
+        .into());
     }
     if let WorkGraphMutation::RecordResource {
         reference,
@@ -164,16 +169,20 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
     } = mutation
     {
         if *resolution != ResourceResolution::Unresolved || native_revision.is_some() {
-            bail!(
-                "model resource claims must remain unresolved; native adapters own resolution and revisions"
-            );
+            return Err(medousa_store::PersistenceError::precondition_failed(
+                "model resource claims must remain unresolved; native adapters own resolution and revisions. Use the available reference from work.get or a native adapter",
+            ).into());
         }
         if reference.kind == ResourceKind::Session {
-            let id = medousa_types::SessionId::parse(&reference.id)?;
+            let id = medousa_types::SessionId::parse(&reference.id)
+                .map_err(|_| PersistenceError::precondition_failed("invalid session reference"))?;
             if reference.authority_id != domain.authority_id
                 || !crate::session_catalog::session_visible_to_profile(id.as_str(), &domain.user_id)
             {
-                bail!("session resource is not visible to this owner");
+                return Err(PersistenceError::precondition_failed(
+                    "session resource is not visible to this owner",
+                )
+                .into());
             }
         }
     }
@@ -189,7 +198,10 @@ fn validate_model_mutation(domain: &UserDomainRef, mutation: &WorkGraphMutation)
                 &domain.user_id,
             ))
     {
-        bail!("work conversation is not visible to this owner");
+        return Err(PersistenceError::precondition_failed(
+            "work conversation is not visible to this owner",
+        )
+        .into());
     }
     Ok(())
 }
@@ -217,7 +229,9 @@ fn validate_peer_qualification(
     if let Some(pin) = store.provider_completion_review(domain, work_unit_id, evidence)? {
         anyhow::ensure!(
             session.is_some() && provider_events::review_revision(forge, &domain.user_id, &pin)?,
-            "Assistant closure requires the current reviewed provider revision"
+            PersistenceError::precondition_failed(
+                "Assistant closure requires the current reviewed provider revision"
+            )
         );
     }
     if !native.work_is_controlled(domain, work_unit_id)? {
@@ -226,11 +240,15 @@ fn validate_peer_qualification(
     let unit = store.work_unit(domain, work_unit_id)?;
     let root = native
         .plan_for_work_generation(domain, work_unit_id, unit.scope_revision)?
-        .ok_or_else(|| anyhow::anyhow!("current work scope needs a fresh review"))?;
+        .ok_or_else(|| {
+            PersistenceError::precondition_failed("current work scope needs a fresh review")
+        })?;
     let proposal = native.proposal(&root.input.channel, &root.input.executor_proposal_id)?;
     anyhow::ensure!(
         Some(proposal.request.owner_session.session_id.as_str()) == session,
-        "only the assigning Assistant may close reviewed work"
+        PersistenceError::precondition_failed(
+            "only the assigning Assistant may close reviewed work"
+        )
     );
     for index in 0..=root.input.fix_review_rounds.len() {
         let round = root
@@ -249,7 +267,10 @@ fn validate_peer_qualification(
             return Ok(());
         }
     }
-    bail!("Assistant closure requires evidence of an approved review of the current revision")
+    Err(PersistenceError::precondition_failed(
+        "Assistant closure requires evidence of an approved review of the current revision",
+    )
+    .into())
 }
 
 fn bounded_response(value: serde_json::Value) -> Result<serde_json::Value> {
@@ -343,7 +364,12 @@ impl WorkUnitHost {
         self.with_store(move |store| {
             let (unit, readiness_current, budget_usage) =
                 store.inspect_work_unit(&domain, &work_unit_id)?;
-            let mut value = serde_json::to_value(unit)?;
+            let mut value = serde_json::to_value(&unit)?;
+            if let Some((reference, revision)) = assistant::worker_evidence(store, &domain, &unit)?
+            {
+                value["graph_revision"] = revision.into();
+                value["worker_evidence"] = serde_json::to_value(reference)?;
+            }
             value["readiness_current"] = readiness_current.into();
             value["budget_usage"] = serde_json::to_value(budget_usage)?;
             bounded_response(value)
@@ -391,7 +417,7 @@ impl WorkUnitHost {
         {
             anyhow::ensure!(
                 owner_turn.is_none(),
-                "work owner turn is assigned by the daemon"
+                PersistenceError::precondition_failed("work owner turn is assigned by the daemon")
             );
             if *kind == WorkUnitKind::Finite
                 && session.is_some()
@@ -414,7 +440,10 @@ impl WorkUnitHost {
             }
         ) && (turn.owner_request_turn() != turn.turn_id() || turn.wake_source().is_some())
         {
-            bail!("pausing requires a request in the user’s turn");
+            return Err(PersistenceError::precondition_failed(
+                "pausing requires a request in the user’s turn",
+            )
+            .into());
         }
         self.record_in_domain(
             domain,
@@ -460,17 +489,34 @@ impl WorkUnitHost {
                                 session.is_some()
                                     && origin.as_ref().map(|s| s.session_id.as_str())
                                         == session.as_deref(),
-                                "only the admitted Assistant can establish its owner return route"
+                                PersistenceError::precondition_failed("only the admitted Assistant can establish its owner return route")
                             );
                         }
                         validate_model_mutation(&domain, mutation)?;
                         if let WorkGraphMutation::SetState {
                             work_unit_id,
                             state,
+                            evidence,
                             ..
                         } = mutation
                         {
-                            let unit = store.work_unit(&domain, work_unit_id)?;
+                            let unit = store.work_unit(&domain, work_unit_id).map_err(|error| {
+                                if error.kind == PersistenceErrorKind::InvalidInput {
+                                    error.into_precondition_failure()
+                                } else {
+                                    error
+                                }
+                            })?;
+                            for reference in evidence {
+                                if reference.kind == ResourceKind::Job
+                                    && reference.id.starts_with("worker-results:")
+                                    && reference != &assistant::worker_reference(&domain, &unit)?
+                                {
+                                    return Err(medousa_store::PersistenceError::precondition_failed(
+                                        "Use only worker_evidence from work.get for this work unit",
+                                    ).into());
+                                }
+                            }
                             assistant::validate_owner_state(
                                 &unit,
                                 session.as_deref(),
@@ -489,10 +535,14 @@ impl WorkUnitHost {
                         Ok(())
                     })()
                     .map_err(|error| {
-                        medousa_store::PersistenceError::new(
-                            medousa_store::PersistenceErrorKind::PermanentIo,
-                            error.to_string(),
-                        )
+                        error
+                            .downcast::<medousa_store::PersistenceError>()
+                            .unwrap_or_else(|error| {
+                                medousa_store::PersistenceError::new(
+                                    medousa_store::PersistenceErrorKind::PermanentIo,
+                                    error.to_string(),
+                                )
+                            })
                     })
                 },
             )?)?)
@@ -776,7 +826,12 @@ mod tests {
         if let WorkGraphMutation::RecordResource { resolution, .. } = &mut mutation {
             *resolution = ResourceResolution::Available;
         }
-        assert!(validate_model_mutation(&domain, &mutation).is_err());
+        assert!(
+            validate_model_mutation(&domain, &mutation)
+                .unwrap_err()
+                .downcast_ref::<medousa_store::PersistenceError>()
+                .is_some_and(|e| e.rejected_before_write())
+        );
         if let WorkGraphMutation::RecordResource {
             resolution,
             native_revision,

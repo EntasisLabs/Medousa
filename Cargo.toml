@@ -79,7 +79,7 @@ path = "examples/p06_vault_backend.rs"
 required-features = ["full-daemon"]
 
 [workspace.dependencies]
-stasis-rs = { git = "https://github.com/EntasisLabs/stasis.git", rev = "c84276a5e8cec30e632547f1f32a1f31b343c69d", default-features = false }
+stasis-rs = { git = "https://github.com/EntasisLabs/stasis.git", rev = "501c9181c6b662b2b2d30ad18b5cc44ecf12dd25", default-features = false }
 
 [dependencies]
 tempfile = { version = "3", optional = true }

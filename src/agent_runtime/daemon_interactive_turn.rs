@@ -128,6 +128,7 @@ impl InteractiveTurnDeliveryContext {
 /// Optional session registry + cancel hooks for daemon interactive turns.
 #[derive(Clone, Default)]
 pub struct InteractiveTurnSessionHooks {
+    pub(crate) recovery: Option<crate::agent_messaging::WorkRecovery>,
     pub cancelled_turns: Option<Arc<RwLock<BoundedDedupSet>>>,
     pub turn_ticket_registry: Option<TurnTicketRegistry>,
     /// When set, mirror terminal/interim outcomes into ask job store + workspace cards.
@@ -142,7 +143,7 @@ pub struct InteractiveTurnSessionHooks {
 pub struct InteractiveTurnStreamSink {
     turn_id: String,
     session_id: String,
-    pipeline: TurnPipelineHandle,
+    pipeline: Arc<TurnPipelineHandle>,
     delivery: Option<InteractiveTurnDeliveryContext>,
     session_hooks: InteractiveTurnSessionHooks,
     parts: std::sync::Mutex<TurnPartsAccumulator>,
@@ -150,6 +151,7 @@ pub struct InteractiveTurnStreamSink {
     pending_slice_scratch: std::sync::Mutex<Option<TurnScratchpad>>,
     reactions: std::sync::Mutex<Vec<MessageReaction>>,
     // Cancellation settles after the runtime returns its final tool receipts.
+    terminal_started: std::sync::atomic::AtomicBool,
     defer_cancellation_settlement: std::sync::atomic::AtomicBool,
 }
 
@@ -297,6 +299,19 @@ impl InteractiveTurnStreamSink {
 
     async fn terminal_body(&self, fallback: &str) -> String {
         self.commit_active_segment(false).await;
+        // The inspection response includes the model's final segment for
+        // non-streaming consumers. The stream may already have committed it.
+        let fallback = self
+            .text
+            .lock()
+            .ok()
+            .and_then(|state| {
+                let last = state.committed_markdown.last()?.trim();
+                let (warning, detail) = fallback.split_once("\n\n")?;
+                (warning.starts_with("I couldn't confirm the outcome of ") && detail.trim() == last)
+                    .then_some(warning)
+            })
+            .unwrap_or(fallback);
         let terminal_text_is_new = self
             .text
             .lock()
@@ -367,11 +382,19 @@ impl InteractiveTurnStreamSink {
         &self,
         assistant_turn: crate::session::ConversationTurn,
         event: super::turn_event::TurnEvent,
-    ) -> Result<crate::session_store::CommitReceipt, crate::session_store::StoreError> {
+    ) -> Result<(), crate::session_store::StoreError> {
+        // The turn journal retains recovery activity. Only an explicit question
+        // belongs in the human transcript, without intermediate tools or prose.
+        if self.session_hooks.recovery.is_some() {
+            if assistant_turn.answer_state.as_deref() != Some("needs_input") {
+                return Ok(());
+            }
+            return self.persist_turn(assistant_turn).await.map(|_| ());
+        }
         let mut projected = super::turn_event_log::project_turn_to_history(&event)
             .unwrap_or(assistant_turn.clone());
         projected.reactions = assistant_turn.reactions.clone();
-        self.persist_turn(projected).await
+        self.persist_turn(projected).await.map(|_| ())
     }
 
     async fn persist_or_publish_error(
@@ -575,6 +598,21 @@ impl InteractiveTurnStreamSink {
         event: TurnStreamEventV3,
         journal_override: Option<super::turn_event::TurnEvent>,
     ) {
+        // A trailing orchestration notice cannot reopen a finished ticket.
+        // Gate it before the ticket registry and journal, not just the SSE sink.
+        if matches!(&event, TurnStreamEventV3::TurnCompleted { .. }) {
+            if self
+                .terminal_started
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return;
+            }
+        } else if self
+            .terminal_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if let Some(sink) = &self.session_hooks.peer_receipt_sink
             && let TurnStreamEventV3::TurnCompleted {
                 outcome,
@@ -703,9 +741,9 @@ fn stream_tracking(event: &TurnStreamEventV3) -> (&str, &str, bool) {
             TurnCompletionOutcomeV3::Completed => ("turn_completed", "complete", true),
             TurnCompletionOutcomeV3::NeedsInput => ("turn_completed", "awaiting_operator", true),
             TurnCompletionOutcomeV3::Checkpointed => ("turn_completed", "handoff", true),
+            TurnCompletionOutcomeV3::Cancelled => ("turn_completed", "cancelled", true),
             TurnCompletionOutcomeV3::Fatal
             | TurnCompletionOutcomeV3::Failed
-            | TurnCompletionOutcomeV3::Cancelled
             | TurnCompletionOutcomeV3::FuseExhausted => ("turn_completed", "failed", true),
         },
     }
@@ -978,31 +1016,44 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
             return;
         }
 
-        let body = self.terminal_body(&text).await;
+        let body = if self.session_hooks.recovery.is_some() {
+            text
+        } else {
+            self.terminal_body(&text).await
+        };
 
-        let assistant_turn = self
-            .parts
-            .lock()
-            .map(|mut parts| {
-                parts.finalize_chronological_turn(
-                    body.clone(),
-                    tool_names.clone(),
-                    Some("needs_input".to_string()),
-                )
-            })
-            .unwrap_or_else(|_| {
-                crate::turn_parts::conversation_turn_from_parts(
-                    "assistant",
-                    body.clone(),
-                    tool_names.clone(),
-                    Some("needs_input".to_string()),
-                    vec![crate::turn_parts::TurnPart::Text {
-                        markdown: body.clone(),
-                        segment_id: None,
-                        model_round: None,
-                    }],
-                )
-            });
+        let assistant_turn = if self.session_hooks.recovery.is_some() {
+            crate::session::ConversationTurn::plain(
+                "assistant",
+                body.clone(),
+                Utc::now(),
+                vec![],
+                Some("needs_input".into()),
+            )
+        } else {
+            self.parts
+                .lock()
+                .map(|mut parts| {
+                    parts.finalize_chronological_turn(
+                        body.clone(),
+                        tool_names.clone(),
+                        Some("needs_input".to_string()),
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    crate::turn_parts::conversation_turn_from_parts(
+                        "assistant",
+                        body.clone(),
+                        tool_names.clone(),
+                        Some("needs_input".to_string()),
+                        vec![crate::turn_parts::TurnPart::Text {
+                            markdown: body.clone(),
+                            segment_id: None,
+                            model_round: None,
+                        }],
+                    )
+                })
+        };
 
         let needs_input_event = TurnStreamEventV3::TurnCompleted {
             outcome: TurnCompletionOutcomeV3::NeedsInput,
@@ -1017,6 +1068,19 @@ impl AgentStreamSink for InteractiveTurnStreamSink {
             .await
         {
             return;
+        }
+        if let Some(crate::agent_messaging::WorkRecovery::WorkUnit { domain, unit_id }) =
+            &self.session_hooks.recovery
+            && let Some(host) = crate::daemon::coordination::local_coordination_host()
+            && let Err(error) = host
+                .flag_assistant_work(
+                    domain.clone(),
+                    unit_id.clone(),
+                    crate::text_budget::truncate_text_for_budget(&body, 1024),
+                )
+                .await
+        {
+            tracing::warn!(%error, "could not pause work for the user's answer");
         }
         self.publish_tracked_with_journal(needs_input_event, Some(event))
             .await;
@@ -1410,11 +1474,20 @@ pub async fn run_daemon_interactive_turn(
             turn_id,
             0,
             daemon_turn_pipeline_budget(),
-            Arc::new(TurnJournalOutput::new(
-                Arc::clone(&stream.channel),
-                Arc::clone(&stream.log),
-            )),
+            Arc::new(
+                TurnJournalOutput::new(Arc::clone(&stream.channel), Arc::clone(&stream.log))
+                    .with_work_recovery(
+                        session_hooks
+                            .as_ref()
+                            .is_some_and(|hooks| hooks.recovery.is_some()),
+                    ),
+            ),
         );
+        let pipeline = Arc::new(pipeline);
+        if !stream.channel.bind_pipeline(&pipeline) {
+            tracing::error!(turn_id, "interactive stream already has a sequencer");
+            return;
+        }
         if let Err(error) = pipeline
             .emit_v3(TurnStreamEventV3::Status {
                 phase: "accepted".into(),
@@ -1438,6 +1511,7 @@ pub async fn run_daemon_interactive_turn(
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            terminal_started: Default::default(),
             defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         });
         let sink: SharedAgentStreamSink = interactive_sink.clone();
@@ -2047,7 +2121,13 @@ async fn run_agent_turn_inner(
     } else {
         crate::inference_profiles::InferenceProfileKind::Main
     };
-    let mut inference_targets = if has_vision_media {
+    let pinned = context_telemetry
+        .as_ref()
+        .and_then(|sink| sink.session_hooks.native_coder_guard.as_ref())
+        .is_some_and(|guard| guard.pins_inference_target());
+    let mut inference_targets = if pinned {
+        vec![selected_target]
+    } else if has_vision_media {
         crate::inference_router::vision_targets_for_turn(selected_target, &saved_defaults)
     } else {
         crate::inference_router::main_targets_for_turn(selected_target, &saved_defaults)
@@ -3226,13 +3306,15 @@ mod chronological_sink_tests {
                 0,
                 Arc::new(Semaphore::new(TURN_PIPELINE_BYTE_CAPACITY * 2)),
                 output,
-            ),
+            )
+            .into(),
             delivery: None,
             session_hooks: InteractiveTurnSessionHooks::default(),
             parts: std::sync::Mutex::new(TurnPartsAccumulator::default()),
             text: std::sync::Mutex::new(ChronologicalTextState::default()),
             pending_slice_scratch: std::sync::Mutex::new(None),
             reactions: std::sync::Mutex::new(Vec::new()),
+            terminal_started: Default::default(),
             defer_cancellation_settlement: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -3389,6 +3471,7 @@ mod chronological_sink_tests {
             None,
         )
         .await;
+        sink.notice("late route status".into()).await;
         let events = output.events.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], TurnPipelineEnvelope::V3(envelope)
@@ -3503,6 +3586,19 @@ mod chronological_sink_tests {
         )));
         drop(events);
         sink.pipeline.cancel();
+    }
+
+    #[tokio::test]
+    async fn inspection_pause_keeps_model_detail_once() {
+        let output = Arc::new(RecordingOutput::default());
+        let sink = sink(output);
+        sink.model_response_completed_with_text(1, 1, Some("Saved test result".into()))
+            .await;
+        let body = sink
+            .terminal_body("I couldn't confirm the outcome of send.\n\nSaved test result")
+            .await;
+        assert_eq!(body.matches("Saved test result").count(), 1);
+        assert!(body.contains("confirm"));
     }
 
     #[tokio::test]

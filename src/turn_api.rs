@@ -91,11 +91,11 @@ pub struct TurnRequestInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TurnFinish {
-    /// Optional final answer for a tool-only response. Omit to finish without adding text.
+    /// Final answer when there is no accompanying prose. Omit both message and reason to finish silently.
     #[serde(default)]
     #[schemars(with = "String")]
     message: Option<String>,
-    /// Optional short note for logs
+    /// User-visible fallback when both prose and message are blank. Keep private notes out of this field.
     #[serde(default)]
     reason: Option<String>,
     /// Worker handback policy. False means this is already the complete answer.
@@ -244,7 +244,7 @@ pub fn register_turn_tools(
 
 #[medousa_tool(id = TURN_ID)]
 impl CognitionTurnTool {
-    /// Record nonterminal progress with turn.update_user and continue, deliberately hand back with turn.checkpoint only when principal input is needed or work must pause, or end with turn.finish after the full requested outcome is complete and verified or a concrete blocker prevents further authorized progress. Fetch fields with cognition_schema types=[...].
+    /// Record nonterminal progress with turn.update_user and continue, pause with turn.checkpoint only when principal input is needed or work must pause (required message explains saved work and next steps, reason alone is insufficient), or end with turn.finish after the full requested outcome is complete and verified or a concrete blocker prevents further authorized progress. Fetch fields with cognition_schema types=[...].
     async fn invoke_typed(&self, action: TurnAction) -> stasis::prelude::Result<ExternalJson> {
         #[cfg(feature = "full-daemon")]
         validate_creative_action(&action, crate::creative_jobs::in_creative_turn())?;

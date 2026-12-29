@@ -3,7 +3,7 @@ use super::{LocalPeerDispatcher, MAX_CONTEXT_BYTES, actor};
 use crate::request_principal::{Capability, RequestPrincipal};
 use anyhow::{Context, Result, bail};
 use medousa_acp_client::coordination::store::CoordinationStore;
-use medousa_acp_client::coordination::store::intake::OwnerIntakeClaim;
+use medousa_acp_client::coordination::store::intake::{InvalidContinuationGrant, OwnerIntakeClaim};
 use medousa_forge::execution::ExecutionClass;
 use medousa_types::TranscriptEntryRef;
 use medousa_types::coordination::*;
@@ -254,9 +254,19 @@ impl LocalPeerDispatcher {
                 .await;
         }
         let saved = receipt.clone();
-        let request = self
+        let request = match self
             .stored(move |store| store.require_owner_continuation(&saved, chrono::Utc::now()))
-            .await?;
+            .await
+        {
+            Ok(request) => request,
+            Err(e) if e.is::<InvalidContinuationGrant>() => {
+                let event = self
+                    .stored(move |store| store.peer_owner_event_for_receipt(&receipt))
+                    .await?;
+                return self.block_owner_event(&event, &e.to_string(), false).await;
+            }
+            Err(e) => return Err(e),
+        };
         self.hydrate(principal, &request, false).await?;
         let saved = request.clone();
         let Some(lease) = self

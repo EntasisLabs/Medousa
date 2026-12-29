@@ -55,6 +55,8 @@ struct LiveAgentSession {
     /// interrupt as `ResumeSupported`. Distinct from the Medousa handle above.
     acp_wire_session_id: Option<String>,
     capabilities: medousa_types::AgentRuntimeCapabilities,
+    peer_owned: bool,
+    launch_catalog: Arc<serde_json::Value>,
     cwd: String,
     cancelled: Arc<Mutex<bool>>,
     /// Forge undertaking this session is bound to (governed cwd + leases).
@@ -246,6 +248,28 @@ pub(crate) struct VisibleAgentSession {
     pub terminal: bool,
     pub medousa_owned: bool,
     pub adoptable: bool,
+}
+
+/// Only surface model choices from sessions visible to this owner. Do not
+/// start a provider or wait on an active prompt to populate discovery.
+pub(super) async fn peer_catalogs(owner: &str) -> HashMap<String, serde_json::Value> {
+    let sessions: Vec<_> = AGENT_SESSIONS
+        .read()
+        .await
+        .by_agent_session
+        .values()
+        .cloned()
+        .collect();
+    let mut catalogs = HashMap::new();
+    for live in sessions {
+        if !catalogs.contains_key(&live.runtime)
+            && crate::session_catalog::session_visible_to_profile(&live.session_id, owner)
+            && !*live.cancelled.lock().await
+        {
+            catalogs.insert(live.runtime, (*live.launch_catalog).clone());
+        }
+    }
+    catalogs
 }
 
 pub(crate) async fn discover_visible_agent_sessions(
@@ -562,7 +586,7 @@ pub(crate) async fn create_agent_session_service(
     state: AppState,
     body: CreateAgentSessionRequest,
 ) -> Result<CreateAgentSessionResponse, (StatusCode, String)> {
-    create_agent_session_service_with_contract(state, body, false)
+    create_agent_session_service_with_contract(state, body, false, None)
         .await
         .map(|(response, _)| response)
 }
@@ -571,7 +595,8 @@ pub(crate) async fn create_fresh_delegated_agent_session_service(
     state: AppState,
     body: CreateAgentSessionRequest,
 ) -> Result<(CreateAgentSessionResponse, String), (StatusCode, String)> {
-    let (response, workdir) = create_agent_session_service_with_contract(state, body, true).await?;
+    let (response, workdir) =
+        create_agent_session_service_with_contract(state, body, true, None).await?;
     let workdir = workdir.ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -581,10 +606,34 @@ pub(crate) async fn create_fresh_delegated_agent_session_service(
     Ok((response, workdir))
 }
 
+/// Expose the provider boundary only to the peer adapter. A failed handshake
+/// may have created a session, so it must never be classified by its error text.
+pub(super) async fn create_peer_session(
+    state: AppState,
+    body: CreateAgentSessionRequest,
+    request: &medousa_types::coordination::ExternalPeerAssignmentRequest,
+) -> Result<CreateAgentSessionResponse, anyhow::Error> {
+    let mut uncertain = false;
+    create_agent_session_service_with_contract(state, body, false, Some((request, &mut uncertain)))
+        .await
+        .map(|(response, _)| response)
+        .map_err(|(_, message)| {
+            if uncertain {
+                anyhow::anyhow!(message)
+            } else {
+                anyhow::Error::new(super::coordination::LaunchRejected(message))
+            }
+        })
+}
+
 async fn create_agent_session_service_with_contract(
     state: AppState,
     body: CreateAgentSessionRequest,
     fresh_per_job: bool,
+    mut peer: Option<(
+        &medousa_types::coordination::ExternalPeerAssignmentRequest,
+        &mut bool,
+    )>,
 ) -> Result<(CreateAgentSessionResponse, Option<String>), (StatusCode, String)> {
     let command = CreateAgentSessionCommand::try_from(body)
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
@@ -755,6 +804,9 @@ async fn create_agent_session_service_with_contract(
     }).await.map_err(agent_admission_error)??;
 
     let actual_workdir = config.cwd.clone();
+    if let Some((_, uncertain)) = peer.as_mut() {
+        **uncertain = true;
+    }
     let provider_start = ACP_CLIENT
         .create_or_resume_session(&config, resume_token.as_deref())
         .await;
@@ -793,8 +845,55 @@ async fn create_agent_session_service_with_contract(
             ));
         }
     };
-    let config_options =
+    let mut config_options =
         parse_config_options(ACP_CLIENT.session_config_options(&acp_session).await);
+    // Negotiate before publishing the session or allowing any prompt. Never
+    // reinterpret transport errors or an uncertain cleanup as a safe retry.
+    if let Some((request, uncertain)) = peer.as_mut() {
+        let id = &acp_session;
+        config_options = match super::coordination::inference::configure_external(
+            config_options,
+            request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
+            |key, value| async move {
+                ACP_CLIENT
+                    .set_session_config_option(id, &key, value.into())
+                    .await
+                    .map(parse_config_options)
+            },
+        )
+        .await
+        {
+            Ok(options) => options,
+            Err(error) => {
+                let stopped = ACP_CLIENT.cancel(id).await.is_ok();
+                let released = if let Some(lease) = forge_lease.clone() {
+                    let forge = state.forge.clone();
+                    admit_agent_blocking(&state, move || {
+                        forge
+                            .interrupt_attempt(
+                                &lease,
+                                medousa_forge::model::RecoveryDisposition::RestartAllowed,
+                                &medousa_forge::forge::Forge::system_actor(),
+                            )
+                            .is_ok()
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    true
+                };
+                if stopped
+                    && released
+                    && !resumed
+                    && error.is::<super::coordination::LaunchRejected>()
+                {
+                    **uncertain = false;
+                }
+                return Err((StatusCode::BAD_REQUEST, error.to_string()));
+            }
+        };
+    }
 
     let adapter = TurnStreamRegistryPortAdapter::new(state.interactive_turn_streams.clone());
     if !adapter.register_stream(&agent_session_id).await {
@@ -833,6 +932,10 @@ async fn create_agent_session_service_with_contract(
         acp_session_id: acp_session.clone(),
         acp_wire_session_id: acp_wire_session_id.clone(),
         capabilities: capabilities.clone(),
+        peer_owned: peer.is_some(),
+        launch_catalog: Arc::new(super::coordination::inference::external_catalog(
+            &config_options,
+        )),
         cwd: actual_workdir.clone().unwrap_or_else(|| ".".to_string()),
         cancelled: Arc::new(Mutex::new(false)),
         forge_work_id: forge_work_id.clone(),
@@ -972,6 +1075,12 @@ pub async fn set_agent_session_config_option(
                 )
             })?
     };
+    if live.peer_owned {
+        return Err((
+            StatusCode::CONFLICT,
+            "Peer settings are fixed by the assignment".into(),
+        ));
+    }
     let values = ACP_CLIENT
         .set_session_config_option(&live.acp_session_id, config_id.as_str(), body.value)
         .await
@@ -2396,6 +2505,8 @@ mod tests {
             acp_session_id: medousa_acp_client::AcpSessionId("provider-repeat-test".into()),
             acp_wire_session_id: None,
             capabilities: medousa_types::AgentRuntimeCapabilities::default(),
+            peer_owned: false,
+            launch_catalog: Arc::new(serde_json::Value::Null),
             cwd: ".".into(),
             cancelled: Arc::new(Mutex::new(false)),
             forge_work_id: None,

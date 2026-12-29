@@ -145,7 +145,7 @@ pub async fn spawn_turn_ticket(
         )
         .map(|turn| crate::agent_messaging::CallbackOrigin {
             turn,
-            require_owner: false,
+            recovery: None,
         })
     } else {
         None
@@ -313,7 +313,7 @@ pub async fn spawn_turn_ticket(
             callback_origin.as_ref().map(|origin| origin.turn.clone()),
             callback_origin
                 .as_ref()
-                .is_some_and(|origin| origin.require_owner),
+                .is_some_and(|origin| origin.recovery.is_some()),
         )
         .await
         .map_err(|error| (StatusCode::FORBIDDEN, error.to_string()))?
@@ -399,7 +399,12 @@ pub async fn spawn_turn_ticket(
         turn_id
     );
     let now = Utc::now();
-    let prompt_preview = crate::turn_ticket::prompt_preview(&interactive_request.prompt);
+    let recovery = callback_origin.and_then(|origin| origin.recovery);
+    let prompt_preview = if recovery.is_some() {
+        String::new()
+    } else {
+        crate::turn_ticket::prompt_preview(&interactive_request.prompt)
+    };
     let ticket = crate::turn_ticket::TurnTicket {
         turn_id: turn_id.clone(),
         session_id: session_id_text.clone(),
@@ -412,7 +417,13 @@ pub async fn spawn_turn_ticket(
         updated_at: now,
     };
 
-    if let Err(conflict) = crate::turn_ticket::register_turn(&state.turn_tickets, ticket).await {
+    if let Err(conflict) = crate::turn_ticket::register_with_visibility(
+        &state.turn_tickets,
+        ticket,
+        recovery.is_some(),
+    )
+    .await
+    {
         stream_port.drop_stream(&turn_id).await;
         return Err((StatusCode::CONFLICT, conflict.message));
     }
@@ -489,6 +500,7 @@ pub async fn spawn_turn_ticket(
     let ask_job_id = workspace_card_id.clone();
     let ask_job_id_for_notify = ask_job_id.clone();
     let session_hooks = crate::agent_runtime::InteractiveTurnSessionHooks {
+        recovery,
         cancelled_turns: Some(cancelled_interactive_turns),
         turn_ticket_registry: Some(turn_tickets.clone()),
         ask_job_id,
@@ -781,7 +793,7 @@ pub async fn get_active_session_turn(
     crate::session_storage::validate_session_id(&session_id)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     Ok(Json(
-        crate::turn_ticket::get_active_interactive_turn(&state.turn_tickets, &session_id).await,
+        crate::turn_ticket::visible_interactive_turn(&state.turn_tickets, &session_id).await,
     ))
 }
 

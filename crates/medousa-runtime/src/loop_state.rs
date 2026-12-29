@@ -30,12 +30,7 @@ pub fn push_turn_control_message(messages: &mut Vec<ChatMessage>, body: &str) {
     )));
 }
 
-pub fn ledger_tool_names(invocations: &[ToolInvocation]) -> Vec<String> {
-    invocations
-        .iter()
-        .map(|invocation| invocation.tool_name.clone())
-        .collect()
-}
+pub use crate::loop_gate::collect_tool_names as ledger_tool_names;
 
 /// Detects only adjacent, identical batches whose every tool receipt is an
 /// explicit failure. Successful, pending, running, or changed batches reset it.

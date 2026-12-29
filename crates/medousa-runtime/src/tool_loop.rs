@@ -1,26 +1,32 @@
 //! Portable Medousa tool loop with policy-coherent parallel tool-call batches.
 
+mod recovery;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use genai::chat::{ChatMessage, ChatRequest, ChatRole, ContentPart, MessageContent, ToolResponse};
+use genai::chat::{
+    ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatRole, ContentPart, MessageContent,
+    Tool, ToolCall, ToolResponse,
+};
 use medousa_engine::TurnScratchpad;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
 use stasis::application::orchestration::prompt_pipeline::{
-    PromptExecutionContext, PromptExecutionPipeline, PromptExecutionRequest,
+    PromptChatCompletion, PromptExecutionContext, PromptExecutionPipeline, PromptExecutionRequest,
 };
 use stasis::application::orchestration::tool_context::ToolContext;
 use stasis::application::orchestration::tool_loop_pipeline::{
-    ToolCallMode, ToolInvocation, ToolLoopExecutionRequest, ToolLoopExecutionResponse,
+    BatchPlan, RoundDecision, ToolCallMode, ToolInvocation, ToolLoopCounters,
+    ToolLoopExecutionRequest, ToolLoopExecutionResponse, ToolLoopExecutionScope, ToolLoopHost,
+    ToolLoopPipeline, ToolLoopStop, ToolOutcome,
 };
 use stasis::application::orchestration::tool_registry::ToolRegistry;
 use stasis::domain::errors::{Result, StasisError};
-use stasis::ports::outbound::ai_chat_client::StreamDelta;
+use stasis::ports::outbound::ai_chat_client::{AiChatClient, StreamDelta};
 
 use crate::checkpoint::{
     ActiveTurnCheckpointStatus, ActiveTurnCounters, CheckpointToolInvocation,
@@ -31,10 +37,7 @@ use crate::completion_fsm::{
     AfterToolsRoundContext, ContinueReason, NoToolDebtRoundContext, TurnCompletionProfile,
     TurnRoundAction, decide_after_tools_text_round, decide_no_tool_debt_text_round,
 };
-use crate::execution_boundary::{
-    TurnExecutionBoundaryError, active_turn_execution_boundary, await_turn_boundary,
-    with_turn_execution_boundary,
-};
+use crate::execution_boundary::{TurnExecutionBoundaryError, await_turn_boundary};
 use crate::execution_policy::{
     ParallelExecutionSettings, ParallelExecutionSettingsProvider, parallel_tool_batch_allowed,
 };
@@ -45,8 +48,8 @@ use crate::loop_state::{
     REPEATED_SUCCESSFUL_CALL_WARNING_AT, REPEATED_TOOL_FAILURE_STOP_AT,
     REPEATED_TOOL_FAILURE_WARNING_AT, RepeatedSuccessfulCallGuard, RepeatedToolFailureGuard,
     TURN_CONTROL_PREFIX, TurnLedgerEventKind, TurnLedgerRecord, TurnLoopAwareness,
-    TurnLoopDiscipline, ledger_tool_names, push_turn_control_message, record_finalized,
-    record_fsm_continue, record_repeated_tool_failure, record_stuck, record_tool_round,
+    TurnLoopDiscipline, push_turn_control_message, record_finalized, record_fsm_continue,
+    record_repeated_tool_failure, record_stuck, record_tool_round,
     resolve_max_text_only_stuck_continues, stuck_turn_user_message,
 };
 use crate::perception::ToolPerceptionGovernor;
@@ -59,12 +62,12 @@ use crate::turn_context::{
     record_round_digest_from_invocations,
 };
 use crate::turn_control::{
-    ABSOLUTE_MAX_TOOL_ROUNDS, COGNITION_TURN, WorkerSpawnDisposition,
-    begin_work_note_from_invocations, checkpoint_turn_from_invocations,
-    finish_turn_from_invocations, is_begin_work_tool_name, is_terminal_turn_tool_name,
-    is_workshop_spawn_call, request_input_from_invocations, request_more_rounds_from_invocations,
-    terminal_text_for_fsm_end, turn_progress_message_from_invocations,
-    worker_spawn_control_from_invocations, workshop_entered_from_invocations,
+    ABSOLUTE_MAX_TOOL_ROUNDS, WorkerSpawnDisposition, begin_work_note_from_invocations,
+    checkpoint_turn_from_invocations, finish_turn_from_invocations, is_begin_work_tool_name,
+    is_terminal_turn_tool_name, is_workshop_spawn_call, request_input_from_invocations,
+    request_more_rounds_from_invocations, terminal_text_for_fsm_end,
+    turn_progress_message_from_invocations, worker_spawn_control_from_invocations,
+    workshop_entered_from_invocations,
 };
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = DEFAULT_FOREGROUND_MAX_TOOL_ROUNDS;
@@ -86,8 +89,107 @@ where
         .map_err(|error| turn_boundary_failure(operation, error))?
 }
 
+enum SafeFailure {
+    InvalidInput(String),
+    ReadFailed(String),
+}
+
 tokio::task_local! {
     static ACTIVE_TOOL_REGISTRY: Arc<dyn ToolRegistry>;
+    static CALL_FAILURE: (String, std::cell::RefCell<Option<SafeFailure>>);
+}
+
+/// Mark a locally rejected input only before the requested operation can act.
+/// A backend's error text alone cannot certify that a call was rejected.
+pub fn reject_tool_input(tool: &str, reason: impl Into<String>) -> StasisError {
+    let reason = reason.into();
+    let _ = CALL_FAILURE.try_with(|(name, rejection)| {
+        if name == tool {
+            rejection.replace(Some(SafeFailure::InvalidInput(reason.clone())));
+        }
+    });
+    StasisError::PortFailure(reason)
+}
+
+/// Forward only an explicit rejection from a single delegated operation.
+/// Use only on a direct adapter with no preceding side effects.
+pub async fn delegate_tool_input<T>(
+    outer: &str,
+    child: &str,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let (result, proof) = CALL_FAILURE
+        .scope((child.to_owned(), Default::default()), async {
+            (call.await, CALL_FAILURE.with(|(_, proof)| proof.take()))
+        })
+        .await;
+    if let (Err(StasisError::PortFailure(message)), Some(SafeFailure::InvalidInput(reason))) =
+        (&result, proof)
+        && *message == reason
+    {
+        return Err(reject_tool_input(outer, reason));
+    }
+    result
+}
+
+/// Called at the registered read-only implementation, never on the result of
+/// a whole registry or an outer wrapper that might also have performed writes.
+pub fn record_read_failure(tool: &str, error: &StasisError) {
+    if let StasisError::PortFailure(reason) = error {
+        let _ = CALL_FAILURE.try_with(|(name, failure)| {
+            if name == tool && failure.borrow().is_none() {
+                failure.replace(Some(SafeFailure::ReadFailed(reason.clone())));
+            }
+        });
+    }
+}
+
+/// Keep rejection provenance separate from untrusted JSON for action journals.
+pub enum CheckedToolOutput {
+    Rejected(Value),
+    Returned(Value),
+}
+
+pub async fn with_tool_validation(
+    name: &str,
+    call: impl Future<Output = Result<Value>>,
+) -> Result<Value> {
+    match checked_tool_call(name, call).await? {
+        CheckedToolOutput::Rejected(value) | CheckedToolOutput::Returned(value) => Ok(value),
+    }
+}
+
+/// Stasis erases the error type at the registry boundary. Keep the failure
+/// evidence local to one call, including in parallel batches and nested tools.
+pub async fn checked_tool_call(
+    name: &str,
+    call: impl Future<Output = Result<Value>>,
+) -> Result<CheckedToolOutput> {
+    CALL_FAILURE
+        .scope((name.to_owned(), Default::default()), async {
+            let result = call.await;
+            if let Err(error @ StasisError::PortFailure(message)) = &result {
+                match CALL_FAILURE.with(|(_, proof)| proof.take()) {
+                    Some(SafeFailure::InvalidInput(reason)) if reason == *message => {
+                        return Ok(CheckedToolOutput::Rejected(recoverable_tool_error_value(
+                            &error.to_string(),
+                        )));
+                    }
+                    Some(SafeFailure::ReadFailed(reason)) if reason == *message => {
+                        // The read ran and failed. Journal it as a failed read,
+                        // not a rejection or a successful observation.
+                        return Ok(CheckedToolOutput::Returned(serde_json::json!({
+                            "ok": false, "status": "failed", "recoverable": true,
+                            "error": error.to_string(),
+                            "hint": "This read failed. Check the prerequisites or correct the query. Retry the read if appropriate. Do not replay earlier actions."
+                        })));
+                    }
+                    _ => {}
+                }
+            }
+            result.map(CheckedToolOutput::Returned)
+        })
+        .await
 }
 
 /// The exact filtered registry dispatching the current tool call. A host tool
@@ -113,10 +215,10 @@ async fn invoke_registered_tool(
     name: &str,
     input: Value,
     context: Option<ToolContext>,
-) -> std::result::Result<Result<Value>, TurnExecutionBoundaryError> {
+) -> std::result::Result<Result<CheckedToolOutput>, TurnExecutionBoundaryError> {
     with_tool_registry(
         registry.clone(),
-        await_turn_boundary(async {
+        await_turn_boundary(checked_tool_call(name, async {
             match context {
                 Some(context) => {
                     registry
@@ -125,20 +227,20 @@ async fn invoke_registered_tool(
                 }
                 None => registry.invoke_tool(name, input).await,
             }
-        }),
+        })),
     )
     .await
 }
 
 #[derive(Clone)]
 pub struct MedousaToolLoopPipeline {
-    prompt_pipeline: PromptExecutionPipeline,
+    client: Arc<dyn AiChatClient>,
     tool_registry: Arc<dyn ToolRegistry>,
     parallel_execution_settings_provider: Arc<dyn ParallelExecutionSettingsProvider>,
     first_request_context: crate::request_context::FirstRequestContextConfig,
     window_policy: crate::inference_window::InferenceWindowPolicy,
     execution_scope: Option<String>,
-    refresh_catalog_before_inference: bool,
+    allow_empty_catalog: bool,
 }
 
 #[derive(Clone)]
@@ -162,18 +264,15 @@ impl ToolLoopSharedInputs {
 }
 
 impl MedousaToolLoopPipeline {
-    pub fn new(
-        prompt_pipeline: PromptExecutionPipeline,
-        tool_registry: Arc<dyn ToolRegistry>,
-    ) -> Self {
+    pub fn new(client: Arc<dyn AiChatClient>, tool_registry: Arc<dyn ToolRegistry>) -> Self {
         Self {
-            prompt_pipeline,
+            client,
             tool_registry,
             parallel_execution_settings_provider: Arc::new(ParallelExecutionSettings::default),
             first_request_context: Default::default(),
             window_policy: Default::default(),
             execution_scope: None,
-            refresh_catalog_before_inference: false,
+            allow_empty_catalog: false,
         }
     }
 
@@ -188,7 +287,7 @@ impl MedousaToolLoopPipeline {
     /// retries, restored loops and text-only continuations.
     pub fn with_live_registry(mut self, registry: Arc<dyn ToolRegistry>) -> Self {
         self.tool_registry = registry;
-        self.refresh_catalog_before_inference = true;
+        self.allow_empty_catalog = true;
         self
     }
 
@@ -284,8 +383,7 @@ impl MedousaToolLoopPipeline {
             footprint,
             None,
         );
-        let response = match self
-            .prompt_pipeline
+        let response = match PromptExecutionPipeline::new(self.client.clone())
             .complete_chat(chat, request.context.clone())
             .await
         {
@@ -384,10 +482,10 @@ impl MedousaToolLoopPipeline {
         completion_gate: Option<&mut ToolLoopCompletionGate<'_>>,
         current_turn_user_message: Option<ChatMessage>,
     ) -> Result<ToolLoopExecutionResponse> {
-        // Keep the large loop state machine out of the enclosing host and
+        // Keep turn state out of the enclosing host and
         // task-local scope futures. Poll it in place, preserving the active
         // turn's context and cancellation (do not spawn a separate task).
-        crate::inference_window::with_turn_window(Box::pin(self.execute_internal(
+        crate::inference_window::with_turn_window(Box::pin(self.execute_turn(
             request,
             prior_messages,
             chunk_tx,
@@ -415,7 +513,7 @@ impl MedousaToolLoopPipeline {
         .await
     }
 
-    async fn execute_internal(
+    async fn execute_turn(
         &self,
         request: ToolLoopExecutionRequest,
         prior_messages: Vec<ChatMessage>,
@@ -447,7 +545,6 @@ impl MedousaToolLoopPipeline {
             tool_call_mode,
         };
         let has_selected_tool = !shared_inputs.selected_tool_name().trim().is_empty();
-        let parallel_settings = self.parallel_execution_settings_provider.load();
 
         let user_message = current_turn_user_message
             .unwrap_or_else(|| ChatMessage::user(shared_inputs.user_prompt.to_string()));
@@ -509,24 +606,7 @@ impl MedousaToolLoopPipeline {
             turn_ctx.scratchpad = seed.clone();
         }
 
-        let mut tools = if self.refresh_catalog_before_inference {
-            Vec::new()
-        } else {
-            await_turn_result("tool catalog lookup", self.tool_registry.list_tools()).await?
-        };
-        if has_selected_tool {
-            let selected_sanitized =
-                sanitize_tool_name_for_model(shared_inputs.selected_tool_name());
-            let selected_prefix = format!("{selected_sanitized}_");
-            tools.retain(|tool| {
-                let name = tool.name.as_str();
-                name == shared_inputs.selected_tool_name()
-                    || name == selected_sanitized
-                    || name.starts_with(&selected_prefix)
-            });
-        }
-
-        let mut invocations = resume_state
+        let invocations = resume_state
             .as_ref()
             .map(|resume| {
                 resume
@@ -537,9 +617,7 @@ impl MedousaToolLoopPipeline {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let mut should_use_legacy_fallback = false;
-        let mut fallback_draft_text: Option<String> = None;
-        let mut rounds_executed = resume_state
+        let rounds_executed = resume_state
             .as_ref()
             .filter(|resume| resume.restore_turn_budget)
             .map(|resume| resume.counters.model_rounds_executed)
@@ -551,7 +629,7 @@ impl MedousaToolLoopPipeline {
         {
             effective_max_tool_rounds = resume.counters.max_tool_rounds;
         }
-        let mut tool_batches_completed = resume_state
+        let tool_batches_completed = resume_state
             .as_ref()
             .filter(|resume| resume.restore_turn_budget)
             .map(|resume| resume.counters.tool_batches_completed)
@@ -598,1642 +676,1862 @@ impl MedousaToolLoopPipeline {
             .as_ref()
             .and_then(|gate| gate.runtime_ports.tool_observation_hydration());
 
-        // Every durable boundary snapshots the same complete state vector. Keep
-        // that capture centralized so new counters cannot drift between paths.
-        macro_rules! persist_checkpoint {
-            ($boundary:expr, $status:expr, $reason:expr, $outstanding:expr, $tools:expr, $call_ids:expr $(,)?) => {{
-                let saved = persist_loop_checkpoint(
-                    completion_gate.as_deref(),
-                    $boundary,
-                    $status,
-                    $reason,
-                    $outstanding,
-                    &turn_ctx,
-                    &invocations,
-                    rounds_executed,
-                    effective_max_tool_rounds,
-                    tool_batches_completed,
-                    &discipline,
-                    &loop_awareness,
-                    $tools,
-                    $call_ids,
-                );
-                if !saved
-                    && completion_gate.as_deref().is_some_and(|gate| {
-                        gate.runtime_ports.is_prepared()
-                            && gate.active_turn_checkpoint_sink.is_some()
-                    })
-                {
-                    return Err(StasisError::PortFailure(
-                        "unsafe checkpoint boundary write".into(),
-                    ));
-                }
-                saved
-            }};
-        }
-
-        persist_checkpoint!(
+        let mut counters = ToolLoopCounters {
+            rounds: rounds_executed,
+            batches: tool_batches_completed,
+            invocation_seq: invocations.len() as u64,
+        };
+        let ports = completion_gate
+            .as_ref()
+            .map(|g| g.runtime_ports.clone())
+            .unwrap_or_default();
+        let model = Arc::new(TurnModel {
+            inner: self.client.clone(),
+            retried_overload: Default::default(),
+            ports: ports.clone(),
+            pending: Default::default(),
+        });
+        let registry = Arc::new(TurnRegistry {
+            inner: self.tool_registry.clone(),
+            scoped: self.execution_scope.is_some(),
+            ports: ports.clone(),
+            recovery: (ports.native_tool_recovery && !ports.is_prepared()).then(Default::default),
+            runs: Default::default(),
+        });
+        let pipeline = ToolLoopPipeline::new(
+            PromptExecutionPipeline::new(model.clone()),
+            registry.clone(),
+        );
+        let scope = ToolLoopExecutionScope::new(self.execution_scope.clone().unwrap_or_default());
+        let mut host = TurnHost {
+            pipeline: self,
+            model,
+            registry,
+            counters,
+            result: None,
+            completion_gate,
+            shared_inputs,
+            turn_ctx,
+            invocations,
+            enforce_tool_round_limit,
+            effective_max_tool_rounds,
+            resume_round_cap,
+            completion_profile,
+            discipline,
+            loop_awareness,
+            perception_governor,
+            tool_observation_hydration,
+            has_selected_tool,
+            previous_request: Default::default(),
+            selected_baseline: Default::default(),
+            repeated_tool_failures: Default::default(),
+            repeated_successes: Default::default(),
+            past_budget_noted: Default::default(),
+        };
+        host.checkpoint(
             SafeCheckpointBoundary::TurnStarted,
             ActiveTurnCheckpointStatus::Active,
             None,
             None,
             &[],
             &[],
-        );
+        )?;
+        // A controlled run owns all ordinary continuations. Resume only when the
+        // absolute limit changed, dispatch is locked to inspection, or inference failed before producing any calls.
+        loop {
+            let limit = if enforce_tool_round_limit {
+                host.effective_max_tool_rounds
+            } else {
+                usize::MAX
+            };
+            let stop = await_turn_result(
+                "controlled turn",
+                pipeline.execute_controlled(
+                    &mut host,
+                    &scope,
+                    &mut counters,
+                    limit,
+                    usize::MAX,
+                    chunk_tx,
+                ),
+            )
+            .await;
+            if let Some(result) = host.result.take() {
+                return result;
+            }
+            // Stasis stops serial dispatch on uncertainty. Only re-enter
+            // after settle has recorded every receipt and locked out writes.
+            if host.registry.inspection_start().is_some() {
+                if matches!(stop, Ok(ToolLoopStop::Uncertain)) && counters.rounds < limit {
+                    continue;
+                }
+                return Ok(host.inspection_pause(None));
+            }
+            match stop {
+                Ok(ToolLoopStop::RoundLimit) if host.effective_max_tool_rounds > limit => continue,
+                Ok(ToolLoopStop::RoundLimit) => return host.exhausted(),
+                Ok(other) => {
+                    return Err(StasisError::PortFailure(format!(
+                        "controlled turn stopped without result: {other:?}"
+                    )));
+                }
+                Err(error) if host.counters.rounds < counters.rounds => {
+                    host.counters = counters;
+                    if provider_rejection(&error.to_string()).is_some() {
+                        return Err(error);
+                    }
+                    if !is_serde_json_completion_error(&error) {
+                        return recover_text_only_provider_error(
+                            error,
+                            host.discipline.text_only_continues(),
+                            &host.turn_ctx.tool_lane.messages,
+                            &host.invocations,
+                            counters.rounds,
+                            &host.shared_inputs,
+                        );
+                    }
+                    inject_malformed_tool_json_guidance(
+                        &mut host.turn_ctx.tool_lane.messages,
+                        host.completion_gate.as_deref(),
+                    )
+                    .await;
+                    host.discipline.on_tool_round();
+                    host.checkpoint(
+                        SafeCheckpointBoundary::ModelResponseCompleted,
+                        ActiveTurnCheckpointStatus::Active,
+                        None,
+                        None,
+                        &[],
+                        &[],
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
 
-        let mut previous_request = None;
-        // This is a request projection only. Checkpoints retain the full source
-        // prefix so a later turn or route can make a fresh baseline selection.
-        let mut selected_baseline: Option<Vec<ChatMessage>> = None;
-        let mut repeated_tool_failures = RepeatedToolFailureGuard::default();
-        let mut repeated_successes = RepeatedSuccessfulCallGuard::default();
-        let mut past_budget_noted = false;
-        if self.refresh_catalog_before_inference
-            || !tools.is_empty()
-            || completion_profile == TurnCompletionProfile::EmbeddedAgent
+// Publish the response before tool admission, including for non-streaming
+// clients. A bounded SDK sink can cancel the turn at this exact boundary.
+struct TurnModel {
+    retried_overload: std::sync::atomic::AtomicBool,
+    inner: Arc<dyn AiChatClient>,
+    ports: crate::ports::RuntimePorts,
+    pending: std::sync::Mutex<Option<(usize, crate::inference_usage::InferenceObservation)>>,
+}
+/// The Responses adapter can wrap stream error events in HTTP 400.
+/// Only recognize structured provider errors, never arbitrary tool prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRejection {
+    InvalidPrompt,
+    Overloaded { retry_after_secs: u64 },
+}
+
+pub fn provider_rejection(raw: &str) -> Option<ProviderRejection> {
+    let body = raw.trim();
+    let json = if body.starts_with('{') {
+        body
+    } else {
+        let (prefix, json) = body.split_at(body.find('{')?);
+        if !prefix.contains("Responses failed (HTTP ") {
+            return None;
+        }
+        json
+    };
+    let envelope: Value = serde_json::from_str(json).ok()?;
+    let error = envelope.get("error")?;
+    match error.get("code")?.as_str()? {
+        "invalid_prompt" => Some(ProviderRejection::InvalidPrompt),
+        "server_is_overloaded" => {
+            let delay = |name: &str| {
+                let v = error.get("headers")?.get(name)?;
+                v.as_u64().or_else(|| v.as_str()?.parse().ok())
+            };
+            let secs = delay("retry-after")
+                .unwrap_or(0)
+                .max(delay("retry-after-ms").unwrap_or(0).div_ceil(1000));
+            Some(ProviderRejection::Overloaded {
+                retry_after_secs: if secs == 0 { 5 } else { secs },
+            })
+        }
+        _ => None,
+    }
+}
+
+impl TurnModel {
+    // Stay inside a single inference call. No tools, route selection, earlier
+    // rounds or completed output are replayed, even after a long tool batch.
+    async fn retry_overload(&self, result: &Result<ChatResponse>, emitted: bool) -> bool {
+        if emitted {
+            return false;
+        }
+        let Err(error) = result else { return false };
+        let Some(ProviderRejection::Overloaded { retry_after_secs }) =
+            provider_rejection(&error.to_string())
+        else {
+            return false;
+        };
+        if retry_after_secs > 600
+            || self
+                .retried_overload
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            while !enforce_tool_round_limit || rounds_executed < effective_max_tool_rounds {
-                receive_session_events(
-                    completion_gate.as_deref(),
-                    &mut turn_ctx.tool_lane.messages,
-                    false,
-                )
-                .await?;
-                rounds_executed += 1;
-                if let Some(cap) = resume_round_cap
-                    && !past_budget_noted
-                    && rounds_executed > cap
-                {
-                    past_budget_noted = true;
+            return false;
+        }
+        tracing::info!(
+            retry_after_secs,
+            "provider overloaded before output; waiting to retry only this inference"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+        true
+    }
+
+    async fn observed(&self, result: Result<ChatResponse>) -> Result<ChatResponse> {
+        let (model_round, mut observation) = self
+            .pending
+            .lock()
+            .unwrap()
+            .take()
+            .expect("compiled inference");
+        match &result {
+            Ok(response) => observation.complete(response),
+            Err(error) => {
+                let malformed = is_serde_json_completion_error(error);
+                observation.fail_with(malformed, Some(&error.to_string()));
+                if !malformed {
+                    return result;
+                }
+            }
+        }
+        drop(observation);
+        let text = result.as_ref().ok().and_then(response_text);
+        self.ports.observe_route_effect(text.is_some());
+        if let Some(events) = self.ports.model_response_events() {
+            events
+                .completed_with_text(crate::ports::ModelResponseCompleted { model_round }, text)
+                .await;
+        }
+        result
+    }
+}
+fn response_text(response: &ChatResponse) -> Option<String> {
+    response
+        .first_text()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+#[async_trait::async_trait]
+impl AiChatClient for TurnModel {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+        options: Option<&ChatOptions>,
+    ) -> Result<ChatResponse> {
+        let mut result = self.inner.complete(request.clone(), options).await;
+        if self.retry_overload(&result, false).await {
+            result = self.inner.complete(request, options).await;
+        }
+        self.observed(result).await
+    }
+    async fn complete_stream(
+        &self,
+        request: ChatRequest,
+        options: Option<&ChatOptions>,
+        tx: Option<&mpsc::Sender<StreamDelta>>,
+    ) -> Result<ChatResponse> {
+        let mut emitted = false;
+        let mut result = if let Some(out) = tx {
+            let (send, mut recv) = mpsc::channel(32);
+            let attempt = self
+                .inner
+                .complete_stream(request.clone(), options, Some(&send));
+            tokio::pin!(attempt);
+            let response = loop {
+                tokio::select! {
+                    result = &mut attempt => break result,
+                    Some(delta) = recv.recv() => {
+                        emitted = true;
+                        if out.send(delta).await.is_err() {
+                            return Err(StasisError::PortFailure("stream cancelled".into()));
+                        }
+                    }
+                }
+            };
+            recv.close();
+            while let Some(delta) = recv.recv().await {
+                emitted = true;
+                if out.send(delta).await.is_err() {
+                    return Err(StasisError::PortFailure("stream cancelled".into()));
+                }
+            }
+            response
+        } else {
+            self.inner
+                .complete_stream(request.clone(), options, None)
+                .await
+        };
+        if let Some(out) = tx {
+            emitted |= out.is_closed();
+        }
+        if self.retry_overload(&result, emitted).await && !tx.is_some_and(|out| out.is_closed()) {
+            result = self.inner.complete_stream(request, options, tx).await;
+        }
+        self.observed(result).await
+    }
+}
+
+// Stasis owns sequencing. The action ledger keys on the opaque provider
+// identity, not the round/sequence prefix (which changes on resume).
+struct TurnRegistry {
+    inner: Arc<dyn ToolRegistry>,
+    scoped: bool,
+    ports: crate::ports::RuntimePorts,
+    recovery: Option<std::sync::Mutex<recovery::Recovery>>,
+    runs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+impl TurnRegistry {
+    fn inspection_start(&self) -> Option<usize> {
+        self.recovery.as_ref()?.lock().unwrap().inspection_start()
+    }
+}
+#[async_trait::async_trait]
+impl ToolRegistry for TurnRegistry {
+    async fn list_tools(&self) -> Result<Vec<Tool>> {
+        self.inner.list_tools().await
+    }
+    async fn invoke_tool(&self, _: &str, _: Value) -> Result<Value> {
+        Err(StasisError::PortFailure(
+            "missing controlled tool context".into(),
+        ))
+    }
+    async fn invoke_tool_with_context(
+        &self,
+        name: &str,
+        input: Value,
+        mut context: ToolContext,
+    ) -> Result<Value> {
+        let (prefix, id) = context
+            .invocation_id
+            .split_once(":call:")
+            .ok_or_else(|| StasisError::PortFailure("missing provider identity".into()))?;
+        let round = prefix
+            .strip_prefix("round:")
+            .and_then(|p| p.split_once(":seq:"))
+            .and_then(|(r, _)| r.parse().ok())
+            .ok_or_else(|| StasisError::PortFailure("invalid tool round".into()))?;
+        let key = self
+            .recovery
+            .as_ref()
+            .and_then(|_| recovery::Recovery::key(name, &input));
+        if let Some(state) = &self.recovery
+            && let Some(receipt) = state.lock().unwrap().guard(key)
+        {
+            return Ok(receipt);
+        }
+        self.ports.observe_route_effect(false);
+        if let Some(events) = self.ports.tool_run_events() {
+            let run = events
+                .started(ToolRunStart {
+                    tool_name: name.into(),
+                    tool_input: input.clone(),
+                    tool_round: round,
+                })
+                .await;
+            self.runs.lock().unwrap().insert(id.to_owned(), run);
+        }
+        context.invocation_id = id.to_owned();
+        let value = invoke_registered_tool(
+            self.inner.clone(),
+            name,
+            input,
+            self.scoped.then_some(context),
+        )
+        .await
+        .map_err(|error| turn_boundary_failure("tool invocation", error))??;
+        let value = match value {
+            CheckedToolOutput::Rejected(receipt) => return Ok(receipt),
+            CheckedToolOutput::Returned(value) => value,
+        };
+        if let Some(state) = &self.recovery {
+            state.lock().unwrap().dispatched(key);
+        }
+        if unresolved_effect(&value, self.ports.is_prepared()) {
+            return Err(StasisError::PortFailure(UNKNOWN_TOOL_OUTCOME.into()));
+        }
+        Ok(value)
+    }
+}
+
+struct TurnHost<'a, 'g> {
+    pipeline: &'a MedousaToolLoopPipeline,
+    model: Arc<TurnModel>,
+    registry: Arc<TurnRegistry>,
+    counters: ToolLoopCounters,
+    result: Option<Result<ToolLoopExecutionResponse>>,
+    completion_gate: Option<&'a mut ToolLoopCompletionGate<'g>>,
+    shared_inputs: ToolLoopSharedInputs,
+    turn_ctx: HostTurnContext,
+    invocations: Vec<ToolInvocation>,
+    enforce_tool_round_limit: bool,
+    effective_max_tool_rounds: usize,
+    resume_round_cap: Option<usize>,
+    completion_profile: TurnCompletionProfile,
+    discipline: TurnLoopDiscipline,
+    loop_awareness: TurnLoopAwareness,
+    perception_governor: ToolPerceptionGovernor,
+    tool_observation_hydration: Option<Arc<dyn ToolObservationHydrationPort>>,
+    has_selected_tool: bool,
+    previous_request: Option<crate::inference_usage::RequestFootprint>,
+    selected_baseline: Option<Vec<ChatMessage>>,
+    repeated_tool_failures: RepeatedToolFailureGuard,
+    repeated_successes: RepeatedSuccessfulCallGuard,
+    past_budget_noted: bool,
+}
+#[async_trait::async_trait]
+impl ToolLoopHost for TurnHost<'_, '_> {
+    async fn request(
+        &mut self,
+        counters: ToolLoopCounters,
+    ) -> Result<(ChatRequest, PromptExecutionContext)> {
+        self.counters = counters;
+
+        receive_session_events(
+            self.completion_gate.as_deref(),
+            &mut self.turn_ctx.tool_lane.messages,
+            false,
+        )
+        .await?;
+        let rounds_executed = counters.rounds + 1;
+        if let Some(cap) = self.resume_round_cap
+            && !self.past_budget_noted
+            && rounds_executed > cap
+        {
+            self.past_budget_noted = true;
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                &format!(
+                    "The checkpoint named {cap} remaining rounds. You are past that budget. The turn can finish; say why if you continue."
+                ),
+            );
+        }
+        if let Some(gate) = self.completion_gate.as_ref() {
+            if let Some(work_id) = gate.cancel_poll_work_id.as_deref() {
+                let control = gate.runtime_ports.delegation_control().ok_or_else(|| {
+                    StasisError::PortFailure(
+                        "worker cancellation polling requires a delegation-control port"
+                            .to_string(),
+                    )
+                })?;
+                if control.is_cancelled(work_id) {
+                    self.result = Some(Ok(ToolLoopExecutionResponse {
+                        text: String::new(),
+                        metadata: self.shared_inputs.context_clone(),
+                        tool_name: String::new(),
+                        tool_output: Value::Null,
+                        tool_invocations: std::mem::take(&mut self.invocations),
+                        rounds_executed,
+                        termination_reason: "workshop_cancelled".to_string(),
+                    }));
+                    return Err(StasisError::PortFailure(
+                        "turn stopped before inference".into(),
+                    ));
+                }
+            }
+            if let Some(work_id) = gate.steer_poll_work_id.as_deref() {
+                let control = gate.runtime_ports.delegation_control().ok_or_else(|| {
+                    StasisError::PortFailure(
+                        "worker steer polling requires a delegation-control port".to_string(),
+                    )
+                })?;
+                let steers = control.drain_steer_messages(work_id);
+                for steer in steers {
+                    let speaker = steer
+                        .speaker_profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| format!(" speaker={value}"))
+                        .unwrap_or_default();
                     push_turn_control_message(
-                        &mut turn_ctx.tool_lane.messages,
-                        &format!(
-                            "The checkpoint named {cap} remaining rounds. You are past that budget. The turn can finish; say why if you continue."
+                        &mut self.turn_ctx.tool_lane.messages,
+                        &format!("[MEDOUSA_WORKSHOP_STEER{speaker}]\n{}", steer.text.trim()),
+                    );
+                }
+            }
+        }
+        let tool_rounds_remaining = self.enforce_tool_round_limit.then(|| {
+            self.effective_max_tool_rounds
+                .saturating_sub(rounds_executed)
+        });
+        if let Some(hooks) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.wake_hooks.as_ref())
+        {
+            self.turn_ctx
+                .scratchpad
+                .merge_open_gaps(&(hooks.open_gaps)());
+        }
+        self.turn_ctx
+            .scratchpad
+            .on_tool_round_start(rounds_executed);
+        if self.completion_profile != TurnCompletionProfile::EmbeddedAgent {
+            if let Some(remaining) = tool_rounds_remaining {
+                push_turn_control_message(
+                    &mut self.turn_ctx.tool_lane.messages,
+                    &self.loop_awareness.loop_budget_message(remaining),
+                );
+            }
+            push_turn_scratch_message_with_optional_budget(
+                &mut self.turn_ctx.tool_lane.messages,
+                &self.turn_ctx.scratchpad,
+                tool_rounds_remaining,
+            );
+        }
+        sync_scratch_snapshot(
+            self.completion_gate.as_deref_mut(),
+            &self.turn_ctx.scratchpad,
+        );
+        // Volatile pointers refresh immediately before inference, including
+        // checkpoint resumes and text-only continuations. Their predecessor
+        // is removed from the tail; durable provider events stay append-only.
+        if let Some(provider) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.round_context_provider.as_ref())
+            && provider.replaces_previous_context()
+        {
+            let context =
+                await_turn_result("round context refresh", provider.refresh_context()).await?;
+            if let Some(context) = context {
+                let context = self.perception_governor.observe_round_context(&context);
+                push_round_context(&mut self.turn_ctx.tool_lane.messages, context, true);
+            } else if provider.clears_absent_context() {
+                crate::turn_context::clear_round_context(&mut self.turn_ctx.tool_lane.messages);
+            }
+        }
+        self.perception_governor
+            .compact_tool_history(&mut self.turn_ctx.tool_lane.messages);
+        // Sticky residency has its own model-aware whole-note budget. It
+        // must not be head/tail-clipped by the world-context governor.
+        if let Some(provider) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.round_context_provider.as_ref())
+        {
+            let context = await_turn_result(
+                "sticky context refresh",
+                provider.sticky_context_for_next_round(),
+            )
+            .await?;
+            crate::turn_context::replace_sticky_context(&mut self.turn_ctx.user_lane_prefix, None);
+            crate::turn_context::replace_sticky_context(
+                &mut self.turn_ctx.tool_lane.messages,
+                context,
+            );
+        }
+        let mut tools = await_turn_result(
+            "live tool catalog refresh",
+            self.pipeline.tool_registry.list_tools(),
+        )
+        .await?;
+        if self.has_selected_tool {
+            let selected = sanitize_tool_name_for_model(self.shared_inputs.selected_tool_name());
+            let prefix = format!("{selected}_");
+            tools.retain(|tool| {
+                tool.name.as_str() == self.shared_inputs.selected_tool_name()
+                    || tool.name.as_str() == selected
+                    || tool.name.as_str().starts_with(&prefix)
+            });
+        }
+
+        if !self.pipeline.allow_empty_catalog
+            && self.previous_request.is_none()
+            && tools.is_empty()
+            && self.completion_profile != TurnCompletionProfile::EmbeddedAgent
+        {
+            return Err(StasisError::PortFailure(
+                "no matching tools available for tool loop execution".into(),
+            ));
+        }
+        let systems = usize::from(
+            self.shared_inputs
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        );
+        let baseline = self
+            .selected_baseline
+            .as_ref()
+            .unwrap_or(&self.turn_ctx.user_lane_prefix);
+        let mut prefix_len = baseline.len();
+        let mut messages = Vec::new();
+        if systems > 0 {
+            messages.push(ChatMessage::system(
+                self.shared_inputs
+                    .system_prompt
+                    .as_deref()
+                    .expect("system prompt")
+                    .to_string(),
+            ));
+        }
+        messages.extend(baseline.clone());
+        messages.extend(self.turn_ctx.tool_lane.messages.clone());
+        ensure_assistant_tool_turn_reasoning(&mut messages);
+        let mut chat_request = ChatRequest::new(messages).with_tools(tools);
+        if self
+            .pipeline
+            .window_policy
+            .estimate(&chat_request)
+            .total_tokens
+            > self.pipeline.window_policy.working_budget()
+        {
+            let original_lane = self.turn_ctx.tool_lane.messages.clone();
+            // Reclaim in batches toward the low watermark. The evidence
+            // archive and checkpoint both precede any model dispatch.
+            let mut fixed_request = chat_request.clone();
+            fixed_request.messages.truncate(systems + prefix_len);
+            let fixed_tokens = self
+                .pipeline
+                .window_policy
+                .estimate(&fixed_request)
+                .total_tokens;
+            let low_water = self
+                .pipeline
+                .window_policy
+                .working_budget()
+                .saturating_mul(9)
+                / 10;
+            let keep_bytes = self
+                .pipeline
+                .window_policy
+                .observation_bytes_for_tokens(low_water.saturating_sub(fixed_tokens));
+            if self
+                .perception_governor
+                .rollover_tool_history(&mut self.turn_ctx.tool_lane.messages, keep_bytes)
+            {
+                let saved = self.checkpoint(
+                    SafeCheckpointBoundary::ToolBatchCompleted,
+                    ActiveTurnCheckpointStatus::Active,
+                    Some("context_window_rollover"),
+                    None,
+                    &[],
+                    &[],
+                )?;
+                if saved {
+                    chat_request.messages.truncate(systems + prefix_len);
+                    chat_request
+                        .messages
+                        .extend(self.turn_ctx.tool_lane.messages.clone());
+                } else {
+                    self.turn_ctx.tool_lane.messages = original_lane;
+                }
+            }
+        }
+        let work = if let Some(provider) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.round_context_provider.as_ref())
+        {
+            await_turn_result("work context refresh", provider.work_context_projection()).await?
+        } else {
+            None
+        };
+        let previous_window = self
+            .previous_request
+            .as_ref()
+            .and_then(|p: &crate::inference_usage::RequestFootprint| p.inference_window.as_ref());
+        let mut compile = |request: &mut ChatRequest, prefix, previous| {
+            crate::context::ContextCoordinator::compile_inference_with_hud(
+                request,
+                &self.pipeline.window_policy,
+                systems,
+                prefix,
+                self.pipeline.first_request_context.assembly.as_ref(),
+                &mut self.perception_governor,
+                work.clone(),
+                previous,
+            )
+        };
+        let mut window_result = compile(&mut chat_request, prefix_len, previous_window);
+        // At a hard stop, try the same history selection a continuation
+        // would get. Only the request copy changes; tools never replay.
+        let reselect = window_result.is_err() && previous_window.is_some() && prefix_len > 1;
+        if reselect {
+            chat_request.messages.truncate(systems);
+            chat_request
+                .messages
+                .extend(self.turn_ctx.user_lane_prefix.iter().cloned());
+            chat_request
+                .messages
+                .extend(self.turn_ctx.tool_lane.messages.iter().cloned());
+            ensure_assistant_tool_turn_reasoning(&mut chat_request.messages);
+            prefix_len = self.turn_ctx.user_lane_prefix.len();
+            window_result = compile(&mut chat_request, prefix_len, None);
+            if let Ok(report) = &mut window_result {
+                report.meaningful_changes = vec!["baseline_reselected".into()];
+            }
+        }
+        let window_report = match window_result {
+            Ok(report) => report,
+            Err(overflow) if self.previous_request.is_some() => {
+                let rejected = crate::inference_usage::RequestFootprint::new(
+                    &chat_request,
+                    self.shared_inputs.context.model_hint.clone(),
+                    self.shared_inputs.context.reasoning_effort.clone(),
+                )
+                .with_inference_window((*overflow.report).clone());
+                crate::inference_usage::InferenceObservation::start(
+                    self.completion_gate.as_deref(),
+                    rounds_executed,
+                    rejected,
+                    self.previous_request.as_ref(),
+                )
+                .window_rejected();
+                let rounds_executed = counters.rounds;
+                let saved = self.checkpoint(
+                    SafeCheckpointBoundary::RecoverableFailure,
+                    ActiveTurnCheckpointStatus::RecoverableFailure,
+                    Some("context_window_checkpoint"),
+                    None,
+                    &[],
+                    &[],
+                )?;
+                if !saved {
+                    return Err(StasisError::PortFailure(
+                        serde_json::to_string(&overflow).expect("overflow serializes"),
+                    ));
+                }
+                if let Some(gate) = self.completion_gate.as_ref() {
+                    persist_gate_ledger(
+                        gate,
+                        &record_finalized(
+                            gate.stream_turn_id,
+                            "context_window_checkpoint",
+                            rounds_executed,
+                            &collect_tool_names(&self.invocations),
                         ),
                     );
                 }
-                if let Some(gate) = completion_gate.as_ref() {
-                    if let Some(work_id) = gate.cancel_poll_work_id.as_deref() {
-                        let control = gate.runtime_ports.delegation_control().ok_or_else(|| {
-                            StasisError::PortFailure(
-                                "worker cancellation polling requires a delegation-control port"
-                                    .to_string(),
-                            )
-                        })?;
-                        if control.is_cancelled(work_id) {
-                            return Ok(ToolLoopExecutionResponse {
-                                text: String::new(),
-                                metadata: shared_inputs.context_clone(),
-                                tool_name: String::new(),
-                                tool_output: Value::Null,
-                                tool_invocations: invocations,
-                                rounds_executed,
-                                termination_reason: "workshop_cancelled".to_string(),
-                            });
-                        }
-                    }
-                    if let Some(work_id) = gate.steer_poll_work_id.as_deref() {
-                        let control = gate.runtime_ports.delegation_control().ok_or_else(|| {
-                            StasisError::PortFailure(
-                                "worker steer polling requires a delegation-control port"
-                                    .to_string(),
-                            )
-                        })?;
-                        let steers = control.drain_steer_messages(work_id);
-                        for steer in steers {
-                            let speaker = steer
-                                .speaker_profile_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|value| !value.is_empty())
-                                .map(|value| format!(" speaker={value}"))
-                                .unwrap_or_default();
-                            push_turn_control_message(
-                                &mut turn_ctx.tool_lane.messages,
-                                &format!(
-                                    "[MEDOUSA_WORKSHOP_STEER{speaker}]\n{}",
-                                    steer.text.trim()
-                                ),
-                            );
-                        }
-                    }
-                }
-                let tool_rounds_remaining = enforce_tool_round_limit
-                    .then(|| effective_max_tool_rounds.saturating_sub(rounds_executed));
-                if let Some(hooks) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.wake_hooks.as_ref())
-                {
-                    turn_ctx.scratchpad.merge_open_gaps(&(hooks.open_gaps)());
-                }
-                turn_ctx.scratchpad.on_tool_round_start(rounds_executed);
-                if completion_profile != TurnCompletionProfile::EmbeddedAgent {
-                    if let Some(remaining) = tool_rounds_remaining {
-                        push_turn_control_message(
-                            &mut turn_ctx.tool_lane.messages,
-                            &loop_awareness.loop_budget_message(remaining),
-                        );
-                    }
-                    push_turn_scratch_message_with_optional_budget(
-                        &mut turn_ctx.tool_lane.messages,
-                        &turn_ctx.scratchpad,
-                        tool_rounds_remaining,
-                    );
-                }
-                sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
-                // Volatile pointers refresh immediately before inference, including
-                // checkpoint resumes and text-only continuations. Their predecessor
-                // is removed from the tail; durable provider events stay append-only.
-                if let Some(provider) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.round_context_provider.as_ref())
-                    && provider.replaces_previous_context()
-                {
-                    let context =
-                        await_turn_result("round context refresh", provider.refresh_context())
-                            .await?;
-                    if let Some(context) = context {
-                        let context = perception_governor.observe_round_context(&context);
-                        push_round_context(&mut turn_ctx.tool_lane.messages, context, true);
-                    } else if provider.clears_absent_context() {
-                        crate::turn_context::clear_round_context(&mut turn_ctx.tool_lane.messages);
-                    }
-                }
-                perception_governor.compact_tool_history(&mut turn_ctx.tool_lane.messages);
-                // Sticky residency has its own model-aware whole-note budget. It
-                // must not be head/tail-clipped by the world-context governor.
-                if let Some(provider) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.round_context_provider.as_ref())
-                {
-                    let context = await_turn_result(
-                        "sticky context refresh",
-                        provider.sticky_context_for_next_round(),
-                    )
-                    .await?;
-                    crate::turn_context::replace_sticky_context(
-                        &mut turn_ctx.user_lane_prefix,
-                        None,
-                    );
-                    crate::turn_context::replace_sticky_context(
-                        &mut turn_ctx.tool_lane.messages,
-                        context,
-                    );
-                }
-                if self.refresh_catalog_before_inference {
-                    tools = await_turn_result(
-                        "live tool catalog refresh",
-                        self.tool_registry.list_tools(),
-                    )
-                    .await?;
-                    if has_selected_tool {
-                        let selected =
-                            sanitize_tool_name_for_model(shared_inputs.selected_tool_name());
-                        let prefix = format!("{selected}_");
-                        tools.retain(|tool| {
-                            tool.name.as_str() == shared_inputs.selected_tool_name()
-                                || tool.name.as_str() == selected
-                                || tool.name.as_str().starts_with(&prefix)
-                        });
-                    }
-                }
-                let systems = usize::from(
-                    shared_inputs
+                self.result=Some(Ok(ToolLoopExecutionResponse {
+                            text: "I saved your progress because the next step exceeded the context budget. Send “continue” here to pick up from the saved work.".into(),
+                            metadata: self.shared_inputs.context_clone(),
+                            tool_name: String::new(), tool_output: Value::Null,
+                            tool_invocations: std::mem::take(&mut self.invocations), rounds_executed,
+                            termination_reason: "context_window_checkpoint".into(),
+                        }));
+                return Err(StasisError::PortFailure(
+                    "turn stopped before inference".into(),
+                ));
+            }
+            Err(overflow) => {
+                return Err(StasisError::PortFailure(
+                    serde_json::to_string(&overflow).expect("overflow serializes"),
+                ));
+            }
+        };
+        if self.selected_baseline.is_none() || reselect {
+            self.selected_baseline = Some(
+                chat_request.messages[systems
+                    ..systems + prefix_len.saturating_sub(window_report.deferred_history_messages)]
+                    .to_vec(),
+            );
+        }
+        let mut footprint = crate::inference_usage::RequestFootprint::new(
+            &chat_request,
+            self.shared_inputs.context.model_hint.clone(),
+            self.shared_inputs.context.reasoning_effort.clone(),
+        );
+        if self.previous_request.is_none() {
+            // Compiled lane offsets can differ after history deferral.
+            let prefix_len = self
+                .turn_ctx
+                .user_lane_prefix
+                .len()
+                .saturating_sub(window_report.deferred_history_messages);
+            footprint = footprint.with_first_request_context(
+                &chat_request,
+                usize::from(
+                    self.shared_inputs
                         .system_prompt
                         .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
+                        .is_some_and(|text| !text.trim().is_empty()),
+                ),
+                prefix_len,
+                self.pipeline.first_request_context.assembly.as_ref(),
+            );
+        }
+        footprint = footprint.with_inference_window(window_report);
+        if self.previous_request.is_none()
+            && let Some(observer) = &self.pipeline.first_request_context.observer
+        {
+            observer(footprint.clone()).await;
+        }
+        if let Some(observer) = &self.pipeline.first_request_context.inference_observer {
+            observer(footprint.clone()).await;
+        }
+        let observation = crate::inference_usage::InferenceObservation::start(
+            self.completion_gate.as_deref(),
+            rounds_executed,
+            footprint.clone(),
+            self.previous_request.as_ref(),
+        );
+        self.previous_request = Some(footprint);
+
+        *self.model.pending.lock().unwrap() = Some((rounds_executed, observation));
+        Ok((chat_request, self.shared_inputs.context_clone()))
+    }
+    async fn prepare(&mut self, tool_calls: &[ToolCall]) -> Result<BatchPlan> {
+        // Inference is complete. Preparation failures must never take the
+        // malformed-provider recovery path.
+        self.counters.rounds += 1;
+        if self.pipeline.execution_scope.is_some() {
+            let mut ids = HashSet::new();
+            if tool_calls.iter().any(|call| {
+                call.call_id.is_empty()
+                    || call.call_id == LEGACY_FALLBACK_ACTION_ID
+                    || !ids.insert(call.call_id.as_str())
+            }) {
+                return Err(StasisError::PortFailure(
+                    "missing, reserved or duplicate action identity in tool batch".into(),
+                ));
+            }
+        }
+        let batch: Vec<(String, Value)> = tool_calls
+            .iter()
+            .map(|call| (call.fn_name.clone(), call.fn_arguments.clone()))
+            .collect();
+
+        let round_provider_call_ids: Vec<String> =
+            tool_calls.iter().map(|call| call.call_id.clone()).collect();
+        begin_prepared_batch(self.completion_gate.as_deref(), &round_provider_call_ids)?;
+
+        let settings = self.pipeline.parallel_execution_settings_provider.load();
+        Ok(if parallel_tool_batch_allowed(&batch, &settings).is_ok() {
+            BatchPlan::Parallel
+        } else {
+            BatchPlan::Serial
+        })
+    }
+    fn recover(&self, call: &ToolCall, error: &StasisError) -> Option<Value> {
+        // Only a known rejection may be corrected. A transport error after
+        // admission is not evidence that the action failed.
+        rejected_before_dispatch(&call.fn_name, error)
+            .then(|| recoverable_tool_error_value(&error.to_string()))
+    }
+    async fn after_round(
+        &mut self,
+        counters: ToolLoopCounters,
+        completion: PromptChatCompletion,
+        outcomes: Vec<(ToolCall, ToolOutcome)>,
+    ) -> RoundDecision {
+        self.counters = counters;
+        match self.settle(completion.response, outcomes).await {
+            Ok(None) => RoundDecision::Continue,
+            Ok(Some(response)) => {
+                let pause = matches!(
+                    response.termination_reason.as_str(),
+                    "cognition_turn_checkpoint"
+                        | "cognition_turn_request_input"
+                        | "tool_outcome_unknown"
+                        | "workshop_entered"
+                        | "repeated_tool_failure"
                 );
-                let baseline = selected_baseline
-                    .as_ref()
-                    .unwrap_or(&turn_ctx.user_lane_prefix);
-                let mut prefix_len = baseline.len();
-                let mut messages = Vec::new();
-                if systems > 0 {
-                    messages.push(ChatMessage::system(
-                        shared_inputs
-                            .system_prompt
-                            .as_deref()
-                            .expect("system prompt")
-                            .to_string(),
-                    ));
-                }
-                messages.extend(baseline.clone());
-                messages.extend(turn_ctx.tool_lane.messages.clone());
-                ensure_assistant_tool_turn_reasoning(&mut messages);
-                let mut chat_request = ChatRequest::new(messages).with_tools(tools.clone());
-                if self.window_policy.estimate(&chat_request).total_tokens
-                    > self.window_policy.working_budget()
-                {
-                    let original_lane = turn_ctx.tool_lane.messages.clone();
-                    // Reclaim in batches toward the low watermark. The evidence
-                    // archive and checkpoint both precede any model dispatch.
-                    let mut fixed_request = chat_request.clone();
-                    fixed_request.messages.truncate(systems + prefix_len);
-                    let fixed_tokens = self.window_policy.estimate(&fixed_request).total_tokens;
-                    let low_water = self.window_policy.working_budget().saturating_mul(9) / 10;
-                    let keep_bytes = self
-                        .window_policy
-                        .observation_bytes_for_tokens(low_water.saturating_sub(fixed_tokens));
-                    if perception_governor
-                        .rollover_tool_history(&mut turn_ctx.tool_lane.messages, keep_bytes)
-                    {
-                        rounds_executed = rounds_executed.saturating_sub(1);
-                        let saved = persist_checkpoint!(
-                            SafeCheckpointBoundary::ToolBatchCompleted,
-                            ActiveTurnCheckpointStatus::Active,
-                            Some("context_window_rollover"),
-                            None,
-                            &[],
-                            &[]
-                        );
-                        rounds_executed += 1;
-                        if saved {
-                            chat_request.messages.truncate(systems + prefix_len);
-                            chat_request
-                                .messages
-                                .extend(turn_ctx.tool_lane.messages.clone());
-                        } else {
-                            turn_ctx.tool_lane.messages = original_lane;
-                        }
-                    }
-                }
-                let work = if let Some(provider) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.round_context_provider.as_ref())
-                {
-                    await_turn_result("work context refresh", provider.work_context_projection())
-                        .await?
+                self.result = Some(Ok(response));
+                if pause {
+                    RoundDecision::Pause
                 } else {
-                    None
-                };
-                let previous_window = previous_request.as_ref().and_then(
-                    |p: &crate::inference_usage::RequestFootprint| p.inference_window.as_ref(),
-                );
-                let mut compile = |request: &mut ChatRequest, prefix, previous| {
-                    crate::context::ContextCoordinator::compile_inference_with_hud(
-                        request,
-                        &self.window_policy,
-                        systems,
-                        prefix,
-                        self.first_request_context.assembly.as_ref(),
-                        &mut perception_governor,
-                        work.clone(),
-                        previous,
-                    )
-                };
-                let mut window_result = compile(&mut chat_request, prefix_len, previous_window);
-                // At a hard stop, try the same history selection a continuation
-                // would get. Only the request copy changes; tools never replay.
-                let reselect =
-                    window_result.is_err() && previous_window.is_some() && prefix_len > 1;
-                if reselect {
-                    chat_request.messages.truncate(systems);
-                    chat_request
-                        .messages
-                        .extend(turn_ctx.user_lane_prefix.iter().cloned());
-                    chat_request
-                        .messages
-                        .extend(turn_ctx.tool_lane.messages.iter().cloned());
-                    ensure_assistant_tool_turn_reasoning(&mut chat_request.messages);
-                    prefix_len = turn_ctx.user_lane_prefix.len();
-                    window_result = compile(&mut chat_request, prefix_len, None);
-                    if let Ok(report) = &mut window_result {
-                        report.meaningful_changes = vec!["baseline_reselected".into()];
-                    }
+                    RoundDecision::Finish
                 }
-                let window_report = match window_result {
-                    Ok(report) => report,
-                    Err(overflow) if previous_request.is_some() => {
-                        let rejected = crate::inference_usage::RequestFootprint::new(
-                            &chat_request,
-                            shared_inputs.context.model_hint.clone(),
-                            shared_inputs.context.reasoning_effort.clone(),
-                        )
-                        .with_inference_window((*overflow.report).clone());
-                        crate::inference_usage::InferenceObservation::start(
-                            completion_gate.as_deref(),
-                            rounds_executed,
-                            rejected,
-                            previous_request.as_ref(),
-                        )
-                        .window_rejected();
-                        rounds_executed = rounds_executed.saturating_sub(1);
-                        let saved = persist_checkpoint!(
-                            SafeCheckpointBoundary::RecoverableFailure,
-                            ActiveTurnCheckpointStatus::RecoverableFailure,
-                            Some("context_window_checkpoint"),
-                            None,
-                            &[],
-                            &[]
-                        );
-                        if !saved {
-                            return Err(StasisError::PortFailure(
-                                serde_json::to_string(&overflow).expect("overflow serializes"),
+            }
+            Err(error) => {
+                self.result = Some(Err(error));
+                RoundDecision::Pause
+            }
+        }
+    }
+}
+impl TurnHost<'_, '_> {
+    fn checkpoint(
+        &self,
+        boundary: SafeCheckpointBoundary,
+        status: ActiveTurnCheckpointStatus,
+        reason: Option<&str>,
+        outstanding: Option<OutstandingTurnBoundary>,
+        tools: &[String],
+        ids: &[String],
+    ) -> Result<bool> {
+        if self.registry.inspection_start().is_some() {
+            // Inspection never establishes a safe automatic resume point.
+            return Ok(false);
+        }
+        let saved = persist_loop_checkpoint(
+            self.completion_gate.as_deref(),
+            boundary,
+            status,
+            reason,
+            outstanding,
+            &self.turn_ctx,
+            &self.invocations,
+            self.counters.rounds,
+            self.effective_max_tool_rounds,
+            self.counters.batches,
+            &self.discipline,
+            &self.loop_awareness,
+            tools,
+            ids,
+        );
+        if !saved
+            && self.completion_gate.as_deref().is_some_and(|gate| {
+                gate.runtime_ports.is_prepared() && gate.active_turn_checkpoint_sink.is_some()
+            })
+        {
+            return Err(StasisError::PortFailure(
+                "unsafe checkpoint boundary write".into(),
+            ));
+        }
+
+        Ok(saved)
+    }
+    fn response(&mut self, text: String, reason: &str) -> ToolLoopExecutionResponse {
+        let last = self.invocations.last();
+        ToolLoopExecutionResponse {
+            text,
+            metadata: self.shared_inputs.context_clone(),
+            tool_name: last
+                .map(|i| i.tool_name.clone())
+                .unwrap_or_else(|| self.shared_inputs.selected_tool_name().into()),
+            tool_output: last.map(|i| i.tool_output.clone()).unwrap_or_default(),
+            tool_invocations: std::mem::take(&mut self.invocations),
+            rounds_executed: self.counters.rounds,
+            termination_reason: reason.into(),
+        }
+    }
+
+    fn inspection_pause(&mut self, detail: Option<String>) -> ToolLoopExecutionResponse {
+        let name = self
+            .invocations
+            .iter()
+            .find(|i| i.tool_output["status"] == "outcome_unknown")
+            .map(|i| i.tool_name.as_str())
+            .unwrap_or("a tool");
+        let mut text = format!(
+            "I couldn't confirm the outcome of {name}. I stopped further actions to avoid repeating work. Please verify the result before continuing."
+        );
+        if let Some(detail) = detail.filter(|text| !text.trim().is_empty()) {
+            text.push_str("\n\n");
+            text.push_str(&detail);
+        }
+        self.response(text, "tool_outcome_unknown")
+    }
+
+    async fn settle(
+        &mut self,
+        response: ChatResponse,
+        outcomes: Vec<(ToolCall, ToolOutcome)>,
+    ) -> Result<Option<ToolLoopExecutionResponse>> {
+        let rounds_executed = self.counters.rounds;
+        let tool_rounds_remaining = self.enforce_tool_round_limit.then(|| {
+            self.effective_max_tool_rounds
+                .saturating_sub(rounds_executed)
+        });
+        self.pipeline.window_policy.observe_input(
+            self.previous_request.as_ref().expect("dispatched request"),
+            &response,
+        );
+        let maybe_text = response_text(&response);
+        if outcomes.is_empty() && self.registry.inspection_start().is_some() {
+            return Ok(Some(self.inspection_pause(maybe_text)));
+        }
+        if outcomes.is_empty() {
+            if self.invocations.is_empty() && self.has_selected_tool {
+                if self.shared_inputs.tool_call_mode == ToolCallMode::Strict {
+                    return Err(StasisError::PortFailure(
+                                "policy violation: strict tool-call mode expected model tool call but none was returned"
+                                    .to_string(),
                             ));
+                }
+
+                return self.fallback(maybe_text).await.map(Some);
+            }
+            if !self.invocations.is_empty() || maybe_text.is_some() {
+                let text = maybe_text.unwrap_or_default();
+
+                let action = if self.invocations.is_empty() {
+                    decide_no_tool_debt_text_round(&NoToolDebtRoundContext {
+                        draft_text: text.clone(),
+                        completion_profile: self.completion_profile,
+                    })
+                } else {
+                    decide_after_tools_text_round(&AfterToolsRoundContext {
+                        draft_text: text.clone(),
+                        rounds_executed,
+                        max_tool_rounds: self.effective_max_tool_rounds,
+                        enforce_tool_round_limit: self.enforce_tool_round_limit,
+                        completion_profile: self.completion_profile,
+                    })
+                };
+
+                match action {
+                    TurnRoundAction::EndTurn { termination_reason } => {
+                        if receive_session_events(
+                            self.completion_gate.as_deref(),
+                            &mut self.turn_ctx.tool_lane.messages,
+                            true,
+                        )
+                        .await?
+                        {
+                            return Ok(None);
                         }
-                        if let Some(gate) = completion_gate.as_ref() {
+                        let text = terminal_text_for_fsm_end(termination_reason, text);
+                        let tools = if self.invocations.is_empty() {
+                            Vec::new()
+                        } else {
+                            collect_tool_names(&self.invocations)
+                        };
+                        if let Some(gate) = self.completion_gate.as_ref() {
                             persist_gate_ledger(
                                 gate,
                                 &record_finalized(
                                     gate.stream_turn_id,
-                                    "context_window_checkpoint",
+                                    termination_reason,
                                     rounds_executed,
-                                    &collect_tool_names(&invocations),
+                                    &tools,
                                 ),
                             );
                         }
-                        return Ok(ToolLoopExecutionResponse {
-                            text: "I saved your progress because the next step exceeded the context budget. Send “continue” here to pick up from the saved work.".into(),
-                            metadata: shared_inputs.context_clone(),
-                            tool_name: String::new(), tool_output: Value::Null,
-                            tool_invocations: invocations, rounds_executed,
-                            termination_reason: "context_window_checkpoint".into(),
-                        });
+
+                        self.checkpoint(
+                            SafeCheckpointBoundary::Terminal,
+                            ActiveTurnCheckpointStatus::Completed,
+                            Some(termination_reason),
+                            None,
+                            &[],
+                            &[],
+                        )?;
+                        return Ok(Some(self.response(text, termination_reason)));
                     }
-                    Err(overflow) => {
-                        return Err(StasisError::PortFailure(
-                            serde_json::to_string(&overflow).expect("overflow serializes"),
-                        ));
-                    }
-                };
-                if selected_baseline.is_none() || reselect {
-                    selected_baseline = Some(
-                        chat_request.messages[systems
-                            ..systems
-                                + prefix_len
-                                    .saturating_sub(window_report.deferred_history_messages)]
-                            .to_vec(),
-                    );
-                }
-                let mut footprint = crate::inference_usage::RequestFootprint::new(
-                    &chat_request,
-                    shared_inputs.context.model_hint.clone(),
-                    shared_inputs.context.reasoning_effort.clone(),
-                );
-                if previous_request.is_none() {
-                    // Compiled lane offsets can differ after history deferral.
-                    let prefix_len = turn_ctx
-                        .user_lane_prefix
-                        .len()
-                        .saturating_sub(window_report.deferred_history_messages);
-                    footprint = footprint.with_first_request_context(
-                        &chat_request,
-                        usize::from(
-                            shared_inputs
-                                .system_prompt
-                                .as_deref()
-                                .is_some_and(|text| !text.trim().is_empty()),
-                        ),
-                        prefix_len,
-                        self.first_request_context.assembly.as_ref(),
-                    );
-                }
-                footprint = footprint.with_inference_window(window_report);
-                if previous_request.is_none()
-                    && let Some(observer) = &self.first_request_context.observer
-                {
-                    observer(footprint.clone()).await;
-                }
-                if let Some(observer) = &self.first_request_context.inference_observer {
-                    observer(footprint.clone()).await;
-                }
-                let mut observation = crate::inference_usage::InferenceObservation::start(
-                    completion_gate.as_deref(),
-                    rounds_executed,
-                    footprint.clone(),
-                    previous_request.as_ref(),
-                );
-                previous_request = Some(footprint);
-                let response = match chunk_tx {
-                    Some(tx) => {
-                        match match await_turn_result(
-                            "streaming model completion",
-                            complete_chat_stream_once(
-                                &self.prompt_pipeline,
-                                chat_request.clone(),
-                                shared_inputs.context_clone(),
-                                Some(tx),
-                                &mut observation,
-                            ),
+                    TurnRoundAction::ContinueLoop {
+                        reason,
+                        control_message,
+                        missing_tools,
+                    } => {
+                        if let Some(response) = apply_fsm_continue_loop(
+                            &text,
+                            reason,
+                            &control_message,
+                            &missing_tools,
+                            &self.invocations,
+                            &mut self.turn_ctx,
+                            &mut self.loop_awareness,
+                            &mut self.discipline,
+                            tool_rounds_remaining,
+                            self.completion_gate.as_deref_mut(),
+                            &self.shared_inputs,
+                            rounds_executed,
+                            self.effective_max_tool_rounds,
                         )
-                        .await
+                        .await?
                         {
-                            Ok(outcome) => outcome,
-                            Err(error) => {
-                                return recover_text_only_provider_error(
-                                    error,
-                                    discipline.text_only_continues(),
-                                    &turn_ctx.tool_lane.messages,
-                                    &invocations,
-                                    rounds_executed,
-                                    &shared_inputs,
-                                );
-                            }
-                        } {
-                            ChatCompletionOutcome::Ok(response) => *response,
-                            ChatCompletionOutcome::MalformedToolJson => {
-                                drop(observation);
-                                complete_model_response(
-                                    completion_gate.as_deref(),
-                                    rounds_executed,
-                                    None,
-                                )
-                                .await;
-                                inject_malformed_tool_json_guidance(
-                                    &mut turn_ctx.tool_lane.messages,
-                                    completion_gate.as_deref(),
-                                )
-                                .await;
-                                discipline.on_tool_round();
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::ModelResponseCompleted,
-                                    ActiveTurnCheckpointStatus::Active,
-                                    None,
-                                    None,
-                                    &[],
-                                    &[],
-                                );
-                                continue;
-                            }
+                            self.checkpoint(
+                                SafeCheckpointBoundary::Terminal,
+                                ActiveTurnCheckpointStatus::Completed,
+                                Some(&response.termination_reason),
+                                None,
+                                &[],
+                                &[],
+                            )?;
+                            return Ok(Some(response));
                         }
+                        self.checkpoint(
+                            SafeCheckpointBoundary::ModelResponseCompleted,
+                            ActiveTurnCheckpointStatus::Active,
+                            None,
+                            None,
+                            &[],
+                            &[],
+                        )?;
+                        return Ok(None);
                     }
-                    None => {
-                        match match await_turn_result(
-                            "model completion",
-                            complete_chat_once(
-                                &self.prompt_pipeline,
-                                chat_request.clone(),
-                                shared_inputs.context_clone(),
-                                &mut observation,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(error) => {
-                                return recover_text_only_provider_error(
-                                    error,
-                                    discipline.text_only_continues(),
-                                    &turn_ctx.tool_lane.messages,
-                                    &invocations,
-                                    rounds_executed,
-                                    &shared_inputs,
-                                );
-                            }
-                        } {
-                            ChatCompletionOutcome::Ok(response) => *response,
-                            ChatCompletionOutcome::MalformedToolJson => {
-                                drop(observation);
-                                complete_model_response(
-                                    completion_gate.as_deref(),
-                                    rounds_executed,
-                                    None,
-                                )
-                                .await;
-                                inject_malformed_tool_json_guidance(
-                                    &mut turn_ctx.tool_lane.messages,
-                                    completion_gate.as_deref(),
-                                )
-                                .await;
-                                discipline.on_tool_round();
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::ModelResponseCompleted,
-                                    ActiveTurnCheckpointStatus::Active,
-                                    None,
-                                    None,
-                                    &[],
-                                    &[],
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                };
-                self.window_policy.observe_input(
-                    previous_request.as_ref().expect("dispatched request"),
-                    &response,
-                );
-                drop(observation);
-                let maybe_text = response
-                    .first_text()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty());
-                complete_model_response(
-                    completion_gate.as_deref(),
-                    rounds_executed,
-                    maybe_text.clone(),
+                }
+            } else {
+                return Err(StasisError::PortFailure(
+                    "chat response was empty after tool loop".to_string(),
+                ));
+            }
+        }
+
+        let tool_calls = outcomes.iter().map(|(call, _)| call);
+        let assistant_content = response.content;
+        let reasoning_content = response.reasoning_content;
+        let terminal_calls_in_batch = tool_calls
+            .clone()
+            .filter(|call| is_terminal_turn_tool_name(&call.fn_name, &call.fn_arguments))
+            .count();
+        let mixed_terminal_batch =
+            terminal_calls_in_batch > 0 && terminal_calls_in_batch < tool_calls.len();
+        self.turn_ctx
+            .tool_lane
+            .messages
+            .push(assistant_tool_round_message(
+                assistant_content,
+                reasoning_content,
+            ));
+
+        let invocations_before = self.invocations.len();
+        // Keep an actionable envelope even for a very wide batch.
+        let model_result_budget = self
+            .perception_governor
+            .result_budget_for_batch(tool_calls.len())
+            .max(1024);
+
+        let round_tool_names: Vec<String> = tool_calls
+            .clone()
+            .map(|call| call.fn_name.clone())
+            .collect();
+        let round_provider_call_ids: Vec<String> =
+            tool_calls.map(|call| call.call_id.clone()).collect();
+        let mut hydration_requests = Vec::new();
+
+        let mut uncertain = false;
+        for (call, outcome) in outcomes {
+            let tool_run_id = self.registry.runs.lock().unwrap().remove(&call.call_id);
+            let output = match outcome {
+                ToolOutcome::Output(value) | ToolOutcome::Recoverable(value) => value,
+                ToolOutcome::Uncertain(error) => {
+                    uncertain = true;
+                    serde_json::json!({"ok":false,"status":"outcome_unknown","error":error.to_string()})
+                }
+                ToolOutcome::Skipped => {
+                    serde_json::json!({"ok":false,"status":"skipped","dispatched":false})
+                }
+            };
+            let tool_output = apply_wake_tool_policy(
+                self.completion_gate.as_deref(),
+                &call.fn_name,
+                &call.fn_arguments,
+                output,
+                &mut self.turn_ctx.scratchpad.open_gaps,
+            );
+
+            let tool_output_text = self
+                .perception_governor
+                .observe_for_call(
+                    &call.fn_name,
+                    Some(&call.call_id),
+                    &tool_output,
+                    model_result_budget,
+                )
+                .to_string();
+            self.turn_ctx
+                .tool_lane
+                .messages
+                .push(ChatMessage::from(ToolResponse::new(
+                    call.call_id.clone(),
+                    tool_output_text,
+                )));
+            queue_tool_observation_hydration(
+                self.tool_observation_hydration.as_deref(),
+                &mut hydration_requests,
+                &call.fn_name,
+                &call.call_id,
+                &tool_output,
+            );
+            self.invocations.push(ToolInvocation {
+                tool_name: call.fn_name,
+                tool_input: call.fn_arguments,
+                tool_output,
+            });
+            finish_tool_run(
+                self.completion_gate.as_deref(),
+                tool_run_id.as_deref(),
+                rounds_executed,
+                self.invocations.last().expect("invocation"),
+            )
+            .await;
+        }
+        // A schema lookup describes how to use a tool. Keep the current
+        // visual evidence available while the model works out its next call.
+        if !round_tool_names.iter().all(|name| {
+            matches!(
+                name.as_str(),
+                "cognition_schema" | "cognition_tools_discover" | "cognition_coder_tools_discover"
+            )
+        }) {
+            prune_transient_tool_observation_messages(&mut self.turn_ctx.tool_lane.messages);
+        }
+        let hydration_batch = hydrate_tool_observation_batch(
+            self.tool_observation_hydration.clone(),
+            hydration_requests,
+        )
+        .await;
+        if let Some(message) = hydration_batch.message {
+            self.turn_ctx.tool_lane.messages.push(message);
+        }
+        if (hydration_batch.attached > 0 || hydration_batch.unavailable > 0)
+            && let Some(gate) = self.completion_gate.as_ref()
+            && let Some(presentation) = gate.runtime_ports.turn_presentation()
+        {
+            presentation
+                .notice(format!(
+                    "◈ tool_observation_hydration attached={} unavailable={} bytes={}",
+                    hydration_batch.attached,
+                    hydration_batch.unavailable,
+                    hydration_batch.logical_bytes,
+                ))
+                .await;
+        }
+
+        let round_invocations = &self.invocations[invocations_before..];
+        let correction = round_invocations
+            .iter()
+            .any(|i| i.tool_output["ok"] == false);
+        if let Some(recovery) = &self.registry.recovery {
+            let mut state = recovery.lock().unwrap();
+            if uncertain {
+                state.inspect(rounds_executed);
+            }
+            if correction {
+                state.correct();
+            }
+        } else if uncertain {
+            return Err(StasisError::PortFailure(UNKNOWN_TOOL_OUTCOME.into()));
+        }
+        record_round_digest_from_invocations(&mut self.turn_ctx.scratchpad, round_invocations);
+        sync_scratch_snapshot(
+            self.completion_gate.as_deref_mut(),
+            &self.turn_ctx.scratchpad,
+        );
+        if let Some(provider) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.round_context_provider.as_ref())
+            && !provider.replaces_previous_context()
+            && let Some(context) =
+                await_turn_result("round context refresh", provider.refresh_context()).await?
+        {
+            let context = self.perception_governor.observe_round_context(&context);
+            push_round_context(
+                &mut self.turn_ctx.tool_lane.messages,
+                context,
+                provider.replaces_previous_context(),
+            );
+        }
+        let perception_metrics = self.perception_governor.take_round_metrics();
+        if perception_metrics.has_governor_activity()
+            && let Some(gate) = self.completion_gate.as_ref()
+            && let Some(presentation) = gate.runtime_ports.turn_presentation()
+        {
+            presentation
+                .notice(perception_metrics.telemetry_line(rounds_executed))
+                .await;
+        }
+        if let Some(handoff) = self
+            .completion_gate
+            .as_ref()
+            .and_then(|gate| gate.runtime_ports.host_handoff())
+        {
+            handoff.publish(self.turn_ctx.scratchpad.clone()).await;
+        }
+
+        if let Some(progress_message) = turn_progress_message_from_invocations(round_invocations)
+            && let Some(gate) = self.completion_gate.as_ref()
+            && let Some(presentation) = gate.runtime_ports.turn_presentation()
+            && self.loop_awareness.record_progress(&progress_message)
+        {
+            presentation
+                .turn_progress(
+                    gate.stream_turn_id,
+                    progress_message,
+                    round_tool_names.clone(),
                 )
                 .await;
-                let reasoning_content = response.reasoning_content.clone();
-                let assistant_content = response.content.clone();
-                let tool_calls = response.into_tool_calls();
+        }
+        if let Some(note) = begin_work_note_from_invocations(round_invocations) {
+            self.turn_ctx.scratchpad.push_working_note(note);
+        }
 
-                if tool_calls.is_empty() {
-                    if invocations.is_empty() && has_selected_tool {
-                        if shared_inputs.tool_call_mode == ToolCallMode::Strict {
-                            return Err(StasisError::PortFailure(
-                                "policy violation: strict tool-call mode expected model tool call but none was returned"
-                                    .to_string(),
-                            ));
-                        }
-
-                        should_use_legacy_fallback = true;
-                        fallback_draft_text = maybe_text;
-                        break;
-                    }
-
-                    if !invocations.is_empty() || maybe_text.is_some() {
-                        let text = maybe_text.unwrap_or_default();
-
-                        let action = if invocations.is_empty() {
-                            decide_no_tool_debt_text_round(&NoToolDebtRoundContext {
-                                draft_text: text.clone(),
-                                completion_profile,
-                            })
-                        } else {
-                            decide_after_tools_text_round(&AfterToolsRoundContext {
-                                draft_text: text.clone(),
-                                rounds_executed,
-                                max_tool_rounds: effective_max_tool_rounds,
-                                enforce_tool_round_limit,
-                                completion_profile,
-                            })
-                        };
-
-                        match action {
-                            TurnRoundAction::EndTurn { termination_reason } => {
-                                if receive_session_events(
-                                    completion_gate.as_deref(),
-                                    &mut turn_ctx.tool_lane.messages,
-                                    true,
-                                )
-                                .await?
-                                {
-                                    continue;
-                                }
-                                let text = terminal_text_for_fsm_end(termination_reason, text);
-                                let tools = if invocations.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    collect_tool_names(&invocations)
-                                };
-                                if let Some(gate) = completion_gate.as_ref() {
-                                    persist_gate_ledger(
-                                        gate,
-                                        &record_finalized(
-                                            gate.stream_turn_id,
-                                            termination_reason,
-                                            rounds_executed,
-                                            &tools,
-                                        ),
-                                    );
-                                }
-                                let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                                    tool_name: shared_inputs.selected_tool_name().to_string(),
-                                    tool_input: (*shared_inputs.tool_input).clone(),
-                                    tool_output: Value::Null,
-                                });
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::Terminal,
-                                    ActiveTurnCheckpointStatus::Completed,
-                                    Some(termination_reason),
-                                    None,
-                                    &[],
-                                    &[],
-                                );
-                                return Ok(ToolLoopExecutionResponse {
-                                    text,
-                                    metadata: shared_inputs.context_clone(),
-                                    tool_name: last.tool_name,
-                                    tool_output: last.tool_output,
-                                    tool_invocations: invocations,
-                                    rounds_executed,
-                                    termination_reason: termination_reason.to_string(),
-                                });
-                            }
-                            TurnRoundAction::ContinueLoop {
-                                reason,
-                                control_message,
-                                missing_tools,
-                            } => {
-                                if let Some(response) = apply_fsm_continue_loop(
-                                    &text,
-                                    reason,
-                                    &control_message,
-                                    &missing_tools,
-                                    &invocations,
-                                    &mut turn_ctx,
-                                    &mut loop_awareness,
-                                    &mut discipline,
-                                    tool_rounds_remaining,
-                                    completion_gate.as_deref_mut(),
-                                    &shared_inputs,
-                                    rounds_executed,
-                                    effective_max_tool_rounds,
-                                )
-                                .await?
-                                {
-                                    persist_checkpoint!(
-                                        SafeCheckpointBoundary::Terminal,
-                                        ActiveTurnCheckpointStatus::Completed,
-                                        Some(&response.termination_reason),
-                                        None,
-                                        &[],
-                                        &[],
-                                    );
-                                    return Ok(response);
-                                }
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::ModelResponseCompleted,
-                                    ActiveTurnCheckpointStatus::Active,
-                                    None,
-                                    None,
-                                    &[],
-                                    &[],
-                                );
-                                continue;
-                            }
-                        }
-                    } else {
-                        return Err(StasisError::PortFailure(
-                            "chat response was empty after tool loop".to_string(),
-                        ));
-                    }
-                }
-
-                if self.execution_scope.is_some() {
-                    let mut ids = HashSet::new();
-                    if tool_calls.iter().any(|call| {
-                        call.call_id.is_empty()
-                            || call.call_id == LEGACY_FALLBACK_ACTION_ID
-                            || !ids.insert(call.call_id.as_str())
-                    }) {
-                        return Err(StasisError::PortFailure(
-                            "missing, reserved or duplicate action identity in tool batch".into(),
-                        ));
-                    }
-                }
-
-                let terminal_calls_in_batch = tool_calls
-                    .iter()
-                    .filter(|call| is_terminal_turn_tool_name(&call.fn_name, &call.fn_arguments))
-                    .count();
-                let mixed_terminal_batch =
-                    terminal_calls_in_batch > 0 && terminal_calls_in_batch < tool_calls.len();
-                turn_ctx
-                    .tool_lane
-                    .messages
-                    .push(assistant_tool_round_message(
-                        assistant_content,
-                        reasoning_content,
-                    ));
-
-                let invocations_before = invocations.len();
-                let batch: Vec<(String, Value)> = tool_calls
-                    .iter()
-                    .map(|call| (call.fn_name.clone(), call.fn_arguments.clone()))
-                    .collect();
-
-                let use_parallel = parallel_tool_batch_allowed(&batch, &parallel_settings).is_ok();
-                let model_result_budget =
-                    // A tiny placeholder cannot retain authoritative receipts.
-                    // Keep an actionable envelope and let the next compiler
-                    // report overflow if a batch is irreducibly too wide.
-                    perception_governor.result_budget_for_batch(tool_calls.len()).max(1024);
-
-                let round_tool_names: Vec<String> =
-                    tool_calls.iter().map(|call| call.fn_name.clone()).collect();
-                let round_provider_call_ids: Vec<String> =
-                    tool_calls.iter().map(|call| call.call_id.clone()).collect();
-                begin_prepared_batch(completion_gate.as_deref(), &round_provider_call_ids)?;
-                let round_tool_calls = tool_calls.clone();
-                let mut completed_provider_call_ids = HashSet::new();
-                let mut hydration_requests = Vec::new();
-
-                if use_parallel && tool_calls.len() > 1 {
-                    let mut join_set = tokio::task::JoinSet::new();
-                    for call in tool_calls.clone() {
-                        let tool_run_id = start_tool_run(
-                            completion_gate.as_deref(),
-                            &call.fn_name,
-                            &call.fn_arguments,
-                            rounds_executed,
-                        )
-                        .await;
-                        let registry = self.tool_registry.clone();
-                        let action_context = self.action_context(&call.call_id);
-                        let execution_boundary =
-                            active_turn_execution_boundary().ok_or_else(|| {
-                                turn_boundary_failure(
-                                    "parallel tool invocation",
-                                    TurnExecutionBoundaryError::MissingContext,
-                                )
-                            })?;
-                        // Tokio task locals do not cross JoinSet::spawn. Capture
-                        // the owning turn's event sink here and restore it in
-                        // the child so UI-dependent tools can deliver handoffs.
-                        let tool_sink = medousa_engine::active_tool_sink().await;
-                        join_set.spawn(async move {
-                            let invocation =
-                                with_turn_execution_boundary(execution_boundary, async {
-                                    invoke_registered_tool(
-                                        registry,
-                                        &call.fn_name,
-                                        call.fn_arguments.clone(),
-                                        action_context,
-                                    )
-                                    .await
-                                });
-                            let output = match tool_sink {
-                                Some(tool_sink) => {
-                                    medousa_engine::with_active_tool_sink(tool_sink, invocation)
-                                        .await
-                                }
-                                None => invocation.await,
-                            };
-                            (call, output, tool_run_id)
-                        });
-                    }
-
-                    while let Some(joined) = join_set.join_next().await {
-                        let (call, output, tool_run_id) = match joined {
-                            Ok(pair) => pair,
-                            Err(error) => {
-                                if let Some(gate) = completion_gate.as_ref()
-                                    && let Some(presentation) =
-                                        gate.runtime_ports.turn_presentation()
-                                {
-                                    presentation
-                                        .notice(format!("◈ parallel_tool_join_failed: {error}"))
-                                        .await;
-                                }
-                                continue;
-                            }
-                        };
-                        let output = output.map_err(|error| {
-                            turn_boundary_failure("parallel tool invocation", error)
-                        })?;
-                        let tool_output = apply_wake_tool_policy(
-                            completion_gate.as_deref(),
-                            &call.fn_name,
-                            &call.fn_arguments,
-                            prepared_tool_output(completion_gate.as_deref(), output),
-                            &mut turn_ctx.scratchpad.open_gaps,
-                        );
-                        let tool_output_text = perception_governor
-                            .observe_for_call(
-                                &call.fn_name,
-                                Some(&call.call_id),
-                                &tool_output,
-                                model_result_budget,
-                            )
-                            .to_string();
-                        turn_ctx
-                            .tool_lane
-                            .messages
-                            .push(ChatMessage::from(ToolResponse::new(
-                                call.call_id.clone(),
-                                tool_output_text,
-                            )));
-                        completed_provider_call_ids.insert(call.call_id.clone());
-                        queue_tool_observation_hydration(
-                            tool_observation_hydration.as_deref(),
-                            &mut hydration_requests,
-                            &call.fn_name,
-                            &call.call_id,
-                            &tool_output,
-                        );
-                        invocations.push(ToolInvocation {
-                            tool_name: call.fn_name.clone(),
-                            tool_input: call.fn_arguments.clone(),
-                            tool_output: tool_output.clone(),
-                        });
-                        finish_tool_run(
-                            completion_gate.as_deref(),
-                            tool_run_id.as_deref(),
-                            rounds_executed,
-                            invocations.last().expect("invocation"),
-                        )
-                        .await;
-                    }
-                } else {
-                    for call in tool_calls {
-                        let tool_run_id = start_tool_run(
-                            completion_gate.as_deref(),
-                            &call.fn_name,
-                            &call.fn_arguments,
-                            rounds_executed,
-                        )
-                        .await;
-                        let output = invoke_registered_tool(
-                            self.tool_registry.clone(),
-                            &call.fn_name,
-                            call.fn_arguments.clone(),
-                            self.action_context(&call.call_id),
-                        )
-                        .await
-                        .map_err(|error| turn_boundary_failure("tool invocation", error))?;
-                        let tool_output = apply_wake_tool_policy(
-                            completion_gate.as_deref(),
-                            &call.fn_name,
-                            &call.fn_arguments,
-                            prepared_tool_output(completion_gate.as_deref(), output),
-                            &mut turn_ctx.scratchpad.open_gaps,
-                        );
-
-                        let tool_output_text = perception_governor
-                            .observe_for_call(
-                                &call.fn_name,
-                                Some(&call.call_id),
-                                &tool_output,
-                                model_result_budget,
-                            )
-                            .to_string();
-                        turn_ctx
-                            .tool_lane
-                            .messages
-                            .push(ChatMessage::from(ToolResponse::new(
-                                call.call_id.clone(),
-                                tool_output_text,
-                            )));
-                        completed_provider_call_ids.insert(call.call_id.clone());
-                        queue_tool_observation_hydration(
-                            tool_observation_hydration.as_deref(),
-                            &mut hydration_requests,
-                            &call.fn_name,
-                            &call.call_id,
-                            &tool_output,
-                        );
-                        invocations.push(ToolInvocation {
-                            tool_name: call.fn_name.clone(),
-                            tool_input: call.fn_arguments.clone(),
-                            tool_output: tool_output.clone(),
-                        });
-                        finish_tool_run(
-                            completion_gate.as_deref(),
-                            tool_run_id.as_deref(),
-                            rounds_executed,
-                            invocations.last().expect("invocation"),
-                        )
-                        .await;
-                    }
-                }
-
-                // A panicked/cancelled parallel task must still close its provider
-                // call id before this transcript is eligible for persistence. The
-                // synthetic receipt is evidence of uncertainty; it is never a
-                // replay of the missing side effect.
-                for call in round_tool_calls
-                    .iter()
-                    .filter(|call| !completed_provider_call_ids.contains(call.call_id.as_str()))
-                {
-                    let tool_output = serde_json::json!({
-                        "ok": false,
-                        "error": "parallel tool task ended without a result",
-                        "recovery": "effect is uncertain; inspect activity and governed environment before retrying",
-                    });
-                    turn_ctx.tool_lane.messages.push(ChatMessage::from(
-                        ToolResponse::from_tool_call(call, tool_output.to_string()),
-                    ));
-                    invocations.push(ToolInvocation {
-                        tool_name: call.fn_name.clone(),
-                        tool_input: call.fn_arguments.clone(),
-                        tool_output,
-                    });
-                }
-
-                // A schema lookup describes how to use a tool. Keep the current
-                // visual evidence available while the model works out its next call.
-                if !round_tool_calls.iter().all(|call| {
-                    matches!(
-                        call.fn_name.as_str(),
-                        "cognition_schema"
-                            | "cognition_tools_discover"
-                            | "cognition_coder_tools_discover"
-                    )
-                }) {
-                    prune_transient_tool_observation_messages(&mut turn_ctx.tool_lane.messages);
-                }
-                let hydration_batch = hydrate_tool_observation_batch(
-                    tool_observation_hydration.clone(),
-                    hydration_requests,
-                )
-                .await;
-                if let Some(message) = hydration_batch.message {
-                    turn_ctx.tool_lane.messages.push(message);
-                }
-                if (hydration_batch.attached > 0 || hydration_batch.unavailable > 0)
-                    && let Some(gate) = completion_gate.as_ref()
-                    && let Some(presentation) = gate.runtime_ports.turn_presentation()
-                {
-                    presentation
-                        .notice(format!(
-                            "◈ tool_observation_hydration attached={} unavailable={} bytes={}",
-                            hydration_batch.attached,
-                            hydration_batch.unavailable,
-                            hydration_batch.logical_bytes,
-                        ))
-                        .await;
-                }
-
-                let round_invocations = &invocations[invocations_before..];
-                if completion_gate
-                    .as_deref()
-                    .is_some_and(|gate| gate.runtime_ports.is_prepared())
-                    && (completed_provider_call_ids.len() != round_tool_calls.len()
-                        || round_invocations
-                            .iter()
-                            .any(|invocation| uncertain_tool_output(&invocation.tool_output)))
-                {
-                    return Err(StasisError::PortFailure(
-                        "tool outcome unknown; reconcile before resuming".into(),
-                    ));
-                }
-
-                tool_batches_completed = tool_batches_completed.saturating_add(1);
-                record_round_digest_from_invocations(&mut turn_ctx.scratchpad, round_invocations);
-                sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
-                if let Some(provider) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.round_context_provider.as_ref())
-                    && !provider.replaces_previous_context()
-                    && let Some(context) =
-                        await_turn_result("round context refresh", provider.refresh_context())
-                            .await?
-                {
-                    let context = perception_governor.observe_round_context(&context);
-                    push_round_context(
-                        &mut turn_ctx.tool_lane.messages,
-                        context,
-                        provider.replaces_previous_context(),
-                    );
-                }
-                let perception_metrics = perception_governor.take_round_metrics();
-                if perception_metrics.has_governor_activity()
-                    && let Some(gate) = completion_gate.as_ref()
-                    && let Some(presentation) = gate.runtime_ports.turn_presentation()
-                {
-                    presentation
-                        .notice(perception_metrics.telemetry_line(rounds_executed))
-                        .await;
-                }
-                // A mode-owned registry may reveal a narrower or wider model-visible
-                // subset between rounds, but it cannot change its authority superset.
-                if !has_selected_tool && !self.refresh_catalog_before_inference {
-                    tools =
-                        await_turn_result("tool catalog refresh", self.tool_registry.list_tools())
-                            .await?;
-                }
-                if let Some(handoff) = completion_gate
-                    .as_ref()
-                    .and_then(|gate| gate.runtime_ports.host_handoff())
-                {
-                    handoff.publish(turn_ctx.scratchpad.clone()).await;
-                }
-
-                if let Some(progress_message) =
-                    turn_progress_message_from_invocations(round_invocations)
-                    && let Some(gate) = completion_gate.as_ref()
-                    && let Some(presentation) = gate.runtime_ports.turn_presentation()
-                    && loop_awareness.record_progress(&progress_message)
-                {
-                    presentation
-                        .turn_progress(
-                            gate.stream_turn_id,
-                            progress_message,
-                            round_tool_names.clone(),
-                        )
-                        .await;
-                }
-                if let Some(note) = begin_work_note_from_invocations(round_invocations) {
-                    turn_ctx.scratchpad.push_working_note(note);
-                }
-
-                discipline.on_tool_round();
-                if let Some(gate) = completion_gate.as_ref() {
-                    persist_gate_ledger(
-                        gate,
-                        &record_tool_round(
-                            gate.stream_turn_id,
-                            rounds_executed,
-                            &round_tool_names,
-                            &turn_ctx.scratchpad,
-                        ),
-                    );
-                }
-
-                let repeated_failure_count =
-                    repeated_tool_failures.observe_batch(round_invocations);
-                if repeated_failure_count == REPEATED_TOOL_FAILURE_WARNING_AT {
-                    push_turn_control_message(
-                        &mut turn_ctx.tool_lane.messages,
-                        "The last tool batch failed with exactly the same calls, arguments, and errors as the previous batch. Change the approach, correct the cause, or ask for input. Do not repeat that failed batch unchanged.",
-                    );
-                    if let Some(gate) = completion_gate.as_ref()
-                        && let Some(presentation) = gate.runtime_ports.turn_presentation()
-                    {
-                        presentation
-                            .notice("Repeated identical tool failure; the next retry must change the approach.".to_string())
-                            .await;
-                    }
-                }
-                if repeated_failure_count >= REPEATED_TOOL_FAILURE_STOP_AT {
-                    let termination_reason = "repeated_tool_failure";
-                    if let Some(gate) = completion_gate.as_ref() {
-                        persist_gate_ledger(
-                            gate,
-                            &record_repeated_tool_failure(
-                                gate.stream_turn_id,
-                                rounds_executed,
-                                &round_tool_names,
-                                repeated_failure_count,
-                                &turn_ctx.scratchpad,
-                            ),
-                        );
-                    }
-                    let checkpoint_persisted = persist_checkpoint!(
-                        SafeCheckpointBoundary::RecoverableFailure,
-                        ActiveTurnCheckpointStatus::RecoverableFailure,
-                        Some(termination_reason),
-                        None,
-                        &round_tool_names,
-                        &round_provider_call_ids,
-                    );
-                    let text = if checkpoint_persisted {
-                        format!(
-                            "I stopped after the same tool calls with the same arguments returned the same failure {repeated_failure_count} times. This action is blocked; completed results and the failure are saved in a recoverable checkpoint. Change the approach or tell me how you want to proceed."
-                        )
-                    } else {
-                        format!(
-                            "I stopped after the same tool calls with the same arguments returned the same failure {repeated_failure_count} times. This action is blocked. I could not confirm a recoverable checkpoint, so verify current state before retrying. Change the approach or tell me how you want to proceed."
-                        )
-                    };
-                    if let Some(gate) = completion_gate.as_ref()
-                        && let Some(presentation) = gate.runtime_ports.turn_presentation()
-                    {
-                        let notice = if checkpoint_persisted {
-                            "Stopped after repeated identical failures; recoverable turn checkpoint saved."
-                        } else {
-                            "Stopped after repeated identical failures; checkpoint persistence was not confirmed."
-                        };
-                        presentation.notice(notice.to_string()).await;
-                    }
-                    let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                        tool_name: String::new(),
-                        tool_input: Value::Null,
-                        tool_output: Value::Null,
-                    });
-                    return Ok(ToolLoopExecutionResponse {
-                        text,
-                        metadata: shared_inputs.context_clone(),
-                        tool_name: last.tool_name,
-                        tool_output: last.tool_output,
-                        tool_invocations: invocations,
-                        rounds_executed,
-                        termination_reason: termination_reason.to_string(),
-                    });
-                }
-
-                let repeated_success_count = repeated_successes.observe_batch(round_invocations);
-                if repeated_success_count >= REPEATED_SUCCESSFUL_CALL_WARNING_AT {
-                    push_turn_control_message(
-                        &mut turn_ctx.tool_lane.messages,
-                        &format!(
-                            "you ran this {repeated_success_count} times with the same result"
-                        ),
-                    );
-                }
-
-                persist_checkpoint!(
-                    SafeCheckpointBoundary::ToolBatchCompleted,
-                    ActiveTurnCheckpointStatus::Active,
-                    None,
-                    None,
+        self.discipline.on_tool_round();
+        if let Some(gate) = self.completion_gate.as_ref() {
+            persist_gate_ledger(
+                gate,
+                &record_tool_round(
+                    gate.stream_turn_id,
+                    rounds_executed,
                     &round_tool_names,
-                    &round_provider_call_ids,
-                );
+                    &self.turn_ctx.scratchpad,
+                ),
+            );
+        }
 
-                if let Some(payload) = request_more_rounds_from_invocations(round_invocations) {
-                    if !enforce_tool_round_limit {
-                        push_turn_control_message(
-                            &mut turn_ctx.tool_lane.messages,
-                            "Tool rounds are unlimited for this turn; continue the task without requesting an extension.",
-                        );
-                        continue;
-                    }
-                    if let Some(gate) = completion_gate.as_ref()
-                        && !gate.require_operator_budget_gate
-                    {
-                        let extension_ceiling = gate
-                            .hard_tool_round_ceiling
-                            .unwrap_or(gate.tool_round_budget_ceiling);
-                        let headroom = extension_ceiling.saturating_sub(effective_max_tool_rounds);
-                        let granted = payload.requested_rounds.max(1).min(headroom);
-                        if granted > 0 {
-                            effective_max_tool_rounds =
-                                effective_max_tool_rounds.saturating_add(granted);
-                            push_turn_control_message(
-                                &mut turn_ctx.tool_lane.messages,
-                                &format!(
-                                    "{TURN_CONTROL_PREFIX}\nRuntime extended tool budget by +{granted} (now {effective_max_tool_rounds}). Continue the task."
-                                ),
-                            );
-                            discipline.on_tool_round();
-                            persist_checkpoint!(
-                                SafeCheckpointBoundary::ToolBatchCompleted,
-                                ActiveTurnCheckpointStatus::Active,
-                                None,
-                                None,
-                                &round_tool_names,
-                                &round_provider_call_ids,
-                            );
-                            continue;
-                        }
-                    }
-                    if let Some(gate) = completion_gate.as_ref() {
-                        if gate
-                            .hard_tool_round_ceiling
-                            .is_some_and(|ceiling| effective_max_tool_rounds >= ceiling)
-                        {
-                            push_turn_control_message(
-                                &mut turn_ctx.tool_lane.messages,
-                                &format!(
-                                    "{TURN_CONTROL_PREFIX}\nThis mode's hard ceiling is {effective_max_tool_rounds} model rounds; extra rounds cannot be granted. Continue within the remaining budget and checkpoint before the limit if needed."
-                                ),
-                            );
-                            continue;
-                        }
-                        let create_result = match gate.runtime_ports.budget_approval() {
-                            Some(approval) => {
-                                approval
-                                    .begin(TurnBudgetApprovalRequest {
-                                        rounds_executed,
-                                        max_tool_rounds: effective_max_tool_rounds,
-                                        requested_rounds: payload.requested_rounds,
-                                        reason: payload.reason.clone(),
-                                        progress_summary: payload.progress_summary.clone(),
-                                    })
-                                    .await
-                            }
-                            None => Err("operator budget approval port unavailable".to_string()),
-                        };
-                        match create_result {
-                            Ok(pending) => {
-                                let request_id = pending.request_id.clone();
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::AwaitingApproval,
-                                    ActiveTurnCheckpointStatus::Active,
-                                    None,
-                                    Some(OutstandingTurnBoundary::BudgetApproval {
-                                        request_id,
-                                        requested_rounds: payload.requested_rounds,
-                                    }),
-                                    &round_tool_names,
-                                    &round_provider_call_ids,
-                                );
-                                match pending.resolve().await {
-                                    TurnBudgetApprovalResolution::Approved { granted_rounds } => {
-                                        effective_max_tool_rounds = effective_max_tool_rounds
-                                            .saturating_add(granted_rounds)
-                                            .min(ABSOLUTE_MAX_TOOL_ROUNDS)
-                                            .min(
-                                                gate.hard_tool_round_ceiling.unwrap_or(usize::MAX),
-                                            );
-                                        push_turn_control_message(
-                                            &mut turn_ctx.tool_lane.messages,
-                                            &format!(
-                                                "{TURN_CONTROL_PREFIX}\nOperator approved +{granted_rounds} tool rounds (budget now {effective_max_tool_rounds}). Continue the task."
-                                            ),
-                                        );
-                                    }
-                                    TurnBudgetApprovalResolution::Denied => {
-                                        push_turn_control_message(
-                                            &mut turn_ctx.tool_lane.messages,
-                                            &format!(
-                                                "{TURN_CONTROL_PREFIX}\nOperator denied extra tool rounds. Wrap up with cognition_turn action=turn.finish, one clarifying question, or best-effort answer now."
-                                            ),
-                                        );
-                                    }
-                                }
-                                persist_checkpoint!(
-                                    SafeCheckpointBoundary::ToolBatchCompleted,
-                                    ActiveTurnCheckpointStatus::Active,
-                                    None,
-                                    None,
-                                    &round_tool_names,
-                                    &round_provider_call_ids,
-                                );
-                            }
-                            Err(err) => {
-                                push_turn_control_message(
-                                    &mut turn_ctx.tool_lane.messages,
-                                    &format!(
-                                        "{TURN_CONTROL_PREFIX}\nExtra rounds unavailable: {err}. Finish with cognition_turn action=turn.finish or best effort."
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if !mixed_terminal_batch
-                    && let Some(message) = finish_turn_from_invocations(round_invocations)
-                {
-                    // Terminal controls settle this exact turn. Worker receipts
-                    // are queued independently, never awaited after acceptance.
-                    // The response's chronological prose is authoritative.
-                    // A successful explicit finish is terminal even without
-                    // new prose. Earlier text is already committed by the host;
-                    // do not ask the model to regenerate it or invent a reply.
-                    // message remains a fallback for tool-only responses.
-                    let message = maybe_text.clone().unwrap_or(message);
-                    if let Some(gate) = completion_gate.as_ref() {
-                        let tools = collect_tool_names(&invocations);
-                        persist_gate_ledger(
-                            gate,
-                            &record_finalized(
-                                gate.stream_turn_id,
-                                "cognition_turn_finish",
-                                rounds_executed,
-                                &tools,
-                            ),
-                        );
-                    }
-                    let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                        tool_name: COGNITION_TURN.to_string(),
-                        tool_input: serde_json::json!({ "action": "turn.finish" }),
-                        tool_output: Value::Null,
-                    });
-                    persist_checkpoint!(
-                        SafeCheckpointBoundary::Terminal,
-                        ActiveTurnCheckpointStatus::Completed,
-                        Some("cognition_turn_finish"),
-                        None,
-                        &round_tool_names,
-                        &round_provider_call_ids,
-                    );
-                    return Ok(ToolLoopExecutionResponse {
-                        text: message,
-                        metadata: shared_inputs.context_clone(),
-                        tool_name: last.tool_name,
-                        tool_output: last.tool_output,
-                        tool_invocations: invocations,
-                        rounds_executed,
-                        termination_reason: "cognition_turn_finish".to_string(),
-                    });
-                }
-
-                if !mixed_terminal_batch
-                    && let Some(message) = request_input_from_invocations(round_invocations)
-                {
-                    let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                        tool_name: COGNITION_TURN.to_string(),
-                        tool_input: serde_json::json!({ "action": "turn.request_input" }),
-                        tool_output: Value::Null,
-                    });
-                    persist_checkpoint!(
-                        SafeCheckpointBoundary::AwaitingUser,
-                        ActiveTurnCheckpointStatus::AwaitingUser,
-                        Some("cognition_turn_request_input"),
-                        Some(OutstandingTurnBoundary::UserInput {
-                            reason: "model explicitly requested principal input".into(),
-                        }),
-                        &round_tool_names,
-                        &round_provider_call_ids,
-                    );
-                    return Ok(ToolLoopExecutionResponse {
-                        text: maybe_text.clone().unwrap_or(message),
-                        metadata: shared_inputs.context_clone(),
-                        tool_name: last.tool_name,
-                        tool_output: last.tool_output,
-                        tool_invocations: invocations,
-                        rounds_executed,
-                        termination_reason: "cognition_turn_request_input".to_string(),
-                    });
-                }
-
-                if !mixed_terminal_batch
-                    && let Some(message) = checkpoint_turn_from_invocations(round_invocations)
-                {
-                    // Terminal controls settle this exact turn. Worker receipts
-                    // are queued independently, never awaited after acceptance.
-                    if let Some(gate) = completion_gate.as_ref() {
-                        let tools = collect_tool_names(&invocations);
-                        persist_gate_ledger(
-                            gate,
-                            &record_finalized(
-                                gate.stream_turn_id,
-                                "cognition_turn_checkpoint",
-                                rounds_executed,
-                                &tools,
-                            ),
-                        );
-                    }
-                    let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                        tool_name: COGNITION_TURN.to_string(),
-                        tool_input: serde_json::json!({ "action": "turn.checkpoint" }),
-                        tool_output: Value::Null,
-                    });
-                    persist_checkpoint!(
-                        SafeCheckpointBoundary::AwaitingUser,
-                        ActiveTurnCheckpointStatus::AwaitingUser,
-                        Some("cognition_turn_checkpoint"),
-                        Some(OutstandingTurnBoundary::UserInput {
-                            reason: "model requested a principal continuation boundary".into(),
-                        }),
-                        &round_tool_names,
-                        &round_provider_call_ids,
-                    );
-                    return Ok(ToolLoopExecutionResponse {
-                        text: message,
-                        metadata: shared_inputs.context_clone(),
-                        tool_name: last.tool_name,
-                        tool_output: last.tool_output,
-                        tool_invocations: invocations,
-                        rounds_executed,
-                        termination_reason: "cognition_turn_checkpoint".to_string(),
-                    });
-                }
-
-                if mixed_terminal_batch {
-                    push_turn_control_message(
-                        &mut turn_ctx.tool_lane.messages,
-                        "[MEDOUSA_TURN_CONTROL]\nTerminal control cannot share a response with ordinary actions. Ordinary actions ran and their receipts were preserved; the premature terminal was ignored. Continue ActiveWork, then emit exactly one typed terminal outcome in its own response.",
-                    );
-                }
-
-                if let Some((work_id, ack)) = workshop_entered_from_invocations(round_invocations) {
-                    if receive_session_events(
-                        completion_gate.as_deref(),
-                        &mut turn_ctx.tool_lane.messages,
-                        true,
+        if let Some(start) = self.registry.inspection_start() {
+            if rounds_executed >= start.saturating_add(3) {
+                return Ok(Some(self.inspection_pause(None)));
+            }
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                "A tool outcome is unknown. No further actions are allowed. Use only existing receipt, history, runtime, workshop or store queries to inspect what happened. Do not replay calls. Reply in plain text with the evidence and what the owner must verify.",
+            );
+            return Ok(None);
+        }
+        let repeated_failure_count = self.repeated_tool_failures.observe_batch(round_invocations);
+        if repeated_failure_count == REPEATED_TOOL_FAILURE_WARNING_AT {
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                "The last tool batch failed with exactly the same calls, arguments, and errors as the previous batch. Change the approach, correct the cause, or ask for input. Do not repeat that failed batch unchanged.",
+            );
+            if let Some(gate) = self.completion_gate.as_ref()
+                && let Some(presentation) = gate.runtime_ports.turn_presentation()
+            {
+                presentation
+                    .notice(
+                        "Repeated identical tool failure; the next retry must change the approach."
+                            .to_string(),
                     )
-                    .await?
-                    {
-                        continue;
-                    }
-                    let intent = invocations
-                        .iter()
-                        .find(|i| is_begin_work_tool_name(&i.tool_name, &i.tool_input))
-                        .and_then(|i| i.tool_input.get("intent"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("general");
-                    turn_ctx.scratchpad.set_delegate(&work_id, intent);
-                    sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
-                    if let Some(gate) = completion_gate.as_ref() {
-                        let parent_corr = gate.parent_turn_correlation_id.as_deref().unwrap_or("-");
-                        let digest = turn_ctx.scratchpad.digest_hash();
-                        persist_gate_ledger(
-                            gate,
-                            &TurnLedgerRecord {
-                                execution_id: None,
-                                parent_turn_id: None,
-                                inference: None,
-                                timestamp: chrono::Utc::now(),
-                                stream_turn_id: gate.stream_turn_id,
-                                kind: TurnLedgerEventKind::WorkDelegated,
-                                detail: format!(
-                                    "host_turn_ended workshop_entered work_id={work_id} intent={intent} parent_turn_correlation_id={parent_corr} scratch_digest={digest}"
-                                ),
-                                tools_invoked: ledger_tool_names(&invocations),
-                                missing_tools: Vec::new(),
-                                rounds_executed,
-                                scratch: Some(turn_ctx.scratchpad.clone()),
-                                active_profile_id: None,
-                                bot_id: None,
-                                bot_profile_revision: None,
-                            },
-                        );
-                    }
-                    let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                        tool_name: COGNITION_TURN.to_string(),
-                        tool_input: serde_json::json!({ "action": "turn.begin_work" }),
-                        tool_output: Value::Null,
-                    });
-                    persist_checkpoint!(
-                        SafeCheckpointBoundary::Terminal,
-                        ActiveTurnCheckpointStatus::Completed,
-                        Some("workshop_entered"),
-                        None,
-                        &round_tool_names,
-                        &round_provider_call_ids,
-                    );
-                    return Ok(ToolLoopExecutionResponse {
-                        text: ack,
-                        metadata: shared_inputs.context_clone(),
-                        tool_name: last.tool_name,
-                        tool_output: last.tool_output,
-                        tool_invocations: invocations,
+                    .await;
+            }
+        }
+        if repeated_failure_count >= REPEATED_TOOL_FAILURE_STOP_AT {
+            let termination_reason = "repeated_tool_failure";
+            if let Some(gate) = self.completion_gate.as_ref() {
+                persist_gate_ledger(
+                    gate,
+                    &record_repeated_tool_failure(
+                        gate.stream_turn_id,
                         rounds_executed,
-                        termination_reason: "workshop_entered".to_string(),
-                    });
-                }
+                        &round_tool_names,
+                        repeated_failure_count,
+                        &self.turn_ctx.scratchpad,
+                    ),
+                );
+            }
+            let checkpoint_persisted = self.checkpoint(
+                SafeCheckpointBoundary::RecoverableFailure,
+                ActiveTurnCheckpointStatus::RecoverableFailure,
+                Some(termination_reason),
+                None,
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            let text = if checkpoint_persisted {
+                format!(
+                    "I stopped after the same tool calls with the same arguments returned the same failure {repeated_failure_count} times. This action is blocked; completed results and the failure are saved in a recoverable checkpoint. Change the approach or tell me how you want to proceed."
+                )
+            } else {
+                format!(
+                    "I stopped after the same tool calls with the same arguments returned the same failure {repeated_failure_count} times. This action is blocked. I could not confirm a recoverable checkpoint, so verify current state before retrying. Change the approach or tell me how you want to proceed."
+                )
+            };
+            if let Some(gate) = self.completion_gate.as_ref()
+                && let Some(presentation) = gate.runtime_ports.turn_presentation()
+            {
+                let notice = if checkpoint_persisted {
+                    "Stopped after repeated identical failures; recoverable turn checkpoint saved."
+                } else {
+                    "Stopped after repeated identical failures; checkpoint persistence was not confirmed."
+                };
+                presentation.notice(notice.to_string()).await;
+            }
 
-                if let Some(spawn_control) =
-                    worker_spawn_control_from_invocations(round_invocations)
-                {
-                    let work_id = spawn_control.work_id;
-                    let ack = spawn_control.ack;
-                    let intent = invocations
-                        .iter()
-                        .find(|i| is_workshop_spawn_call(&i.tool_name, &i.tool_input))
-                        .and_then(|i| i.tool_input.get("intent"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("general");
-                    turn_ctx.scratchpad.set_delegate(&work_id, intent);
-                    sync_scratch_snapshot(completion_gate.as_deref_mut(), &turn_ctx.scratchpad);
-                    if let Some(gate) = completion_gate.as_ref() {
-                        let parent_corr = gate.parent_turn_correlation_id.as_deref().unwrap_or("-");
-                        let digest = turn_ctx.scratchpad.digest_hash();
-                        let delegation_phase = match spawn_control.disposition {
-                            WorkerSpawnDisposition::Started => "peer_spawned",
-                            WorkerSpawnDisposition::Queued => {
-                                "peer_queued_for_background_discovery"
-                            }
-                        };
-                        persist_gate_ledger(
-                            gate,
-                            &TurnLedgerRecord {
-                                execution_id: None,
-                                parent_turn_id: None,
-                                inference: None,
-                                timestamp: chrono::Utc::now(),
-                                stream_turn_id: gate.stream_turn_id,
-                                kind: TurnLedgerEventKind::WorkDelegated,
-                                detail: format!(
-                                    "{delegation_phase} host_turn_continues work_id={work_id} intent={intent} parent_turn_correlation_id={parent_corr} scratch_digest={digest}"
-                                ),
-                                tools_invoked: ledger_tool_names(&invocations),
-                                missing_tools: Vec::new(),
-                                rounds_executed,
-                                scratch: Some(turn_ctx.scratchpad.clone()),
-                                active_profile_id: None,
-                                bot_id: None,
-                                bot_profile_revision: None,
-                            },
-                        );
-                    }
-                    persist_checkpoint!(
+            return Ok(Some(self.response(text, termination_reason)));
+        }
+
+        let repeated_success_count = self.repeated_successes.observe_batch(round_invocations);
+        if repeated_success_count >= REPEATED_SUCCESSFUL_CALL_WARNING_AT {
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                &format!("you ran this {repeated_success_count} times with the same result"),
+            );
+        }
+
+        self.checkpoint(
+            SafeCheckpointBoundary::ToolBatchCompleted,
+            ActiveTurnCheckpointStatus::Active,
+            None,
+            None,
+            &round_tool_names,
+            &round_provider_call_ids,
+        )?;
+
+        if let Some(payload) = request_more_rounds_from_invocations(round_invocations) {
+            if !self.enforce_tool_round_limit {
+                push_turn_control_message(
+                    &mut self.turn_ctx.tool_lane.messages,
+                    "Tool rounds are unlimited for this turn; continue the task without requesting an extension.",
+                );
+                return Ok(None);
+            }
+            if let Some(gate) = self.completion_gate.as_ref()
+                && !gate.require_operator_budget_gate
+            {
+                let extension_ceiling = gate
+                    .hard_tool_round_ceiling
+                    .unwrap_or(gate.tool_round_budget_ceiling);
+                let headroom = extension_ceiling.saturating_sub(self.effective_max_tool_rounds);
+                let granted = payload.requested_rounds.max(1).min(headroom);
+                if granted > 0 {
+                    self.effective_max_tool_rounds =
+                        self.effective_max_tool_rounds.saturating_add(granted);
+                    push_turn_control_message(
+                        &mut self.turn_ctx.tool_lane.messages,
+                        &format!(
+                            "{TURN_CONTROL_PREFIX}\nRuntime extended tool budget by +{granted} (now {effective_max_tool_rounds}). Continue the task.",
+                            effective_max_tool_rounds = self.effective_max_tool_rounds
+                        ),
+                    );
+                    self.discipline.on_tool_round();
+                    self.checkpoint(
                         SafeCheckpointBoundary::ToolBatchCompleted,
                         ActiveTurnCheckpointStatus::Active,
                         None,
                         None,
                         &round_tool_names,
                         &round_provider_call_ids,
-                    );
-                    let continuation = match spawn_control.disposition {
-                        WorkerSpawnDisposition::Started => {
-                            "The peer now runs concurrently. Continue any complementary work in this host turn without polling or duplicating the delegated task, then emit the appropriate typed terminal outcome."
-                        }
-                        WorkerSpawnDisposition::Queued => {
-                            "The workshop durably queued this request. Target discovery and authorization are still pending in the background. Continue any complementary work in this host turn without polling or duplicating the queued task, then emit the appropriate typed terminal outcome."
-                        }
-                    };
-                    push_turn_control_message(
-                        &mut turn_ctx.tool_lane.messages,
-                        &format!("{TURN_CONTROL_PREFIX}\n{ack}\n{continuation}"),
-                    );
-                    continue;
+                    )?;
+                    return Ok(None);
                 }
             }
-
-            if !should_use_legacy_fallback {
-                let checkpoint_persisted = persist_checkpoint!(
-                    SafeCheckpointBoundary::BudgetExhausted,
-                    ActiveTurnCheckpointStatus::BudgetExhausted,
-                    Some(TOOL_ROUND_BUDGET_EXHAUSTED_REASON),
-                    Some(OutstandingTurnBoundary::UserInput {
-                        reason: "Coder reached its model/tool round ceiling".into(),
-                    }),
-                    &[],
-                    &[],
-                );
-                let last = invocations.last().cloned().unwrap_or(ToolInvocation {
-                    tool_name: shared_inputs.selected_tool_name().to_string(),
-                    tool_input: (*shared_inputs.tool_input).clone(),
-                    tool_output: Value::Null,
-                });
-                return Ok(ToolLoopExecutionResponse {
-                    text: tool_round_budget_exhausted_message(
-                        rounds_executed,
-                        effective_max_tool_rounds,
-                        &turn_ctx.scratchpad,
-                        checkpoint_persisted,
-                    ),
-                    metadata: shared_inputs.context_clone(),
-                    tool_name: last.tool_name,
-                    tool_output: last.tool_output,
-                    tool_invocations: invocations,
-                    rounds_executed,
-                    termination_reason: TOOL_ROUND_BUDGET_EXHAUSTED_REASON.to_string(),
-                });
+            if let Some(gate) = self.completion_gate.as_ref() {
+                if gate
+                    .hard_tool_round_ceiling
+                    .is_some_and(|ceiling| self.effective_max_tool_rounds >= ceiling)
+                {
+                    push_turn_control_message(
+                        &mut self.turn_ctx.tool_lane.messages,
+                        &format!(
+                            "{TURN_CONTROL_PREFIX}\nThis mode's hard ceiling is {effective_max_tool_rounds} model rounds; extra rounds cannot be granted. Continue within the remaining budget and checkpoint before the limit if needed.",
+                            effective_max_tool_rounds = self.effective_max_tool_rounds
+                        ),
+                    );
+                    return Ok(None);
+                }
+                let create_result = match gate.runtime_ports.budget_approval() {
+                    Some(approval) => {
+                        approval
+                            .begin(TurnBudgetApprovalRequest {
+                                rounds_executed,
+                                max_tool_rounds: self.effective_max_tool_rounds,
+                                requested_rounds: payload.requested_rounds,
+                                reason: payload.reason.clone(),
+                                progress_summary: payload.progress_summary.clone(),
+                            })
+                            .await
+                    }
+                    None => Err("operator budget approval port unavailable".to_string()),
+                };
+                match create_result {
+                    Ok(pending) => {
+                        let request_id = pending.request_id.clone();
+                        self.checkpoint(
+                            SafeCheckpointBoundary::AwaitingApproval,
+                            ActiveTurnCheckpointStatus::Active,
+                            None,
+                            Some(OutstandingTurnBoundary::BudgetApproval {
+                                request_id,
+                                requested_rounds: payload.requested_rounds,
+                            }),
+                            &round_tool_names,
+                            &round_provider_call_ids,
+                        )?;
+                        match pending.resolve().await {
+                            TurnBudgetApprovalResolution::Approved { granted_rounds } => {
+                                self.effective_max_tool_rounds = self
+                                    .effective_max_tool_rounds
+                                    .saturating_add(granted_rounds)
+                                    .min(ABSOLUTE_MAX_TOOL_ROUNDS)
+                                    .min(gate.hard_tool_round_ceiling.unwrap_or(usize::MAX));
+                                push_turn_control_message(
+                                    &mut self.turn_ctx.tool_lane.messages,
+                                    &format!(
+                                        "{TURN_CONTROL_PREFIX}\nOperator approved +{granted_rounds} tool rounds (budget now {effective_max_tool_rounds}). Continue the task.",
+                                        effective_max_tool_rounds = self.effective_max_tool_rounds
+                                    ),
+                                );
+                            }
+                            TurnBudgetApprovalResolution::Denied => {
+                                push_turn_control_message(
+                                    &mut self.turn_ctx.tool_lane.messages,
+                                    &format!(
+                                        "{TURN_CONTROL_PREFIX}\nOperator denied extra tool rounds. Wrap up with cognition_turn action=turn.finish, one clarifying question, or best-effort answer now."
+                                    ),
+                                );
+                            }
+                        }
+                        self.checkpoint(
+                            SafeCheckpointBoundary::ToolBatchCompleted,
+                            ActiveTurnCheckpointStatus::Active,
+                            None,
+                            None,
+                            &round_tool_names,
+                            &round_provider_call_ids,
+                        )?;
+                    }
+                    Err(err) => {
+                        push_turn_control_message(
+                            &mut self.turn_ctx.tool_lane.messages,
+                            &format!(
+                                "{TURN_CONTROL_PREFIX}\nExtra rounds unavailable: {err}. Finish with cognition_turn action=turn.finish or best effort."
+                            ),
+                        );
+                    }
+                }
             }
+            return Ok(None);
         }
 
-        if !should_use_legacy_fallback {
-            return Err(StasisError::PortFailure(
-                "no matching tools available for tool loop execution".to_string(),
-            ));
+        if !mixed_terminal_batch
+            && let Some(message) = finish_turn_from_invocations(round_invocations)
+        {
+            // Terminal controls settle this exact turn. Worker receipts
+            // are queued independently, never awaited after acceptance.
+            // The response's chronological prose is authoritative.
+            // A successful explicit finish is terminal even without
+            // new prose. Earlier text is already committed by the host;
+            // do not ask the model to regenerate it or invent a reply.
+            // Tool-only replies use the finish message, then its reason.
+            let message = maybe_text.clone().unwrap_or(message);
+            if let Some(gate) = self.completion_gate.as_ref() {
+                let tools = collect_tool_names(&self.invocations);
+                persist_gate_ledger(
+                    gate,
+                    &record_finalized(
+                        gate.stream_turn_id,
+                        "cognition_turn_finish",
+                        rounds_executed,
+                        &tools,
+                    ),
+                );
+            }
+
+            self.checkpoint(
+                SafeCheckpointBoundary::Terminal,
+                ActiveTurnCheckpointStatus::Completed,
+                Some("cognition_turn_finish"),
+                None,
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            return Ok(Some(self.response(message, "cognition_turn_finish")));
         }
 
+        if !mixed_terminal_batch
+            && let Some(message) = request_input_from_invocations(round_invocations)
+        {
+            self.checkpoint(
+                SafeCheckpointBoundary::AwaitingUser,
+                ActiveTurnCheckpointStatus::AwaitingUser,
+                Some("cognition_turn_request_input"),
+                Some(OutstandingTurnBoundary::UserInput {
+                    reason: "model explicitly requested principal input".into(),
+                }),
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            return Ok(Some(self.response(
+                maybe_text.clone().unwrap_or(message),
+                "cognition_turn_request_input",
+            )));
+        }
+
+        if !mixed_terminal_batch
+            && let Some(message) = checkpoint_turn_from_invocations(round_invocations)
+        {
+            // Terminal controls settle this exact turn. Worker receipts
+            // are queued independently, never awaited after acceptance.
+            if let Some(gate) = self.completion_gate.as_ref() {
+                let tools = collect_tool_names(&self.invocations);
+                persist_gate_ledger(
+                    gate,
+                    &record_finalized(
+                        gate.stream_turn_id,
+                        "cognition_turn_checkpoint",
+                        rounds_executed,
+                        &tools,
+                    ),
+                );
+            }
+
+            self.checkpoint(
+                SafeCheckpointBoundary::AwaitingUser,
+                ActiveTurnCheckpointStatus::AwaitingUser,
+                Some("cognition_turn_checkpoint"),
+                Some(OutstandingTurnBoundary::UserInput {
+                    reason: "model requested a principal continuation boundary".into(),
+                }),
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            return Ok(Some(self.response(message, "cognition_turn_checkpoint")));
+        }
+
+        if mixed_terminal_batch {
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                "[MEDOUSA_TURN_CONTROL]\nTerminal control cannot share a response with ordinary actions. Ordinary actions ran and their receipts were preserved; the premature terminal was ignored. Continue ActiveWork, then emit exactly one typed terminal outcome in its own response.",
+            );
+        }
+
+        if !correction
+            && let Some((work_id, ack)) = workshop_entered_from_invocations(round_invocations)
+        {
+            if receive_session_events(
+                self.completion_gate.as_deref(),
+                &mut self.turn_ctx.tool_lane.messages,
+                true,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            let intent = self
+                .invocations
+                .iter()
+                .find(|i| is_begin_work_tool_name(&i.tool_name, &i.tool_input))
+                .and_then(|i| i.tool_input.get("intent"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("general");
+            self.turn_ctx.scratchpad.set_delegate(&work_id, intent);
+            sync_scratch_snapshot(
+                self.completion_gate.as_deref_mut(),
+                &self.turn_ctx.scratchpad,
+            );
+            if let Some(gate) = self.completion_gate.as_ref() {
+                let parent_corr = gate.parent_turn_correlation_id.as_deref().unwrap_or("-");
+                let digest = self.turn_ctx.scratchpad.digest_hash();
+                persist_gate_ledger(
+                    gate,
+                    &TurnLedgerRecord {
+                        execution_id: None,
+                        parent_turn_id: None,
+                        inference: None,
+                        timestamp: chrono::Utc::now(),
+                        stream_turn_id: gate.stream_turn_id,
+                        kind: TurnLedgerEventKind::WorkDelegated,
+                        detail: format!(
+                            "host_turn_ended workshop_entered work_id={work_id} intent={intent} parent_turn_correlation_id={parent_corr} scratch_digest={digest}"
+                        ),
+                        tools_invoked: collect_tool_names(&self.invocations),
+                        missing_tools: Vec::new(),
+                        rounds_executed,
+                        scratch: Some(self.turn_ctx.scratchpad.clone()),
+                        active_profile_id: None,
+                        bot_id: None,
+                        bot_profile_revision: None,
+                    },
+                );
+            }
+
+            self.checkpoint(
+                SafeCheckpointBoundary::Terminal,
+                ActiveTurnCheckpointStatus::Completed,
+                Some("workshop_entered"),
+                None,
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            return Ok(Some(self.response(ack, "workshop_entered")));
+        }
+
+        if let Some(spawn_control) = worker_spawn_control_from_invocations(round_invocations) {
+            let work_id = spawn_control.work_id;
+            let ack = spawn_control.ack;
+            let intent = self
+                .invocations
+                .iter()
+                .find(|i| is_workshop_spawn_call(&i.tool_name, &i.tool_input))
+                .and_then(|i| i.tool_input.get("intent"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("general");
+            self.turn_ctx.scratchpad.set_delegate(&work_id, intent);
+            sync_scratch_snapshot(
+                self.completion_gate.as_deref_mut(),
+                &self.turn_ctx.scratchpad,
+            );
+            if let Some(gate) = self.completion_gate.as_ref() {
+                let parent_corr = gate.parent_turn_correlation_id.as_deref().unwrap_or("-");
+                let digest = self.turn_ctx.scratchpad.digest_hash();
+                let delegation_phase = match spawn_control.disposition {
+                    WorkerSpawnDisposition::Started => "peer_spawned",
+                    WorkerSpawnDisposition::Queued => "peer_queued_for_background_discovery",
+                };
+                persist_gate_ledger(
+                    gate,
+                    &TurnLedgerRecord {
+                        execution_id: None,
+                        parent_turn_id: None,
+                        inference: None,
+                        timestamp: chrono::Utc::now(),
+                        stream_turn_id: gate.stream_turn_id,
+                        kind: TurnLedgerEventKind::WorkDelegated,
+                        detail: format!(
+                            "{delegation_phase} host_turn_continues work_id={work_id} intent={intent} parent_turn_correlation_id={parent_corr} scratch_digest={digest}"
+                        ),
+                        tools_invoked: collect_tool_names(&self.invocations),
+                        missing_tools: Vec::new(),
+                        rounds_executed,
+                        scratch: Some(self.turn_ctx.scratchpad.clone()),
+                        active_profile_id: None,
+                        bot_id: None,
+                        bot_profile_revision: None,
+                    },
+                );
+            }
+            self.checkpoint(
+                SafeCheckpointBoundary::ToolBatchCompleted,
+                ActiveTurnCheckpointStatus::Active,
+                None,
+                None,
+                &round_tool_names,
+                &round_provider_call_ids,
+            )?;
+            let continuation = match spawn_control.disposition {
+                WorkerSpawnDisposition::Started => {
+                    "The peer now runs concurrently. Continue any complementary work in this host turn without polling or duplicating the delegated task, then emit the appropriate typed terminal outcome."
+                }
+                WorkerSpawnDisposition::Queued => {
+                    "The workshop durably queued this request. Target discovery and authorization are still pending in the background. Continue any complementary work in this host turn without polling or duplicating the queued task, then emit the appropriate typed terminal outcome."
+                }
+            };
+            push_turn_control_message(
+                &mut self.turn_ctx.tool_lane.messages,
+                &format!("{TURN_CONTROL_PREFIX}\n{ack}\n{continuation}"),
+            );
+            return Ok(None);
+        }
+
+        Ok(None)
+    }
+    fn exhausted(&mut self) -> Result<ToolLoopExecutionResponse> {
+        let rounds_executed = self.counters.rounds;
+        let checkpoint_persisted = self.checkpoint(
+            SafeCheckpointBoundary::BudgetExhausted,
+            ActiveTurnCheckpointStatus::BudgetExhausted,
+            Some(TOOL_ROUND_BUDGET_EXHAUSTED_REASON),
+            Some(OutstandingTurnBoundary::UserInput {
+                reason: "Coder reached its model/tool round ceiling".into(),
+            }),
+            &[],
+            &[],
+        )?;
+
+        Ok(self.response(
+            tool_round_budget_exhausted_message(
+                rounds_executed,
+                self.effective_max_tool_rounds,
+                &self.turn_ctx.scratchpad,
+                checkpoint_persisted,
+            ),
+            TOOL_ROUND_BUDGET_EXHAUSTED_REASON,
+        ))
+    }
+    async fn fallback(
+        &mut self,
+        fallback_draft_text: Option<String>,
+    ) -> Result<ToolLoopExecutionResponse> {
+        let rounds_executed = self.counters.rounds;
         let draft_text = if let Some(text) = fallback_draft_text {
             text
         } else {
-            let mut first_request =
-                PromptExecutionRequest::from_user_prompt(shared_inputs.user_prompt.to_string())
-                    .with_context(shared_inputs.context_clone());
-            if let Some(system_prompt) = shared_inputs.system_prompt.as_ref() {
+            let mut first_request = PromptExecutionRequest::from_user_prompt(
+                self.shared_inputs.user_prompt.to_string(),
+            )
+            .with_context(self.shared_inputs.context_clone());
+            if let Some(system_prompt) = self.shared_inputs.system_prompt.as_ref() {
                 first_request = first_request.with_system_prompt(system_prompt.to_string());
             }
             await_turn_result(
                 "fallback draft completion",
-                self.execute_prompt_in_window(
+                self.pipeline.execute_prompt_in_window(
                     first_request,
-                    &turn_ctx,
-                    completion_gate.as_deref(),
-                    &mut perception_governor,
+                    &self.turn_ctx,
+                    self.completion_gate.as_deref(),
+                    &mut self.perception_governor,
                     rounds_executed,
                 ),
             )
             .await?
             .text
         };
-        if let Some(gate) = completion_gate.as_deref() {
+        if let Some(gate) = self.completion_gate.as_deref() {
             gate.runtime_ports.observe_route_effect(false);
         }
         begin_prepared_batch(
-            completion_gate.as_deref(),
+            self.completion_gate.as_deref(),
             &[LEGACY_FALLBACK_ACTION_ID.into()],
         )?;
         let tool_result = invoke_registered_tool(
-            self.tool_registry.clone(),
-            shared_inputs.selected_tool_name(),
-            (*shared_inputs.tool_input).clone(),
-            self.action_context(LEGACY_FALLBACK_ACTION_ID),
+            self.pipeline.tool_registry.clone(),
+            self.shared_inputs.selected_tool_name(),
+            (*self.shared_inputs.tool_input).clone(),
+            self.pipeline.action_context(LEGACY_FALLBACK_ACTION_ID),
         )
         .await
         .map_err(|error| turn_boundary_failure("fallback tool invocation", error))?;
-        let tool_output = prepared_tool_output(completion_gate.as_deref(), tool_result);
-        if completion_gate
-            .as_deref()
-            .is_some_and(|gate| gate.runtime_ports.is_prepared())
-            && uncertain_tool_output(&tool_output)
-        {
-            return Err(StasisError::PortFailure(
-                "tool outcome unknown; reconcile before resuming".into(),
-            ));
-        }
+        let tool_output = match tool_result {
+            Ok(CheckedToolOutput::Rejected(value) | CheckedToolOutput::Returned(value))
+                if !unresolved_effect(&value, self.registry.ports.is_prepared()) =>
+            {
+                value
+            }
+            Err(error)
+                if rejected_before_dispatch(self.shared_inputs.selected_tool_name(), &error) =>
+            {
+                recoverable_tool_error_value(&error.to_string())
+            }
+            _ => return Err(StasisError::PortFailure(UNKNOWN_TOOL_OUTCOME.into())),
+        };
 
         let synthesis_prompt = build_fallback_synthesis_prompt(
-            &shared_inputs.user_prompt,
+            &self.shared_inputs.user_prompt,
             &draft_text,
-            shared_inputs.selected_tool_name(),
+            self.shared_inputs.selected_tool_name(),
             &tool_output,
         );
 
         let mut final_request = PromptExecutionRequest::from_user_prompt(synthesis_prompt)
-            .with_context(shared_inputs.context_clone());
-        if let Some(system_prompt) = shared_inputs.system_prompt.as_ref() {
+            .with_context(self.shared_inputs.context_clone());
+        if let Some(system_prompt) = self.shared_inputs.system_prompt.as_ref() {
             final_request = final_request.with_system_prompt(system_prompt.to_string());
         }
 
         let final_response = await_turn_result(
             "fallback synthesis completion",
-            self.execute_prompt_in_window(
+            self.pipeline.execute_prompt_in_window(
                 final_request,
-                &turn_ctx,
-                completion_gate.as_deref(),
-                &mut perception_governor,
+                &self.turn_ctx,
+                self.completion_gate.as_deref(),
+                &mut self.perception_governor,
                 rounds_executed,
             ),
         )
         .await?;
 
         let fallback_invocation = ToolInvocation {
-            tool_name: shared_inputs.selected_tool_name().to_string(),
-            tool_input: (*shared_inputs.tool_input).clone(),
+            tool_name: self.shared_inputs.selected_tool_name().to_string(),
+            tool_input: (*self.shared_inputs.tool_input).clone(),
             tool_output: tool_output.clone(),
         };
 
-        if completion_gate
+        if self
+            .completion_gate
             .as_deref()
             .is_some_and(|gate| gate.runtime_ports.is_prepared())
         {
-            invocations.push(fallback_invocation.clone());
-            persist_checkpoint!(
+            self.invocations.push(fallback_invocation.clone());
+            self.checkpoint(
                 SafeCheckpointBoundary::Terminal,
                 ActiveTurnCheckpointStatus::Completed,
                 Some("legacy_fallback_no_model_tool_call"),
                 None,
                 &[],
                 &[],
-            );
+            )?;
         }
         Ok(ToolLoopExecutionResponse {
             text: final_response.text,
             metadata: final_response.metadata,
-            tool_name: shared_inputs.selected_tool_name().to_string(),
+            tool_name: self.shared_inputs.selected_tool_name().to_string(),
             tool_output,
             tool_invocations: vec![fallback_invocation],
             rounds_executed,
@@ -2267,7 +2565,7 @@ async fn apply_fsm_continue_loop(
         let tools_invoked = if invocations.is_empty() {
             Vec::new()
         } else {
-            ledger_tool_names(invocations)
+            collect_tool_names(invocations)
         };
         persist_gate_ledger(
             gate,
@@ -2335,7 +2633,7 @@ async fn finish_stuck_turn(
     rounds_executed: usize,
     gate: &ToolLoopCompletionGate<'_>,
 ) -> Result<ToolLoopExecutionResponse> {
-    let tools = ledger_tool_names(&invocations);
+    let tools = collect_tool_names(&invocations);
     persist_gate_ledger(
         gate,
         &record_stuck(
@@ -2571,11 +2869,13 @@ fn bounded_metadata_token(value: &str) -> String {
         .collect()
 }
 
-/// Map tool-registry failures into JSON receipts so the model can recover in-loop.
+/// Generic failures carry no proof that the operation was rejected.
 pub fn tool_output_from_invoke(result: Result<Value>) -> Value {
     match result {
         Ok(value) => value,
-        Err(err) => recoverable_tool_error_value(&err.to_string()),
+        Err(err) => serde_json::json!({
+            "ok": false, "status": "outcome_unknown", "error": err.to_string()
+        }),
     }
 }
 
@@ -2583,21 +2883,22 @@ pub fn tool_output_from_invoke(result: Result<Value>) -> Value {
 /// Errors returned by an admitted leaf must not be converted to this rejection.
 pub const TOOL_AUTHORITY_DENIED_BEFORE_DISPATCH: &str = "host tool authority denied";
 
-fn prepared_tool_output(gate: Option<&ToolLoopCompletionGate<'_>>, result: Result<Value>) -> Value {
-    match result {
-        Err(StasisError::PortFailure(ref reason))
-            if reason == TOOL_AUTHORITY_DENIED_BEFORE_DISPATCH =>
-        {
-            tool_output_from_invoke(result)
-        }
-        Err(error) if gate.is_some_and(|gate| gate.runtime_ports.is_prepared()) => {
-            serde_json::json!({"ok": false, "status": "outcome_unknown", "error": error.to_string()})
-        }
-        other => tool_output_from_invoke(other),
-    }
+pub(crate) const UNKNOWN_TOOL_OUTCOME: &str = "tool outcome unknown; reconcile before resuming";
+
+fn rejected_before_dispatch(name: &str, error: &StasisError) -> bool {
+    matches!(error, StasisError::PortFailure(reason)
+        if reason == TOOL_AUTHORITY_DENIED_BEFORE_DISPATCH || reason == &format!("tool not registered: {name}"))
 }
 
-fn uncertain_tool_output(output: &Value) -> bool {
+fn unresolved_effect(output: &Value, prepared: bool) -> bool {
+    // Native jobs can return a durable pending handle. Prepared execution
+    // requires a settled receipt before a checkpoint may be reused.
+    if !prepared {
+        return matches!(
+            output.get("status").and_then(Value::as_str),
+            Some("unknown" | "outcome_unknown")
+        );
+    }
     matches!(
         output.get("status").and_then(Value::as_str),
         Some(
@@ -2626,46 +2927,6 @@ fn begin_prepared_batch(gate: Option<&ToolLoopCompletionGate<'_>>, ids: &[String
         })?;
     }
     Ok(())
-}
-
-async fn start_tool_run(
-    gate: Option<&ToolLoopCompletionGate<'_>>,
-    tool_name: &str,
-    tool_input: &Value,
-    tool_round: usize,
-) -> Option<String> {
-    let gate = gate?;
-    gate.runtime_ports.observe_route_effect(false);
-    let events = gate.runtime_ports.tool_run_events()?;
-    Some(
-        events
-            .started(ToolRunStart {
-                tool_name: tool_name.to_string(),
-                tool_input: tool_input.clone(),
-                tool_round,
-            })
-            .await,
-    )
-}
-
-async fn complete_model_response(
-    gate: Option<&ToolLoopCompletionGate<'_>>,
-    model_round: usize,
-    response_text: Option<String>,
-) {
-    if let Some(gate) = gate {
-        gate.runtime_ports
-            .observe_route_effect(response_text.as_ref().is_some_and(|text| !text.is_empty()));
-    }
-    let Some(events) = gate.and_then(|gate| gate.runtime_ports.model_response_events()) else {
-        return;
-    };
-    events
-        .completed_with_text(
-            crate::ports::ModelResponseCompleted { model_round },
-            response_text,
-        )
-        .await;
 }
 
 async fn finish_tool_run(
@@ -2798,7 +3059,9 @@ fn tool_round_budget_exhausted_message(
     )
 }
 
-fn recoverable_tool_error_value(message: &str) -> Value {
+/// Only for known pre-effect rejections. Use `reject_tool_input` to report
+/// validation failures from a typed tool that returns an error.
+pub fn recoverable_tool_error_value(message: &str) -> Value {
     let hint = if message.contains("intent is required") {
         "Add intent: a short purpose for this call, then retry the same action."
     } else if message.contains("allowed_binaries") || message.contains("preflight") {
@@ -2810,7 +3073,7 @@ fn recoverable_tool_error_value(message: &str) -> Value {
     } else if message.contains("MCP gateway") || message.contains("failed to execute grapheme") {
         "This capability backend is unavailable. Use an available tool or report the missing dependency; retry only after availability changes."
     } else {
-        "Use this error to correct the arguments or choose an available tool. Retry once after correcting the cause; if it persists, report the blocker."
+        "Use this error to correct the arguments or choose an available tool. Do not repeat the unchanged call or replay successful calls in the same batch."
     };
     serde_json::json!({"ok": false, "error": message, "recoverable": true, "hint": hint})
 }
@@ -2888,14 +3151,6 @@ fn ensure_assistant_tool_turn_reasoning(messages: &mut [ChatMessage]) {
             .content
             .push(ContentPart::ReasoningContent(String::new()));
     }
-}
-
-/// Outcome of a chat completion that may have hit malformed provider tool-call JSON.
-enum ChatCompletionOutcome {
-    Ok(Box<genai::chat::ChatResponse>),
-    /// Provider returned unparseable tool-call arguments after one silent retry.
-    /// Caller must inject guidance and continue the tool loop — never fail the turn.
-    MalformedToolJson,
 }
 
 const MALFORMED_TOOL_JSON_GUIDANCE: &str = "\
@@ -3010,56 +3265,6 @@ fn recover_text_only_provider_error(
         rounds_executed,
         termination_reason: "provider_error_after_text_only_continue".to_string(),
     })
-}
-
-/// Complete chat once. A malformed tool call returns control to the loop so the
-/// model can self-correct with the failed round represented in turn state.
-async fn complete_chat_once(
-    pipeline: &PromptExecutionPipeline,
-    request: ChatRequest,
-    context: PromptExecutionContext,
-    observation: &mut crate::inference_usage::InferenceObservation,
-) -> Result<ChatCompletionOutcome> {
-    match pipeline.complete_chat(request, context).await {
-        Ok(completion) => {
-            observation.complete(&completion.response);
-            Ok(ChatCompletionOutcome::Ok(Box::new(completion.response)))
-        }
-        Err(err) if is_serde_json_completion_error(&err) => {
-            observation.fail_with(true, Some(&err.to_string()));
-            Ok(ChatCompletionOutcome::MalformedToolJson)
-        }
-        Err(err) => {
-            observation.fail_with(false, Some(&err.to_string()));
-            Err(err)
-        }
-    }
-}
-
-async fn complete_chat_stream_once(
-    pipeline: &PromptExecutionPipeline,
-    request: ChatRequest,
-    context: PromptExecutionContext,
-    chunk_tx: Option<&mpsc::Sender<StreamDelta>>,
-    observation: &mut crate::inference_usage::InferenceObservation,
-) -> Result<ChatCompletionOutcome> {
-    match pipeline
-        .complete_chat_stream(request, context, chunk_tx)
-        .await
-    {
-        Ok(completion) => {
-            observation.complete(&completion.response);
-            Ok(ChatCompletionOutcome::Ok(Box::new(completion.response)))
-        }
-        Err(err) if is_serde_json_completion_error(&err) => {
-            observation.fail_with(true, Some(&err.to_string()));
-            Ok(ChatCompletionOutcome::MalformedToolJson)
-        }
-        Err(err) => {
-            observation.fail_with(false, Some(&err.to_string()));
-            Err(err)
-        }
-    }
 }
 
 fn sanitize_tool_name_for_model(name: &str) -> String {
@@ -3365,12 +3570,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_invoke_failure_becomes_recoverable_receipt() {
+    fn unclassified_failure_is_never_a_retry_hint() {
         let out = tool_output_from_invoke(Err(StasisError::PortFailure(
             "tool not allowed in this turn profile: cognition_mcp_invoke".to_string(),
         )));
         assert_eq!(out["ok"], false);
-        assert_eq!(out["recoverable"], true);
+        assert_eq!(out["status"], "outcome_unknown");
+        assert!(out.get("recoverable").is_none());
         assert!(
             out["error"]
                 .as_str()
@@ -3388,6 +3594,54 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("correct the arguments or choose an available tool")
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_proof_does_not_escape_one_call_or_mask_later_errors() {
+        use super::{reject_tool_input, with_tool_validation};
+        const MESSAGE: &str = "input tool=edit: invalid input for typed tool `edit`";
+        let untrusted = || StasisError::PortFailure(MESSAGE.into());
+        let (rejection, uncertain) = tokio::join!(
+            with_tool_validation("edit", async {
+                let error = reject_tool_input("edit", MESSAGE);
+                tokio::task::yield_now().await;
+                Err(error)
+            }),
+            with_tool_validation("edit", async { Err(untrusted()) })
+        );
+        assert_eq!(rejection.unwrap()["recoverable"], true);
+        assert!(uncertain.is_err());
+        let nested =
+            with_tool_validation("edit", async { Err(reject_tool_input("child", MESSAGE)) }).await;
+        assert!(nested.is_err());
+        let forwarded = with_tool_validation(
+            "edit",
+            super::delegate_tool_input("edit", "child", async {
+                Err(reject_tool_input("child", MESSAGE))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forwarded["recoverable"], true);
+        let lost = with_tool_validation(
+            "edit",
+            super::delegate_tool_input("edit", "child", async { Err(untrusted()) }),
+        )
+        .await;
+        assert!(lost.is_err());
+        let late = with_tool_validation("edit", async {
+            let _ = reject_tool_input("edit", MESSAGE);
+            Err(StasisError::PortFailure(
+                "connection lost after write".into(),
+            ))
+        })
+        .await;
+        assert!(late.is_err());
+        assert!(
+            with_tool_validation("edit", async { Err(untrusted()) })
+                .await
+                .is_err()
         );
     }
 

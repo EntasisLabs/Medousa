@@ -126,6 +126,26 @@ pub fn validate_assignment_request(request: &ExternalPeerAssignmentRequest) -> R
     {
         bail!("external peer adoption requires a bounded agent session identity");
     }
+    for (field, value, limit) in [
+        ("model", request.model.as_deref(), 256),
+        ("reasoning_effort", request.reasoning_effort.as_deref(), 64),
+    ] {
+        if let Some(value) = value {
+            if value.is_empty()
+                || value != value.trim()
+                || value.len() > limit
+                || value.chars().any(char::is_control)
+            {
+                bail!("invalid peer {field}; use an exact advertised value or omit it");
+            }
+            if request.existing_agent_session_id.is_some()
+                && request.target.runtime
+                    != medousa_types::coordination::ExternalPeerRuntime::Medousa
+            {
+                bail!("cannot change {field} while adopting an existing external session");
+            }
+        }
+    }
     if request.execution_session.authority_id != request.target.authority_id {
         bail!("executor session authority does not match the destination workshop");
     }
@@ -271,6 +291,8 @@ mod tests {
             execution_grant_id: "grant-1".into(),
             forge_work_id: "work-1".into(),
             existing_agent_session_id: None,
+            model: None,
+            reasoning_effort: None,
         };
         (
             request,
@@ -759,12 +781,16 @@ mod tests {
             proposals.push(proposal);
         }
         proposals.sort_by(|a, b| a.proposal_id.cmp(&b.proposal_id));
+        // Existing workshops have the canonical records but no per-session index.
+        std::fs::remove_dir_all(temp.path().join("by-session-v1")).unwrap();
         let store = store::CoordinationStore::open(temp.path()).unwrap();
         let first = store
             .proposal_inbox(&base.owner_principal_id, &base.owner_session, None)
             .unwrap();
         assert_eq!(first.len(), 8);
         assert_eq!(first[0].proposal, proposals[0]);
+        assert!(temp.path().join("by-session-v1/ready").is_file());
+        let store = store::CoordinationStore::open(temp.path()).unwrap();
         let after = first.last().unwrap().proposal.proposal_id.as_str();
         let second = store
             .proposal_inbox(&base.owner_principal_id, &base.owner_session, Some(after))
@@ -1064,7 +1090,13 @@ mod tests {
         assert_eq!(inbox(&store), 0);
         assert!(store.require_assignment_grant(&request, now).is_err());
         // The decision itself is never rewritten.
-        assert!(store.proposal_decision(&proposal).unwrap().unwrap().approved);
+        assert!(
+            store
+                .proposal_decision(&proposal)
+                .unwrap()
+                .unwrap()
+                .approved
+        );
         // Withdrawing twice changes nothing.
         assert!(
             !store
@@ -1101,7 +1133,11 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(store.require_assignment_grant(&request, chrono::Utc::now()).is_ok());
+        assert!(
+            store
+                .require_assignment_grant(&request, chrono::Utc::now())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1914,7 +1950,8 @@ mod tests {
                     &receipt,
                     chrono::Utc::now() + chrono::Duration::hours(2)
                 )
-                .is_err()
+                .unwrap_err()
+                .is::<store::intake::InvalidContinuationGrant>()
         );
         let mut wrong_grant = medousa_types::coordination::PeerOwnerContinuationGrant {
             request,

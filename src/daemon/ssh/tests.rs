@@ -1018,3 +1018,139 @@ async fn revoke_fences_new_admission_and_cancels_only_matching_target() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn only_proven_ssh_rejections_can_be_corrected_in_the_same_turn() {
+    use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+    let root = TempDir::new().unwrap();
+    let host = host(&root).await;
+    let id = save(&host).await;
+    let owner = "user:alice";
+    let invalid = [
+        host.reserve(owner, &id, "a", Some("".into()), None)
+            .await
+            .unwrap_err(),
+        host.reserve(owner, &id, "", None, None).await.unwrap_err(),
+        host.transfer_status(owner, "bad", true).await.unwrap_err(),
+        host.terminal_input(
+            owner,
+            TerminalWriteInput {
+                execution_id: "bad".into(),
+                input: Some("test".into()),
+                after_sequence: None,
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+    ];
+    for err in invalid {
+        let message = err.to_string();
+        let result = checked_tool_call(crate::public_api::COGNITION_RUNTIME_MUTATE, async {
+            Err(crate::runtime_api::ssh_mutation_error(err))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, CheckedToolOutput::Rejected(_)));
+        // Identical text from the transport or store proves nothing.
+        assert!(
+            checked_tool_call(crate::public_api::COGNITION_RUNTIME_MUTATE, async {
+                Err(crate::runtime_api::ssh_mutation_error(anyhow::anyhow!(
+                    message
+                )))
+            })
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_transfer_can_be_corrected_without_replaying_a_sibling() {
+    use medousa_types::ssh_transfer::{Direction, TransferFile};
+    let root = TempDir::new().unwrap();
+    let folder = root.path().canonicalize().unwrap();
+    let host = fake_host(&root, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Full)
+        .await
+        .unwrap();
+    let source = folder.join("source");
+    std::fs::write(&source, b"payload").unwrap();
+    let mut input = TransferInput {
+        target_id: id,
+        request_key: "one".into(),
+        file: TransferFile {
+            direction: Direction::Upload,
+            local_path: source.display().to_string(),
+            remote_path: folder.join("one").display().to_string(),
+            size_bytes: None,
+            sha256: None,
+        },
+    };
+    let first = host.transfer("user:alice", input.clone()).await.unwrap();
+    input.request_key = "two".into();
+    input.file.remote_path = "C:relative".into();
+    let err = host
+        .transfer("user:alice", input.clone())
+        .await
+        .unwrap_err();
+    assert!(err.is::<SshRejection>());
+    assert_eq!(
+        await_transfer(&host, first["transfer_id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    input.file.remote_path = folder.join("two").display().to_string();
+    let second = host.transfer("user:alice", input).await.unwrap();
+    assert_eq!(
+        await_transfer(&host, second["transfer_id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    assert_eq!(std::fs::read(folder.join("one")).unwrap(), b"payload");
+    assert_eq!(std::fs::read(folder.join("two")).unwrap(), b"payload");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_tmp_upload_and_download_still_reject_child_links() {
+    use medousa_types::ssh_transfer::{Direction, TransferFile};
+    let root = TempDir::new().unwrap();
+    let files = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = files.path();
+    let remote = folder.canonicalize().unwrap().join("remote");
+    let host = fake_host(&root, "for last do :; done; exec /bin/sh -c \"$last\"").await;
+    let id = save(&host).await;
+    host.test_set_transfer_policy("user:alice", &id, TransferPolicy::Full)
+        .await
+        .unwrap();
+    std::fs::write(folder.join("source"), b"test\0data").unwrap();
+    std::os::unix::fs::symlink(folder, folder.join("link")).unwrap();
+    for (name, direction, success) in [
+        ("source", Direction::Upload, true),
+        ("copy", Direction::Download, true),
+        ("link/source", Direction::Upload, false),
+        ("link/other", Direction::Download, false),
+    ] {
+        let input = TransferInput {
+            target_id: id.clone(),
+            request_key: name.into(),
+            file: TransferFile {
+                direction,
+                local_path: folder.join(name).display().to_string(),
+                remote_path: remote.display().to_string(),
+                size_bytes: None,
+                sha256: None,
+            },
+        };
+        assert!(input.file.local_path.starts_with("/tmp/"));
+        let start = host.transfer("user:alice", input).await.unwrap();
+        let result = await_transfer(&host, start["transfer_id"].as_str().unwrap()).await;
+        assert_eq!(
+            result["status"],
+            if success { "succeeded" } else { "failed" }
+        );
+    }
+    assert_eq!(std::fs::read(folder.join("copy")).unwrap(), b"test\0data");
+    assert!(!folder.join("other").exists());
+}

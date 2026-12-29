@@ -74,6 +74,7 @@ fn object_path(channel: &CoordinationChannelRef, kind: &str, id: &str) -> Result
             "work-plan" => "wp1",
             "native-coder" => "nc1",
             "handoff" => "hf1",
+            "launch-wait" => "lw1",
             _ => "c1",
         },
         digest.finalize()
@@ -326,6 +327,10 @@ impl CoordinationStore {
             "assignment",
             &binding.assignment_id,
         )?)?;
+        let _lock = self.work_assignment_lock(&binding.channel, &binding.assignment_id)?;
+        if self.launch_rejected(&request)? {
+            bail!("assignment was rejected before launch");
+        }
         if binding.target != request.target
             || binding.execution_session != request.execution_session
             || binding.agent_session_id.trim().is_empty()

@@ -23,9 +23,53 @@ fn validate_path(path: &str) -> Result<()> {
     )?;
     Ok(())
 }
+// A drive-qualified path selects the Windows helper. Never translate a
+// POSIX grant into a grant on a different drive or namespace.
+fn windows_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn validate_remote(path: &str) -> Result<()> {
+    if !windows_path(path) {
+        return validate_path(path);
+    }
+    let relative = path[3..].replace('\\', "/");
+    StorePath::parse(&relative)?;
+    for part in relative.split('/') {
+        let stem = part.split('.').next().unwrap_or_default();
+        if stem.ends_with(' ')
+            || matches!(
+                stem.to_ascii_uppercase().as_str(),
+                "CONIN$" | "CONOUT$" | "CLOCK$" | "COM0" | "LPT0"
+            )
+        {
+            bail!("reserved Windows path component");
+        }
+    }
+    Ok(())
+}
+
+// Map only known macOS system aliases after grant matching. All child
+// components still go through the descriptor-relative no-follow walk.
+fn local_parent(parent: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    for (alias, real) in [
+        ("/tmp", "/private/tmp"),
+        ("/var/folders", "/private/var/folders"),
+    ] {
+        if let Ok(rest) = parent.strip_prefix(alias) {
+            return Path::new(real).join(rest);
+        }
+    }
+    parent.to_owned()
+}
+
 fn validate_request(file: &TransferFile) -> Result<()> {
-    validate_path(&file.local_path)?;
-    validate_path(&file.remote_path)?;
+    validate_path(&file.local_path)
+        .map_err(|e| anyhow::anyhow!("invalid local_path on workshop ({e})"))?;
+    validate_remote(&file.remote_path).map_err(|e| {
+        anyhow::anyhow!("invalid remote_path ({e}). Use /absolute/path or C:/Users/name/file")
+    })?;
     match (file.size_bytes, &file.sha256) {
         (None, None) => Ok(()),
         (Some(size), Some(hash)) => validate_metadata(size, hash),
@@ -44,14 +88,13 @@ fn validate_metadata(size: u64, hash: &str) -> Result<()> {
     Ok(())
 }
 fn matches_path(rule: &PathRule, path: &str) -> bool {
+    let rule_path = rule.path.replace('\\', "/");
+    let path = path.replace('\\', "/");
     match rule.kind {
-        PathKind::Exact => rule.path == path,
-        PathKind::Directory => {
-            rule.path == "/"
-                || path
-                    .strip_prefix(&rule.path)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }
+        PathKind::Exact => rule_path == path,
+        PathKind::Directory => path
+            .strip_prefix(rule_path.trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/')),
     }
 }
 fn allowed(policy: &TransferPolicy, file: &TransferFile) -> bool {
@@ -92,10 +135,14 @@ fn validate_policy(policy: &TransferPolicy) -> Result<()> {
             validate_file(grant)?;
         }
         for rule in rules {
-            for path in [&rule.local, &rule.remote] {
-                if path.kind != PathKind::Directory || path.path != "/" {
-                    validate_path(&path.path)?;
-                }
+            if rule.local.kind != PathKind::Directory || rule.local.path != "/" {
+                validate_path(&rule.local.path)?;
+            }
+            let remote = &rule.remote.path;
+            if rule.remote.kind != PathKind::Directory
+                || !(remote == "/" || windows_path(remote) && remote.len() == 3)
+            {
+                validate_remote(remote)?;
             }
         }
     }
@@ -103,8 +150,11 @@ fn validate_policy(policy: &TransferPolicy) -> Result<()> {
 }
 
 fn validate_file(file: &FileGrant) -> Result<()> {
-    validate_path(&file.local_path)?;
-    validate_path(&file.remote_path)?;
+    validate_path(&file.local_path)
+        .map_err(|e| anyhow::anyhow!("invalid local_path on workshop ({e})"))?;
+    validate_remote(&file.remote_path).map_err(|e| {
+        anyhow::anyhow!("invalid remote_path ({e}). Use /absolute/path or C:/Users/name/file")
+    })?;
     validate_metadata(file.size_bytes, &file.sha256)
 }
 
@@ -158,7 +208,7 @@ impl SshHost {
             .strip_prefix("ssh-transfer-")
             .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            bail!("invalid transfer id");
+            return Err(rejected("invalid transfer id"));
         }
         match tokio::fs::read(self.root.join(format!("{id}.json"))).await {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -269,7 +319,7 @@ impl SshHost {
             .read_transfer(id)
             .await?
             .filter(|r| r.owner == owner)
-            .ok_or_else(|| anyhow::anyhow!("transfer not found for owner"))?;
+            .ok_or_else(|| rejected("transfer not found for owner"))?;
         if cancel && let Some((_, token)) = self.transfers.lock().await.get(id) {
             token.cancel();
         }
@@ -280,9 +330,9 @@ impl SshHost {
         owner: &str,
         input: TransferInput,
     ) -> Result<serde_json::Value> {
-        validate_request(&input.file)?;
+        validate_request(&input.file).map_err(rejected)?;
         if input.request_key.trim().is_empty() || input.request_key.len() > 128 {
-            bail!("invalid request_key");
+            return Err(rejected("request_key must be between 1 and 128 bytes"));
         }
         let id = format!(
             "ssh-transfer-{:x}",
@@ -291,16 +341,20 @@ impl SshHost {
         let mut guard = self.transfers.lock().await;
         if let Some(old) = self.read_transfer(&id).await? {
             if old.owner != owner || old.input != input {
-                bail!("request_key belongs to a different transfer");
+                return Err(rejected(
+                    "request_key belongs to a different transfer. Inspect its receipt before starting new work.",
+                ));
             }
             return Ok(old.summary());
         }
-        self.authorize_transfer(owner, &input).await?;
+        self.authorize_transfer(owner, &input)
+            .await
+            .map_err(rejected)?;
         let permit = self
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("SSH service busy"))?;
+            .map_err(|_| rejected("SSH service busy. Poll existing work before retrying."))?;
         let mut receipt = Receipt {
             transfer_id: id.clone(),
             owner: owner.into(),
@@ -355,10 +409,10 @@ impl SshHost {
         let restricted = matches!(&policy, TransferPolicy::Restricted { legacy_grants, .. } if !legacy_grants.iter().any(|g| TransferFile::from(g.clone()) == request));
         let mut file = expected(&request);
         let path = Path::new(&request.local_path);
-        let parent_path = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("missing local parent"))?
-            .to_owned();
+        let parent_path = local_parent(
+            path.parent()
+                .ok_or_else(|| anyhow::anyhow!("missing local parent"))?,
+        );
         let leaf = StorePath::parse(
             path.file_name()
                 .and_then(|v| v.to_str())
@@ -433,7 +487,12 @@ impl SshHost {
             return Ok(());
         }
         let known_hosts = process::prepare_known_hosts(&self.root, &target).await?;
-        let command = remote_command();
+        let windows = windows_path(&request.remote_path);
+        let command = if windows {
+            windows_command()
+        } else {
+            remote_command()
+        };
         let args = process::argv(&target, &known_hosts, Some(&command));
         let mut child = process::ssh_command_for(&self.ssh_program, &args)
             .stdin(Stdio::piped())
@@ -449,6 +508,9 @@ impl SshHost {
         let result = tokio::select! {
             _ = token.cancelled() => Err(anyhow::anyhow!("cancel requested; remote publication may have occurred")),
             r = tokio::time::timeout(std::time::Duration::from_secs(1800), async {
+                if windows {
+                    input.write_all(WINDOWS_HELPER).await?;
+                }
                 input.write_all(&header).await?;
                 input.write_all(b"\n").await?;
                 if upload {
@@ -520,6 +582,30 @@ impl SshHost {
 
 // The only command sent to the server is a constant script. Request paths are
 // framed on stdin, never interpolated into the remote command or SSH options.
+const WINDOWS_HELPER: &[u8] = include_bytes!("transfer_windows.cs");
+
+fn windows_command() -> String {
+    windows_command_with_idle(60_000)
+}
+
+fn windows_command_with_idle(idle_ms: u32) -> String {
+    use base64::Engine;
+    // Keep the SSH command below cmd.exe's length limit. Pin the exact
+    // helper length and digest before loading any code from the stream.
+    let script = include_str!("transfer_windows.ps1")
+        .replace("__IDLE_MS__", &idle_ms.to_string())
+        .replace("__LENGTH__", &WINDOWS_HELPER.len().to_string())
+        .replace(
+            "__SHA256__",
+            &format!("{:x}", Sha256::digest(WINDOWS_HELPER)),
+        );
+    let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
 fn remote_command() -> String {
     format!("python3 -I -c '{}'", HELPER.replace('\'', "'\\''"))
 }
@@ -634,4 +720,155 @@ async fn snapshot_content(
     }
     destination.flush().await?;
     content(request, size, format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_and_rules_keep_drive_and_component_boundaries() {
+        for path in ["C:/Users/person/a b", r"D:\work\binary.dat"] {
+            validate_remote(path).unwrap();
+            assert!(validate_path(path).is_err());
+        }
+        for path in [
+            "C:foo",
+            "C:/",
+            "C:/../file",
+            "C:/data//file",
+            "C:/a:b",
+            "C:/NUL.txt",
+            "C:/COM1",
+            "C:/CON .txt",
+            "C:/file.",
+            "C:/file ",
+            r"\\host\share\f",
+            r"\\?\C:\f",
+            "9:/bad",
+            "//host/file",
+        ] {
+            assert!(validate_remote(path).is_err(), "{path}");
+        }
+        let dir = |s: &str| PathRule {
+            kind: PathKind::Directory,
+            path: s.into(),
+        };
+        assert!(matches_path(&dir("C:/"), "C:/work/file"));
+        assert!(matches_path(&dir(r"C:\work"), "C:/work/file"));
+        assert!(!matches_path(&dir("C:/work"), "C:/workshop/file"));
+        assert!(!matches_path(&dir("C:/"), "D:/work/file"));
+        assert!(!matches_path(&dir("/"), "C:/work/file"));
+        assert!(!matches_path(&dir("C:/"), "/work/file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_helper_roundtrip_and_no_clobber() {
+        use std::io::Write;
+        // Windows TEMP can contain a shortened profile name (e.g. RUNNER~1).
+        // Send the real drive path, as the helper deliberately rejects aliases.
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().canonicalize().unwrap();
+        let path = absolute.to_str().unwrap();
+        let file = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)).join("test ' data.bin");
+        let exchange = |upload: bool, data: &[u8]| {
+            let command = windows_command();
+            let mut child = std::process::Command::new("powershell.exe")
+                .args(command.split_whitespace().skip(1))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(WINDOWS_HELPER).unwrap();
+            let header = serde_json::json!({
+                "direction": if upload {"upload"} else {"download"},
+                "path":file, "size_bytes":upload.then_some(data.len()),
+                "sha256":upload.then(|| format!("{:x}",Sha256::digest(data))), "restricted":false
+            });
+            writeln!(input, "{header}").unwrap();
+            input.write_all(data).unwrap();
+            drop(input);
+            child.wait_with_output().unwrap()
+        };
+        let data: Vec<u8> = (0..(5 * 1024 * 1024 + 17)).map(|x| x as u8).collect();
+        let first = exchange(true, &data);
+        assert!(first.status.success());
+        assert_eq!(first.stdout, b"OK\n");
+        let duplicate = exchange(true, b"overwrite");
+        assert!(!duplicate.status.success());
+        assert_eq!(duplicate.stdout, b"NO\n");
+        let download = exchange(false, &[]);
+        assert!(download.status.success());
+        let mut expected = b"OK\n".to_vec();
+        expected.extend((data.len() as u64).to_be_bytes());
+        expected.extend(format!("{:x}", Sha256::digest(&data)).as_bytes());
+        expected.extend(&data);
+        assert_eq!(download.stdout, expected);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stalled_upload_exits_without_leaving_a_stage() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().canonicalize().unwrap();
+        let path = absolute.to_str().unwrap();
+        let file = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)).join("stalled.bin");
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(windows_command_with_idle(5_000).split_whitespace().skip(1))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Hold the pipe open after a partial frame, like a stalled SSH session.
+        let mut input = child.stdin.take().unwrap();
+        let header = serde_json::json!({
+            "direction": "upload", "path":file, "size_bytes":100_000,
+            "sha256":"0".repeat(64), "restricted":false
+        });
+        input.write_all(WINDOWS_HELPER).unwrap();
+        writeln!(input, "{header}").unwrap();
+        input.write_all(&[1; 8192]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut staged = false;
+        while child.try_wait().unwrap().is_none() {
+            staged |= std::fs::read_dir(temp.path()).unwrap().next().is_some();
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stalled helper did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let result = child.wait_with_output().unwrap();
+        assert!(staged);
+        assert_eq!(result.status.code(), Some(124));
+        assert!(result.stdout.is_empty());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn windows_command_is_fixed_and_pins_the_helper() {
+        use base64::Engine;
+        let cmd = windows_command();
+        assert!(cmd.len() < 8000);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cmd.split_whitespace().last().unwrap())
+            .unwrap();
+        let script = String::from_utf16(
+            &bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(script.contains(&format!("{:x}", Sha256::digest(WINDOWS_HELPER))));
+        assert!(script.contains(&WINDOWS_HELPER.len().to_string()));
+        assert!(script.contains("const int IdleMs = 60000;"));
+        assert!(!script.contains("OpenStandardInput"));
+    }
 }

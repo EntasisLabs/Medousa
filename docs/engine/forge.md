@@ -32,7 +32,10 @@ H06 scaling notes (Implementing — not Validated; see architecture H06 acceptan
 - Forge/Git work is intended to admit through a bounded execution service. Queue-full should return `503` / `overloaded`. Do not call blocking Forge/Git from async code without that service.
 - Local mutations, including human review commits and project commands, allow up to 8 MiB of retained command capture per job, matching network Git. Store payloads remain capped at 1 MiB. There is no shared queued-byte gate: a capture reservation does not prevent concurrent Git, observations, or coordination bookkeeping. The 64-command cap and per-class worker limits bound concurrency; class and repository-lane contention waits.
 - Slug uniqueness scaffolding uses a reservation journal rather than a full-item scan; durability/repair evidence is still open.
-- Coder logical checkpoints are being separated from worktree audits; resume must require an exact generation-fenced observation once observation fencing is complete.
+- Coder entry and repository refresh show a preview of up to 80 changed paths. `changed_paths_truncated` indicates a partial list. Review, evidence, and exact resume still require their own complete checks.
+- Before a new direct local Coder assignment starts on an attached checkout, Medousa checks that it can inspect the workspace. If that fails, repair the checkout before submitting another assignment. Existing handoffs remain available.
+- Coder keeps tool progress when a workspace scan exceeds its budget. Incomplete scans require fresh inspection. Exact resume requires matching workspace observations and no unaccounted tool activity.
+- Coder stores activity by work ID under `coder_activity.by-work-v1`. The first access imports existing `coder_activity.json` records and retains the original as a migration snapshot. Older binaries cannot see subsequent updates.
 - v1 JSONL readers remain for rollback. Framed log v2 and migration are scaffolding until later cars close acceptance.
 
 Contributor rule: do not call blocking Forge, Git, filesystem, or process waits from async handlers. Admit work through `ForgeExecutionService` (`run` / `run_on_repo` / `run_async` + `supervise_git`). Queue-full must return typed overload, never inline fallback.

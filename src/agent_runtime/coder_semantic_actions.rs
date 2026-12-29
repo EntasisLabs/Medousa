@@ -1672,6 +1672,7 @@ mod tests {
             baseline_oid: "base".into(),
             head_oid: "head".into(),
             changed_paths: Vec::new(),
+            changed_paths_truncated: false,
             allowed_paths: Vec::new(),
             denied_paths: Vec::new(),
             project_markers: Vec::new(),

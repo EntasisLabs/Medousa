@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use grapheme_runtime::host::HostCallError;
 use medousa_runtime::{
     TurnExecutionBoundary, active_turn_execution_boundary, await_turn_boundary,
-    tool_loop::{active_tool_registry, tool_output_from_invoke},
+    tool_loop::{active_tool_registry, with_tool_validation},
     with_turn_execution_boundary,
 };
 use serde_json::{Value, json};
@@ -202,10 +202,13 @@ impl Scope {
                             .is_none_or(|calls| calls.contains(&call)),
                         "tool call is not approved for this event subscription"
                     );
-                    // Keep canonical tool failures recoverable, just as they are for direct calls.
-                    Ok(tool_output_from_invoke(
-                        self.registry.invoke_tool(&call.tool, call.input).await,
-                    ))
+                    // A nested call needs its own validation scope. Propagate
+                    // uncertain failures instead of handing a script a retry hint.
+                    Ok(with_tool_validation(
+                        &call.tool,
+                        self.registry.invoke_tool(&call.tool, call.input),
+                    )
+                    .await?)
                 }
                 _ => anyhow::bail!("unknown agent tool operation"),
             }

@@ -4,7 +4,109 @@ use medousa_acp_client::coordination::store::CoordinationStore;
 use medousa_types::work_handoff::{PeerHandoffRecord, PeerHandoffReview, PeerHandoffState};
 use sha2::{Digest, Sha256};
 
+const WORKER_ADAPTER: &str = "adapter:workshop-workers";
+
+pub(super) fn worker_reference(domain: &UserDomainRef, unit: &WorkUnit) -> Result<ResourceRef> {
+    let key = serde_json::to_vec(&(domain, &unit.origin, &unit.owner_turn, &unit.work_unit_id))?;
+    Ok(ResourceRef {
+        authority_id: domain.authority_id.clone(),
+        kind: ResourceKind::Job,
+        id: format!("worker-results:{:x}", Sha256::digest(key)),
+    })
+}
+
+pub(super) fn worker_evidence(
+    store: &WorkGraphStore,
+    domain: &UserDomainRef,
+    unit: &WorkUnit,
+) -> Result<Option<(ResourceRef, u64)>> {
+    if unit.owner_turn.is_none() {
+        return Ok(None);
+    }
+    let reference = worker_reference(domain, unit)?;
+    let page = store.query(
+        domain,
+        WorkGraphQuery {
+            anchor: Some(reference.clone()),
+            ..Default::default()
+        },
+    )?;
+    Ok(
+        matches!(page.items.first(), Some(WorkGraphItem::Resource(r))
+        if r.reference == reference && r.provenance.actor_id == WORKER_ADAPTER
+            && r.provenance.source == RecordSource::SystemEvent
+            && r.resolution == ResourceResolution::Available)
+        .then_some((reference, page.revision)),
+    )
+}
+
+fn publish_worker_results(
+    store: &WorkGraphStore,
+    domain: &UserDomainRef,
+    origin: &medousa_types::SessionRef,
+    turn: &str,
+    revision: &str,
+    count: usize,
+    succeeded: bool,
+) -> Result<()> {
+    // A request can own multiple goals. Deliver the results in that case
+    // without guessing which goal the workers were meant to support.
+    let mut matches = store
+        .active_assistant_units(domain, &origin.session_id, usize::MAX)?
+        .into_iter()
+        .filter(|unit| {
+            unit.origin.as_ref() == Some(origin) && unit.owner_turn.as_deref() == Some(turn)
+        });
+    let (Some(unit), None) = (matches.next(), matches.next()) else {
+        return Ok(());
+    };
+    native_graph::publish(
+        store,
+        domain,
+        worker_reference(domain, &unit)?,
+        serde_json::json!({"work_unit_id":unit.work_unit_id, "reports":count, "receipt":revision})
+            .to_string(),
+        revision.to_owned(),
+        if succeeded {
+            ResourceResolution::Available
+        } else {
+            ResourceResolution::Unavailable
+        },
+        WORKER_ADAPTER,
+    )?;
+    Ok(())
+}
+
 impl WorkUnitHost {
+    /// Only the native terminal intake may attest to the committed reports.
+    /// This records execution evidence, never acceptance of the deliverables.
+    pub(crate) async fn register_worker_results(
+        &self,
+        owner: &str,
+        session: &str,
+        turn: &str,
+        revision: &str,
+        count: usize,
+        succeeded: bool,
+    ) -> Result<()> {
+        let domain = UserDomainRef {
+            authority_id: crate::workshop_authority::current()
+                .map_err(anyhow::Error::msg)?
+                .clone(),
+            user_id: owner.into(),
+        };
+        let origin = medousa_types::SessionRef {
+            authority_id: domain.authority_id.clone(),
+            session_id: medousa_types::SessionId::parse(session)?,
+        };
+        let turn = turn.to_owned();
+        let revision = revision.to_owned();
+        self.with_store(move |store| {
+            publish_worker_results(store, &domain, &origin, &turn, &revision, count, succeeded)
+        })
+        .await
+    }
+
     pub(crate) async fn assistant_turn_context(
         &self,
         turn: &TurnExecutionContext,
@@ -202,7 +304,9 @@ pub(super) fn validate_owner_state(
     }
     anyhow::ensure!(
         session.is_some() && unit.origin.as_ref().map(|s| s.session_id.as_str()) == session,
-        "only the assigning Assistant session can change the work unit state"
+        PersistenceError::precondition_failed(
+            "only the assigning Assistant session can change the work unit state"
+        )
     );
     if state == WorkUnitState::Satisfied {
         let native = native.ok_or_else(|| anyhow::anyhow!("assignment registry unavailable"))?;
@@ -210,11 +314,31 @@ pub(super) fn validate_owner_state(
             let view = native
                 .handoff_view(&assignment.channel, &assignment.assignment_id)?
                 .ok_or_else(|| anyhow::anyhow!("assignment unavailable"))?;
-            anyhow::ensure!(
-                view.state == PeerHandoffState::Accepted,
-                "assignment {} still needs sender review or correction",
-                assignment.assignment_id
-            );
+            if !matches!(
+                view.state,
+                PeerHandoffState::Accepted | PeerHandoffState::NotStarted
+            ) {
+                let next = match view.state {
+                    PeerHandoffState::ChangesRequested => {
+                        "Check the original request against the correction and combined evidence. If fully resolved, use cognition_peer_review with accept on this ORIGINAL receipt and cite the correction in reason. Accepting another assignment does not clear this review. Otherwise keep it open."
+                    }
+                    PeerHandoffState::Failed | PeerHandoffState::AwaitingSenderReview => {
+                        "Inspect the receipt with assignment.get and record the sender's verdict with cognition_peer_review."
+                    }
+                    _ => "Wait for the existing assignment to return. Do not dispatch it again.",
+                };
+                let coordinates = serde_json::json!({
+                    "assignment_id": assignment.assignment_id,
+                    "channel": assignment.channel,
+                    "receipt_id": view.receipt.as_ref().map(|r| &r.receipt_id),
+                    "state": view.state,
+                });
+                // This is inside apply_checked_from_turn's pre-write check. Never
+                // infer rejection from a store error or a failed commit.
+                return Err(medousa_store::PersistenceError::precondition_failed(format!(
+                    "Work remains open. {next} Check ALL outstanding reviews before closing. {coordinates}"
+                )).into());
+            }
         }
     }
     Ok(())
@@ -293,6 +417,18 @@ impl WorkUnitHost {
                 return Ok(None);
             }
         }
+        // A pending worker owns its return. Don't spend the owner's quiet
+        // recovery attempts while a local wave is still settling.
+        if crate::agent_runtime::turn_worker::turn_worker_store()
+            .request_workers(origin.session_id.as_str(), &domain.user_id, turn)
+            .iter()
+            .any(|worker| {
+                worker.identity_user_id.as_deref() == Some(&domain.user_id)
+                    && !worker.synthesis_delivered
+            })
+        {
+            return Ok(None);
+        }
         let mut assignments = Vec::new();
         let mut review_due = false;
         let mut running = false;
@@ -345,6 +481,7 @@ impl WorkUnitHost {
         assignments.sort_by_key(|a| matches!(a["state"].as_str(), Some("accepted" | "working")));
         let snapshot = serde_json::json!({"work_unit_id":id, "intent":unit.intent, "completion_condition":unit.completion_condition,
             "state":unit.state, "reason":unit.state_reason, "blocker_audit":unit.blocker_audit, "revision":unit.revision,
+            "worker_evidence":worker_evidence(&self.store, domain, &unit)?.map(|(reference, _)| reference),
             "evidence":unit.state_evidence.iter().take(12).collect::<Vec<_>>(),
             "total_assignments":assignments.len(), "assignment_digest":states_digest,
             "assignments":[]});
@@ -386,7 +523,19 @@ fn decision_message_body(
         _ => 2,
     });
     let mut included = Vec::new();
-    for row in assignments {
+    for mut row in assignments {
+        // Keep the original review coordinates together even when several
+        // large reports would crowd older change requests out of the wake.
+        if row["state"] == "changes_requested"
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "assignment_id" | "channel" | "receipt_id" | "state" | "forge_work_id"
+                )
+            });
+        }
         let bytes = row.to_string().len() + usize::from(!included.is_empty());
         if used + bytes <= MAX_MESSAGE_BODY_BYTES {
             used += bytes;
@@ -430,6 +579,35 @@ mod loop_tests {
         let body = decision_message_body(snapshot, rows);
         assert_eq!(body.len(), crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
         assert_eq!(body, expected.to_string());
+    }
+
+    #[test]
+    fn large_corrections_keep_original_review_coordinates() {
+        use serde_json::json;
+        let rows = (0..9)
+            .map(|id| {
+                json!({
+                    "assignment_id":id, "channel":"owner", "receipt_id":format!("r{id}"),
+                    "state":if id < 5 {"changes_requested"} else {"accepted"},
+                    "report":"x".repeat(2000)
+                })
+            })
+            .collect();
+        let body = decision_message_body(json!({"assignments":[]}), rows);
+        let wake: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for id in 0..5 {
+            assert!(
+                wake["assignments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["assignment_id"] == id
+                        && row["channel"] == "owner"
+                        && row["receipt_id"] == format!("r{id}")
+                        && row["state"] == "changes_requested")
+            );
+        }
+        assert!(body.len() <= crate::agent_messaging::MAX_MESSAGE_BODY_BYTES);
     }
 
     #[test]
@@ -562,6 +740,8 @@ mod loop_tests {
                 execution_grant_id: format!("grant-{id}"),
                 forge_work_id: "work-1".into(),
                 existing_agent_session_id: None,
+                model: None,
+                reasoning_effort: None,
             };
             let mut proposal = PeerAssignmentProposal {
                 proposal_id: String::new(),
@@ -688,12 +868,42 @@ mod loop_tests {
     /// Delegate -> 2 Coders -> integrate -> failing test -> repair -> satisfied,
     /// driven only by what the daemon decides to wake the Assistant with.
     #[test]
+    fn worker_receipt_requires_the_owning_turn_and_success_and_replays_exactly() {
+        let o = outcome();
+        let store = &o.host.store;
+        let unit = store.work_unit(&o.domain, UNIT).unwrap();
+        let publish = |turn, revision, success| {
+            publish_worker_results(store, &o.domain, &o.origin, turn, revision, 24, success)
+                .unwrap()
+        };
+        let evidence = || worker_evidence(store, &o.domain, &unit).unwrap();
+        publish("unrelated", "worker-batch:other", true);
+        assert!(evidence().is_none());
+        publish("human", "worker-batch:mixed", false);
+        assert!(evidence().is_none());
+        publish("human", "worker-batch:complete", true);
+        let (reference, revision) = evidence().unwrap();
+        assert_eq!(reference.kind, ResourceKind::Job);
+        publish("human", "worker-batch:complete", true);
+        assert_eq!(evidence(), Some((reference.clone(), revision)));
+        assert_eq!(store.work_unit(&o.domain, UNIT).unwrap().state, unit.state);
+        assert_eq!(
+            o.wake().unwrap()["worker_evidence"],
+            serde_json::json!(reference)
+        );
+    }
+
+    #[test]
     fn delegated_outcome_runs_to_satisfied_without_the_user() {
         let o = outcome();
         let a = o.delegate("coder-a");
         let b = o.delegate("coder-b");
         let unit = o.host.store.work_unit(&o.domain, UNIT).unwrap();
-        assert_eq!(unit.assignments.len(), 2, "both Coders belong to one outcome");
+        assert_eq!(
+            unit.assignments.len(),
+            2,
+            "both Coders belong to one outcome"
+        );
         assert_eq!(unit.state, WorkUnitState::Active);
 
         // Both Coders running: nothing to decide, no wake.
@@ -715,18 +925,38 @@ mod loop_tests {
         o.review(&b, PeerHandoffVerdict::ChangesRequested);
         let wake = o.wake().expect("a requested change keeps the outcome open");
         assert_eq!(state_of(&wake, "coder-b"), "changes_requested");
-        assert!(o.may_satisfy().is_err(), "cannot finish with a failed integration");
+        assert!(
+            o.may_satisfy().is_err(),
+            "cannot finish with a failed integration"
+        );
 
         // Repair under the same outcome; the unit stays open while it runs.
         let fix = o.delegate("coder-fix");
         assert_eq!(
-            o.host.store.work_unit(&o.domain, UNIT).unwrap().assignments.len(),
+            o.host
+                .store
+                .work_unit(&o.domain, UNIT)
+                .unwrap()
+                .assignments
+                .len(),
             3
         );
         o.returns(&fix, "integration fixed, all tests pass");
         assert!(o.wake().is_some());
         o.review(&fix, PeerHandoffVerdict::Accept);
-        assert!(o.may_satisfy().is_err(), "B's requested change is still open");
+        let rejection = o
+            .may_satisfy()
+            .expect_err("B's requested change is still open");
+        let rejection = rejection
+            .downcast_ref::<medousa_store::PersistenceError>()
+            .unwrap();
+        assert!(rejection.rejected_before_write());
+        assert!(
+            rejection
+                .to_string()
+                .contains(&peer_terminal_receipt_id(&b))
+        );
+        assert!(rejection.to_string().contains("cognition_peer_review"));
         o.review(&b, PeerHandoffVerdict::Accept);
         o.may_satisfy().expect("every contribution is accepted");
     }

@@ -24,6 +24,22 @@ If Codex, Cursor, or Hermes is not ready, its runtime option opens **Settings �
 External Agents** for installation or sign-in. Hermes can also be prepared from the
 terminal with `hermes acp --setup`.
 
+## Choose models for delegated agents
+
+In an Assistant chat, ask Medousa to check available models and pick one for
+each assignment. For example, “Keep the lead on my current model with high
+reasoning. Use a lighter model for asset work. Tell me which settings each
+worker received.” You can also name an exact model and reasoning level.
+
+These choices apply to the assignment. They leave your chat and saved defaults
+alone. Native coding agents use models from the parent provider. For a new
+external agent such as Codex, the runtime must confirm the requested settings
+before it gets the task. An existing external session keeps its settings.
+
+If you leave the choice open, Medousa can keep the parent settings for native
+coders and the external runtime's defaults for external agents. Some runtimes
+don't report their default model or reasoning level. Those values remain unknown.
+
 ## Open a Bot or connected agent
 
 Open a named Medousa Bot under **Sessions → Bots**. Its companion and name appear

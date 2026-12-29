@@ -1,8 +1,9 @@
 //! Per-turn live SSE fan-out channel. Replay durability lives on the
 //! per-turn [`TurnEventLog`] spine; this type broadcasts pre-sequenced events only.
 
-use std::sync::Arc;
+use medousa_engine::TurnPipelineHandle;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::sync::{broadcast, watch};
 
@@ -75,6 +76,9 @@ impl Drop for TurnEventSubscription {
 
 /// Broadcast channel for one interactive turn's live event stream.
 pub struct TurnEventChannel {
+    // Output owns the channel. A worker may borrow its sequencer only while
+    // the parent sink is alive, never keep the turn alive or write past it.
+    parent_pipeline: OnceLock<Weak<TurnPipelineHandle>>,
     tx: broadcast::Sender<PublishedTurnEvent>,
     closed: AtomicBool,
     close_tx: watch::Sender<bool>,
@@ -93,11 +97,20 @@ impl TurnEventChannel {
         let (close_tx, _close_rx) = watch::channel(false);
         Arc::new(Self {
             tx,
+            parent_pipeline: OnceLock::new(),
             closed: AtomicBool::new(false),
             close_tx,
             active_subscribers: Arc::new(AtomicUsize::new(0)),
             max_subscribers,
         })
+    }
+
+    pub(crate) fn bind_pipeline(&self, pipeline: &Arc<TurnPipelineHandle>) -> bool {
+        self.parent_pipeline.set(Arc::downgrade(pipeline)).is_ok()
+    }
+
+    pub(crate) fn parent_pipeline(&self) -> Option<Arc<TurnPipelineHandle>> {
+        self.parent_pipeline.get()?.upgrade()
     }
 
     /// Admit a live SSE subscriber without allowing an unbounded receiver set.

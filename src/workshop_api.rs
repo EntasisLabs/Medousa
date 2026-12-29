@@ -509,7 +509,12 @@ impl WorkshopExecution for WorkshopExecutionRouter {
     }
 
     async fn spawn(&self, input: WorkshopSpawn) -> stasis::prelude::Result<Value> {
-        let placement = self.capture_placement(&input).await?;
+        let placement = self.capture_placement(&input).await.map_err(|error| {
+            medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                error.to_string(),
+            )
+        })?;
         for target in &self.targets {
             if let Some(result) = target
                 .enqueue_spawn(input.clone(), placement.clone())
@@ -518,7 +523,12 @@ impl WorkshopExecution for WorkshopExecutionRouter {
                 return Ok(result);
             }
         }
-        let (target, resolution) = self.resolve_spawn(&placement).await?;
+        let (target, resolution) = self.resolve_spawn(&placement).await.map_err(|error| {
+            medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                error.to_string(),
+            )
+        })?;
         target
             .spawn_resolved(input, &placement.parent_runtime_id, resolution)
             .await
@@ -610,37 +620,53 @@ impl WorkshopExecutionTarget for LocalWorkshopExecution {
             ));
         }
         input.execution_target = Some(resolution.requested);
-        let output = CognitionSpawnTurnWorkerTool::new(self.scheduler.clone())
-            .invoke_typed(SpawnTurnWorkerInput {
-                intent: CompatOption::from(input.intent),
-                task: CompatOption::from(Some(input.task)),
-                user_ack: CompatOption::from(Some(input.user_ack)),
-                manuscript_id: CompatOption::from(input.manuscript_id),
-                stage_role: CompatOption::from(input.stage_role),
-                model_hint: CompatOption::from(input.model_hint),
-                execution_target: CompatOption::from(input.execution_target),
-                world_ids: input.world_ids,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionSpawnTurnWorkerTool::tool_id().as_str(),
+            CognitionSpawnTurnWorkerTool::new(self.scheduler.clone()).invoke_typed(
+                SpawnTurnWorkerInput {
+                    intent: CompatOption::from(input.intent),
+                    task: CompatOption::from(Some(input.task)),
+                    user_ack: CompatOption::from(Some(input.user_ack)),
+                    manuscript_id: CompatOption::from(input.manuscript_id),
+                    stage_role: CompatOption::from(input.stage_role),
+                    model_hint: CompatOption::from(input.model_hint),
+                    reasoning_effort: CompatOption::from(input.reasoning_effort),
+                    execution_target: CompatOption::from(input.execution_target),
+                    world_ids: input.world_ids,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionSpawnTurnWorkerTool::tool_id(), output)
     }
 
     async fn cancel(&self, input: WorkshopCancel) -> stasis::prelude::Result<Value> {
-        let output = CognitionTurnWorkerCancelTool::new(self.scheduler.clone())
-            .invoke_typed(TurnWorkerCancelInput {
-                work_id: input.work_id,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionTurnWorkerCancelTool::tool_id().as_str(),
+            CognitionTurnWorkerCancelTool::new(self.scheduler.clone()).invoke_typed(
+                TurnWorkerCancelInput {
+                    work_id: input.work_id,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionTurnWorkerCancelTool::tool_id(), output)
     }
 
     async fn steer(&self, input: WorkshopSteer) -> stasis::prelude::Result<Value> {
-        let output = CognitionWorkshopSteerTool::new(self.scheduler.clone())
-            .invoke_typed(WorkshopSteerInput {
-                work_id: input.work_id,
-                message: input.message,
-            })
-            .await?;
+        let output = medousa_runtime::tool_loop::delegate_tool_input(
+            COGNITION_WORKSHOP_MUTATE,
+            CognitionWorkshopSteerTool::tool_id().as_str(),
+            CognitionWorkshopSteerTool::new(self.scheduler.clone()).invoke_typed(
+                WorkshopSteerInput {
+                    work_id: input.work_id,
+                    message: input.message,
+                },
+            ),
+        )
+        .await?;
         serialize_output(CognitionWorkshopSteerTool::tool_id(), output)
     }
 }
@@ -676,7 +702,7 @@ impl CognitionWorkshopQueryTool {
 
 #[medousa_tool(id = WORKSHOP_MUTATE_ID)]
 impl CognitionWorkshopMutateTool {
-    /// Write workshop/worker control: spawn, cancel, or steer. action is a typed name (workshop.spawn, workshop.cancel, workshop.steer). Fetch fields with cognition_schema types=[...].
+    /// Write workshop/worker control: spawn, cancel, or steer. action is a typed name (workshop.spawn, workshop.cancel, workshop.steer). For workshop.spawn supply task, user_ack and intent (e.g. general or research) unless a manuscript supplies intent. Fetch fields with cognition_schema types=[...].
     async fn invoke_typed(
         &self,
         action: WorkshopMutateAction,
@@ -732,8 +758,47 @@ fn review_note_for_spawn(session_id: &str) -> Option<String> {
     }
 }
 
+fn worker_model_hint(model: String, provider: Option<&str>) -> String {
+    match provider {
+        Some(provider) if !model.contains(':') => format!("{provider}:{model}"),
+        _ => model,
+    }
+}
+
 impl WorkshopSpawn {
-    async fn execute(self, tool: &CognitionWorkshopMutateTool) -> stasis::prelude::Result<Value> {
+    async fn execute(
+        mut self,
+        tool: &CognitionWorkshopMutateTool,
+    ) -> stasis::prelude::Result<Value> {
+        if let Some(model) = self.model.take() {
+            if self.model_hint.is_some()
+                || model.trim().is_empty()
+                || model.len() > 512
+                || model.chars().any(char::is_control)
+            {
+                return Err(medousa_runtime::tool_loop::reject_tool_input(
+                    COGNITION_WORKSHOP_MUTATE,
+                    "Use one non-empty model or model_hint".to_string(),
+                ));
+            }
+            // Preserve the current account for bare model IDs (in particular
+            // openai-codex vs openai). Legacy model_hint keeps its inference rules.
+            let turn = crate::execution_context::active_turn_execution_context();
+            self.model_hint = Some(worker_model_hint(
+                model,
+                turn.as_ref().map(|t| t.route().provider()),
+            ));
+        }
+        if self
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.len() > 64 || v.chars().any(char::is_control))
+        {
+            return Err(medousa_runtime::tool_loop::reject_tool_input(
+                COGNITION_WORKSHOP_MUTATE,
+                "Use a supported reasoning_effort or omit it".to_string(),
+            ));
+        }
         // The local wake ledger exists only in the full daemon; spawning is shared.
         #[cfg(feature = "full-daemon")]
         let mentions_review = format!(
@@ -874,6 +939,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explicit_worker_model_respects_the_parent_account_and_qualified_routes() {
+        let parent = Some("openai-codex");
+        assert_eq!(
+            worker_model_hint("gpt-6.2-sol".into(), parent),
+            "openai-codex:gpt-6.2-sol"
+        );
+        assert_eq!(
+            worker_model_hint("openai:gpt-6.2-sol".into(), parent),
+            "openai:gpt-6.2-sol"
+        );
+        let spawn: WorkshopSpawn = serde_json::from_value(serde_json::json!({
+            "task":"review", "user_ack":"starting", "model":"worker", "reasoning_effort":"low"
+        }))
+        .unwrap();
+        assert_eq!(spawn.model.as_deref(), Some("worker"));
+        assert_eq!(spawn.reasoning_effort.as_deref(), Some("low"));
+        assert!(spawn.model_hint.is_none());
+    }
+
     fn spawn_for(target: Option<ExecutionTargetSelection>) -> WorkshopSpawn {
         WorkshopSpawn {
             intent: Some("research".to_string()),
@@ -882,6 +967,8 @@ mod tests {
             manuscript_id: None,
             stage_role: None,
             model_hint: None,
+            model: None,
+            reasoning_effort: None,
             execution_target: target,
             world_ids: Vec::new(),
             code_project_setup: None,

@@ -2,6 +2,7 @@
 //! or receive private keys. Execution receipts survive Home and daemon restarts.
 mod http;
 mod model;
+mod observation;
 mod process;
 mod transfer;
 pub use transfer::{FileGrant, TransferInput, TransferQuery};
@@ -10,6 +11,7 @@ mod tests;
 pub use http::surface;
 pub use medousa_types::ssh_transfer::TransferPolicy;
 pub use model::{ExecutionQuery, RunInput, TargetsQuery, TerminalInput, TerminalWriteInput};
+pub(crate) use observation::observe_receipt;
 
 use crate::request_principal::{Capability, PrincipalKind, RequestPrincipal};
 use anyhow::{Result, bail};
@@ -20,6 +22,22 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
+
+/// Set only where the current request is known to have been refused before
+/// reservation, cancellation, terminal writes or remote dispatch.
+#[derive(Debug)]
+pub(crate) struct SshRejection(String);
+
+impl std::fmt::Display for SshRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SshRejection {}
+
+fn rejected(reason: impl std::fmt::Display) -> anyhow::Error {
+    SshRejection(reason.to_string()).into()
+}
 
 static HOST: OnceLock<Arc<SshHost>> = OnceLock::new();
 
@@ -161,7 +179,7 @@ impl SshHost {
     async fn read_execution(&self, id: &str) -> Result<Option<Execution>> {
         let hash = id.strip_prefix("ssh-exec-").unwrap_or("");
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("invalid SSH execution id");
+            return Err(rejected("invalid SSH execution id"));
         }
         match tokio::fs::read(self.root.join(format!("{id}.json"))).await {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -288,9 +306,9 @@ impl SshHost {
             .get(id)
             .filter(|t| t.owner == owner)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("SSH target not found for this owner"))?;
+            .ok_or_else(|| rejected("SSH target not found for this owner"))?;
         if agent && !target.config.agent_access {
-            bail!("agent access is disabled for this SSH target");
+            return Err(rejected("agent access is disabled for this SSH target"));
         }
         Ok(target)
     }
@@ -334,16 +352,16 @@ impl SshHost {
         timeout_ms: Option<u64>,
     ) -> Result<(Execution, bool)> {
         if request_key.trim().is_empty() || request_key.len() > 128 {
-            bail!("request_key must be between 1 and 128 bytes");
+            return Err(rejected("request_key must be between 1 and 128 bytes"));
         }
         if command
             .as_ref()
             .is_some_and(|c| c.trim().is_empty() || c.len() > 16 * 1024 || c.contains('\0'))
         {
-            bail!("remote command is empty or too large");
+            return Err(rejected("remote command is empty or too large"));
         }
         if timeout_ms == Some(0) {
-            bail!("timeout_ms must be greater than zero");
+            return Err(rejected("timeout_ms must be greater than zero"));
         }
         use sha2::{Digest, Sha256};
         let id = format!(
@@ -357,7 +375,9 @@ impl SshHost {
                 || old.command != command
                 || old.timeout_ms != timeout_ms
             {
-                bail!("request_key already belongs to a different SSH operation");
+                return Err(rejected(
+                    "request_key already belongs to a different SSH operation. Inspect the existing operation before starting new work.",
+                ));
             }
             return Ok((old, false));
         }
@@ -389,9 +409,11 @@ impl SshHost {
     ) -> Result<serde_json::Value> {
         let target = self.access(owner, &input.target_id, agent).await?;
         // Admit before reserving a receipt, so overload never creates phantom work.
-        let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
-            anyhow::anyhow!("SSH execution busy; poll existing work before retrying")
-        })?;
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| rejected("SSH execution busy. Poll existing work before retrying."))?;
         let (record, fresh) = self
             .reserve(
                 owner,
@@ -534,19 +556,19 @@ impl SshHost {
             .read_execution(&input.execution_id)
             .await?
             .filter(|e| e.owner == owner)
-            .ok_or_else(|| anyhow::anyhow!("SSH terminal not found for this owner"))?;
+            .ok_or_else(|| rejected("SSH terminal not found for this owner"))?;
         self.access(owner, &record.target_id, true).await?;
         if record.status != "terminal" {
-            bail!(
-                "SSH terminal is no longer connected; inspect remote state before opening a new one"
-            );
+            return Err(rejected(
+                "SSH terminal is no longer connected. Inspect remote state before opening a new one.",
+            ));
         }
         if input.input.as_ref().is_some_and(|v| v.len() > 16 * 1024) {
-            bail!("terminal input exceeds limit");
+            return Err(rejected("terminal input exceeds limit"));
         }
         let id = record
             .session_id
-            .ok_or_else(|| anyhow::anyhow!("SSH terminal has no session"))?;
+            .ok_or_else(|| rejected("SSH terminal has no session"))?;
         let output = crate::coding_tools::stream_session_input(
             &id,
             input.input.as_deref().map(str::as_bytes),

@@ -43,6 +43,10 @@ example, ask: “Run the screenshot command, then inspect `screenshots/result.pn
 and tell me whether the layout is clipped.” It can create the file with its
 terminal tools, then open it with `cognition_image_view`.
 
+If a local Coder is working in its own checkout, ask it to share the screenshot
+with the Assistant that assigned the work. The Assistant can inspect the saved
+PNG without gaining access to the Coder’s folder.
+
 In native Chat, **View work** opens the tool history, with each inspected image beside the call that produced it. Screenshots inspected during the same reply automatically appear together in one inline gallery, in tool-call order. Your uploads and generated images still appear inline.
 
 The file must be on the active **workshop daemon's disk**, inside an authorized

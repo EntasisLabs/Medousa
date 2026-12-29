@@ -66,6 +66,7 @@ impl CommitReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistenceErrorKind {
+    InvalidInput,
     Conflict,
     Overloaded,
     RetryableIo,
@@ -80,6 +81,7 @@ pub enum PersistenceErrorKind {
 pub struct PersistenceError {
     pub kind: PersistenceErrorKind,
     message: String,
+    rejected_before_write: bool,
 }
 
 impl PersistenceError {
@@ -87,7 +89,25 @@ impl PersistenceError {
         Self {
             kind,
             message: message.into(),
+            rejected_before_write: false,
         }
+    }
+
+    /// Only for a failed precondition before any write. A conflict alone
+    /// cannot establish this, especially during recovery of an earlier commit.
+    pub fn precondition_failed(message: impl Into<String>) -> Self {
+        Self::new(PersistenceErrorKind::Conflict, message).into_precondition_failure()
+    }
+
+    /// Preserve the error category for storage callers. Only the admission
+    /// boundary can prove that the requested effect has not been published.
+    pub fn into_precondition_failure(mut self) -> Self {
+        self.rejected_before_write = true;
+        self
+    }
+
+    pub fn rejected_before_write(&self) -> bool {
+        self.rejected_before_write
     }
 }
 

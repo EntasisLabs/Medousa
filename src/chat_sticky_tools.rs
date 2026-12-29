@@ -315,9 +315,8 @@ impl CognitionStickyMutateTool {
             // The model can correct a rejected request. A storage failure could
             // have happened after the write, so keep that outcome uncertain.
             Err(error) if error.is::<crate::chat_stickies::StickyRequestRejected>() => {
-                let failure = StasisError::PortFailure(error.to_string());
                 Ok(ExternalJson::new(
-                    medousa_runtime::tool_loop::tool_output_from_invoke(Err(failure)),
+                    medousa_runtime::tool_loop::recoverable_tool_error_value(&error.to_string()),
                 ))
             }
             Err(error) => Err(StasisError::PortFailure(error.to_string())),

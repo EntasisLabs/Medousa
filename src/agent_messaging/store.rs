@@ -1,14 +1,45 @@
-//! Transactional local inbox. Retries use caller keys; admission is recorded
+//! Transactional local inbox. Retries use stable keys. Admission is recorded
 //! before model execution, and interrupted admission never silently replays.
+pub(crate) mod board;
+mod groups;
+mod worker_reports;
+use super::channels::Admission;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+pub(crate) use worker_reports::WorkerReport;
 
 pub(super) const TURN_PREFIX: &str = "agent_message_";
 const MAX_PENDING: usize = 64;
+
+/// The message ID already scopes this key to the sender and turn. A corrected
+/// model call can have a new invocation ID while still being the same send.
+pub(super) fn request_key(
+    supplied: Option<String>,
+    target: &str,
+    workshop: Option<&str>,
+    reply_to: Option<&str>,
+    body: &str,
+) -> String {
+    if let Some(key) = supplied.filter(|key| !key.trim().is_empty()) {
+        return key;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"medousa/agent-message/auto-key/v1\0");
+    for part in [
+        target.trim(),
+        workshop.unwrap_or_default(),
+        reply_to.unwrap_or_default(),
+        body,
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("auto_{:x}", hash.finalize())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -29,8 +60,54 @@ pub(crate) enum WorkDecisionQueue {
     Pending,
     /// The Assistant saw this exact state repeatedly without changing it.
     Stalled,
+    /// An interrupted recipient may already have performed an action.
+    Interrupted,
 }
 impl Message {
+    pub(super) fn local(
+        profile_id: &str,
+        source_session: &str,
+        source_turn: &str,
+        target_session: &str,
+        body: String,
+    ) -> Self {
+        Self {
+            id: String::new(),
+            profile_id: profile_id.into(),
+            source_session: source_session.into(),
+            source_turn: source_turn.into(),
+            source_name: source_session.into(),
+            target_session: target_session.into(),
+            target_name: target_session.into(),
+            body,
+            root_id: String::new(),
+            in_reply_to: None,
+            created_at: Utc::now(),
+            status: MessageStatus::Queued,
+            delivery_turn: None,
+            error: None,
+            source_workshop: None,
+            target_workshop: None,
+            hop: 0,
+            remote_inbound: false,
+            receipt_acknowledged: false,
+            transport_route: None,
+            attempts: 0,
+            next_attempt_at: None,
+            observed_phase: None,
+            group: None,
+            target_execution: None,
+            origin_turn: None,
+            wake_source: None,
+        }
+    }
+
+    pub(super) fn group_endpoint(&self, session: &str, execution: &str) -> bool {
+        (self.source_session == session && self.source_turn == execution)
+            || (self.target_session == session
+                && self.target_execution.as_deref() == Some(execution))
+    }
+
     pub(super) fn session_event(
         &self,
         execution: &str,
@@ -48,9 +125,20 @@ impl Message {
             job_id: None,
             correlation_id: self.root_id.clone(),
             causation_id: self.source_turn.clone(),
-            participant_id: Some(self.source_session.clone()),
+            participant_id: Some(
+                self.group
+                    .as_ref()
+                    .map_or_else(|| self.source_session.clone(), |g| g.sender.clone()),
+            ),
             occurred_at: self.created_at,
-            payload: serde_json::json!({"message":self.body,"source_workshop":self.source_workshop}),
+            payload: match &self.group {
+                Some(g) => {
+                    serde_json::json!({"message":self.body,"message_id":self.id,"group_id":g.group_id,"sender":g.sender,"name":self.source_name,"membership_notice":g.notice})
+                }
+                None => {
+                    serde_json::json!({"message":self.body,"source_workshop":self.source_workshop})
+                }
+            },
         }
     }
 
@@ -124,6 +212,8 @@ pub(super) struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<super::groups::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_execution: Option<String>,
 }
 
@@ -169,7 +259,23 @@ impl MessageStore {
             CREATE INDEX IF NOT EXISTS agent_messages_pending ON agent_messages(status);
             CREATE INDEX IF NOT EXISTS agent_messages_source ON agent_messages(profile_id, source_turn);
             CREATE INDEX IF NOT EXISTS agent_messages_root ON agent_messages(root_id);
-            CREATE INDEX IF NOT EXISTS agent_messages_delivery ON agent_messages(delivery_turn);")?;
+            CREATE INDEX IF NOT EXISTS agent_messages_delivery ON agent_messages(delivery_turn);
+            CREATE TABLE IF NOT EXISTS agent_message_groups (
+                profile TEXT NOT NULL, owner TEXT NOT NULL, group_id TEXT NOT NULL,
+                version TEXT NOT NULL UNIQUE, roster TEXT NOT NULL,
+                PRIMARY KEY(profile,owner,group_id));
+            CREATE TABLE IF NOT EXISTS agent_message_group_history (
+                version TEXT PRIMARY KEY, profile TEXT NOT NULL, roster TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS group_history_profile ON agent_message_group_history(profile);
+            CREATE INDEX IF NOT EXISTS agent_messages_group ON agent_messages(
+                profile_id, json_extract(payload,'$.group.version'))
+                WHERE json_extract(payload,'$.group.notice')=0;
+            CREATE TABLE IF NOT EXISTS worker_reports (
+                profile TEXT NOT NULL, session TEXT NOT NULL, parent TEXT NOT NULL,
+                work_id TEXT NOT NULL, outcome TEXT NOT NULL, arrived INTEGER,
+                PRIMARY KEY(profile, session, parent, work_id));
+            CREATE INDEX IF NOT EXISTS worker_reports_due ON worker_reports(arrived)
+                WHERE arrived IS NOT NULL;")?;
         super::channels::initialize(&mut connection)?;
         Ok(connection)
     }
@@ -195,20 +301,35 @@ impl MessageStore {
     }
     #[cfg(test)]
     pub fn enqueue(&self, message: Message, request_key: &str) -> Result<Message> {
-        self.enqueue_agent(message, request_key, true)
+        self.enqueue_agent(message, request_key, Admission::Open)
     }
     pub fn enqueue_agent(
         &self,
         message: Message,
         request_key: &str,
-        may_open_channel: bool,
+        admission: Admission,
     ) -> Result<Message> {
-        self.enqueue_inner(message, request_key, Some(may_open_channel))
+        self.enqueue_inner(message, request_key, Some(admission))
     }
     /// A lost ticket starts a fresh reconciliation against durable work state.
     /// Never replay the prior model turn or claim another worker execution.
     pub fn enqueue_work_decision(&self, message: Message) -> Result<WorkDecisionQueue> {
         let connection = self.connection()?;
+        // Once the last worker settles, its durable wake owns the first
+        // decision. Quiet recovery can resume if that turn leaves work open.
+        if let Some(turn) = &message.origin_turn
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_messages
+                 WHERE profile_id=?1 AND target_session=?2 AND source_session=target_session
+                   AND status IN ('queued','delivering')
+                   AND json_extract(payload,'$.wake_source')='worker_result'
+                   AND json_extract(payload,'$.origin_turn')=?3)",
+                params![message.profile_id, message.target_session, turn],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(WorkDecisionQueue::Pending);
+        }
         let mut rows = connection.prepare(
             "SELECT payload FROM agent_messages WHERE profile_id=?1 AND source_turn=?2 AND target_session=?3 AND json_extract(payload,'$.wake_source')='work_unit' ORDER BY rowid DESC LIMIT 5",
         )?;
@@ -239,6 +360,16 @@ impl MessageStore {
                 .iter()
                 .take_while(|prior| prior.body == message.body)
                 .collect();
+            // Do not silently resubmit a decision after a failed or interrupted
+            // recipient turn. Its tools may already have acted.
+            if !unchanged.is_empty()
+                && matches!(
+                    last.status,
+                    MessageStatus::Failed | MessageStatus::Uncertain
+                )
+            {
+                return Ok(WorkDecisionQueue::Interrupted);
+            }
             // Assistant turns ran on this exact state and changed nothing.
             if unchanged
                 .iter()
@@ -274,13 +405,24 @@ impl MessageStore {
     }
     fn enqueue_inner(
         &self,
-        mut message: Message,
+        message: Message,
         request_key: &str,
-        channel_admission: Option<bool>,
+        channel_admission: Option<Admission>,
     ) -> Result<Message> {
         let mut connection = self.connection()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = Self::enqueue_in(&transaction, message, request_key, channel_admission)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn enqueue_in(
+        transaction: &Transaction<'_>,
+        mut message: Message,
+        request_key: &str,
+        channel_admission: Option<Admission>,
+    ) -> Result<Message> {
         let mut digest = Sha256::new();
         if let Some(workshop) = &message.source_workshop {
             digest.update(b"medousa/agent-message/workshop/v1\0");
@@ -297,8 +439,9 @@ impl MessageStore {
             digest.update(value.as_bytes());
         }
         message.id = format!("msg_{:x}", digest.finalize());
-        if let Some(existing) = Self::find(&transaction, &message.id)? {
-            if existing.target_execution != message.target_execution
+        if let Some(existing) = Self::find(transaction, &message.id)? {
+            if existing.group != message.group
+                || existing.target_execution != message.target_execution
                 || existing.target_session != message.target_session
                 || (existing.origin_turn.is_some() && existing.origin_turn != message.origin_turn)
                 || existing.body != message.body
@@ -329,7 +472,7 @@ impl MessageStore {
             bail!("request_key must contain 1–160 bytes");
         }
         let previous = if let Some(id) = &message.in_reply_to {
-            let previous = Self::find(&transaction, id)?
+            let previous = Self::find(transaction, id)?
                 .ok_or_else(|| anyhow::anyhow!("reply message is unavailable"))?;
             if previous.profile_id != message.profile_id
                 || previous.target_session != message.source_session
@@ -360,17 +503,16 @@ impl MessageStore {
         message.root_id = previous
             .map(|previous| previous.root_id)
             .unwrap_or_else(|| message.id.clone());
-        Self::check_capacity(&transaction)?;
-        if let Some(may_open) = channel_admission {
-            if may_open {
-                super::channels::remember(&transaction, &message)?;
-            } else {
-                super::channels::require(&transaction, &message)?;
-            }
+        groups::check_version(transaction, &message)?;
+        Self::check_capacity(transaction)?;
+        match channel_admission {
+            Some(Admission::Open) => super::channels::remember(transaction, &message)?,
+            Some(Admission::Existing) => super::channels::require(transaction, &message)?,
+            // Neither a live assignment nor a runtime event grants future access.
+            Some(Admission::Assignment) | None => {}
         }
         message.status = MessageStatus::Queued;
-        Self::write(&transaction, &message)?;
-        transaction.commit()?;
+        Self::write(transaction, &message)?;
         Ok(message)
     }
     fn check_capacity(transaction: &Transaction<'_>) -> Result<()> {
@@ -587,14 +729,14 @@ impl MessageStore {
             "error" => {
                 message.status = MessageStatus::Failed;
                 message.error = Some(
-                    "recipient turn ended with an error. Allowed path: resend with a new request_key."
+                    "recipient turn ended with an error. Check what the recipient already did before considering another send."
                         .into(),
                 );
             }
             "cancelled" => {
                 message.status = MessageStatus::Failed;
                 message.error = Some(
-                    "recipient turn was cancelled. Allowed path: resend with a new request_key."
+                    "recipient turn was cancelled. Check what the recipient already did before considering another send."
                         .into(),
                 );
             }
@@ -618,7 +760,7 @@ impl MessageStore {
         if message.attempts > 8 {
             message.status = MessageStatus::Failed;
             message.error = Some(
-                "delivery exhausted 8 retries because the recipient turn never became visible. Allowed path: resend with a new request_key."
+                "delivery exhausted 8 retries because the recipient turn never became visible. Check what the recipient already did before considering another send."
                     .into(),
             );
         } else {
@@ -677,6 +819,7 @@ impl MessageStore {
         messages.truncate(8);
         for message in &mut messages {
             message.status = MessageStatus::Delivered;
+            message.error = None;
             message.receipt_acknowledged = false;
             message.delivery_turn = Some(turn.to_string());
             Self::write(&transaction, message)?;
@@ -720,11 +863,86 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             observed_phase: None,
+            group: None,
             target_execution: None,
             origin_turn: None,
             wake_source: None,
         }
     }
+    #[test]
+    fn omitted_message_keys_deduplicate_retries_and_keep_distinct_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.sqlite3");
+        let key = request_key(None, "b", None, None, "hello");
+        let retry = request_key(Some("  ".into()), "b", None, None, "hello");
+        let store = MessageStore::new(path.clone());
+        let first = store.enqueue(message("a", "b", "t"), &key).unwrap();
+        let reopened = MessageStore::new(path);
+        assert_eq!(
+            reopened.enqueue(message("a", "b", "t"), &retry).unwrap().id,
+            first.id
+        );
+        assert_eq!(reopened.inbox("user:alice", "b", "busy").unwrap().len(), 1);
+        assert_ne!(
+            reopened
+                .enqueue(message("a", "b", "next"), &key)
+                .unwrap()
+                .id,
+            first.id
+        );
+        assert_eq!(
+            request_key(Some("mine".into()), "b", None, None, "hello"),
+            "mine"
+        );
+        for distinct in [
+            request_key(None, "c", None, None, "hello"),
+            request_key(None, "b", Some("remote"), None, "hello"),
+            request_key(None, "b", None, Some("original"), "hello"),
+            request_key(None, "b", None, None, "second"),
+        ] {
+            assert_ne!(key, distinct);
+        }
+        let reply_key = request_key(None, "a", None, Some(&first.id), "reply");
+        let mut reply = message("b", "a", "busy");
+        reply.body = "reply".into();
+        reply.in_reply_to = Some(first.id);
+        let sent = reopened.enqueue(reply.clone(), &reply_key).unwrap();
+        assert_eq!(reopened.enqueue(reply, &reply_key).unwrap().id, sent.id);
+    }
+
+    #[test]
+    fn pending_worker_wake_defers_only_its_own_quiet_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("inbox.sqlite3"));
+        let mut batch = message("a", "a", "batch");
+        batch.wake_source = Some("worker_result".into());
+        batch.origin_turn = Some("original".into());
+        let saved = store
+            .enqueue_event(batch, "terminal_worker_result")
+            .unwrap();
+        let mut event = message("a", "a", "unit");
+        event.wake_source = Some("work_unit".into());
+        event.origin_turn = Some("original".into());
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Pending
+        );
+        let mut other = event.clone();
+        other.origin_turn = Some("other".into());
+        other.source_turn = "other-unit".into();
+        assert_eq!(
+            store.enqueue_work_decision(other).unwrap(),
+            WorkDecisionQueue::Queued
+        );
+        store
+            .outcome(&saved.id, MessageStatus::Failed, Some("failed".into()))
+            .unwrap();
+        assert_eq!(
+            store.enqueue_work_decision(event).unwrap(),
+            WorkDecisionQueue::Queued
+        );
+    }
+
     #[test]
     fn work_decisions_wait_for_owner_admission_and_retry_changed_evidence_immediately() {
         let dir = tempfile::tempdir().unwrap();
@@ -748,7 +966,10 @@ mod tests {
                 Some("unavailable".into()),
             )
             .unwrap();
-        store.enqueue_work_decision(event.clone()).unwrap();
+        assert_eq!(
+            store.enqueue_work_decision(event.clone()).unwrap(),
+            WorkDecisionQueue::Interrupted
+        );
         assert!(store.pending().unwrap().is_empty());
         event.body.push_str("new receipt");
         store.enqueue_work_decision(event).unwrap();
@@ -849,7 +1070,7 @@ mod tests {
         let mut clarification = message("ses_a", "ses_peer_b", "turn_a");
         clarification.target_execution = Some("medousa_coder_assignment_b".into());
         let sent = store
-            .enqueue_agent(clarification.clone(), "clarify", true)
+            .enqueue_agent(clarification.clone(), "clarify", Admission::Assignment)
             .unwrap();
         drop(store);
         let store = MessageStore::new(path);
@@ -874,6 +1095,103 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn active_assignment_allows_either_side_to_start_without_a_retained_pair() {
+        use super::super::channels::local_route;
+        const OWNER: &str = "ses_owner";
+        const CODER: &str = "ses_peer_coder";
+        const RUN: &str = "medousa_coder_current";
+        for (coder_first, parent_turn) in [
+            (true, "automated_followup"),
+            (false, "automated_followup"),
+            (false, "user_turn"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("inbox.sqlite3");
+            let mut previous: Option<Message> = None;
+            for (index, from_coder) in [coder_first, !coder_first].into_iter().enumerate() {
+                let (source, turn, target) = if from_coder {
+                    (CODER, RUN, OWNER)
+                } else {
+                    (OWNER, parent_turn, CODER)
+                };
+                let (admission, pin) = local_route(
+                    source,
+                    turn,
+                    target,
+                    previous.as_ref(),
+                    if turn == "user_turn" {
+                        Admission::Open
+                    } else {
+                        Admission::Existing
+                    },
+                    async |origin, coder| {
+                        assert_eq!((origin, coder), (OWNER, CODER));
+                        Ok(RUN.into())
+                    },
+                )
+                .await
+                .unwrap();
+                let mut msg = message(source, target, turn);
+                msg.target_execution = pin;
+                msg.in_reply_to = previous.as_ref().map(|m| m.id.clone());
+                let store = MessageStore::new(path.clone());
+                let sent = store
+                    .enqueue_agent(msg, &format!("send-{index}"), admission)
+                    .unwrap();
+                if !from_coder {
+                    assert!(
+                        store
+                            .inbox("user:alice", CODER, "different_run")
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                let recipient = if from_coder { parent_turn } else { RUN };
+                let got = store.inbox("user:alice", target, recipient).unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].id, sent.id);
+                previous = Some(sent);
+            }
+            let store = MessageStore::new(path);
+            assert!(
+                store
+                    .enqueue_agent(message(CODER, OWNER, "later"), "reuse", Admission::Existing)
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_mail_rejects_unrelated_chats_and_stale_executions() {
+        use super::super::channels::local_route;
+        async fn verify(origin: &str, coder: &str) -> Result<String> {
+            anyhow::ensure!(
+                (origin, coder) == ("ses_owner", "ses_peer_coder"),
+                "no active assignment"
+            );
+            Ok("new_run".into())
+        }
+        let old = message("ses_peer_coder", "ses_owner", "old_run");
+        let mut old_parent = message("ses_owner", "ses_peer_coder", "parent");
+        old_parent.target_execution = Some("old_run".into());
+        for (source, turn, target, prior) in [
+            ("ses_peer_coder", "new_run", "ses_other", None),
+            ("ses_other", "parent", "ses_peer_coder", None),
+            ("ses_peer_coder", "new_run", "ses_peer_sibling", None),
+            ("ses_owner", "parent", "ses_peer_finished", None),
+            ("ses_peer_coder", "old_run", "ses_owner", None),
+            ("ses_peer_coder", "new_run", "ses_owner", Some(&old_parent)),
+            ("ses_owner", "parent", "ses_peer_coder", Some(&old)),
+        ] {
+            assert!(
+                local_route(source, turn, target, prior, Admission::Open, verify)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -921,6 +1239,60 @@ mod tests {
         );
         assert!(restarted.claim(&m.id).unwrap().is_none());
     }
+    #[test]
+    fn worker_can_initiate_only_an_execution_scoped_parent_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().join("messages.sqlite3"));
+        let mut progress = message("a", "a", "worker");
+        progress.target_execution = Some(
+            super::super::checked_parent_address(Some("parent".into()), Some("parent"), "worker")
+                .unwrap(),
+        );
+        let saved = store
+            .enqueue_agent(progress.clone(), "progress", Admission::Assignment)
+            .unwrap();
+        assert_eq!(
+            store
+                .enqueue_agent(progress, "progress", Admission::Assignment)
+                .unwrap()
+                .id,
+            saved.id
+        );
+        for other in ["sibling", "replacement", "worker"] {
+            assert!(
+                store
+                    .inbox_matching("user:alice", "a", other, false, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store
+                .inbox_matching("user:alice", "a", "parent", false, |_| true)
+                .unwrap()[0]
+                .id,
+            saved.id
+        );
+        assert!(store.enqueue(message("a", "a", "worker"), "self").is_err());
+        let mut unauthorized = message("a", "a", "unrelated");
+        unauthorized.target_execution = Some("parent".into());
+        assert!(
+            store
+                .enqueue_agent(unauthorized, "later", Admission::Existing)
+                .is_err()
+        );
+        for active in [None, Some("replacement")] {
+            assert!(
+                super::super::checked_parent_address(Some("parent".into()), active, "worker")
+                    .is_err()
+            );
+        }
+        assert!(
+            super::super::checked_parent_address(Some("worker".into()), Some("worker"), "worker")
+                .is_err()
+        );
+    }
+
     #[test]
     fn addressed_worker_and_parent_each_consume_their_own_mail() {
         let dir = tempfile::tempdir().unwrap();
@@ -977,7 +1349,9 @@ mod tests {
                 .unwrap();
             let mut reply = message(&previous.target_session, &previous.source_session, &turn);
             reply.in_reply_to = Some(previous.id.clone());
-            let next = store.enqueue_agent(reply, "reply", false).unwrap();
+            let next = store
+                .enqueue_agent(reply, "reply", Admission::Existing)
+                .unwrap();
             assert_eq!(next.root_id, previous.root_id);
             assert_eq!(next.hop, index);
             previous = next;
@@ -1003,23 +1377,31 @@ mod tests {
         let path = dir.path().join("messages.sqlite3");
         let store = MessageStore::new(path.clone());
         store
-            .enqueue_agent(message("a", "b", "human"), "one", true)
+            .enqueue_agent(message("a", "b", "human"), "one", Admission::Open)
             .unwrap();
         let store = MessageStore::new(path);
         store
-            .enqueue_agent(message("b", "a", "peer"), "two", false)
+            .enqueue_agent(message("b", "a", "peer"), "two", Admission::Existing)
             .unwrap();
         assert!(
             store
-                .enqueue_agent(message("b", "c", "peer"), "three", false)
+                .enqueue_agent(message("b", "c", "peer"), "three", Admission::Existing)
                 .is_err()
         );
         let mut other_owner = message("a", "b", "peer");
         other_owner.profile_id = "user:bob".into();
-        assert!(store.enqueue_agent(other_owner, "other", false).is_err());
+        assert!(
+            store
+                .enqueue_agent(other_owner, "other", Admission::Existing)
+                .is_err()
+        );
         let mut other_workshop = message("a", "b", "peer");
         other_workshop.target_workshop = Some("unapproved-workshop".into());
-        assert!(store.enqueue_agent(other_workshop, "other", false).is_err());
+        assert!(
+            store
+                .enqueue_agent(other_workshop, "other", Admission::Existing)
+                .is_err()
+        );
     }
     #[test]
     fn terminal_receipts_are_idempotent_across_restart_and_not_drained_inline() {
@@ -1066,7 +1448,7 @@ mod tests {
                 .enqueue_agent(
                     message("ses_owner", "ses_other", "receipt-turn"),
                     "no-new-channel",
-                    false
+                    Admission::Existing
                 )
                 .is_err()
         );
@@ -1111,7 +1493,7 @@ mod tests {
         store.enqueue_event(event, "event").unwrap();
         assert!(
             store
-                .enqueue_agent(message("b", "a", "peer"), "reply", false)
+                .enqueue_agent(message("b", "a", "peer"), "reply", Admission::Existing)
                 .is_err()
         );
     }
@@ -1127,7 +1509,7 @@ mod tests {
             .unwrap();
         let store = MessageStore::new(path);
         store
-            .enqueue_agent(message("b", "a", "peer"), "two", false)
+            .enqueue_agent(message("b", "a", "peer"), "two", Admission::Existing)
             .unwrap();
         // Removing a permission is not undone by opening another connection.
         connection
@@ -1135,7 +1517,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .enqueue_agent(message("a", "b", "peer"), "three", false)
+                .enqueue_agent(message("a", "b", "peer"), "three", Admission::Existing)
                 .is_err()
         );
     }

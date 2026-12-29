@@ -462,6 +462,15 @@ fn v3_event_to_v2(event: &TurnStreamEventV3) -> Option<TurnStreamEventV2> {
             tool_names: tool_names.clone(),
             work_id: work_id.clone(),
         },
+        // V2 synthesis closes the entire stream. A correlated V3 child result
+        // belongs to the worker thread and must leave the parent live.
+        TurnStreamEventV3::WorkerSynthesis {
+            work_id: Some(_), ..
+        } => TurnStreamEventV2::Status {
+            phase: "streaming".into(),
+            operator_message: Some("Worker returned".into()),
+            debug_message: None,
+        },
         TurnStreamEventV3::WorkerSynthesis {
             text,
             tool_names,

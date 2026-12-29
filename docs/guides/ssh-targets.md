@@ -98,10 +98,24 @@ client or the owner-only API/SDK. Older clients must not be used to edit it.
 Ask Medousa to upload or download a file by giving its source and destination.
 There is no need to supply the size or SHA-256 in full access or whitelist mode.
 The daemon verifies content automatically. Existing destination files are never
-overwritten. The adapter requires Python 3 on the POSIX SSH server and existing
-destination directories. New whitelist rules support ordinary private macOS and Linux home-directory
-trees with symlink-free paths. They are not an OS sandbox against another process
-with the same account access; see the
+overwritten. Create the destination directory first.
+
+- On a Linux or macOS SSH server, use an absolute path such as
+  `/home/alex/project/archive.zip`. The server needs Python 3.
+- On a Windows SSH server, use a drive path such as
+  `C:/Users/Alex/project/archive.zip`. The server needs Windows PowerShell
+  with permission to load the transfer helper. Use a Windows path even if you
+  run your build inside WSL. If the transfer stalls for 60 seconds, the Windows
+  helper exits and discards the unfinished upload. Check the destination before
+  retrying if the final confirmation never arrives.
+- On a Mac running the workshop, Medousa recognizes the system aliases
+  `/tmp` and `/var/folders` for local files. Links within those folders are
+  still blocked. With a path whitelist, use a private home directory because
+  shared temporary folders can fail the ownership and write-access checks.
+
+If Medousa rejects an invalid path before starting, the agent can correct it.
+If the connection drops after starting, check the destination before repeating
+an upload. For details on the protections and supported paths, see the
 [managed SSH transfer tools](../engine/agent-tools.md#managed-file-transfers)
 for current limitations. Turning transfers off blocks new transfers and requests
 cancellation of in-flight transfers; a file already published is not undone. Wait

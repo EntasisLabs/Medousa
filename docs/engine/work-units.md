@@ -31,8 +31,19 @@ receives the original objective, completion condition, and current assignment
 reports. A stopped native Coder leaves an interrupted receipt and its workspace
 for inspection. The assigning Assistant reviews the return, requests corrections
 when needed, and records `set_state: satisfied` with evidence of the combined
-outcome. For a blocker that requires user input, the Assistant records `needs_attention`
-with its reason. The unit stays active for two checks. Reporting the same reason
+outcome. Every original assignment needs acceptance. After verifying a correction,
+the assigning Assistant uses `cognition_peer_review` on the original channel,
+assignment and receipt, with verdict `accept` and evidence in the reason. The
+original review stays in the audit trail. A closure blocked by an outstanding
+review returns the review coordinates before any write. The Assistant can resolve
+that review in the same turn. An uncertain write still stops automatic retries.
+
+Automatic Work Unit checks keep their session lock and journal. Their internal
+steps and conclusions stay out of the chat transcript and notifications.
+Permission, secret, browser and budget prompts still surface. A specific question
+via `turn.request_input` appears in the chat and immediately pauses the unit for
+attention. For a recorded `needs_attention` reason without a direct question,
+the unit stays active for two checks. Reporting the same reason
 on a third distinct turn sets `needs_attention`. A change of reason starts a new
 count. An owner state decision can commit across unrelated graph updates when
 the unit and the evidence it cites still match the observed revision. Session authentication and live runtime policy govern tool access.
@@ -213,7 +224,9 @@ or bypass its independently required reviewer verdict.
 
 `work.resolve` is a mutation: it writes identity metadata and the admitted owner's
 graph projection, so it requires the mutation permissions above. Supply an exact
-configured `root_id`; it never falls back to the currently selected vault. The
+configured `root_id`. An unknown ID is rejected before owner initialization
+or journal recovery. Correct only the resolution call using the resource's
+existing root. Never repeat a preceding note write to correct a root ID. The
 target is a public user-vault note path, folder path, or previously issued exact
 reference. For example:
 
@@ -512,6 +525,30 @@ state, and expiry; it does not silently refresh native content.
 `budget_usage` reports the aggregate's reserved/settled cost, total admitted
 execution count, and outstanding execution count from that same snapshot.
 
+Local parallel workshop workers keep individual reports in chat history.
+For each owner, chat and parent turn, the daemon reports five newly settled
+workers at a time or flushes the pending results 60 seconds after the first
+unreported result, whichever comes first. Failures and cancellations count.
+The timer survives restarts and stays off when there is nothing to report.
+This governs reporting only. Workers can all start together.
+
+The active orchestrator can read partial reports as session events. Otherwise
+the inbox queues a quiet review that can surface a question or approval.
+The final return immediately sends the remaining worker IDs and outcomes
+with totals for the whole group. Only this final delivery registers completion
+evidence. Quiet recovery of unfinished work stays deferred while workers
+are returning. Legacy workers without a parent turn ID retain final-only delivery.
+
+When exactly one active Assistant unit matches the request and all workers
+succeeded, `work.get` also returns `worker_evidence` (a native `job` reference)
+and `graph_revision`. The receipt attests to the recorded reports only. Check
+the combined deliverables and outstanding reviews before citing that reference in
+`set_state.evidence` with `expected_revision` set to the returned graph revision.
+Failed or cancelled batches do not supply completion evidence. Model claims
+cannot set native availability. A rejected evidence input can be corrected
+before commit. A storage or delivery error with an uncertain outcome still
+requires reconciliation.
+
 For example, inspect accepted work through the existing query tool:
 
 ```json
@@ -522,7 +559,19 @@ For example, inspect accepted work through the existing query tool:
 
 `work.record` accepts a `command` containing `command_id`, `expected_revision`,
 and a typed `mutation`. Fetch the full parameter schema with `cognition_schema`
-for `work.record`. Supported mutation operations are:
+for `work.record`.
+
+For a Forge work item, call `work.resolve_project` with the owned `work_id`
+and `target: {"kind":"forge_work"}`. Copy the returned `resource.reference`
+unchanged into `scope.resources` and use `graph_revision` as the expected
+revision. The native work ID alone cannot identify a resource in the graph.
+
+When the runtime confirms that validation rejected a change before commit,
+the model can inspect the graph and submit a correction. A conflicting reuse
+of a committed command ID, a storage failure, or a lost receipt does not
+establish rejection. Inspect the existing work before taking further action.
+
+Supported mutation operations are:
 
 | Operation | Purpose |
 |---|---|

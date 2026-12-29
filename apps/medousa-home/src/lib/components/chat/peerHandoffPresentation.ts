@@ -5,6 +5,13 @@ import { peerProgressPresentation } from "./peerProgress";
 export function peerHandoffPresentation(row: PeerProposalReviewRecord, now: number) {
   const progress = peerProgressPresentation(row, now);
   const handoff = row.handoff;
+  if (handoff?.state === "not_started") {
+    return {
+      ...progress, status: "Agent did not start", workerStatus: "Not started",
+      needsApproval: false, senderResponsible: true, senderStatus: "No review needed",
+      nextActor: null, attention: false,
+    };
+  }
   const needsApproval = !row.binding && !row.receipt && handoff?.admission !== "delegate";
   let status = progress.headline;
   if (row.receipt && row.receipt.outcome !== "completed") status = progress.headline;

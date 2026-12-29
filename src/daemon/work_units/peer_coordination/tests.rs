@@ -208,6 +208,8 @@ impl TestPort {
                 execution_grant_id: format!("grant-{id}"),
                 forge_work_id: item.id.to_string(),
                 existing_agent_session_id: None,
+                model: None,
+                reasoning_effort: None,
             };
             let mut proposal = PeerAssignmentProposal {
                 proposal_id: String::new(),

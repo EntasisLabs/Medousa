@@ -39,6 +39,12 @@ Generic JSON escape hatch when no typed wrapper exists.
 | `patch<T, B>(path, body)` | PATCH |
 | `delete<T>(path)` | DELETE |
 
+For `POST /v1/sessions/shell/{id}/signal`, a 404 with matching
+`details.session_id`, `details.signal: "interrupt"` and
+`details.signal_sent: false` confirms that this interrupt was skipped.
+Check process status separately before assuming the command has exited.
+See [terminal controls](../engine/coding-engine.md#turn-owned-coder-ptys-sidecar-revision-8).
+
 Forge undertaking custody and governed source/workspace operations currently use
 this generic HTTP client rather than a dedicated typed SDK accessor. See the
 [Forge engine guide](../engine/forge.md) and the
@@ -569,6 +575,7 @@ revision. A stale write receives `409 Conflict` and should reload before retryin
 | `archive_card(card_id)` | `POST .../archive` | `WorkspaceCardActionResponse` |
 | `retry_card(card_id)` | `POST .../retry` | `WorkspaceCardActionResponse` |
 | `link_vault(card_id, request)` | `POST .../link-vault` | `WorkspaceLinkVaultRequest` |
+| HTTP GET | `/v1/workspace/message-board` | [Group messages](../engine/workspace.md#message-board) |
 | `feed()` | `GET /v1/workspace/feed` | JSON |
 | `snapshot()` | `GET /v1/workspace/snapshot` | JSON |
 | `stream()` | SSE `GET /v1/workspace/stream` | planned |
@@ -629,6 +636,20 @@ Forge authority; mutations additionally require a live human editing lease and
 the snapshot returned by `changes/git`. See [Forge](../engine/forge.md#explicit-git-actions-from-chat-review)
 for request fields, stale-snapshot behavior, and partial-success handling.
 ## Native coordination approval preview
+
+A direct external handoff can report `not_started` when the host confirms
+no assignment prompt was sent after the claim. Its assignment is terminal
+(`failed`) with no worker receipt. An unbound claim alone remains unresolved.
+Repeated acceptance of the same receipt by the same sender returns the original
+review. See [handoff recovery](../engine/coordination.md).
+
+Local `PeerHandoffIntent` and `PeerProposalIntent` accept optional `model` and
+`reasoning_effort` strings. Both are part of the immutable assignment request.
+Omitted fields preserve the previous serialized form. Use the runtime's exact
+IDs from [peer discovery](../engine/coordination.md). External session adoption
+does not allow either override. Read the launch settings from `inference` in
+the direct handoff response or `assignment.get`. Allow absent or null values
+for older assignments and adapters without a reported setting.
 
 The coordination wire runtime enum now includes `medousa` for native Medousa
 Coder alongside `codex`, `cursor`, and `hermes`. `PeerProposalIntent.runtime`
@@ -717,6 +738,12 @@ from `transfer_policy_revision` in the target listing, plus the flattened policy
 HTTP 409 means refresh and reconfirm the edit, not an automatic retry.
 `set_ssh_access` is independent terminal access on policy-aware daemons.
 Transfer actions use the shared `TransferInput` and `TransferQuery`
-wire types through the native runtime tool surface. See
+wire types through the native runtime tool surface. Use an absolute POSIX
+`local_path` on the workshop. A `remote_path` such as `C:/Users/Alex/file`
+selects the Windows helper. A path beginning with `/` selects the POSIX helper.
+The same distinction applies to remote whitelist rules. For an uncertain command
+or transfer, the agent queries `ssh.execution` and `ssh.transfer_status` return
+`status: observed`, `remote_outcome_unknown: true` and `remote.status: unknown`.
+Verify remote state before taking further action. See
 [managed file transfers](../engine/agent-tools.md#managed-file-transfers) for the
 full authorization and receipt semantics.

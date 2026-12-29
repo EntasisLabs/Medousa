@@ -11,6 +11,7 @@ enum Step {
     Reply(Box<ChatResponse>),
     Error,
     VisibleError,
+    Rejected(&'static str, bool),
     Cancel(CancellationToken),
 }
 
@@ -59,6 +60,18 @@ impl AiChatClient for Model {
                 Ok(*response)
             }
             Step::Error => Err(StasisError::PortFailure("transport unavailable".into())),
+            Step::Rejected(code, visible) => {
+                if visible {
+                    tx.unwrap()
+                        .send(StreamDelta::Content("partial".into()))
+                        .await
+                        .unwrap();
+                }
+                Err(StasisError::PortFailure(format!(
+                    "ChatGPT Responses failed (HTTP 400, request unknown): {}",
+                    json!({"error":{"code":code,"headers":{"retry-after":"360"}}})
+                )))
+            }
             Step::VisibleError => {
                 tx.unwrap()
                     .send(StreamDelta::Content("partial".into()))
@@ -179,6 +192,7 @@ impl crate::ports::SessionEventsPort for Inbox {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
+    Native,
     /// Daemon hosted turn with continuation and retry.
     Hosted,
     /// The same hosted turn with SDK prepared route handling.
@@ -209,11 +223,14 @@ async fn run_with_mode(
 ) -> Fixture {
     let registry = InMemoryToolRegistry::default();
     registry.register_tool(DataProbeTool).unwrap();
+    if mode == Mode::Native {
+        registry.register_tool(StatusProbe).unwrap();
+    }
     registry.register_tool(FailedProbeTool).unwrap();
     register_golden_turn_tool(&registry);
     let registry = Arc::new(registry);
     let pipeline = |model: Arc<Model>| {
-        MedousaToolLoopPipeline::new(PromptExecutionPipeline::new(model), registry.clone())
+        MedousaToolLoopPipeline::new(model, registry.clone())
             .with_window_policy(golden_window_policy())
     };
     let followup_pipeline = pipeline(followup);
@@ -223,6 +240,9 @@ async fn run_with_mode(
         .with_tool_run_events(ports.clone())
         .with_turn_presentation(ports.clone())
         .with_ledger_sink(ports.clone());
+    if mode == Mode::Native {
+        runtime_ports = runtime_ports.with_native_tool_recovery();
+    }
     runtime_ports.session_events = Some(inbox.clone());
     let config = crate::ToolLoopCompletionGateConfig {
         stream_turn_id: 1,
@@ -922,28 +942,236 @@ async fn prepared_checkpoint_failures_stop_at_the_failed_boundary() {
 }
 
 #[tokio::test]
-async fn prepared_transport_failure_keeps_batch_unresolved() {
-    let checkpoint = Arc::new(Checkpoint::default());
+async fn transport_failure_skips_later_serial_effects_and_blocks_route_replay() {
+    for mode in [Mode::Hosted, Mode::Prepared, Mode::PreparedHosted] {
+        let checkpoint = Arc::new(Checkpoint::default());
+        let primary = Model::new(vec![
+            Step::Reply(Box::new(tool_response(vec![
+                tool_call("failed_probe", json!({"transport_error": true})),
+                tool_call("data_probe", json!({"must_not_run":true})),
+            ]))),
+            end("must not run"),
+        ]);
+        let f = run_with_mode(
+            mode,
+            &[primary.clone(), empty()],
+            empty(),
+            Some(checkpoint.clone()),
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
+        assert_eq!(primary.count(), 1);
+        assert_eq!(
+            f.ports
+                .snapshot()
+                .iter()
+                .filter(|e| matches!(e, Ev::ToolStarted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(f.prepared, [0]);
+        if mode != Mode::Hosted {
+            assert!(checkpoint.latest_safe_resume().is_err());
+        }
+    }
+}
+
+struct StatusProbe;
+
+#[async_trait]
+impl StasisTool for StatusProbe {
+    fn name(&self) -> &str {
+        "cognition_workshop_query"
+    }
+    async fn invoke(&self, _: Value) -> StasisResult<Value> {
+        Ok(json!({"ok":true,"receipt":"inspected"}))
+    }
+}
+
+#[tokio::test]
+async fn native_uncertainty_allows_inspection_but_never_redispatch_or_fallback() {
     let primary = Model::new(vec![
+        Step::Reply(Box::new(tool_response(vec![
+            tool_call("failed_probe", json!({"transport_error":true})),
+            tool_call("data_probe", json!({"skipped":true})),
+        ]))),
+        Step::Reply(Box::new(tool_response(vec![
+            tool_call("data_probe", json!({"changed":true})),
+            tool_call("failed_probe", json!({"transport_error":true})),
+        ]))),
         Step::Reply(Box::new(tool_response(vec![tool_call(
-            "failed_probe",
-            json!({"transport_error": true}),
+            "cognition_workshop_query",
+            json!({"action":"workshop.status"}),
         )]))),
-        end("must not run"),
+        end("still unsafe"),
     ]);
     let f = run_with_mode(
-        Mode::Prepared,
+        Mode::Native,
         &[primary.clone(), empty()],
         empty(),
-        Some(checkpoint.clone()),
+        None,
+        true,
+        true,
+        true,
+        token(),
+    )
+    .await;
+    assert_eq!(f.prepared, [0]);
+    assert_eq!(primary.count(), 4);
+    let RoutedTurnOutcome::Primary(response) = f.outcome else {
+        panic!("expected a pause")
+    };
+    assert_eq!(response.termination_reason, "tool_outcome_unknown");
+    assert_eq!(
+        response.tool_invocations[0].tool_output["status"],
+        "outcome_unknown"
+    );
+    assert_eq!(
+        response.tool_invocations[1].tool_output["status"],
+        "skipped"
+    );
+    assert_eq!(
+        response.tool_invocations[4].tool_output["receipt"],
+        "inspected"
+    );
+    for invocation in &response.tool_invocations[2..4] {
+        assert_eq!(invocation.tool_output["status"], "inspection_only");
+    }
+    assert_eq!(
+        f.ports
+            .snapshot()
+            .iter()
+            .filter(|e| matches!(e, Ev::ToolStarted { .. }))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn native_partial_batch_corrects_rejection_without_replaying_success() {
+    let prior = tool_call("data_probe", json!({"target":"prior"}));
+    let mut invalid = tool_call("data_probe", json!({"missing_field":true}));
+    invalid.call_id = "invalid".into();
+    let mut repeated = prior.clone();
+    repeated.call_id = "new-id".into();
+    let primary = Model::new(vec![
+        Step::Reply(Box::new(tool_response(vec![invalid, prior]))),
+        Step::Reply(Box::new(tool_response(vec![
+            repeated,
+            tool_call("data_probe", json!({"destination":"corrected"})),
+        ]))),
+        end("handled"),
+    ]);
+    let f = run_with_mode(
+        Mode::Native,
+        &[primary.clone(), empty()],
+        empty(),
+        None,
         true,
         true,
         false,
         token(),
     )
     .await;
+    let RoutedTurnOutcome::Primary(response) = f.outcome else {
+        panic!("expected completion")
+    };
+    assert_eq!(response.text, "handled");
+    let calls = response.tool_invocations;
+    assert_eq!(calls[0].tool_output["recoverable"], true);
+    assert_eq!(calls[1].tool_output["ok"], true);
+    assert_eq!(calls[2].tool_output["status"], "already_dispatched");
+    assert_eq!(calls[3].tool_output["ok"], true);
+}
+
+#[tokio::test]
+async fn native_provider_failure_does_not_restart_an_acted_turn() {
+    let primary = Model::new(vec![probe(), Step::Error, probe(), end("repeated")]);
+    let retry = Model::new(vec![end("unexpected recovery")]);
+    let f = run_with_mode(
+        Mode::Native,
+        &[primary.clone(), empty()],
+        retry.clone(),
+        Some(Arc::new(Checkpoint::default())),
+        true,
+        true,
+        true,
+        token(),
+    )
+    .await;
     assert!(matches!(f.outcome, RoutedTurnOutcome::Failed(_)));
-    assert_eq!(primary.count(), 1);
     assert_eq!(f.prepared, [0]);
-    assert!(checkpoint.latest_safe_resume().is_err());
+    assert_eq!(primary.count(), 2);
+    assert_eq!(retry.count(), 0);
+    assert_eq!(
+        f.ports
+            .snapshot()
+            .iter()
+            .filter(|e| matches!(e, Ev::ToolStarted { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_overload_retries_only_unanswered_inference_after_a_tool() {
+    let start = tokio::time::Instant::now();
+    let model = Model::new(vec![
+        probe(),
+        Step::Rejected("server_is_overloaded", false),
+        end("done"),
+    ]);
+    let r = run_with_mode(
+        Mode::PreparedHosted,
+        &[model.clone(), empty()],
+        empty(),
+        None,
+        true,
+        true,
+        false,
+        token(),
+    )
+    .await;
+    assert!(matches!(r.outcome, RoutedTurnOutcome::Primary(_)));
+    assert_eq!(model.count(), 3);
+    assert!(start.elapsed() >= std::time::Duration::from_secs(360));
+    let events = r.ports.snapshot();
+    let started = events
+        .iter()
+        .filter_map(|event| match event {
+            Ev::ToolStarted { tool, .. } => Some(tool.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started, ["data_probe", "cognition_turn"]);
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        format!("{:?}", requests[1].messages),
+        format!("{:?}", requests[2].messages)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_rejection_never_restarts_a_route_or_a_visible_response() {
+    for (code, visible) in [("invalid_prompt", false), ("server_is_overloaded", true)] {
+        let model = Model::new(vec![Step::Rejected(code, visible)]);
+        let r = run_with_mode(
+            Mode::PreparedHosted,
+            &[model.clone(), empty()],
+            empty(),
+            None,
+            true,
+            true,
+            false,
+            token(),
+        )
+        .await;
+        assert!(matches!(r.outcome, RoutedTurnOutcome::Failed(_)));
+        assert_eq!(model.count(), 1);
+        assert_eq!(r.prepared, [0]);
+    }
 }

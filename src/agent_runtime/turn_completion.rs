@@ -76,7 +76,7 @@ mod shared_turn_tests {
     use serde_json::{Value, json};
     use stasis::{
         application::orchestration::{
-            prompt_pipeline::{PromptExecutionContext, PromptExecutionPipeline},
+            prompt_pipeline::PromptExecutionContext,
             tool_loop_pipeline::{ToolCallMode, ToolLoopExecutionRequest},
             tool_registry::{InMemoryToolRegistry, StasisTool},
         },
@@ -519,12 +519,13 @@ mod shared_turn_tests {
         let fallback = model(vec![Step::Finish("fallback")]);
         let followup = model(vec![Step::Finish("synthesis")]);
         let pipeline_for = |model: Arc<Model>| {
-            MedousaToolLoopPipeline::new(PromptExecutionPipeline::new(model), registry.clone())
-                .with_window_policy(medousa_runtime::inference_window::InferenceWindowPolicy {
+            MedousaToolLoopPipeline::new(model, registry.clone()).with_window_policy(
+                medousa_runtime::inference_window::InferenceWindowPolicy {
                     target: "offline".into(),
                     input_tokens: Some(1_000_000),
                     ..Default::default()
-                })
+                },
+            )
         };
         let pipeline = pipeline_for(primary.clone());
         let followup_pipeline = pipeline_for(followup.clone());

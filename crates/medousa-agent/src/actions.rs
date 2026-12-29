@@ -306,18 +306,16 @@ impl ToolRegistry for ScopedRegistry {
                 json!({"ok":true,"status":"already_captured","message":"Read already captured; cite the original delivered observation."}),
             )
         } else {
-            let output = match self
-                .inner
-                .invoke_tool_with_context(name, input, context)
-                .await
-            {
-                Ok(value) => value,
-                // The pinned registry has no public validation-only API or
-                // typed rejection provenance. Any dispatch error can be a lost
-                // acknowledgement, regardless of its text.
-                Err(error) => json!({"ok":false,"status":"unknown","error":error.to_string()}),
-            };
-            (classify(&output), output)
+            use medousa_runtime::tool_loop::{CheckedToolOutput, checked_tool_call};
+            let dispatch = self.inner.invoke_tool_with_context(name, input, context);
+            match checked_tool_call(name, dispatch).await {
+                Ok(CheckedToolOutput::Rejected(receipt)) => (ActionOutcome::Rejected, receipt),
+                Ok(CheckedToolOutput::Returned(output)) => (classify(&output), output),
+                Err(error) => (
+                    ActionOutcome::Unknown,
+                    json!({"ok":false,"status":"unknown","error":error.to_string()}),
+                ),
+            }
         };
         let mut output =
             if projection == evidence::Projection::Dispatch && outcome != ActionOutcome::Rejected {

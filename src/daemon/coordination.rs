@@ -28,10 +28,12 @@ pub mod assignments;
 mod conversational;
 mod host;
 pub(crate) use host::wake_work_coordinator;
+pub(super) mod inference;
 pub(crate) mod native_coder;
 pub(crate) mod work;
 pub use conversational::PeerProposalIntent;
 mod handoff;
+pub(crate) use handoff::LaunchRejected;
 mod handoff_wake;
 pub mod http;
 mod owner_intake;
@@ -711,9 +713,12 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
         if !self.discover().await?.iter().any(|candidate| {
             candidate.target == request.target && candidate.availability == PeerAvailability::Ready
         }) {
-            bail!("requested peer runtime became unavailable before provider startup");
+            return Err(LaunchRejected(
+                "Requested runtime became unavailable before provider startup".into(),
+            )
+            .into());
         }
-        let response = super::agents::create_agent_session_service(
+        let response = super::agents::create_peer_session(
             self.host.state.clone(),
             CreateAgentSessionRequest {
                 session_id: request.execution_session.session_id.to_string(),
@@ -727,9 +732,9 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
                 resume_provider_token: None,
                 code_context: None,
             },
+            request,
         )
-        .await
-        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        .await?;
         // Startup can await a provider handshake. Recheck approval before any
         // prompt is sent; on failure retain the uncertain claim and cancel custody.
         let binding = ExternalPeerAssignmentBinding {
@@ -742,6 +747,11 @@ impl ExternalPeerExecutionPort for LocalPeerCall<'_> {
         };
         let start = async {
             self.host.hydrate(&self.principal, request, true).await?;
+            let inference = inference::external_snapshot(&response.config_options);
+            let saved = request.clone();
+            self.host
+                .stored(move |store| store.record_peer_inference(&saved, &inference))
+                .await?;
             // Bind custody durably before a fast peer can publish completion.
             self.record(&binding).await?;
             super::agents::attach_peer_receipt_sink(

@@ -85,6 +85,8 @@ fn fixture_with_route(
         execution_grant_id: "grant".into(),
         forge_work_id: "work-1".into(),
         existing_agent_session_id: None,
+        model: None,
+        reasoning_effort: None,
     };
     let mut proposal = PeerAssignmentProposal {
         proposal_id: String::new(),
@@ -150,6 +152,49 @@ fn fixture_with_route(
     }
     (store, record, binding)
 }
+#[test]
+fn rejected_before_start_survives_restart_without_a_fake_worker_or_replay() {
+    use medousa_types::assistant_assignment::AssistantAssignmentStatus;
+    let root = tempfile::tempdir().unwrap();
+    let (store, record, binding) = fixture(root.path(), PeerHandoffPolicy::default());
+    let r = record.request;
+    let id = &r.assignment_id;
+    let ch = &r.channel;
+    assert_eq!(
+        store.handoff_view(ch, id).unwrap().unwrap().state,
+        PeerHandoffState::AwaitingAcceptance
+    );
+    let mut mismatched = r.clone();
+    mismatched.instructions.push('!');
+    assert!(store.record_rejected_launch(&mismatched).is_err());
+    store.record_rejected_launch(&r).unwrap();
+    drop(store);
+    let store = CoordinationStore::open(root.path()).unwrap();
+    assert_eq!(
+        store.pending_launch_waits(&ch.authority_id).unwrap(),
+        vec![r.clone()]
+    );
+    assert!(store.record_peer(&binding).is_err());
+    assert_eq!(
+        store.claim_assignment(&r).unwrap(),
+        super::super::AssignmentClaim::Existing
+    );
+    let state = store.handoff_view(ch, id).unwrap().unwrap();
+    assert_eq!(state.state, PeerHandoffState::NotStarted);
+    assert!(state.binding.is_none() && state.receipt.is_none() && state.review.is_none());
+    let view = store.assistant_assignment(&ch.authority_id, id).unwrap();
+    assert_eq!(view.assignment.status, AssistantAssignmentStatus::Failed);
+    assert_eq!(view.event_count, 1);
+    store.acknowledge_launch_wait(&r).unwrap();
+    store.record_rejected_launch(&r).unwrap();
+    assert!(
+        store
+            .pending_launch_waits(&ch.authority_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn native_route_survives_reopen_and_conflicting_retry() {
     let root = tempfile::tempdir().unwrap();
@@ -457,6 +502,30 @@ fn worker_completion_cannot_waive_sender_review_and_only_sender_can_accept() {
             &decision,
         )
         .unwrap();
+    let mut repeated = decision.clone();
+    repeated.reason = "Verified again".into();
+    repeated.turn_id = "later".into();
+    assert!(
+        !store
+            .review_handoff(
+                &binding.channel,
+                &binding.assignment_id,
+                &record.request.owner_session,
+                "owner",
+                &repeated
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .handoff_view(&binding.channel, &binding.assignment_id)
+            .unwrap()
+            .unwrap()
+            .review
+            .unwrap(),
+        decision
+    );
+    assert!(store.record_rejected_launch(&record.request).is_err());
     assert_eq!(
         store
             .handoff_view(&binding.channel, &binding.assignment_id)
@@ -733,6 +802,27 @@ fn concurrent_acceptance_keeps_one_event_and_reviews_keep_the_first_attribution(
         .unwrap();
     assert_eq!(view.state, PeerHandoffState::Accepted);
     assert_eq!(view.review.unwrap().turn_id, "retry");
+    review.reason = "A second verification of the same acceptance".into();
+    review.turn_id = "later".into();
+    assert!(
+        !store
+            .review_handoff(
+                &binding.channel,
+                &binding.assignment_id,
+                &record.request.owner_session,
+                "owner",
+                &review
+            )
+            .unwrap()
+    );
+    let saved = store
+        .handoff_view(&binding.channel, &binding.assignment_id)
+        .unwrap()
+        .unwrap()
+        .review
+        .unwrap();
+    assert_eq!(saved.turn_id, "retry");
+    assert_eq!(saved.reason, "Verified the revisions");
     let events = store
         .assistant_assignment_events(
             &binding.channel.authority_id,
@@ -789,4 +879,54 @@ fn inbox_metadata_stays_compact_even_when_a_worker_returns_a_large_result() {
             .unwrap(),
         Some(summary)
     );
+}
+
+#[test]
+fn inference_is_immutable_survives_restart_and_requires_the_original_assignment() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, record, _) = fixture(root.path(), PeerHandoffPolicy::default());
+    let r = &record.request;
+    let json = serde_json::to_value(r).unwrap();
+    assert!(json.get("model").is_none() && json.get("reasoning_effort").is_none());
+    let settings = PeerInference {
+        provider: Some("openai-codex".into()),
+        model: Some("worker".into()),
+        reasoning_effort: Some("medium".into()),
+    };
+    store.record_peer_inference(r, &settings).unwrap();
+    store.record_peer_inference(r, &settings).unwrap();
+    let mut changed = r.clone();
+    changed.model = Some("another".into());
+    assert!(store.record_peer_inference(&changed, &settings).is_err());
+    assert!(store.claim_assignment(&changed).is_err());
+    let mut other = settings.clone();
+    other.reasoning_effort = Some("low".into());
+    assert!(store.record_peer_inference(r, &other).is_err());
+    drop(store);
+    let reopened = CoordinationStore::open(root.path()).unwrap();
+    assert_eq!(
+        reopened
+            .peer_inference(&r.channel, &r.assignment_id)
+            .unwrap(),
+        Some(settings)
+    );
+}
+
+#[test]
+fn adoption_cannot_change_an_existing_external_model_or_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, record, _) = fixture(root.path(), PeerHandoffPolicy::default());
+    let mut request = record.request;
+    request.target.runtime = ExternalPeerRuntime::Codex;
+    request.existing_agent_session_id = Some("active".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_ok());
+    request.model = Some("other".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
+    request.model = None;
+    request.reasoning_effort = Some("high".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
+    request.existing_agent_session_id = None;
+    assert!(crate::coordination::validate_assignment_request(&request).is_ok());
+    request.model = Some("bad\nvalue".into());
+    assert!(crate::coordination::validate_assignment_request(&request).is_err());
 }

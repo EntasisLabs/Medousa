@@ -245,6 +245,8 @@ pub struct WorkerSpawnSpec {
     pub stage_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub parent: WorkerParentSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_project: Option<WorkerCodeProjectRef>,
@@ -271,6 +273,8 @@ pub struct WorkerRouteProvenance {
     pub stage_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Authenticated mesh payload for one Stasis `TurnGranted` event.
@@ -605,6 +609,14 @@ pub fn validate_worker_spawn_spec(spec: &WorkerSpawnSpec) -> Result<(), Delegate
         return Err(DelegatedTaskError::invalid(
             "external-agent Bot must pin Bot identity, and destination Forge project",
         ));
+    }
+    if let Some(effort) = spec.reasoning_effort.as_deref() {
+        validate_worker_text("reasoning effort", effort, 64)?;
+        if spec.external_agent.is_some() {
+            return Err(DelegatedTaskError::invalid(
+                "external Bot jobs use their pinned runtime configuration",
+            ));
+        }
     }
     validate_worker_text("task", &spec.task, MAX_DELEGATED_PROMPT_CHARS)?;
     validate_worker_text("acknowledgement", &spec.user_ack, 4_096)?;
@@ -1503,6 +1515,7 @@ fn validate_worker_provenance(
     if route.response_depth_mode != worker.parent.response_depth_mode
         || route.stage_role != worker.stage_role
         || route.model_hint != worker.model_hint
+        || route.reasoning_effort != worker.reasoning_effort
     {
         return Err(DelegatedTaskError::conflict(
             "delegated worker result route does not match its spawn specification",
@@ -1813,6 +1826,8 @@ mod tests {
             execution_grant_id: "grant-1".into(),
             forge_work_id: "work-1".into(),
             existing_agent_session_id: None,
+            model: None,
+            reasoning_effort: None,
         };
         assert_eq!(
             assignment.context.sources[0].selection.session,
@@ -1963,6 +1978,7 @@ mod tests {
             external_agent: None,
             stage_role: None,
             model_hint: None,
+            reasoning_effort: None,
             parent: WorkerParentSpec {
                 stream_turn_id: 7,
                 turn_correlation_id: request.grant.correlation_id.clone(),
@@ -2169,6 +2185,7 @@ mod tests {
                 response_depth_mode: "standard".to_string(),
                 stage_role: None,
                 model_hint: None,
+                reasoning_effort: None,
             }),
             derivation,
             activity_summary: None,

@@ -43,7 +43,7 @@ fn route() -> PreparedRoute {
         provider: "offline".into(),
         model: "vision".into(),
         pipeline: MedousaToolLoopPipeline::new(
-            PromptExecutionPipeline::new(Arc::new(Vision)),
+            Arc::new(Vision),
             Arc::new(InMemoryToolRegistry::default()),
         )
         .with_window_policy(InferenceWindowPolicy {
